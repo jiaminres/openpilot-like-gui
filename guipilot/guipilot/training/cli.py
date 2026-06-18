@@ -32,7 +32,6 @@ from guipilot.data import (
 from guipilot.models.gui_tokens import FINAL_VOCAB_SIZE
 from guipilot.models.qwen_gui_vla import DEFAULT_QWEN36_LOCAL_PATH, GuiVLAModel
 from guipilot.training.config import TrainingRuntimeConfig
-from guipilot.training.layerwise_forward import gui_vla_layerwise_forward
 from guipilot.training.non_backbone import load_qwen_non_backbone_resident
 from guipilot.training.production_checkpoint import (
   FULL_EPOCH_CHECKPOINT,
@@ -54,20 +53,14 @@ from guipilot.training.production_checkpoint import (
 )
 from guipilot.training.parameter_store import CpuMasterParameterStore
 from guipilot.training.continuous_batch import QwenLinearAttentionCacheSpec
-from guipilot.training.qwen_window_training_probe import (
+from guipilot.training.qwen_window_training import (
   build_qwen_schedule_resume_plan,
-  probe_qwen_single_layer_backward_smoke,
-  probe_qwen_train_loop_smoke,
-  probe_qwen_train_step_smoke,
-  probe_qwen_window_backward_smoke,
-  probe_qwen_window_training_residency,
   restore_qwen_reusable_prefix_state,
   snapshot_qwen_reusable_prefix_state,
   train_qwen_rotating_schedule,
   train_qwen_schedule,
   train_qwen_window,
 )
-from guipilot.training.resident_window import build_qwen_safetensors_resident_manager
 from guipilot.training.safetensors_manifest import build_safetensors_manifest, load_cpu_master_store_from_safetensors
 from guipilot.training.schedule import TrainingScheduleConfig
 
@@ -83,13 +76,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
   parser.add_argument(
     "--qwen-mode",
     choices=(
-      "residency",
-      "layerwise-smoke",
-      "train-residency-smoke",
-      "single-layer-backward-smoke",
-      "window-backward-smoke",
-      "train-step-smoke",
-      "train-loop-smoke",
       "train-window",
       "train-schedule",
       "production-session-inspect",
@@ -97,14 +83,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
       "schedule-inspect",
       "dataset-inspect",
     ),
-    default="residency",
+    default="production-session-train",
   )
-  parser.add_argument("--qwen-smoke-seq-len", type=int, default=4)
-  parser.add_argument("--qwen-layer-index", type=int, default=3)
-  parser.add_argument("--qwen-backward-window-size", type=int, default=2)
   parser.add_argument("--train-window-index", type=int, default=0)
   parser.add_argument("--train-window-count", type=int, default=1)
-  parser.add_argument("--transient-window-index", type=int, default=-1)
   parser.add_argument("--train-layer-window-size", type=int, default=1)
   parser.add_argument("--train-layer-window-steps", type=int, default=100)
   parser.add_argument("--gradient-bucket-layers", type=int, default=4)
@@ -210,12 +192,8 @@ def main(argv: list[str] | None = None) -> int:
   print(f"model_path={config.model_path}")
   print(f"backend={args.backend}")
   print(f"qwen_mode={args.qwen_mode}")
-  print(f"qwen_smoke_seq_len={args.qwen_smoke_seq_len}")
-  print(f"qwen_layer_index={args.qwen_layer_index}")
-  print(f"qwen_backward_window_size={args.qwen_backward_window_size}")
   print(f"train_window_index={args.train_window_index}")
   print(f"train_window_count={args.train_window_count}")
-  print(f"transient_window_index={args.transient_window_index}")
   print(f"output_dir={config.output_dir}")
   print(f"train_layer_window_size={config.schedule.train_layer_window_size}")
   print(f"train_layer_window_steps={config.schedule.train_layer_window_steps}")
@@ -270,20 +248,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _run_qwen_backend(args: argparse.Namespace, config: TrainingRuntimeConfig) -> int:
-  if args.qwen_mode == "residency":
-    return _run_qwen_residency_backend(args, config)
-  if args.qwen_mode == "layerwise-smoke":
-    return _run_qwen_layerwise_smoke_backend(args, config)
-  if args.qwen_mode == "train-residency-smoke":
-    return _run_qwen_train_residency_smoke_backend(args, config)
-  if args.qwen_mode == "single-layer-backward-smoke":
-    return _run_qwen_single_layer_backward_smoke_backend(args, config)
-  if args.qwen_mode == "window-backward-smoke":
-    return _run_qwen_window_backward_smoke_backend(args, config)
-  if args.qwen_mode == "train-step-smoke":
-    return _run_qwen_train_step_smoke_backend(args, config)
-  if args.qwen_mode == "train-loop-smoke":
-    return _run_qwen_train_loop_smoke_backend(args, config)
   if args.qwen_mode == "train-window":
     return _run_qwen_train_window_backend(args, config)
   if args.qwen_mode == "train-schedule":
@@ -297,307 +261,6 @@ def _run_qwen_backend(args: argparse.Namespace, config: TrainingRuntimeConfig) -
   if args.qwen_mode == "dataset-inspect":
     return _run_qwen_dataset_inspect_backend(args, config)
   raise SystemExit(f"Unsupported qwen mode: {args.qwen_mode}")
-
-
-def _run_qwen_residency_backend(args: argparse.Namespace, config: TrainingRuntimeConfig) -> int:
-  model = GuiVLAModel.from_config_on_meta(model_path=config.model_path)
-  manager = build_qwen_safetensors_resident_manager(
-    model,
-    model_path=config.model_path,
-    schedule=config.schedule,
-    device=args.device,
-    dtype=torch.bfloat16,
-    max_materialized_bytes=_gb_to_bytes(args.resident_vram_limit_gb) if args.resident_vram_limit_gb > 0 else None,
-    cuda_safety_margin_bytes=_gb_to_bytes(args.cuda_safety_margin_gb),
-  )
-  windows = config.schedule.windows()
-  window_count = min(max(args.max_steps, 0), len(windows))
-  print("qwen_backend_mode=residency")
-  print(f"qwen_residency_window_count={window_count}")
-
-  try:
-    for window in windows[:window_count]:
-      active = manager.materialize_window(window.index)
-      stats = active.stats
-      plan = active.plan
-      print(
-        "qwen_window_materialized="
-        f"index:{stats.window_index},"
-        f"layers:{stats.layer_indices[0]}-{stats.layer_indices[-1]},"
-        f"tensors:{stats.tensor_count},"
-        f"params:{stats.total_params},"
-        f"bytes:{plan.total_bytes if plan is not None else 0},"
-        f"load_seconds:{stats.load_seconds:.4f},"
-        f"materialize_seconds:{stats.materialize_seconds:.4f}"
-      )
-      evicted = manager.evict_active()
-      if evicted is not None:
-        print(f"qwen_window_evicted=index:{evicted.window_index},evict_seconds:{evicted.evict_seconds:.4f}")
-  finally:
-    manager.close()
-
-  print("qwen_residency_check=ok")
-  return 0
-
-
-def _run_qwen_layerwise_smoke_backend(args: argparse.Namespace, config: TrainingRuntimeConfig) -> int:
-  if args.qwen_smoke_seq_len <= 0:
-    raise ValueError("qwen-smoke-seq-len must be positive")
-
-  device = _resolve_device(args.device)
-  dtype = torch.bfloat16
-  safety_margin = _gb_to_bytes(args.cuda_safety_margin_gb)
-  model = GuiVLAModel.from_config_on_meta(model_path=config.model_path)
-  non_backbone = load_qwen_non_backbone_resident(
-    model,
-    model_path=config.model_path,
-    device=device,
-    dtype=dtype,
-    cuda_safety_margin_bytes=safety_margin,
-  )
-  manager = build_qwen_safetensors_resident_manager(
-    model,
-    model_path=config.model_path,
-    schedule=config.schedule,
-    device=device,
-    dtype=dtype,
-    max_materialized_bytes=_gb_to_bytes(args.resident_vram_limit_gb) if args.resident_vram_limit_gb > 0 else None,
-    cuda_safety_margin_bytes=safety_margin,
-  )
-
-  input_ids = torch.arange(args.qwen_smoke_seq_len, dtype=torch.long, device=device).unsqueeze(0) + 10
-  attention_mask = torch.ones_like(input_ids)
-  if device.type == "cuda":
-    torch.cuda.reset_peak_memory_stats(device)
-
-  try:
-    with torch.inference_mode():
-      outputs = gui_vla_layerwise_forward(
-        model,
-        input_ids=input_ids,
-        attention_mask=attention_mask,
-        logits_to_keep=1,
-        resident_controller=manager,
-      )
-    if device.type == "cuda":
-      torch.cuda.synchronize(device)
-    print("qwen_backend_mode=layerwise-smoke")
-    print(f"qwen_layerwise_logits_shape={tuple(outputs.logits.shape)}")
-    print(f"qwen_non_backbone_tensors={non_backbone.stats.tensor_count}")
-    print(f"qwen_non_backbone_materialized_params={non_backbone.stats.materialized_params}")
-    print(f"qwen_non_backbone_padded_tensors={non_backbone.stats.padded_tensor_count}")
-    print(f"qwen_non_backbone_skipped_tensors={non_backbone.stats.skipped_tensor_count}")
-    print(f"qwen_active_window_after_forward={manager.active.window.index if manager.active is not None else None}")
-    if device.type == "cuda":
-      print(f"qwen_cuda_peak_allocated_gb={torch.cuda.max_memory_allocated(device) / 1_000_000_000:.4f}")
-  finally:
-    manager.close()
-
-  print("qwen_layerwise_smoke=ok")
-  return 0
-
-
-def _run_qwen_train_residency_smoke_backend(args: argparse.Namespace, config: TrainingRuntimeConfig) -> int:
-  transient_window_index = None if args.transient_window_index < 0 else args.transient_window_index
-  result = probe_qwen_window_training_residency(
-    model_path=config.model_path,
-    train_window_index=args.train_window_index,
-    transient_window_index=transient_window_index,
-    schedule=config.schedule,
-    device=args.device,
-    dtype=torch.bfloat16,
-    learning_rate=args.learning_rate,
-    max_materialized_bytes=_gb_to_bytes(args.resident_vram_limit_gb) if args.resident_vram_limit_gb > 0 else None,
-    cuda_safety_margin_bytes=_gb_to_bytes(args.cuda_safety_margin_gb),
-  )
-  print("qwen_backend_mode=train-residency-smoke")
-  print(f"qwen_train_window_index={result.train_window_index}")
-  print(f"qwen_transient_window_index={result.transient_window_index}")
-  print(f"qwen_active_windows_after_materialize={result.active_windows_after_materialize}")
-  print(f"qwen_active_windows_after_transient_evict={result.active_windows_after_transient_evict}")
-  print(f"qwen_trainable_parameter_tensors={result.trainable_parameter_tensors}")
-  print(f"qwen_trainable_parameter_count={result.trainable_parameter_count}")
-  print(f"qwen_estimated_gradient_gb={result.estimated_gradient_gb:.4f}")
-  print(f"qwen_estimated_adamw_state_gb={result.estimated_adamw_state_gb:.4f}")
-  print(f"qwen_non_backbone_materialized_params={result.non_backbone.materialized_params}")
-  print(f"qwen_train_window_params={result.train_window.total_params}")
-  print(f"qwen_transient_window_params={result.transient_window.total_params}")
-  if result.device.startswith("cuda"):
-    print(f"qwen_cuda_peak_allocated_gb={result.cuda_peak_allocated_gb:.4f}")
-    print(f"qwen_cuda_allocated_after_close_gb={result.cuda_allocated_after_close_gb:.4f}")
-  print("qwen_train_residency_smoke=ok")
-  return 0
-
-
-def _run_qwen_single_layer_backward_smoke_backend(args: argparse.Namespace, config: TrainingRuntimeConfig) -> int:
-  result = probe_qwen_single_layer_backward_smoke(
-    model_path=config.model_path,
-    layer_index=args.qwen_layer_index,
-    seq_len=args.qwen_smoke_seq_len,
-    device=args.device,
-    dtype=torch.bfloat16,
-    learning_rate=args.learning_rate,
-    max_materialized_bytes=_gb_to_bytes(args.resident_vram_limit_gb) if args.resident_vram_limit_gb > 0 else None,
-    cuda_safety_margin_bytes=_gb_to_bytes(args.cuda_safety_margin_gb),
-  )
-  print("qwen_backend_mode=single-layer-backward-smoke")
-  print(f"qwen_backward_layer_index={result.layer_index}")
-  print(f"qwen_backward_layer_type={result.layer_type}")
-  print(f"qwen_backward_seq_len={result.seq_len}")
-  print(f"qwen_backward_loss={result.loss:.6f}")
-  print(f"qwen_backward_window_params={result.materialized_parameter_count}")
-  print(f"qwen_backward_gradient_tensors={result.gradient_slot.tensor_count}")
-  print(f"qwen_backward_gradient_params={result.gradient_parameter_count}")
-  print(f"qwen_cpu_update_tensors={result.cpu_update.updated_tensors}")
-  print(f"qwen_cpu_update_params={result.cpu_update.updated_params}")
-  print(f"qwen_cpu_optimizer_state_tensors={result.cpu_optimizer_state_tensors}")
-  print(f"qwen_cpu_optimizer_state_gb={result.cpu_optimizer_state_gb:.4f}")
-  if result.device.startswith("cuda"):
-    print(f"qwen_cuda_peak_allocated_gb={result.cuda_peak_allocated_gb:.4f}")
-    print(f"qwen_cuda_allocated_after_close_gb={result.cuda_allocated_after_close_gb:.4f}")
-  print("qwen_single_layer_backward_smoke=ok")
-  return 0
-
-
-def _run_qwen_window_backward_smoke_backend(args: argparse.Namespace, config: TrainingRuntimeConfig) -> int:
-  result = probe_qwen_window_backward_smoke(
-    model_path=config.model_path,
-    train_window_index=args.train_window_index,
-    window_size=args.qwen_backward_window_size,
-    seq_len=args.qwen_smoke_seq_len,
-    device=args.device,
-    dtype=torch.bfloat16,
-    learning_rate=args.learning_rate,
-    max_materialized_bytes=_gb_to_bytes(args.resident_vram_limit_gb) if args.resident_vram_limit_gb > 0 else None,
-    cuda_safety_margin_bytes=_gb_to_bytes(args.cuda_safety_margin_gb),
-  )
-  print("qwen_backend_mode=window-backward-smoke")
-  print(f"qwen_backward_window_index={result.train_window_index}")
-  print(f"qwen_backward_window_size={result.window_size}")
-  print(f"qwen_backward_layer_indices={result.layer_indices}")
-  print(f"qwen_backward_layer_types={result.layer_types}")
-  print(f"qwen_backward_seq_len={result.seq_len}")
-  print(f"qwen_backward_loss={result.loss:.6f}")
-  print(f"qwen_backward_window_params={result.materialized_parameter_count}")
-  print(f"qwen_backward_gradient_slots={len(result.gradient_slots)}")
-  print(f"qwen_backward_gradient_tensors={sum(slot.tensor_count for slot in result.gradient_slots)}")
-  print(f"qwen_backward_gradient_params={result.gradient_parameter_count}")
-  print(f"qwen_cpu_update_tensors={result.cpu_update.updated_tensors}")
-  print(f"qwen_cpu_update_params={result.cpu_update.updated_params}")
-  print(f"qwen_cpu_optimizer_state_tensors={result.cpu_optimizer_state_tensors}")
-  print(f"qwen_cpu_optimizer_state_gb={result.cpu_optimizer_state_gb:.4f}")
-  if result.device.startswith("cuda"):
-    print(f"qwen_cuda_peak_allocated_gb={result.cuda_peak_allocated_gb:.4f}")
-    print(f"qwen_cuda_allocated_after_close_gb={result.cuda_allocated_after_close_gb:.4f}")
-  print("qwen_window_backward_smoke=ok")
-  return 0
-
-
-def _run_qwen_train_step_smoke_backend(args: argparse.Namespace, config: TrainingRuntimeConfig) -> int:
-  text_pair_cycler = _build_text_pair_cycler_from_args(args, config)
-  result = probe_qwen_train_step_smoke(
-    model_path=config.model_path,
-    train_window_index=args.train_window_index,
-    window_size=config.schedule.train_layer_window_size,
-    gpu_resident_chunk_layers=config.schedule.gpu_resident_chunk_layers,
-    checkpoint_recompute_layers=config.schedule.checkpoint_recompute_layers,
-    seq_len=args.qwen_smoke_seq_len,
-    device=args.device,
-    dtype=torch.bfloat16,
-    learning_rate=args.learning_rate,
-    max_materialized_bytes=_gb_to_bytes(args.resident_vram_limit_gb) if args.resident_vram_limit_gb > 0 else None,
-    cuda_safety_margin_bytes=_gb_to_bytes(args.cuda_safety_margin_gb),
-    text_pair_cycler=text_pair_cycler,
-    qat_routed_experts=args.qat_routed_experts,
-  )
-  print("qwen_backend_mode=train-step-smoke")
-  print(f"qwen_train_step_batch_source={_text_pair_batch_source(args)}")
-  print(f"qwen_train_step_window_index={result.train_window_index}")
-  print(f"qwen_train_step_window_size={result.window_size}")
-  print(f"qwen_train_step_layer_indices={result.layer_indices}")
-  print(f"qwen_train_step_layer_types={result.layer_types}")
-  print(f"qwen_train_step_prefix_windows={result.prefix_window_count}")
-  print(f"qwen_train_step_suffix_windows={result.suffix_window_count}")
-  print(f"qwen_train_step_seq_len={result.seq_len}")
-  print(f"qwen_train_step_loss={result.loss:.6f}")
-  print(f"qwen_train_step_non_backbone_params={result.non_backbone.materialized_params}")
-  print(f"qwen_train_step_window_params={result.train_window.total_params}")
-  print(f"qwen_train_step_gradient_slots={len(result.gradient_slots)}")
-  print(f"qwen_train_step_gradient_tensors={sum(slot.tensor_count for slot in result.gradient_slots)}")
-  print(f"qwen_train_step_gradient_params={result.gradient_parameter_count}")
-  print(f"qwen_cpu_update_tensors={result.cpu_update.updated_tensors}")
-  print(f"qwen_cpu_update_params={result.cpu_update.updated_params}")
-  print(f"qwen_cpu_optimizer_state_tensors={result.cpu_optimizer_state_tensors}")
-  print(f"qwen_cpu_optimizer_state_gb={result.cpu_optimizer_state_gb:.4f}")
-  print(f"qwen_resident_update_params={result.resident_update_params}")
-  print(f"qwen_resident_optimizer_state_tensors={result.resident_optimizer_state_tensors}")
-  print(f"qwen_resident_optimizer_state_numel={result.resident_optimizer_state_numel}")
-  print(f"qwen_qat_materialized_tensors={result.qat_materialized_tensors}")
-  print(f"qwen_qat_materialized_params={result.qat_materialized_params}")
-  if result.device.startswith("cuda"):
-    print(f"qwen_cuda_peak_allocated_gb={result.cuda_peak_allocated_gb:.4f}")
-    print(f"qwen_cuda_allocated_after_close_gb={result.cuda_allocated_after_close_gb:.4f}")
-  print("qwen_train_step_smoke=ok")
-  return 0
-
-
-def _run_qwen_train_loop_smoke_backend(args: argparse.Namespace, config: TrainingRuntimeConfig) -> int:
-  text_pair_cycler = _build_text_pair_cycler_from_args(args, config)
-  result = probe_qwen_train_loop_smoke(
-    model_path=config.model_path,
-    train_window_index=args.train_window_index,
-    window_size=config.schedule.train_layer_window_size,
-    gpu_resident_chunk_layers=config.schedule.gpu_resident_chunk_layers,
-    checkpoint_recompute_layers=config.schedule.checkpoint_recompute_layers,
-    seq_len=args.qwen_smoke_seq_len,
-    steps=args.max_steps,
-    device=args.device,
-    dtype=torch.bfloat16,
-    learning_rate=args.learning_rate,
-    max_materialized_bytes=_gb_to_bytes(args.resident_vram_limit_gb) if args.resident_vram_limit_gb > 0 else None,
-    cuda_safety_margin_bytes=_gb_to_bytes(args.cuda_safety_margin_gb),
-    text_pair_cycler=text_pair_cycler,
-    qat_routed_experts=args.qat_routed_experts,
-    checkpoint_dir=config.output_dir if args.checkpoint_interval > 0 else None,
-    checkpoint_interval_steps=args.checkpoint_interval,
-    checkpoint_keep_last=args.checkpoint_keep_last,
-    resume_from_checkpoint=args.resume_from,
-    metrics_jsonl_path=args.metrics_jsonl,
-    use_continuous_cache_adapter=args.use_continuous_cache_adapter,
-    continuous_cache_block_size_tokens=args.continuous_cache_block_size_tokens,
-  )
-  print("qwen_backend_mode=train-loop-smoke")
-  print(f"qwen_train_loop_batch_source={_text_pair_batch_source(args)}")
-  print(f"qwen_train_loop_steps={result.steps}")
-  print(f"qwen_train_loop_start_step={result.start_step}")
-  print(f"qwen_train_loop_end_step={result.end_step}")
-  print(f"qwen_train_loop_window_index={result.train_window_index}")
-  print(f"qwen_train_loop_window_size={result.window_size}")
-  print(f"qwen_train_loop_layer_indices={result.layer_indices}")
-  print(f"qwen_train_loop_layer_types={result.layer_types}")
-  print(f"qwen_train_loop_prefix_windows={result.prefix_window_count}")
-  print(f"qwen_train_loop_suffix_windows={result.suffix_window_count}")
-  print(f"qwen_train_loop_seq_len={result.seq_len}")
-  print(f"qwen_train_loop_losses={list(result.losses)}")
-  print(f"qwen_train_loop_checkpoints={[str(path) for path in result.checkpoint_paths]}")
-  print(f"qwen_train_loop_metrics_jsonl={result.metrics_path}")
-  print(f"qwen_train_loop_cpu_update_steps={[update.step for update in result.cpu_updates]}")
-  print(f"qwen_train_loop_non_backbone_params={result.non_backbone.materialized_params}")
-  print(f"qwen_train_loop_window_params={result.train_window.total_params}")
-  print(f"qwen_train_loop_gradient_slots_per_step={[len(slots) for slots in result.gradient_slots_per_step]}")
-  print(f"qwen_train_loop_gradient_params={result.gradient_parameter_count}")
-  print(f"qwen_cpu_optimizer_state_tensors={result.cpu_optimizer_state_tensors}")
-  print(f"qwen_cpu_optimizer_state_gb={result.cpu_optimizer_state_gb:.4f}")
-  print(f"qwen_resident_update_params={result.resident_update_params}")
-  print(f"qwen_resident_optimizer_state_tensors={result.resident_optimizer_state_tensors}")
-  print(f"qwen_resident_optimizer_state_numel={result.resident_optimizer_state_numel}")
-  print(f"qwen_qat_materialized_tensors={result.qat_materialized_tensors}")
-  print(f"qwen_qat_materialized_params={result.qat_materialized_params}")
-  if result.device.startswith("cuda"):
-    print(f"qwen_cuda_peak_allocated_gb={result.cuda_peak_allocated_gb:.4f}")
-    print(f"qwen_cuda_allocated_after_close_gb={result.cuda_allocated_after_close_gb:.4f}")
-  print("qwen_train_loop_smoke=ok")
-  return 0
 
 
 def _run_qwen_train_window_backend(args: argparse.Namespace, config: TrainingRuntimeConfig) -> int:
@@ -1646,7 +1309,7 @@ def _text_pair_batch_source(args: argparse.Namespace) -> str:
     return "recording-session"
   if args.text_pair_jsonl is not None:
     return "text-pair-jsonl"
-  return "smoke"
+  return "none"
 
 
 @dataclass(frozen=True, slots=True)

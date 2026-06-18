@@ -48,7 +48,7 @@ class PillowScreenSource:
 
 
 class SyntheticRgbScreenSource:
-  """Deterministic RGB source for tests and offline smoke commands."""
+  """Deterministic RGB source for tests and offline diagnostics."""
 
   def __init__(self, *, width: int, height: int):
     self.width, self.height = _validate_target_size((width, height))

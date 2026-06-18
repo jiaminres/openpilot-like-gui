@@ -220,7 +220,7 @@ def _qwen_grouped_mm_available(errors: list[str] | None = None) -> bool:
       return False
   except Exception as exc:
     if errors is not None:
-      errors.append(f"Transformers MoE grouped_mm availability probe failed: {exc}")
+      errors.append(f"Transformers MoE grouped_mm availability check failed: {exc}")
     return False
   return True
 

@@ -225,7 +225,7 @@ def test_qwen_window_checkpoint_rejects_window_mismatch(tmp_path):
     global_step=1,
     losses=(1.0,),
     dtype="torch.bfloat16",
-    batch_source="smoke",
+    batch_source="unit-test",
   )
 
   with pytest.raises(ValueError, match="train_window_index"):

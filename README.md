@@ -32,28 +32,14 @@ only when fast linear-attention kernels are required:
 
 ## Dataset Check
 
-Text-pair JSONL:
+Recorded session:
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\train_gui_vla.py `
   --backend qwen `
-  --qwen-mode dataset-inspect `
-  --text-pair-jsonl tests\fixtures\qwen_text_pair_smoke.jsonl `
-  --max-context-tokens 4 `
-  --max-target-loss-tokens 2 `
-  --micro-batch-size 1 `
-  --device cpu
-```
-
-GUI action JSONL:
-
-```powershell
-.\.venv\Scripts\python.exe scripts\train_gui_vla.py `
-  --backend qwen `
-  --qwen-mode dataset-inspect `
-  --gui-action-jsonl tests\fixtures\gui_action_supervised_smoke.jsonl `
+  --qwen-mode production-session-inspect `
+  --session-dir outputs\dnf-session `
   --max-context-tokens 64 `
-  --max-target-loss-tokens 8 `
   --micro-batch-size 1 `
   --device cpu
 ```
@@ -82,27 +68,28 @@ resume          resume selected window from latest matching checkpoint
 skip_completed  matching checkpoint has already reached the configured step target
 ```
 
-## Qwen Schedule Training
+## Qwen Production Session Training
 
-Use `train-schedule` as the production-oriented entrypoint because it can skip
-completed windows and resume partial windows through sidecar metadata.
+Use `production-session-train` for the current production path. It consumes
+recorded sessions directly, writes production checkpoints, and resumes from the
+saved epoch/step state.
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\train_gui_vla.py `
   --backend qwen `
-  --qwen-mode train-schedule `
-  --train-layer-window-size 6 `
+  --qwen-mode production-session-train `
+  --session-dir outputs\dnf-session `
+  --target-epochs 1 `
+  --max-steps 0 `
+  --train-layer-window-size 1 `
   --train-layer-window-steps 100 `
   --gradient-bucket-layers 4 `
-  --gpu-resident-chunk-layers 4 `
+  --gpu-resident-chunk-layers 2 `
   --checkpoint-recompute-layers 4 `
-  --train-window-index 0 `
-  --train-window-count 1 `
-  --text-pair-jsonl tests\fixtures\qwen_text_pair_smoke.jsonl `
-  --resume-from outputs\train `
-  --output-dir outputs\train `
-  --checkpoint-interval 10 `
-  --metrics-jsonl outputs\train\qwen-train-schedule-metrics.jsonl `
+  --full-save-interval-steps 100 `
+  --resume-from D:\gui-training `
+  --output-dir D:\gui-training `
+  --metrics-jsonl D:\gui-training\qwen-production-session-metrics.jsonl `
   --device cuda
 ```
 
@@ -127,100 +114,7 @@ event=MOVE ...
 gui_action_decode=ok
 ```
 
-## Provider Action Smoke
-
-Use this to verify the real inference shape without loading the 35B model. The
-scripted model receives `structured_prompt + generated_action_prefix`, returns
-one last-token logits row, and the constrained decoder chooses the next legal
-GUI action token.
-
-```powershell
-.\.venv\Scripts\python.exe scripts\generate_gui_action_smoke.py --max-mouse-delta 4
-```
-
-Expected shape:
-
-```text
-prompt_token_count=18
-visual_memory_pad_positions=[10]
-model_call_count=7
-event=MOVE dx=4 dy=0 duration=50ms
-gui_action_provider_smoke=ok
-```
-
-The structured prompt is built through `build_gui_prompt` and contains:
-
-```text
-context
-task tokens
-openpilot-like visual memory pad slots
-optional current-image marker block
-GUI action history tokens
-```
-
-When `history_clips` are passed through `generate_gui_action_from_prompt`, the
-provider also sends `frame_indices` and `dt_buckets` to `GuiVLAModel` so the
-openpilot-like visual memory embeddings replace the prompt pad slots.
-
-## Agent Runtime Smoke
-
-Use this to verify the online loop without loading the 35B model:
-
-```powershell
-.\.venv\Scripts\python.exe scripts\run_gui_agent_smoke.py `
-  --steps 2 `
-  --width 16 `
-  --height 8 `
-  --max-mouse-delta 4
-```
-
-Expected shape:
-
-```text
-executor=dry-run
-model_call_count=14
-step=0,history_shape=(1, 2, 12, 4, 8),action_history=0->11,...
-step=1,history_shape=(1, 2, 12, 4, 8),action_history=11->22,...
-gui_agent_runtime_smoke=ok
-```
-
-This covers:
-
-```text
-RGB frame
-  -> YUV420 visual memory buffer
-  -> structured GUI prompt
-  -> constrained GUI action decode
-  -> keyboard/mouse executor
-  -> action history token feedback
-```
-
-To run the same loop through the tiny GuiVLAModel architecture instead of
-scripted logits:
-
-```powershell
-.\.venv\Scripts\python.exe scripts\run_gui_agent_smoke.py `
-  --model tiny-vla `
-  --steps 1 `
-  --width 128 `
-  --height 64 `
-  --json
-```
-
-This verifies:
-
-```text
-RGB 64 x 128
-  -> YUV420 clips 1 x 2 x 12 x 32 x 64
-  -> openpilot-like vision encoder
-  -> visual memory bridge
-  -> tiny Qwen-like forward
-  -> constrained GUI action decode
-```
-
-The tiny model is untrained, so its action may be a safe stop/pause action.
-
-## Live Screen Smoke
+## Live Screen Dry Run
 
 Use this to run the same online loop against the Windows desktop screenshot
 source. The default executor is still `dry-run`.

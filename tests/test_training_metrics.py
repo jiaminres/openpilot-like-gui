@@ -16,7 +16,7 @@ def test_training_metrics_jsonl_writer_roundtrip(tmp_path):
   with TrainingMetricsJsonlWriter(path, append=False) as writer:
     writer.write(
       TrainingMetricsRecord(
-        run="qwen_train_loop_smoke",
+        run="qwen_window_training_loop",
         step=1,
         loss=2.5,
         metrics={
@@ -32,7 +32,7 @@ def test_training_metrics_jsonl_writer_roundtrip(tmp_path):
   assert len(records) == 1
   assert records[0]["schema"] == "guipilot.training_metrics"
   assert records[0]["version"] == 1
-  assert records[0]["run"] == "qwen_train_loop_smoke"
+  assert records[0]["run"] == "qwen_window_training_loop"
   assert records[0]["step"] == 1
   assert records[0]["loss"] == 2.5
   assert records[0]["metrics"]["layer_indices"] == [34, 35]

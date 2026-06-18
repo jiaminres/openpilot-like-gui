@@ -1,0 +1,41 @@
+# Local runtime artifacts
+logs/
+.cache/
+models/
+checkpoints/
+outputs/
+guipilot/build/
+guipilot/.sconsign.dblite
+result.jsonl
+
+# Large model files
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.onnx
+*.pkl
+*.gguf
+
+# Local third-party/model downloads that are not submodules
+third_party/_downloads/
+third_party/qwen3_6_35b_a3b_tokenizer/
+
+# Earlier reference clones kept local
+openplot/
+openvla/
+
+# Python/cache/editor noise
+__pycache__/
+*.py[cod]
+*.so
+*.os
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+.venv*/
+.venv-wsl/
+venv/
+.idea/
+.vscode/

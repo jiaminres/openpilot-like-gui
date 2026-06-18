@@ -1,0 +1,51 @@
+import os
+import sys
+
+
+Decider("MD5-timestamp")
+
+root = Dir("#").abspath
+workspace = Dir("#..").abspath
+openplot = os.path.join(workspace, "openplot")
+venv_python = os.path.join(openplot, ".venv", "bin", "python")
+python = venv_python if os.path.exists(venv_python) else sys.executable
+tinygrad_repo = os.path.join(openplot, "tinygrad_repo")
+
+env = Environment(
+  ENV={
+    "PATH": os.environ.get("PATH", ""),
+    "PYTHONPATH": os.pathsep.join([root, tinygrad_repo, os.environ.get("PYTHONPATH", "")]),
+    "DEV": os.environ.get("DEV", "CPU"),
+  },
+  CPPPATH=["#"],
+  CCFLAGS=["-O2", "-fPIC", "-Wall", "-Wextra", "-std=c++17"],
+  SHLIBPREFIX="",
+)
+
+build_dir = Dir("#build")
+model_out = File("#build/models/gui_policy_tinygrad.pkl")
+native_guard = env.SharedLibrary(
+  "#build/native/gui_action_guard",
+  ["#guipilot/executor/native_guard.cpp"],
+)
+
+compile_model = env.Command(
+  model_out,
+  [
+    "#guipilot/modeld/compile_model.py",
+    "#guipilot/modeld/schema.py",
+  ],
+  f"mkdir -p $TARGET.dir && {python} guipilot/modeld/compile_model.py --output $TARGET",
+)
+
+env.Alias("model", compile_model)
+env.Alias("native", native_guard)
+env.Alias("all", [compile_model, native_guard])
+env.Default("all")
+
+run_demo = env.Command(
+  "#build/run_demo.stamp",
+  [compile_model, native_guard],
+  f"{python} guipilot/tools/run_demo.py --model {model_out.abspath} --native {native_guard[0].abspath} --steps 5 && touch $TARGET",
+)
+env.Alias("run-demo", run_demo)

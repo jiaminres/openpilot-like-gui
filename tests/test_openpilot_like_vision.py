@@ -1,0 +1,43 @@
+from dataclasses import replace
+
+import torch
+
+from guipilot.models.openpilot_like_vision import OpenpilotLikeVisionConfig, OpenpilotLikeVisionEncoder
+
+
+def _tiny_vision_config() -> OpenpilotLikeVisionConfig:
+  return OpenpilotLikeVisionConfig(
+    image_height=32,
+    image_width=64,
+    stem_channels=4,
+    stage0_blocks=1,
+    stage1_channels=8,
+    stage1_blocks=1,
+    stage2_channels=8,
+    stage2_blocks=1,
+    stage2_heads=2,
+    stage3_channels=8,
+    stage3_blocks=1,
+    stage3_heads=2,
+    output_hidden_dim=16,
+    encoder_mlp_dim=32,
+  )
+
+
+def test_training_clip_chunked_forward_matches_full_batch_and_keeps_gradients():
+  torch.manual_seed(0)
+  chunked = OpenpilotLikeVisionEncoder(replace(_tiny_vision_config(), training_clip_chunk_size=1))
+  full = OpenpilotLikeVisionEncoder(replace(_tiny_vision_config(), training_clip_chunk_size=8))
+  full.load_state_dict(chunked.state_dict())
+  chunked.train()
+  full.train()
+
+  history = torch.randint(0, 256, (2, 2, 12, 32, 64), dtype=torch.uint8)
+  chunked_output = chunked(history)
+  full_output = full(history)
+
+  assert tuple(chunked_output.shape) == (2, 2, 16)
+  torch.testing.assert_close(chunked_output, full_output, rtol=1e-4, atol=1e-4)
+
+  chunked_output.sum().backward()
+  assert chunked.stem.weight.grad is not None

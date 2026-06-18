@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=70", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "triton"
+version = "3.7.0"
+description = "Windows metadata shim for triton-windows"
+requires-python = ">=3.10"
+dependencies = [
+    "triton-windows==3.7.0.post26",
+]
+
+[tool.setuptools]
+packages = []

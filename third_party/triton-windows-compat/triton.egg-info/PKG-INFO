@@ -1,0 +1,6 @@
+Metadata-Version: 2.4
+Name: triton
+Version: 3.7.0
+Summary: Windows metadata shim for triton-windows
+Requires-Python: >=3.10
+Requires-Dist: triton-windows==3.7.0.post26

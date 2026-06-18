@@ -1,0 +1,503 @@
+import json
+from dataclasses import replace
+
+import numpy as np
+
+from guipilot.capture import GuiInputSnapshot, RecordingSessionWriter, load_recording_session
+from guipilot.actions.parser import GUI_ACTION_BEGIN, GUI_ACTION_END
+from guipilot.data import (
+  DeterministicTextTokenizer,
+  QWEN_IM_END_TOKEN_ID,
+  QWEN_IM_START_TOKEN_ID,
+  QWEN_VISION_END_TOKEN_ID,
+  QWEN_VISION_START_TOKEN_ID,
+  SessionTrainingBuildConfig,
+  build_continuous_prefix_replay_batch,
+  build_continuous_suffix_batch,
+  build_session_training_batch,
+  build_session_training_cycler,
+  build_session_training_samples,
+  inspect_session_training_sample_markers,
+  inspect_session_training_sequence,
+)
+from guipilot.capture import QWEN_NATIVE_IMAGE_TOKEN_ID
+from guipilot.inference.prompt import GUI_CURRENT_IMAGE_BEGIN, GUI_CURRENT_IMAGE_END, GUI_FRAME_MEMORY_PAD
+from guipilot.models.gui_tokens import INTENTION_BEGIN_TOKEN_ID, INTENTION_END_TOKEN_ID
+
+
+def test_session_training_reader_concatenates_sessions_and_masks_excluded_loss(tmp_path):
+  session_a = _write_session(tmp_path / "a", steps=3)
+  session_b = _write_session(tmp_path / "b", steps=2)
+  payload = load_recording_session(session_a)
+  payload["training_segments"] = [
+    {
+      "training_segment_id": "trainseg_000001",
+      "start_step": 0,
+      "end_step": 1,
+      "mode": "exclude",
+      "reason": "bad_action",
+      "notes": "",
+    }
+  ]
+  payload["intent_segments"] = [
+    {
+      "intent_id": "intent_000001",
+      "start_step": 0,
+      "end_step": 3,
+      "text": "向右移动",
+      "source": "human",
+      "confidence": 1.0,
+    }
+  ]
+  (session_a / "session.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+  summary = inspect_session_training_sequence([session_a, session_b])
+
+  assert summary.turn_count == 3
+  assert summary.included_turn_count == 2
+  assert summary.excluded_turn_count == 1
+  assert summary.keyframe_included_turn_count <= summary.keyframe_turn_count
+  assert len(summary.session_boundaries) == 2
+  assert summary.session_boundaries[0].transition_count == 2
+  assert summary.session_boundaries[1].transition_count == 1
+
+  cycler = build_session_training_cycler(
+    [session_a, session_b],
+    tokenizer=DeterministicTextTokenizer(),
+    config=SessionTrainingBuildConfig(max_context_tokens=512),
+  )
+  excluded_batch = cycler.batch_for_step(0)
+  included_batch = cycler.batch_for_step(1)
+
+  assert int((excluded_batch.labels != -100).sum().item()) == 0
+  assert int((included_batch.labels != -100).sum().item()) == included_batch.target_lengths[0]
+  assert included_batch.history_clips is not None
+  assert included_batch.history_clips.shape[0:3] == (1, 1, 12)
+  assert included_batch.history_clips.shape[-2:] == (384, 672)
+  assert included_batch.frame_indices is not None
+  assert included_batch.dt_buckets is not None
+  assert included_batch.pixel_values is not None
+  assert included_batch.image_grid_thw is not None
+  assert included_batch.mm_token_type_ids is not None
+  assert int((included_batch.mm_token_type_ids == 1).sum().item()) > 0
+
+
+def test_session_training_samples_keep_action_text_in_history_after_excluded_turn(tmp_path):
+  session_dir = _write_session(tmp_path / "session", steps=4)
+  payload = load_recording_session(session_dir)
+  payload["training_segments"] = [{"start_step": 0, "end_step": 1, "mode": "exclude"}]
+  (session_dir / "session.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+  samples = build_session_training_samples(
+    [session_dir],
+    tokenizer=DeterministicTextTokenizer(),
+    config=SessionTrainingBuildConfig(max_context_tokens=1024),
+  )
+
+  assert samples[0].turn.loss_enabled is False
+  assert samples[1].turn.loss_enabled is True
+  assert samples[1].history_frame_pairs
+  for token_id in samples[0].target_ids:
+    assert token_id in samples[1].context_ids
+
+
+def test_session_training_keyframe_policy_keeps_buffer_frames_in_history(tmp_path):
+  session_dir = _write_hold_session(tmp_path / "session")
+
+  all_samples = build_session_training_samples(
+    [session_dir],
+    tokenizer=DeterministicTextTokenizer(),
+    config=SessionTrainingBuildConfig(max_context_tokens=4096),
+  )
+  keyframe_samples = build_session_training_samples(
+    [session_dir],
+    tokenizer=DeterministicTextTokenizer(),
+    config=SessionTrainingBuildConfig(max_context_tokens=4096, supervision_policy="keyframes"),
+  )
+
+  assert [sample.turn.source_step for sample in keyframe_samples] == [0, 3]
+  assert keyframe_samples[0].turn.supervision_reason == "key_press+task_boundary"
+  assert keyframe_samples[1].turn.supervision_reason == "key_release"
+  assert keyframe_samples[1].history_frame_indices == (0, 1, 2)
+  assert keyframe_samples[1].context_ids.count(GUI_FRAME_MEMORY_PAD) == 3
+  assert _subsequence(keyframe_samples[1].context_ids, all_samples[1].target_ids)
+  assert _subsequence(keyframe_samples[1].context_ids, all_samples[2].target_ids)
+
+  batch = build_session_training_batch(keyframe_samples, max_context_tokens=4096)
+  assert int((batch.labels != -100).sum().item()) == sum(len(sample.target_ids) for sample in keyframe_samples)
+
+
+def test_session_training_keyframe_policy_does_not_treat_whole_intent_segment_as_keyframes(tmp_path):
+  session_dir = _write_hold_session(tmp_path / "session")
+  payload = load_recording_session(session_dir)
+  payload["intent_segments"] = [{"start_step": 0, "end_step": 5, "text": "hold right"}]
+  (session_dir / "session.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+  keyframe_samples = build_session_training_samples(
+    [session_dir],
+    tokenizer=DeterministicTextTokenizer(),
+    config=SessionTrainingBuildConfig(max_context_tokens=4096, supervision_policy="keyframes"),
+  )
+
+  assert [sample.turn.source_step for sample in keyframe_samples] == [0, 3]
+  assert keyframe_samples[0].turn.supervision_reason == "key_press+intent_boundary+task_boundary"
+  assert keyframe_samples[1].turn.supervision_reason == "key_release"
+
+
+def test_session_training_cycler_reports_last_batch_metrics(tmp_path):
+  session_dir = _write_session(tmp_path / "session", steps=3)
+  cycler = build_session_training_cycler(
+    [session_dir],
+    tokenizer=DeterministicTextTokenizer(),
+    config=SessionTrainingBuildConfig(max_context_tokens=1024),
+    sequential=True,
+  )
+
+  cycler.batch_for_step(0)
+  first = cycler.metrics_for_last_batch()
+  second_batch = cycler.batch_for_step(1)
+  second = cycler.metrics_for_last_batch()
+
+  assert first["sample_index"] == 0
+  assert first["sequence_index"] == 0
+  assert first["source_step"] == 0
+  assert first["sequence_position_ms"] == 0
+  assert first["loss_enabled"] is True
+  assert second["sample_index"] == 1
+  assert second["source_step"] == 1
+  assert second["sequence_position_ms"] == 130
+  assert second["continuous_prefix_tokens"] + second["current_context_suffix_tokens"] == second_batch.context_lengths[0]
+  assert second["continuous_suffix_tokens"] == second["current_context_suffix_tokens"] + second_batch.target_lengths[0]
+  assert second_batch.continuous_prefix_lengths == (second["continuous_prefix_tokens"],)
+  assert second_batch.current_context_suffix_lengths == (second["current_context_suffix_tokens"],)
+  assert second_batch.continuous_suffix_lengths == (second["continuous_suffix_tokens"],)
+
+
+def test_session_training_cycler_micro_batch_does_not_wrap_inside_epoch(tmp_path):
+  session_dir = _write_session(tmp_path / "session", steps=4)
+  cycler = build_session_training_cycler(
+    [session_dir],
+    tokenizer=DeterministicTextTokenizer(),
+    config=SessionTrainingBuildConfig(max_context_tokens=2048),
+    sequential=True,
+    micro_batch_size=2,
+  )
+
+  first = cycler.batch_for_step(0)
+  first_metrics = cycler.metrics_for_last_batch()
+  second = cycler.batch_for_step(1)
+  second_metrics = cycler.metrics_for_last_batch()
+
+  assert first.input_ids.shape[0] == 2
+  assert first_metrics["sample_indices"] == (0, 1)
+  assert second.input_ids.shape[0] == 1
+  assert second_metrics["sample_index"] == 2
+  assert "sample_indices" not in second_metrics
+
+
+def test_session_training_sequence_uses_qwen_roles_and_native_current_image_block(tmp_path):
+  session_dir = _write_session(tmp_path / "session", steps=3)
+
+  samples = build_session_training_samples(
+    [session_dir],
+    tokenizer=DeterministicTextTokenizer(),
+    config=SessionTrainingBuildConfig(max_context_tokens=1024),
+  )
+  sample = samples[0]
+  marker_names = [marker.name for marker in inspect_session_training_sample_markers(sample)]
+  context_im_starts = [
+    marker.position
+    for marker in inspect_session_training_sample_markers(sample)
+    if marker.section == "context" and marker.token_id == QWEN_IM_START_TOKEN_ID
+  ]
+  context_im_ends = [
+    marker.position
+    for marker in inspect_session_training_sample_markers(sample)
+    if marker.section == "context" and marker.token_id == QWEN_IM_END_TOKEN_ID
+  ]
+
+  assert sample.context_ids[-1] != QWEN_IM_END_TOKEN_ID
+  assert context_im_starts[-1] > context_im_ends[-1]
+  assert sample.target_ids[-2] == QWEN_IM_END_TOKEN_ID
+  assert sample.context_ids.count(QWEN_VISION_START_TOKEN_ID) == 1
+  assert sample.context_ids.count(QWEN_VISION_END_TOKEN_ID) == 1
+  assert sample.context_ids.count(QWEN_NATIVE_IMAGE_TOKEN_ID) == sample.turn.current_image_token_count
+  assert _subsequence(
+    sample.context_ids,
+    (
+      GUI_CURRENT_IMAGE_BEGIN,
+      QWEN_VISION_START_TOKEN_ID,
+      *((QWEN_NATIVE_IMAGE_TOKEN_ID,) * sample.turn.current_image_token_count),
+      QWEN_VISION_END_TOKEN_ID,
+      GUI_CURRENT_IMAGE_END,
+    ),
+  )
+  assert "<|gui_action_begin|>" in marker_names
+  assert "<|gui_action_end|>" in marker_names
+
+
+def test_session_training_wraps_intent_text_before_action_tokens(tmp_path):
+  session_dir = _write_session(tmp_path / "session", steps=3)
+  payload = load_recording_session(session_dir)
+  payload["intent_segments"] = [{"start_step": 0, "end_step": 2, "text": "move right"}]
+  (session_dir / "session.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+  sample = build_session_training_samples(
+    [session_dir],
+    tokenizer=DeterministicTextTokenizer(),
+    config=SessionTrainingBuildConfig(max_context_tokens=1024),
+  )[0]
+  target = sample.target_ids
+
+  intention_begin = target.index(INTENTION_BEGIN_TOKEN_ID)
+  intention_end = target.index(INTENTION_END_TOKEN_ID)
+  action_begin = target.index(GUI_ACTION_BEGIN)
+  action_end = target.index(GUI_ACTION_END)
+
+  assert intention_begin == 0
+  assert intention_begin < intention_end < action_begin < action_end
+  assert target[action_begin - 1] != GUI_ACTION_BEGIN
+  assert target[action_end + 1] == QWEN_IM_END_TOKEN_ID
+
+
+def test_session_training_omits_intention_tags_for_empty_intent(tmp_path):
+  session_dir = _write_session(tmp_path / "session", steps=3)
+
+  sample = build_session_training_samples(
+    [session_dir],
+    tokenizer=DeterministicTextTokenizer(),
+    config=SessionTrainingBuildConfig(max_context_tokens=1024),
+  )[0]
+
+  assert INTENTION_BEGIN_TOKEN_ID not in sample.target_ids
+  assert INTENTION_END_TOKEN_ID not in sample.target_ids
+  assert sample.target_ids[0] == GUI_ACTION_BEGIN
+
+
+def test_session_training_history_is_interleaved_before_current_observation(tmp_path):
+  session_dir = _write_session(tmp_path / "session", steps=4)
+
+  samples = build_session_training_samples(
+    [session_dir],
+    tokenizer=DeterministicTextTokenizer(),
+    config=SessionTrainingBuildConfig(max_context_tokens=2048),
+  )
+  sample = samples[1]
+  context = sample.context_ids
+
+  assert sample.history_frame_pairs
+  assert sample.continuous_prefix_token_count + sample.current_context_suffix_token_count == len(sample.context_ids)
+  assert sample.continuous_suffix_token_count == sample.current_context_suffix_token_count + len(sample.target_ids)
+  assert context.count(GUI_FRAME_MEMORY_PAD) == len(sample.history_frame_pairs)
+  assert context.index(GUI_FRAME_MEMORY_PAD) < context.index(GUI_CURRENT_IMAGE_BEGIN)
+  for token_id in samples[0].target_ids:
+    assert token_id in context
+
+
+def test_session_training_continuous_suffix_batch_keeps_current_image_and_drops_history(tmp_path):
+  session_dir = _write_session(tmp_path / "session", steps=4)
+  cycler = build_session_training_cycler(
+    [session_dir],
+    tokenizer=DeterministicTextTokenizer(),
+    config=SessionTrainingBuildConfig(max_context_tokens=2048),
+  )
+  full_batch = cycler.batch_for_step(1)
+  prefix_len = full_batch.continuous_prefix_lengths[0]
+  suffix_len = full_batch.continuous_suffix_lengths[0]
+
+  suffix_batch = build_continuous_suffix_batch(full_batch)
+
+  assert torch_equal(suffix_batch.input_ids, full_batch.input_ids[:, prefix_len : prefix_len + suffix_len])
+  assert torch_equal(suffix_batch.labels, full_batch.labels[:, prefix_len : prefix_len + suffix_len])
+  assert suffix_batch.context_lengths == full_batch.current_context_suffix_lengths
+  assert suffix_batch.target_lengths == full_batch.target_lengths
+  assert suffix_batch.history_clips is None
+  assert suffix_batch.frame_indices is None
+  assert suffix_batch.dt_buckets is None
+  assert suffix_batch.pixel_values is full_batch.pixel_values
+  assert suffix_batch.image_grid_thw is full_batch.image_grid_thw
+  assert suffix_batch.mm_token_type_ids is not None
+  assert int((suffix_batch.mm_token_type_ids == 1).sum().item()) == int((full_batch.mm_token_type_ids == 1).sum().item())
+
+
+def test_session_training_continuous_prefix_replay_batch_keeps_history_and_drops_current_image(tmp_path):
+  session_dir = _write_session(tmp_path / "session", steps=4)
+  cycler = build_session_training_cycler(
+    [session_dir],
+    tokenizer=DeterministicTextTokenizer(),
+    config=SessionTrainingBuildConfig(max_context_tokens=2048),
+  )
+  full_batch = cycler.batch_for_step(1)
+  prefix_len = full_batch.continuous_prefix_lengths[0]
+
+  prefix_batch = build_continuous_prefix_replay_batch(full_batch)
+
+  assert torch_equal(prefix_batch.input_ids, full_batch.input_ids[:, :prefix_len])
+  assert int((prefix_batch.labels != -100).sum().item()) == 0
+  assert prefix_batch.context_lengths == (prefix_len,)
+  assert prefix_batch.target_lengths == (0,)
+  assert prefix_batch.history_clips is full_batch.history_clips
+  assert prefix_batch.frame_indices is full_batch.frame_indices
+  assert prefix_batch.dt_buckets is full_batch.dt_buckets
+  assert prefix_batch.pixel_values is None
+  assert prefix_batch.image_grid_thw is None
+  assert prefix_batch.mm_token_type_ids is not None
+  assert int((prefix_batch.mm_token_type_ids == 1).sum().item()) == 0
+
+
+def test_session_training_batch_supports_multi_sample_shared_prefix(tmp_path):
+  session_dir = _write_session(tmp_path / "session", steps=4)
+  samples = build_session_training_samples(
+    [session_dir],
+    tokenizer=DeterministicTextTokenizer(),
+    config=SessionTrainingBuildConfig(max_context_tokens=2048),
+  )
+
+  batch = build_session_training_batch(
+    samples[:2],
+    max_context_tokens=2048,
+  )
+  suffix_batch = build_continuous_suffix_batch(batch)
+  prefix_batch = build_continuous_prefix_replay_batch(batch)
+
+  assert batch.input_ids.shape[0] == 2
+  assert batch.continuous_prefix_lengths == (samples[0].continuous_prefix_token_count, samples[0].continuous_prefix_token_count)
+  assert batch.current_context_suffix_lengths == (
+    len(samples[0].context_ids) - samples[0].continuous_prefix_token_count,
+    len(samples[1].context_ids) - samples[0].continuous_prefix_token_count,
+  )
+  assert batch.target_lengths == (len(samples[0].target_ids), len(samples[1].target_ids))
+  assert batch.continuous_prefix_history_lengths == (0, 0)
+  assert batch.continuous_suffix_history_lengths == (0, 1)
+  assert batch.continuous_safe_commit_lengths == (
+    samples[0].continuous_prefix_token_count,
+    samples[1].continuous_prefix_token_count,
+  )
+  assert batch.continuous_safe_commit_history_lengths == (0, 1)
+  assert prefix_batch.history_clips is None
+  assert suffix_batch.history_clips is not None
+  assert suffix_batch.history_clips.shape[0:3] == (2, 1, 12)
+  assert suffix_batch.frame_indices is not None
+  assert suffix_batch.frame_indices.tolist()[1] == [samples[1].history_frame_indices[0]]
+  assert batch.pixel_values is not None
+  assert batch.image_grid_thw is not None
+  assert batch.image_grid_thw.shape[0] == 2
+  assert batch.mm_token_type_ids is not None
+  assert [int((row == 1).sum().item()) for row in batch.mm_token_type_ids] == [
+    samples[0].turn.current_image_token_count,
+    samples[1].turn.current_image_token_count,
+  ]
+
+
+def test_session_training_batch_can_load_only_tail_history_slots(tmp_path):
+  session_dir = _write_session(tmp_path / "session", steps=6)
+  samples = build_session_training_samples(
+    [session_dir],
+    tokenizer=DeterministicTextTokenizer(),
+    config=SessionTrainingBuildConfig(max_context_tokens=4096),
+  )
+  selected = samples[2:4]
+  loaded_start = len(selected[0].history_frame_pairs)
+
+  full = build_session_training_batch(selected, max_context_tokens=4096)
+  tail = build_session_training_batch(
+    selected,
+    max_context_tokens=4096,
+    loaded_history_start_counts=(loaded_start, loaded_start),
+  )
+
+  assert torch_equal(tail.input_ids, full.input_ids)
+  assert tail.continuous_prefix_history_lengths == full.continuous_prefix_history_lengths
+  assert tail.continuous_suffix_history_lengths == full.continuous_suffix_history_lengths
+  assert tail.loaded_history_start_lengths == (loaded_start, loaded_start)
+  assert tail.history_clips is not None
+  assert full.history_clips is not None
+  assert tail.history_clips.shape[1] == full.history_clips.shape[1] - loaded_start
+  assert tail.frame_indices is not None
+  assert full.frame_indices is not None
+  assert torch_equal(tail.frame_indices[:, : tail.history_clips.shape[1]], full.frame_indices[:, loaded_start:])
+
+
+def test_session_training_batch_rejects_multi_sample_with_different_prefix(tmp_path):
+  session_dir = _write_session(tmp_path / "session", steps=4)
+  samples = build_session_training_samples(
+    [session_dir],
+    tokenizer=DeterministicTextTokenizer(),
+    config=SessionTrainingBuildConfig(max_context_tokens=2048),
+  )
+  bad_sample = replace(samples[1], context_ids=(999999,) + tuple(samples[1].context_ids[1:]))
+
+  try:
+    build_session_training_batch([samples[0], bad_sample], max_context_tokens=2048)
+  except ValueError as exc:
+    assert "continuous batch samples must share" in str(exc)
+  else:
+    raise AssertionError("different continuous prefixes must be rejected")
+
+
+def torch_equal(left, right) -> bool:
+  return bool((left == right).all().item())
+
+
+def _subsequence(values, expected) -> bool:
+  size = len(expected)
+  return any(tuple(values[index:index + size]) == tuple(expected) for index in range(0, len(values) - size + 1))
+
+
+def _write_session(path, *, steps: int):
+  frame = np.zeros((8, 16, 3), dtype=np.uint8)
+  with RecordingSessionWriter(
+    path,
+    capture_width=16,
+    capture_height=8,
+    recording_viewport={"left": 10, "top": 20, "width": 16, "height": 8},
+    overwrite=True,
+  ) as writer:
+    writer.start_task("完成主线任务")
+    for index in range(steps):
+      writer.write_step(
+        frame,
+        input_snapshot=GuiInputSnapshot(
+          timestamp_s=index * 0.13,
+          cursor_x=10 + index,
+          cursor_y=20 + index,
+          keys_down=("gui_key_000",) if index % 2 else (),
+          mouse_buttons_down=("left",) if index % 2 else (),
+        ),
+        timestamp_ms=index * 130,
+      )
+    writer.finish_task(status="achieved")
+  return path
+
+
+def _write_hold_session(path):
+  frame = np.zeros((8, 16, 3), dtype=np.uint8)
+  key_sequences = (
+    (),
+    ("KEY_D",),
+    ("KEY_D",),
+    ("KEY_D",),
+    (),
+  )
+  with RecordingSessionWriter(
+    path,
+    capture_width=16,
+    capture_height=8,
+    recording_viewport={"left": 10, "top": 20, "width": 16, "height": 8},
+    overwrite=True,
+  ) as writer:
+    writer.start_task("hold test")
+    for index, keys_down in enumerate(key_sequences):
+      writer.write_step(
+        frame,
+        input_snapshot=GuiInputSnapshot(
+          timestamp_s=index * 0.13,
+          cursor_x=10,
+          cursor_y=20,
+          keys_down=keys_down,
+          mouse_buttons_down=(),
+        ),
+        timestamp_ms=index * 130,
+      )
+    writer.finish_task(status="achieved")
+  return path

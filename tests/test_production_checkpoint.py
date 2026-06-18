@@ -1,0 +1,244 @@
+import json
+from pathlib import Path
+
+import torch
+from torch import nn
+
+from guipilot.training.parameter_store import CpuMasterParameterStore
+from guipilot.training.production_checkpoint import (
+  FULL_EPOCH_CHECKPOINT,
+  FULL_PRODUCTION_MODEL,
+  FULL_STEP_CHECKPOINT,
+  find_latest_verified_production_checkpoint,
+  load_parameter_store_safetensors,
+  load_tensor_state_safetensors,
+  production_checkpoint_dir,
+  prune_previous_verified_epoch_checkpoints,
+  prune_previous_verified_step_checkpoints,
+  save_parameter_store_safetensors,
+  save_production_checkpoint_manifest,
+  save_tensor_state_safetensors,
+  verify_production_checkpoint_manifest,
+)
+
+
+class TinyBackbone(nn.Module):
+  def __init__(self) -> None:
+    super().__init__()
+    self.qwen = nn.Module()
+    self.qwen.model = nn.Module()
+    self.qwen.model.language_model = nn.Module()
+    self.qwen.model.language_model.layers = nn.ModuleList([nn.Linear(2, 2, bias=False)])
+
+
+def test_production_checkpoint_manifest_verifies_full_weight_files(tmp_path):
+  model = TinyBackbone()
+  store = CpuMasterParameterStore.from_model(model, dtype=torch.float32)
+  artifact_dir = production_checkpoint_dir(tmp_path, completed_epochs=1)
+  weights = save_parameter_store_safetensors(artifact_dir / "model.safetensors", store)
+
+  manifest = save_production_checkpoint_manifest(
+    artifact_dir,
+    artifact_type=FULL_EPOCH_CHECKPOINT,
+    completed_epochs=1,
+    target_epochs=3,
+    weight_files=[weights],
+    full_weight_coverage=True,
+    training_state={
+      "current_epoch_sequence_position": 0,
+      "current_layer_window": 0,
+      "steps_in_current_window": 0,
+      "train_layer_window_size": 6,
+      "train_layer_window_steps": 100,
+      "optimizer_state_location": "cpu",
+    },
+    tokenizer={
+      "final_vocab_size": 252926,
+      "tokenizer_vocab_hash": "hash",
+      "added_tokens_hash": "added",
+      "gui_token_schema_version": "v0.1",
+      "openpilot_like_visual_token_schema_version": "v0.1",
+      "qwen_chat_multimodal_token_compatibility": "unchecked",
+    },
+  )
+
+  payload = json.loads(manifest.read_text(encoding="utf-8"))
+  assert payload["artifact_type"] == FULL_EPOCH_CHECKPOINT
+  assert payload["completed_epochs"] == 1
+  assert payload["global_step"] == 0
+  assert payload["verified"] is True
+  assert verify_production_checkpoint_manifest(manifest) is True
+  restored = load_parameter_store_safetensors(weights)
+  assert restored.names == store.names
+  assert torch.equal(restored.tensor(store.names[0]), store.tensor(store.names[0]))
+
+
+def test_production_checkpoint_manifest_normalizes_relative_weight_paths(monkeypatch, tmp_path):
+  monkeypatch.chdir(tmp_path)
+  model = TinyBackbone()
+  store = CpuMasterParameterStore.from_model(model, dtype=torch.float32)
+  artifact_dir = production_checkpoint_dir(Path("outputs/train/relative"), completed_epochs=1)
+  weights = save_parameter_store_safetensors(artifact_dir / "model.safetensors", store)
+
+  manifest = save_production_checkpoint_manifest(
+    artifact_dir,
+    artifact_type=FULL_EPOCH_CHECKPOINT,
+    completed_epochs=1,
+    target_epochs=1,
+    weight_files=[weights],
+    full_weight_coverage=True,
+    training_state={},
+    tokenizer={},
+  )
+
+  payload = json.loads(manifest.read_text(encoding="utf-8"))
+  assert payload["weight_files"] == ["model.safetensors"]
+  assert payload["verified"] is True
+  assert verify_production_checkpoint_manifest(manifest) is True
+  restored = load_parameter_store_safetensors(weights)
+  assert restored.names == store.names
+
+
+def test_tensor_state_safetensors_roundtrip(tmp_path):
+  path = save_tensor_state_safetensors(
+    tmp_path / "resident.safetensors",
+    {
+      "memory_encoder": {"weight": torch.ones((2,), dtype=torch.float32)},
+      "memory_bridge.weight": torch.arange(3, dtype=torch.float32),
+    },
+  )
+
+  restored = load_tensor_state_safetensors(path, dtype=torch.bfloat16)
+
+  assert set(restored) == {"memory_encoder.weight", "memory_bridge.weight"}
+  assert restored["memory_encoder.weight"].dtype == torch.bfloat16
+  assert torch.equal(restored["memory_encoder.weight"].float(), torch.ones((2,), dtype=torch.float32))
+  assert torch.equal(restored["memory_bridge.weight"].float(), torch.arange(3, dtype=torch.float32))
+
+
+def test_production_checkpoint_manifest_rejects_missing_or_partial_weights(tmp_path):
+  missing_manifest = save_production_checkpoint_manifest(
+    tmp_path / "missing",
+    artifact_type=FULL_EPOCH_CHECKPOINT,
+    completed_epochs=1,
+    target_epochs=1,
+    weight_files=["model.safetensors"],
+    full_weight_coverage=True,
+    training_state={},
+    tokenizer={},
+  )
+  partial_dir = tmp_path / "partial"
+  (partial_dir / "model.safetensors").parent.mkdir(parents=True, exist_ok=True)
+  (partial_dir / "model.safetensors").write_bytes(b"placeholder")
+  partial_manifest = save_production_checkpoint_manifest(
+    partial_dir,
+    artifact_type=FULL_EPOCH_CHECKPOINT,
+    completed_epochs=1,
+    target_epochs=1,
+    weight_files=["model.safetensors"],
+    full_weight_coverage=False,
+    training_state={},
+    tokenizer={},
+  )
+
+  assert verify_production_checkpoint_manifest(missing_manifest) is False
+  assert verify_production_checkpoint_manifest(partial_manifest) is False
+
+
+def test_find_latest_verified_production_checkpoint_and_prune_epochs(tmp_path):
+  first = _write_verified_artifact(tmp_path, completed_epochs=1, artifact_type=FULL_EPOCH_CHECKPOINT)
+  second = _write_verified_artifact(tmp_path, completed_epochs=2, artifact_type=FULL_EPOCH_CHECKPOINT)
+  final = _write_verified_artifact(tmp_path, completed_epochs=2, artifact_type=FULL_PRODUCTION_MODEL)
+
+  latest_epoch = find_latest_verified_production_checkpoint(tmp_path, artifact_types=(FULL_EPOCH_CHECKPOINT,))
+  latest_any = find_latest_verified_production_checkpoint(tmp_path)
+
+  assert latest_epoch is not None
+  assert latest_epoch.manifest_path == second
+  assert latest_any is not None
+  assert latest_any.manifest_path in {second, final}
+
+  removed = prune_previous_verified_epoch_checkpoints(tmp_path, keep=latest_epoch)
+
+  assert removed == (first.parent.resolve(),)
+  assert not first.parent.exists()
+  assert second.parent.exists()
+  assert final.parent.exists()
+
+
+def test_find_latest_verified_production_checkpoint_and_prune_step_artifacts(tmp_path):
+  first = _write_verified_artifact(
+    tmp_path,
+    completed_epochs=1,
+    current_epoch_step=100,
+    artifact_type=FULL_STEP_CHECKPOINT,
+    global_step=600,
+  )
+  second = _write_verified_artifact(
+    tmp_path,
+    completed_epochs=1,
+    current_epoch_step=120,
+    artifact_type=FULL_STEP_CHECKPOINT,
+    global_step=620,
+  )
+  older_higher_global = _write_verified_artifact(
+    tmp_path,
+    completed_epochs=1,
+    current_epoch_step=90,
+    artifact_type=FULL_STEP_CHECKPOINT,
+    global_step=900,
+  )
+
+  latest = find_latest_verified_production_checkpoint(tmp_path, artifact_types=(FULL_STEP_CHECKPOINT,))
+
+  assert latest is not None
+  assert latest.manifest_path == second
+  assert latest.training_state["current_epoch_step"] == 120
+
+  removed = prune_previous_verified_step_checkpoints(tmp_path, keep=latest)
+
+  assert set(removed) == {first.parent.resolve(), older_higher_global.parent.resolve()}
+  assert not first.parent.exists()
+  assert not older_higher_global.parent.exists()
+  assert second.parent.exists()
+
+
+def test_production_step_checkpoint_dir_requires_global_step(tmp_path):
+  try:
+    production_checkpoint_dir(tmp_path, completed_epochs=1, artifact_type=FULL_STEP_CHECKPOINT)
+  except ValueError as exc:
+    assert "requires global_step" in str(exc)
+  else:
+    raise AssertionError("step checkpoint dir should require global_step")
+
+  assert production_checkpoint_dir(tmp_path, completed_epochs=1, artifact_type=FULL_STEP_CHECKPOINT, global_step=10).name == "step-000000010"
+
+
+def _write_verified_artifact(
+  tmp_path,
+  *,
+  completed_epochs: int,
+  artifact_type: str,
+  global_step: int = 0,
+  current_epoch_step: int = 0,
+):
+  artifact_dir = production_checkpoint_dir(
+    tmp_path,
+    completed_epochs=completed_epochs,
+    artifact_type=artifact_type,
+    global_step=global_step if artifact_type == FULL_STEP_CHECKPOINT else None,
+  )
+  artifact_dir.mkdir(parents=True, exist_ok=True)
+  weights = artifact_dir / "model.safetensors"
+  weights.write_bytes(b"weights")
+  return save_production_checkpoint_manifest(
+    artifact_dir,
+    artifact_type=artifact_type,
+    completed_epochs=completed_epochs,
+    global_step=global_step,
+    target_epochs=max(1, completed_epochs),
+    weight_files=[weights],
+    full_weight_coverage=True,
+    training_state={"current_epoch_step": current_epoch_step},
+    tokenizer={},
+  )

@@ -1,0 +1,18 @@
+--extra-index-url https://download.pytorch.org/whl/cu130
+
+torch==2.11.0+cu130
+einops==0.8.2
+triton-windows==3.7.0.post26
+./third_party/triton-windows-compat
+liger-kernel==0.8.0
+flash-linear-attention==0.3.1
+# Build/install causal-conv1d with scripts/build_causal_conv1d_windows.ps1.
+transformers==5.10.2
+accelerate==1.13.0
+safetensors==0.7.0
+pillow==12.2.0
+numpy==2.4.6
+tokenizers==0.22.2
+pytest==9.0.3
+psutil==7.2.2
+nvidia-ml-py==13.580.82

@@ -1,0 +1,35 @@
+diff --git a/setup.py b/setup.py
+index f9f95fa..865be3f 100644
+--- a/setup.py
++++ b/setup.py
+@@ -90,7 +90,9 @@ def get_platform():
+ 
+ 
+ def get_cuda_bare_metal_version(cuda_dir):
+-    raw_output = subprocess.check_output([cuda_dir + "/bin/nvcc", "-V"], universal_newlines=True)
++    nvcc_name = "nvcc.exe" if sys.platform == "win32" else "nvcc"
++    nvcc_path = Path(cuda_dir) / "bin" / nvcc_name
++    raw_output = subprocess.check_output([str(nvcc_path), "-V"], universal_newlines=True)
+     output = raw_output.split()
+     release_idx = output.index("release") + 1
+     bare_metal_version = parse(output[release_idx].split(",")[0])
+@@ -666,6 +668,19 @@ class NinjaBuildExtension(BuildExtension):
+ 
+             self.compiler.spawn = spawn
+ 
++        if sys.platform == "win32" and os.getenv("FLASH_ATTN_ALLOW_CUDA_MISMATCH") == "1":
++            import torch.utils.cpp_extension as cpp_extension
++
++            def warn_cuda_mismatch(compiler_name, compiler_version):
++                warnings.warn(
++                    "FLASH_ATTN_ALLOW_CUDA_MISMATCH=1: skipping PyTorch CUDA toolkit "
++                    "version check for local Windows build. Prefer matching the CUDA "
++                    "Toolkit minor version to torch.version.cuda for production wheels.",
++                    RuntimeWarning,
++                )
++
++            cpp_extension._check_cuda_version = warn_cuda_mismatch
++
+         try:
+             super().build_extensions()
+         finally:

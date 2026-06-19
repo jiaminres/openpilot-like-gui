@@ -27,7 +27,6 @@ def build_adamw_for_layer_window(
   *,
   lr: float = 1e-4,
   weight_decay: float = 0.0,
-  train_non_backbone: bool = True,
 ) -> WindowOptimizerBundle:
   # 学习率必须为正，否则 AdamW 更新方向没有有效步长。
   if lr <= 0:
@@ -39,7 +38,7 @@ def build_adamw_for_layer_window(
     raise ValueError("weight_decay cannot be negative")
 
   # 先根据窗口更新 requires_grad，使 optimizer 只接管当前可训练参数。
-  trainability = set_trainability_for_layer_window(model, window, train_non_backbone=train_non_backbone)
+  trainability = set_trainability_for_layer_window(model, window)
   # named_trainable 固定参数名和对象，后续同时用于构造 optimizer 与返回调试信息。
   named_trainable = [(name, parameter) for name, parameter in model.named_parameters() if parameter.requires_grad]
   # 如果窗口没有任何可训练参数，继续构造 optimizer 会得到无意义的训练 step。

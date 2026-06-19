@@ -23,7 +23,7 @@ class TrainabilitySummary:
   trainable_backbone_params: int
   # non_backbone_params 是 embedding、lm_head、视觉塔等非主干参数元素数。
   non_backbone_params: int
-  # trainable_non_backbone_params 是本 step 是否训练非主干参数的统计结果。
+  # trainable_non_backbone_params 是必训非主干参数中当前可训练的元素数。
   trainable_non_backbone_params: int
   # trainable_layer_indices 保存当前窗口允许训练的主干 layer 下标。
   trainable_layer_indices: tuple[int, ...]
@@ -48,8 +48,6 @@ def is_main_backbone_parameter(name: str) -> bool:
 def set_trainability_for_layer_window(
   model: nn.Module,
   window: LayerWindow,
-  *,
-  train_non_backbone: bool = True,
 ) -> TrainabilitySummary:
   # trainable_layers 是当前窗口允许打开梯度的主干 layer 集合。
   trainable_layers = set(window.layer_indices)
@@ -64,7 +62,7 @@ def set_trainability_for_layer_window(
   trainable_backbone_params = 0
   # non_backbone_params 累计非主干参数元素数。
   non_backbone_params = 0
-  # trainable_non_backbone_params 累计非主干可训练参数元素数。
+  # trainable_non_backbone_params 累计必训非主干参数元素数。
   trainable_non_backbone_params = 0
 
   # 遍历模型参数并按是否属于主干 layer 进行 requires_grad 设置。
@@ -75,10 +73,10 @@ def set_trainability_for_layer_window(
     total_params += count
     # layer_index 为 None 时表示 embedding/visual/lm_head 等非主干参数。
     layer_index = parameter_layer_index(name)
-    # 非主干参数由 train_non_backbone 统一控制是否参与训练。
+    # 非主干参数在生产规范中必然参与训练。
     if layer_index is None:
-      # 根据外部策略打开或关闭非主干梯度。
-      parameter.requires_grad = train_non_backbone
+      # 非主干梯度始终打开；大模型内存策略只针对主干 layer window。
+      parameter.requires_grad = True
       # 非主干参数总量始终累计，便于日志拆分主干和非主干。
       non_backbone_params += count
       # 只有 requires_grad=True 时才计入当前窗口可训练非主干参数。

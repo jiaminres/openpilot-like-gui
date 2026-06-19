@@ -53,13 +53,13 @@ def test_set_trainability_for_layer_window_freezes_outside_window():
   assert summary.trainable_non_backbone_params == model.qwen.embed_tokens.weight.numel() + model.memory_bridge.weight.numel()
 
 
-def test_set_trainability_can_freeze_non_backbone():
+def test_set_trainability_always_trains_non_backbone():
   model = FakeGuiModel()
   window = TrainingScheduleConfig(num_layers=4, train_layer_window_size=2, layer_types=("a", "b", "c", "d")).windows()[0]
 
-  set_trainability_for_layer_window(model, window, train_non_backbone=False)
+  set_trainability_for_layer_window(model, window)
 
-  assert model.qwen.embed_tokens.weight.requires_grad is False
-  assert model.memory_bridge.weight.requires_grad is False
+  assert model.qwen.embed_tokens.weight.requires_grad is True
+  assert model.memory_bridge.weight.requires_grad is True
   assert model.qwen.model.language_model.layers[0].weight.requires_grad is True
   assert model.qwen.model.language_model.layers[2].weight.requires_grad is False

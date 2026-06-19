@@ -4,6 +4,7 @@ import torch
 from safetensors.torch import save_file
 from torch import nn
 
+from guipilot.models.qwen_weight_mapping import QwenWeightNameMapping
 from guipilot.training import build_safetensors_manifest, load_non_backbone_resident_from_manifest
 
 
@@ -27,6 +28,14 @@ class FakeGuiRoot(nn.Module):
     self.qwen = nn.Module()
     self.qwen.model = FakeQwenModel()
     self.qwen.lm_head = nn.Linear(2, 5, bias=False, device="meta")
+
+
+class FakeLocalRoot(nn.Module):
+  def __init__(self):
+    super().__init__()
+    self.local = nn.Module()
+    self.local.model = FakeQwenModel()
+    self.local.lm_head = nn.Linear(2, 5, bias=False, device="meta")
 
 
 def write_fake_model(tmp_path):
@@ -69,3 +78,22 @@ def test_load_non_backbone_resident_pads_extended_vocab_and_skips_layers(tmp_pat
   assert model.qwen.lm_head.weight.is_meta is False
   assert torch.allclose(model.qwen.model.language_model.embed_tokens.weight[:3], torch.arange(6).reshape(3, 2).float())
   assert torch.allclose(model.qwen.model.language_model.embed_tokens.weight[3:], torch.zeros(2, 2))
+
+
+def test_load_non_backbone_resident_uses_qwen_name_mapping(tmp_path):
+  write_fake_model(tmp_path)
+  manifest = build_safetensors_manifest(tmp_path)
+  model = FakeLocalRoot()
+
+  resident = load_non_backbone_resident_from_manifest(
+    model,
+    manifest=manifest,
+    device="cpu",
+    dtype=torch.float32,
+    name_mapping=QwenWeightNameMapping(model_prefix="local."),
+  )
+
+  assert "local.model.language_model.embed_tokens.weight" in resident.names
+  assert "local.lm_head.weight" in resident.names
+  assert model.local.model.language_model.embed_tokens.weight.is_meta is False
+  assert model.local.lm_head.weight.is_meta is False

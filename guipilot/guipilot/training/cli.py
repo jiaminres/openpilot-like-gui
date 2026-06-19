@@ -31,6 +31,7 @@ from guipilot.data import (
 )
 from guipilot.models.gui_tokens import FINAL_VOCAB_SIZE
 from guipilot.models.qwen_gui_vla import DEFAULT_QWEN36_LOCAL_PATH, GuiVLAModel
+from guipilot.models.qwen_weight_mapping import DEFAULT_QWEN_WEIGHT_NAME_MAPPING
 from guipilot.training.config import TrainingRuntimeConfig
 from guipilot.training.non_backbone import load_qwen_non_backbone_resident
 from guipilot.training.production_checkpoint import (
@@ -650,8 +651,6 @@ def _run_qwen_production_session_train_backend_locked(args: argparse.Namespace, 
     use_parameter_transfer_slots=True,
     use_continuous_cache_adapter=True,
     continuous_cache_block_size_tokens=args.continuous_cache_block_size_tokens,
-    train_resident_non_backbone=True,
-    train_openpilot_visual_resident=True,
   )
   _print_train_profile_stage("train_loop.total", stage_start, enabled=profile_enabled)
   _print_train_profile_stage("startup_and_train.total", profile_start, enabled=profile_enabled)
@@ -1200,6 +1199,7 @@ def _overlay_resident_qwen_visual_state(
   master_store: CpuMasterParameterStore,
   resident_training_state: dict[str, Any],
 ) -> None:
+  mapping = DEFAULT_QWEN_WEIGHT_NAME_MAPPING
   module_state = resident_training_state.get("module_state")
   if not isinstance(module_state, dict):
     return
@@ -1209,7 +1209,9 @@ def _overlay_resident_qwen_visual_state(
       continue
     if not str(name).startswith("qwen_visual."):
       continue
-    master_name = "qwen.model.visual." + str(name).removeprefix("qwen_visual.")
+    master_name = mapping.resident_qwen_visual_name_to_model_parameter(str(name))
+    if master_name is None:
+      continue
     if master_name not in master_names:
       continue
     target = master_store.tensor(master_name)
@@ -1220,7 +1222,8 @@ def _overlay_resident_qwen_visual_state(
 
 def _qwen_store_covers_base_manifest(model_path: Path, store: CpuMasterParameterStore) -> bool:
   manifest = build_safetensors_manifest(model_path, read_metadata=False)
-  expected = {f"qwen.{name}" for name in manifest.names}
+  mapping = DEFAULT_QWEN_WEIGHT_NAME_MAPPING
+  expected = {mapping.model_parameter_name(name) for name in manifest.names}
   return expected.issubset(set(store.names))
 
 

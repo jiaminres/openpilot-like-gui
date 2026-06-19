@@ -24,6 +24,15 @@ from guipilot.data import (
     continuous_safe_commit_suffix_lengths,
 )
 from guipilot.data.text_pair import IGNORE_INDEX
+from guipilot.models.qwen3_5_moe_runtime import (
+    qwen_decoder_layer_forward,
+    qwen_final_norm,
+    qwen_layer_type,
+    qwen_layer_types,
+    qwen_rotary_position_embeddings,
+    qwen_update_linear_attention_mask,
+    require_qwen3_5_moe_runtime,
+)
 from guipilot.models.qwen_gui_vla import DEFAULT_QWEN36_LOCAL_PATH, GuiVLAModel
 from guipilot.quant import W4A16QATConfig, fake_quantize_routed_expert_parameters_inplace_
 from guipilot.training.cpu_adamw import CpuAdamWConfig, CpuAdamWStateStore, CpuAdamWUpdateSummary
@@ -44,6 +53,7 @@ from guipilot.training.gradient_bucket import GradientBucketSlot
 from guipilot.training.layers import parameter_layer_index, set_trainability_for_layer_window
 from guipilot.training.layerwise_forward import prepare_qwen_layerwise_inputs_embeds, \
     split_qwen_text_and_rope_position_ids
+from guipilot.training.losses import qwen_causal_lm_loss
 from guipilot.training.metrics import TrainingMetricsJsonlWriter, TrainingMetricsRecord
 from guipilot.training.non_backbone import NonBackboneLoadStats, load_qwen_non_backbone_resident
 from guipilot.training.operators import require_qwen_model_operator_paths, require_training_operator_stack
@@ -343,8 +353,6 @@ def run_qwen_window_training_loop(
         use_parameter_transfer_slots: bool = False,
         use_continuous_cache_adapter: bool = False,
         continuous_cache_block_size_tokens: int = 128,
-        train_resident_non_backbone: bool = False,
-        train_openpilot_visual_resident: bool = False,
         initial_reusable_prefix_state: _QwenReusableContinuousPrefixState | None = None,
 ) -> QwenWindowTrainingLoopResult:
     # ------------------ 参数校验与入口配置 ------------------
@@ -416,48 +424,40 @@ def run_qwen_window_training_loop(
         gpu_resident_chunk_layers=gpu_resident_chunk_layers,
         checkpoint_recompute_layers=checkpoint_recompute_layers,
     )
+
     # train_windows 是完整 Qwen 主干按窗口切分后的列表。
     train_windows = schedule.windows()
+
     # train_window_index 必须落在窗口范围内。
     if train_window_index < 0 or train_window_index >= len(train_windows):
         # 越界窗口不能训练。
         raise ValueError(f"train_window_index must be in [0, {len(train_windows) - 1}]")
+
     # train_window 是本 loop 固定训练的窗口。
     train_window = train_windows[train_window_index]
-    # first_batch 用于判断真实数据是否包含视觉 memory 或 Qwen 原生视觉。
-    first_batch = _peek_cycler_batch(text_pair_cycler, 0) if text_pair_cycler is not None else None
-    # uses_openpilot_visual_memory 表示 batch 自身需要 openpilot_like 历史视觉 memory。
-    uses_openpilot_visual_memory = _cycler_may_use_visual_memory(text_pair_cycler, first_batch)
-    # train_resident_non_backbone 表示生产训练要训练所有关键常驻非主干参数。
-    train_all_resident_non_backbone = bool(train_resident_non_backbone or train_openpilot_visual_resident)
-    # 训练 resident 非主干时，也需要 openpilot_like 视觉模块常驻。
-    include_openpilot_resident = bool(train_openpilot_visual_resident or train_all_resident_non_backbone)
-    # uses_visual_memory 表示 forward 路径是否需要 openpilot_like 历史视觉模块。
-    uses_visual_memory = uses_openpilot_visual_memory or include_openpilot_resident
-    # uses_native_qwen_visual 表示 batch 包含当前 Qwen 原生图像/视频输入。
-    uses_native_qwen_visual = _batch_has_native_qwen_visual_inputs(first_batch) if first_batch is not None else False
-    # train_qwen_text_non_backbone 控制 embedding/final norm/lm_head 是否训练。
-    train_qwen_text_non_backbone = bool(train_all_resident_non_backbone)
-    # train_openpilot_visual 控制 openpilot_like memory encoder/bridge 是否训练。
-    train_openpilot_visual = bool(include_openpilot_resident)
-    # train_qwen_native_visual 控制 Qwen 原生视觉塔是否训练，不再依赖 openpilot_like 开关。
-    train_qwen_native_visual = bool(train_all_resident_non_backbone and uses_native_qwen_visual)
+
+    # 非主干参数是生产训练的必训集合，不再由 batch 形态或开关决定。
+    # batch 是否真的携带历史视觉/当前帧视觉，只影响 forward 是否使用对应模块。
 
     # ------------------ 模型骨架与非主干常驻模块 ------------------
-    # 构造 meta 模型；有 GUI 视觉路径时 materialize GUI module 结构。
+    # 构造 meta 模型；openpilot_like 视觉模块默认 materialize 并纳入 resident non-backbone 训练。
     model = GuiVLAModel.from_config_on_meta(
         model_path=model_path,
-        materialize_gui_modules=uses_visual_memory,
+        materialize_gui_modules=True,
         gui_modules_dtype=dtype,
     )
+
     # CUDA 路径校验模型依赖的算子路径。
     if resolved_device.type == "cuda":
         # 缺少模型自定义算子时直接失败。
         require_qwen_model_operator_paths(model)
-    # 只把训练窗口设置为可训练，非主干由 resident non-backbone optimizer 管理。
-    set_trainability_for_layer_window(model, train_window, train_non_backbone=False)
+
+    # 设置训练窗口 requires_grad；非主干参数在生产规范中始终保持可训练。
+    set_trainability_for_layer_window(model, train_window)
+
     # visual_modules 保存 resident 非主干模块；字段名保留以兼容旧 checkpoint。
     visual_modules: torch.nn.ModuleDict | None = None
+
     # visual_optimizer 保存 resident non-backbone optimizer；变量名保留以兼容旧调用路径。
     visual_optimizer: torch.optim.Optimizer | None = None
 
@@ -469,34 +469,19 @@ def run_qwen_window_training_loop(
         dtype=dtype,
         cuda_safety_margin_bytes=cuda_safety_margin_bytes,
     )
-    # 需要训练非主干 resident 模块时，准备可训练 resident 模块。
-    if train_qwen_text_non_backbone or train_openpilot_visual or train_qwen_native_visual:
-        # visual_modules/visual_optimizer 成对返回，字段名保留以兼容旧 checkpoint 结构。
-        visual_modules, visual_optimizer = _prepare_resident_visual_training(
-            model,
-            device=resolved_device,
-            dtype=dtype,
-            learning_rate=learning_rate,
-            train_qwen_text_non_backbone=train_qwen_text_non_backbone,
-            train_openpilot_visual=train_openpilot_visual,
-            train_qwen_native_visual=train_qwen_native_visual,
-        )
-        # 如果外部传入 resident_training_state，则恢复 resident 非主干模块和 optimizer。
-        if resident_training_state is not None:
-            # 该状态用于 train_qwen_schedule 在窗口之间传递非主干训练进度。
-            _load_resident_training_state(visual_modules, visual_optimizer, resident_training_state)
-    # 只需要视觉前向不训练时，准备 frozen resident 视觉模块。
-    elif uses_visual_memory or uses_native_qwen_visual:
-        # frozen 视觉模块没有 optimizer，但要保持 forward 可用。
-        visual_modules = _prepare_frozen_resident_visual_modules(
-            model,
-            device=resolved_device,
-            dtype=dtype,
-            include_qwen_text_non_backbone=False,
-            include_openpilot_visual=uses_visual_memory,
-            include_qwen_native_visual=uses_native_qwen_visual,
-            resident_training_state=resident_training_state,
-        )
+
+    # resident 非主干模块默认训练；不存在“不训练但 forward 常驻”的生产分支。
+    visual_modules, visual_optimizer = _prepare_resident_visual_training(
+        model,
+        device=resolved_device,
+        dtype=dtype,
+        learning_rate=learning_rate,
+    )
+
+    # 如果外部传入 resident_training_state，则恢复 resident 非主干模块和 optimizer。
+    if resident_training_state is not None:
+        # 该状态用于 train_qwen_schedule 在窗口之间传递非主干训练进度。
+        _load_resident_training_state(visual_modules, visual_optimizer, resident_training_state)
 
     # ------------------ 主干参数 store 与 resident manager ------------------
     # train_store 是训练窗口的 CPU 主参数来源；可来自全局 master store。
@@ -506,12 +491,16 @@ def run_qwen_window_training_loop(
         dtype=dtype,
         master_parameter_store=master_parameter_store,
     )
+
     # resident_schedule 用 gpu_resident_chunk_layers 把运行时 H2D chunk 固定下来。
     resident_schedule = _resident_schedule_for_chunk_layers(schedule, gpu_resident_chunk_layers)
+
     # qat_hook 用于 routed expert QAT materialize 后处理。
     qat_hook = _build_routed_expert_qat_post_materialize_hook() if qat_routed_experts else None
+
     # transfer_pool_source_store 是 H2D 参数 slot 的 CPU 参数来源。
     transfer_pool_source_store = master_parameter_store if master_parameter_store is not None else train_store
+
     # parameter_transfer_pool 是可选共享 H2D 参数 staging/prefetch slot。
     parameter_transfer_pool = _build_shared_parameter_transfer_pool(
         model,
@@ -520,6 +509,7 @@ def run_qwen_window_training_loop(
         device=resolved_device,
         enabled=use_parameter_transfer_slots,
     )
+
     # manager 负责按运行 chunk materialize/evict Qwen 层参数。
     manager = build_qwen_safetensors_multi_resident_manager(
         model,
@@ -552,8 +542,7 @@ def run_qwen_window_training_loop(
             CpuAdamWConfig(learning_rate=learning_rate, weight_decay=0.0),
         )
         # all_layer_types 是所有 Qwen 层类型。
-        all_layer_types = tuple(
-            str(getattr(text_model.layers[index], "layer_type", "unknown")) for index in range(len(text_model.layers)))
+        all_layer_types = qwen_layer_types(text_model)
         # layer_types 是训练窗口内层类型。
         layer_types = tuple(all_layer_types[layer_index] for layer_index in train_window.layer_indices)
 
@@ -615,17 +604,8 @@ def run_qwen_window_training_loop(
                 # ------------------ 获取当前训练 batch ------------------
                 # batch_for_step 阶段包含 prefetch 消费和必要时同步构造 batch。
                 with step_profile.stage("batch_for_step"):
-                    # prefetched_batch 优先使用上一步提交的异步 batch。
-                    prefetched_batch = (
-                        batch_prefetcher.consume_if_ready(
-                            text_pair_cycler,
-                            reusable_prefix_state=reusable_prefix_state if use_continuous_cache_adapter else None,
-                        )
-                        if visual_optimizer is None
-                        else None
-                    )
-                    # batch 是本 step 的完整训练 batch。
-                    batch = prefetched_batch if prefetched_batch is not None else _cycler_batch_for_training_step(
+                    # resident non-backbone 训练会持有视觉/梯度状态；这里直接同步构造当前 batch。
+                    batch = _cycler_batch_for_training_step(
                         text_pair_cycler,
                         step_index,
                         reusable_prefix_state=reusable_prefix_state if use_continuous_cache_adapter else None,
@@ -771,32 +751,9 @@ def run_qwen_window_training_loop(
                                 "cache_working_kv_blocks": len(cache_build.full_kv_working_block_table),
                             }
                         )
-                # ------------------ 下一批数据预取决策 ------------------
-                # predicted_next_history_start 预测下一批应从哪个历史视觉 slot 开始加载。
-                predicted_next_history_start = int(
-                    reusable_prefix_state.history_count) if reusable_prefix_state is not None else 0
-                # continuous cache 下，safe commit 边界可能推进历史视觉 slot。
-                if use_continuous_cache_adapter:
-                    # safe_commit_for_prefetch 是当前 step 后可提交的边界。
-                    safe_commit_for_prefetch = (
-                        getattr(prepared_cache_batch_for_release, "safe_commit_boundary", None)
-                        if prepared_cache_batch_for_release is not None
-                        else None
-                    )
-                    # 有 safe commit 时按它的 history_count 预测下一批加载起点。
-                    if safe_commit_for_prefetch is not None:
-                        # 这能避免下一步重新加载已进入 cache 的历史视觉 memory。
-                        predicted_next_history_start = int(safe_commit_for_prefetch.history_count)
-                # resident non-backbone optimizer 不训练时，可以异步准备下一批数据。
-                if visual_optimizer is None:
-                    # 提交下一批 batch 预取任务。
-                    batch_prefetcher.submit_next(
-                        text_pair_cycler,
-                        loaded_history_start_count=predicted_next_history_start if predicted_next_history_start > 0 else None,
-                    )
-                else:
-                    # 训练视觉模块时避免异步 batch 持有过多图像/显存相关状态。
-                    batch_prefetcher.close()
+                # ------------------ 下一批数据预取策略 ------------------
+                # resident non-backbone 必训时，避免异步 batch 持有过多图像/显存相关状态。
+                batch_prefetcher.close()
 
                 # ------------------ 单步训练执行 ------------------
                 # train_step_started 用于统计纯训练 step 耗时。
@@ -1363,8 +1320,6 @@ def train_qwen_rotating_schedule(
         use_parameter_transfer_slots: bool = False,
         use_continuous_cache_adapter: bool = False,
         continuous_cache_block_size_tokens: int = 128,
-        train_resident_non_backbone: bool = False,
-        train_openpilot_visual_resident: bool = False,
 ) -> QwenRotatingScheduleResult:
     # rotating schedule 必须由真实 cycler 提供数据。
     if text_pair_cycler is None:
@@ -1527,8 +1482,6 @@ def train_qwen_rotating_schedule(
             use_parameter_transfer_slots=use_parameter_transfer_slots,
             use_continuous_cache_adapter=use_continuous_cache_adapter,
             continuous_cache_block_size_tokens=continuous_cache_block_size_tokens,
-            train_resident_non_backbone=train_resident_non_backbone or train_openpilot_visual_resident,
-            train_openpilot_visual_resident=train_openpilot_visual_resident,
             initial_reusable_prefix_state=reusable_prefix_state if use_continuous_cache_adapter else None,
         )
 
@@ -1744,16 +1697,11 @@ def _qwen_layer_attention_mask(
     # linear attention 使用 Qwen 自带线性 attention mask 更新。
     if layer_type == "linear_attention":
         # 返回形状由 Qwen linear attention 实现决定，通常与 [B, T] 对齐。
-        return text_model._update_linear_attn_mask(attention_mask, past_key_values=past_key_values)
-    # full attention 需要 transformers 内部 causal mask helper。
-    try:
-        # 延迟导入，避免 CPU/测试环境未装对应模型实现时影响模块 import。
-        from transformers.models.qwen3_5_moe import modeling_qwen3_5_moe as qwen_moe
-    except ImportError as exc:
-        # 生产训练必须依赖 Qwen 内部 mask 语义。
-        raise RuntimeError("transformers qwen3_5_moe internals are required for Qwen attention mask") from exc
+        return qwen_update_linear_attention_mask(text_model, attention_mask, past_key_values)
+    # full attention 需要 Qwen causal mask helper；来源统一由项目 runtime adapter 管理。
+    runtime = require_qwen3_5_moe_runtime()
     # create_causal_mask 返回 full attention 所需 causal mask。
-    return qwen_moe.create_causal_mask(
+    return runtime.create_causal_mask(
         config=text_model.config,
         inputs_embeds=hidden_states,
         attention_mask=attention_mask,
@@ -1788,7 +1736,7 @@ def _run_qwen_window_layers(
         # layer 是当前 Qwen decoder layer。
         layer = text_model.layers[layer_index]
         # layer_type 是 full_attention 或 linear_attention。
-        layer_type = str(getattr(layer, "layer_type", "unknown"))
+        layer_type = qwen_layer_type(text_model, layer_index)
         # stage_prefix 用于 profile 指标命名。
         stage_prefix = f"{profile_scope}.layer_{layer_index}.{layer_type}"
         # 先构造该层 attention mask。
@@ -1838,13 +1786,13 @@ def _run_qwen_window_layers(
                     # 原始 layer forward 中未必会触发顶层模块 hook，先确保直接参数可用。
                     _ensure_runtime_module(parameter_runtime, layer)
                     # 普通 Qwen decoder layer forward，输出形状 [B, T, hidden]。
-                    output = layer(
+                    output = qwen_decoder_layer_forward(
+                        layer,
                         output,
                         position_embeddings=position_embeddings,
                         attention_mask=layer_mask,
-                        position_ids=text_position_ids,
+                        text_position_ids=text_position_ids,
                         past_key_values=cache_params,
-                        use_cache=cache_params is not None,
                     )
     # 返回窗口末层输出，形状 [B, T, hidden]。
     return output
@@ -1867,13 +1815,13 @@ def _run_qwen_decoder_layer_profiled(
     if not all(hasattr(layer, name) for name in ("input_layernorm", "post_attention_layernorm", "mlp")):
         _ensure_runtime_module(parameter_runtime, layer)
         # 返回形状保持 [B, T, hidden]。
-        return layer(
+        return qwen_decoder_layer_forward(
+            layer,
             hidden_states,
             position_embeddings=position_embeddings,
             attention_mask=attention_mask,
-            position_ids=text_position_ids,
+            text_position_ids=text_position_ids,
             past_key_values=cache_params,
-            use_cache=cache_params is not None,
         )
 
     # residual 保存 attention 前残差，形状 [B, T, hidden]。
@@ -1926,13 +1874,13 @@ def _run_qwen_decoder_layer_profiled(
         with _profile_stage(profiler, f"{stage_prefix}.token_mixer"):
             _ensure_runtime_module(parameter_runtime, layer)
             # 原始 forward 返回 [B, T, hidden] 或兼容结构。
-            output = layer(
+            output = qwen_decoder_layer_forward(
+                layer,
                 hidden_states,
                 position_embeddings=position_embeddings,
                 attention_mask=attention_mask,
-                position_ids=text_position_ids,
+                text_position_ids=text_position_ids,
                 past_key_values=cache_params,
-                use_cache=cache_params is not None,
             )
         # 原始路径已经包含完整层计算，直接返回。
         return output
@@ -2016,18 +1964,13 @@ def _run_qwen_gated_delta_net_read_only_cache(
         stage_prefix: str | None = None,
         parameter_runtime: _ParameterBucketRuntime | None = None,
 ) -> torch.Tensor:
-    # 需要 transformers 内部 padding mask helper。
-    try:
-        # 延迟导入以保持模块 import 轻量。
-        from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import apply_mask_to_padding_states
-    except ImportError as exc:
-        # 生产训练不能缺失 Qwen linear attention 内部实现。
-        raise RuntimeError("transformers qwen3_5_moe internals are required for Qwen linear attention") from exc
+    # 需要 Qwen linear attention padding mask helper；来源统一由项目 runtime adapter 管理。
+    runtime = require_qwen3_5_moe_runtime()
 
     # linear_attn 自身可能直接持有 A_log/dt_bias 等参数，先确保可用。
     _ensure_runtime_module(parameter_runtime, linear_attn)
     # 对 padding token 的 hidden_states 做 mask，形状仍为 [B, T, hidden]。
-    hidden_states = apply_mask_to_padding_states(hidden_states, attention_mask)
+    hidden_states = runtime.apply_mask_to_padding_states(hidden_states, attention_mask)
     # 拆出 batch_size B 和 seq_len T。
     batch_size, seq_len, _ = hidden_states.shape
     # layer_idx 是当前 linear attention 层号。
@@ -2676,16 +2619,21 @@ def _resolve_resident_and_recompute_layers(
 ) -> tuple[int, int]:
     # resident 使用内部派生的 gpu_resident_chunk_layers。
     resident = gpu_resident_chunk_layers
+
     # recompute 使用内部派生的 checkpoint_recompute_layers。
     recompute = checkpoint_recompute_layers
+
     # resident 默认 4 层。
     resident = 4 if resident is None else resident
+
     # checkpoint recompute 默认 4 层。
     recompute = 4 if recompute is None else recompute
+
     # resident 必须为正。
     if resident <= 0:
         # 0 层 resident 无法 materialize。
         raise ValueError("gpu_resident_chunk_layers must be positive")
+
     # recompute 必须为正。
     if recompute <= 0:
         # 0 层 checkpoint segment 无法调度。
@@ -5070,8 +5018,7 @@ def _prepare_qwen_session_continuous_cache_training_batch(
     # text_model 是 Qwen language_model。
     text_model = model.qwen.model.language_model
     # all_layer_types 是所有 Qwen 层类型。
-    all_layer_types = tuple(
-        str(getattr(text_model.layers[index], "layer_type", "unknown")) for index in range(len(text_model.layers)))
+    all_layer_types = qwen_layer_types(text_model)
     # reusable_prefix_state 若与当前 batch 前缀不匹配，会被置 None。
     reusable_prefix_state = _usable_reusable_prefix_state(reusable_prefix_state, batch)
     # safe_commit_boundary 是本 batch 可提交的最远安全边界。
@@ -5956,10 +5903,9 @@ def _run_qwen_detached_replay_to_cache(
         device=device,
     )
     # position_embeddings 是 rotary_emb 返回的 cos/sin 位置嵌入。
-    position_embeddings = text_model.rotary_emb(hidden_states, rope_position_ids)
+    position_embeddings = qwen_rotary_position_embeddings(text_model, hidden_states, rope_position_ids)
     # all_layer_types 标记每层 full attention 或 linear attention 类型。
-    all_layer_types = tuple(
-        str(getattr(text_model.layers[index], "layer_type", "unknown")) for index in range(len(text_model.layers)))
+    all_layer_types = qwen_layer_types(text_model)
     # chunks 描述完整 Qwen 主干按 resident chunk 切分后的前向顺序。
     chunks = _layer_span_chunks(
         start=0,
@@ -6084,7 +6030,8 @@ class CpuResidentNonBackboneOptimizer:
         # 有梯度更新时，需要把 CPU 主参数重新装载回常驻模块。
         if gradients:
             # reload_h2d 阶段把更新后的主参数写回 GPU 参数。
-            with (profiler.stage("resident_non_backbone_optimizer.reload_h2d") if profiler is not None else nullcontext()):
+            with (profiler.stage(
+                    "resident_non_backbone_optimizer.reload_h2d") if profiler is not None else nullcontext()):
                 self._load_updated_parameters_to_module(params.keys())
         # 返回本次更新摘要。
         return self.last_update
@@ -6191,7 +6138,7 @@ def _qwen_train_step_once(
         checkpoint_recompute_layers: int,
         device: torch.device,
         batch: GuiTextPairBatch,
-        visual_optimizer: CpuResidentNonBackboneOptimizer | None = None,
+        visual_optimizer: CpuResidentNonBackboneOptimizer,
         cache_params: Any | None = None,
         profile_enabled: bool | None = None,
 ) -> _QwenTrainStepInternalResult:
@@ -6200,11 +6147,11 @@ def _qwen_train_step_once(
     # 打开 anomaly 后 PyTorch 会在 backward 出错时保留更详细的图信息。
     if anomaly_enabled:
         torch.autograd.set_detect_anomaly(True, check_nan=False)
-    # train_resident_non_backbone 表示本 step 是否训练 resident 非主干模块。
-    train_resident_non_backbone = visual_optimizer is not None
-    # resident non-backbone optimizer 存在时，先清空上一轮残留梯度。
-    if visual_optimizer is not None:
-        visual_optimizer.zero_grad(set_to_none=True)
+    # resident non-backbone optimizer 是生产训练必需项，不能用 None 表示冻结非主干。
+    if visual_optimizer is None:
+        raise RuntimeError("resident non-backbone optimizer is required for production Qwen training")
+    # 先清空上一轮残留梯度。
+    visual_optimizer.zero_grad(set_to_none=True)
     # text_model 是 Qwen 语言主干。
     text_model = model.qwen.model.language_model
     # profiler 控制本 step 的阶段耗时采样。
@@ -6244,11 +6191,10 @@ def _qwen_train_step_once(
             device=device,
         )
         # position_embeddings 通常是 cos/sin 二元组，长度与 T 对齐。
-        position_embeddings = text_model.rotary_emb(hidden_states, rope_position_ids)
+        position_embeddings = qwen_rotary_position_embeddings(text_model, hidden_states, rope_position_ids)
 
     # all_layer_types 描述每层 attention 类型，影响 chunk 切分和 cache adapter。
-    all_layer_types = tuple(
-        str(getattr(text_model.layers[index], "layer_type", "unknown")) for index in range(len(text_model.layers)))
+    all_layer_types = qwen_layer_types(text_model)
     # gradient_capture 在参数被 evict 前捕获 train window 的梯度。
     gradient_capture = _EvictedParameterGradientCapture(
         cpu_optimizer=cpu_optimizer,
@@ -6256,13 +6202,6 @@ def _qwen_train_step_once(
         layer_types=layer_types,
         capacity_layers=schedule.gradient_bucket_layers,
         device=device,
-    )
-    # prefix_chunks 是训练窗口之前的层，用 no_grad 路径运行时按 resident chunk 切分。
-    prefix_chunks = _layer_span_chunks(
-        start=0,
-        end_exclusive=train_window.start,
-        chunk_size=gpu_resident_chunk_layers,
-        layer_types=all_layer_types,
     )
     # checkpoint_segment_layers 控制 checkpoint/recompute 分段，不超过 resident chunk。
     checkpoint_segment_layers = min(checkpoint_recompute_layers, gpu_resident_chunk_layers)
@@ -6291,40 +6230,21 @@ def _qwen_train_step_once(
     training_cache_params = _read_only_qwen_training_cache(cache_params)
     # prefix_forward 阶段运行训练窗口之前的层。
     with profiler.stage("prefix_forward"):
-        # 训练 resident 非主干模块时，prefix 必须保留 autograd 图，让梯度能回传到 embedding/视觉模块。
-        if train_resident_non_backbone:
-            # checkpoint 路径节省激活显存，hidden_states 保持 [B, T, hidden]。
-            hidden_states = _run_qwen_checkpointed_chunks(
-                manager=manager,
-                text_model=text_model,
-                hidden_states=hidden_states,
-                segments=prefix_segments,
-                attention_mask=attention_mask,
-                text_position_ids=text_position_ids,
-                position_embeddings=position_embeddings,
-                resident_chunk_layers=gpu_resident_chunk_layers,
-                keep_resident_on_grad=False,
-                cache_params=training_cache_params,
-                profiler=profiler,
-                profile_scope="prefix",
-            )
-        else:
-            # 不训练视觉模块时，prefix 不需要保留梯度图。
-            hidden_states = _run_qwen_no_grad_chunks(
-                manager=manager,
-                text_model=text_model,
-                hidden_states=hidden_states,
-                chunks=prefix_chunks,
-                attention_mask=attention_mask,
-                text_position_ids=text_position_ids,
-                position_embeddings=position_embeddings,
-                cache_params=training_cache_params,
-                restore_cache_after_forward=training_cache_params is not None,
-                profiler=profiler,
-                profile_scope="prefix",
-            )
-            # 切断 prefix 图，并把 train window 输入重新设为 requires_grad。
-            hidden_states = hidden_states.detach().requires_grad_(True)
+        # prefix 必须保留 autograd 图，让梯度能回传到 embedding、Qwen 原生视觉和 openpilot_like 视觉模块。
+        hidden_states = _run_qwen_checkpointed_chunks(
+            manager=manager,
+            text_model=text_model,
+            hidden_states=hidden_states,
+            segments=prefix_segments,
+            attention_mask=attention_mask,
+            text_position_ids=text_position_ids,
+            position_embeddings=position_embeddings,
+            resident_chunk_layers=gpu_resident_chunk_layers,
+            keep_resident_on_grad=False,
+            cache_params=training_cache_params,
+            profiler=profiler,
+            profile_scope="prefix",
+        )
     # train_window_forward 阶段运行当前可训练层窗口。
     with profiler.stage("train_window_forward"):
         # hidden_states 形状保持 [B, T, hidden]，gradient_capture 捕获窗口参数梯度。
@@ -6368,7 +6288,7 @@ def _qwen_train_step_once(
         # 有监督标签才需要 norm + lm_head。
         if has_supervised_labels:
             # text_model.norm 输入输出都是 [B, T, hidden]。
-            hidden_states = text_model.norm(hidden_states)
+            hidden_states = qwen_final_norm(text_model, hidden_states)
             # fused CE 只抽取 labels 有效的位置，避免构造完整 [B, T, vocab] logits。
             loss = _masked_causal_lm_loss_from_hidden(
                 hidden_states,
@@ -6431,7 +6351,7 @@ def _qwen_train_step_once(
     gradient_capture.close()
     # resident_update_params 统计视觉/非主干模块更新参数数。
     resident_update_params = 0
-    # resident non-backbone optimizer 仅在有监督 loss 且参与训练时更新。
+    # resident non-backbone optimizer 仅在有监督 loss 时更新。
     if visual_optimizer is not None and has_supervised_labels:
         # resident_non_backbone_optimizer 阶段执行梯度 D2H、CPU AdamW 和 H2D reload。
         with profiler.stage("resident_non_backbone_optimizer"):
@@ -6445,7 +6365,7 @@ def _qwen_train_step_once(
             )
             # 更新后清空 resident 模块梯度。
             visual_optimizer.zero_grad(set_to_none=True)
-    elif visual_optimizer is not None:
+    else:
         # 没有监督 token 时只清理梯度，不更新参数。
         visual_optimizer.zero_grad(set_to_none=True)
     # cleanup 阶段主动删除大张量并清理 CUDA 缓存。
@@ -6864,8 +6784,10 @@ def _cycler_batch_for_training_step(
 def _peek_cycler_batch(cycler: BatchCycler, step: int) -> GuiTextPairBatch:
     # 保存游标，peek 后必须恢复，不能推进训练数据。
     saved_cursor = getattr(cycler, "_cursor", None)
+
     # 保存 last_sample_indices，避免影响 metrics。
     saved_last_sample_indices = getattr(cycler, "_last_sample_indices", None)
+
     # 临时调整顺序 cycler 游标来查看指定 step。
     try:
         if saved_cursor is not None and bool(getattr(cycler, "sequential", False)):
@@ -6879,6 +6801,7 @@ def _peek_cycler_batch(cycler: BatchCycler, step: int) -> GuiTextPairBatch:
         # 恢复原游标。
         if saved_cursor is not None:
             setattr(cycler, "_cursor", saved_cursor)
+
         # 恢复原 last_sample_indices。
         if saved_last_sample_indices is not None:
             setattr(cycler, "_last_sample_indices", saved_last_sample_indices)
@@ -6914,7 +6837,8 @@ def _resident_qwen_text_modules(model: GuiVLAModel) -> tuple[tuple[str, torch.nn
     # get_input_embeddings 是 HF 模型的标准入口。
     get_input_embeddings = getattr(model.qwen, "get_input_embeddings", None)
     # input_embeddings 负责把 token ID 映射到 hidden。
-    input_embeddings = get_input_embeddings() if callable(get_input_embeddings) else getattr(model.qwen, "embed_tokens", None)
+    input_embeddings = get_input_embeddings() if callable(get_input_embeddings) else getattr(model.qwen, "embed_tokens",
+                                                                                             None)
     # 只有实际存在的 nn.Module 才能加入 resident 集合。
     if isinstance(input_embeddings, torch.nn.Module):
         modules.append(("qwen_input_embeddings", input_embeddings))
@@ -6936,35 +6860,24 @@ def _resident_qwen_text_modules(model: GuiVLAModel) -> tuple[tuple[str, torch.nn
 
 def _build_resident_visual_modules(
         model: GuiVLAModel,
-        *,
-        train_qwen_text_non_backbone: bool = False,
-        train_openpilot_visual: bool = True,
-        train_qwen_native_visual: bool = False,
 ) -> torch.nn.ModuleDict:
     # modules 收集需要常驻设备的非主干模块。
     modules: dict[str, torch.nn.Module] = {}
     # Qwen token embedding/final norm/lm_head 是输出 token 正确收敛所需的非主干参数。
-    if train_qwen_text_non_backbone:
-        # 按稳定 key 加入 ModuleDict。
-        modules.update(dict(_resident_qwen_text_modules(model)))
+    modules.update(dict(_resident_qwen_text_modules(model)))
     # openpilot_like 历史视觉编码器和 bridge 默认参与生产训练。
-    if train_openpilot_visual:
-        modules["memory_encoder"] = model.memory_encoder
-        modules["memory_bridge"] = model.memory_bridge
-    # Qwen 原生视觉 tower 可选参与训练。
-    if train_qwen_native_visual:
-        # qwen_model 是 HF Qwen VL 模型主体。
-        qwen_model = getattr(model.qwen, "model", None)
-        # qwen_visual 是原生视觉 tower。
-        qwen_visual = getattr(qwen_model, "visual", None)
-        # 没有 visual tower 时不能训练原生视觉模块。
-        if qwen_visual is None:
-            raise RuntimeError("Qwen native visual training requires model.qwen.model.visual")
-        # 加入 resident 模块集合。
+    modules["memory_encoder"] = model.memory_encoder
+    modules["memory_bridge"] = model.memory_bridge
+    # qwen_model 是 HF Qwen VL 模型主体。
+    qwen_model = getattr(model.qwen, "model", None)
+    # qwen_visual 是原生视觉 tower；真实 Qwen-VL 模型存在时默认参与生产训练。
+    qwen_visual = getattr(qwen_model, "visual", None)
+    # 某些测试小模型没有 visual tower，此时只训练已存在的非主干模块。
+    if isinstance(qwen_visual, torch.nn.Module):
         modules["qwen_visual"] = qwen_visual
     # 至少需要一个模块，否则配置无效。
     if not modules:
-        raise ValueError("At least one resident visual module must be selected")
+        raise ValueError("At least one resident non-backbone module must be available")
     # ModuleDict 方便整体 to(device/dtype) 和 state_dict。
     return torch.nn.ModuleDict(modules)
 
@@ -6975,35 +6888,25 @@ def _prepare_resident_visual_training(
         device: torch.device,
         dtype: torch.dtype,
         learning_rate: float,
-        train_qwen_text_non_backbone: bool = False,
-        train_openpilot_visual: bool = True,
-        train_qwen_native_visual: bool = False,
 ) -> tuple[torch.nn.ModuleDict, CpuResidentNonBackboneOptimizer]:
     # qwen_text_modules 保存 Qwen 文本侧非主干模块。
-    qwen_text_modules = _resident_qwen_text_modules(model) if train_qwen_text_non_backbone else ()
-    # 训练 Qwen 文本非主干时，已选择模块不能仍在 meta 上。
+    qwen_text_modules = _resident_qwen_text_modules(model)
+    # Qwen 文本非主干已是必训集合，已选择模块不能仍在 meta 上。
     for _, module in qwen_text_modules:
         # meta 参数说明 non_backbone materialize 没有完成。
         if _module_has_meta_parameters(module):
             # 不能为 meta 参数构造 CPU master 或优化器。
             raise RuntimeError("Qwen text non-backbone modules must be materialized before resident training")
     # openpilot_like 视觉模块必须已经 materialize。
-    if train_openpilot_visual and (
-            _module_has_meta_parameters(model.memory_encoder) or _module_has_meta_parameters(model.memory_bridge)
-    ):
+    if _module_has_meta_parameters(model.memory_encoder) or _module_has_meta_parameters(model.memory_bridge):
         raise RuntimeError("GUI visual modules must be materialized before resident visual training")
     # qwen_visual 是 Qwen 原生视觉 tower。
     qwen_visual = getattr(getattr(model.qwen, "model", None), "visual", None)
-    # 训练 Qwen 原生视觉 tower 时也必须已经 materialize。
-    if train_qwen_native_visual and (qwen_visual is None or _module_has_meta_parameters(qwen_visual)):
+    # Qwen 原生视觉 tower 若存在，也属于必训非主干集合，必须已经 materialize。
+    if isinstance(qwen_visual, torch.nn.Module) and _module_has_meta_parameters(qwen_visual):
         raise RuntimeError("Qwen native visual module must be materialized before resident visual training")
     # 构造需要 resident 训练的模块集合。
-    visual_modules = _build_resident_visual_modules(
-        model,
-        train_qwen_text_non_backbone=train_qwen_text_non_backbone,
-        train_openpilot_visual=train_openpilot_visual,
-        train_qwen_native_visual=train_qwen_native_visual,
-    )
+    visual_modules = _build_resident_visual_modules(model)
     # 视觉模块常驻训练设备，dtype 与 Qwen embedding 保持一致。
     visual_modules.to(device=device, dtype=dtype)
     # resident visual 模块全部设为可训练。
@@ -7019,35 +6922,6 @@ def _prepare_resident_visual_training(
     optimizer.zero_grad(set_to_none=True)
     # 返回模块集合和对应 CPU optimizer。
     return visual_modules, optimizer
-
-
-def _prepare_frozen_resident_visual_modules(
-        model: GuiVLAModel,
-        *,
-        device: torch.device,
-        dtype: torch.dtype,
-        include_qwen_text_non_backbone: bool,
-        include_openpilot_visual: bool,
-        include_qwen_native_visual: bool,
-        resident_training_state: dict[str, Any] | None,
-) -> torch.nn.ModuleDict:
-    # 构造需要常驻但冻结的视觉模块集合。
-    visual_modules = _build_resident_visual_modules(
-        model,
-        train_qwen_text_non_backbone=include_qwen_text_non_backbone,
-        train_openpilot_visual=include_openpilot_visual,
-        train_qwen_native_visual=include_qwen_native_visual,
-    )
-    # 冻结模块仍要放到训练设备，供 forward 使用。
-    visual_modules.to(device=device, dtype=dtype)
-    # 冻结所有 resident 视觉参数。
-    for parameter in visual_modules.parameters():
-        parameter.requires_grad = False
-    # 如果 checkpoint 提供 resident 状态，则加载模块权重。
-    if resident_training_state is not None:
-        _load_resident_module_state(visual_modules, resident_training_state)
-    # 返回冻结 resident 模块。
-    return visual_modules
 
 
 class _RoutedExpertQATMaterializeHook:
@@ -7215,32 +7089,8 @@ def _nested_numel(value: object) -> int:
 
 
 def _masked_causal_lm_loss(logits: torch.Tensor, labels: torch.Tensor, *, ignore_index: int = -100) -> torch.Tensor:
-    # logits 必须是 [B, T, vocab]。
-    if logits.ndim != 3:
-        raise ValueError("logits must have shape [batch, seq, vocab]")
-    # labels 必须是 [B, T]。
-    if labels.ndim != 2:
-        raise ValueError("labels must have shape [batch, seq]")
-    # logits 和 labels 的 B/T 维必须一致。
-    if logits.shape[:2] != labels.shape:
-        raise ValueError("logits and labels must share batch and sequence dimensions")
-    # causal shift 至少需要两个 token。
-    if logits.shape[1] <= 1:
-        raise ValueError("sequence length must be greater than 1")
-
-    # shifted_logits 形状为 [B, T-1, vocab]，预测下一个 token。
-    shifted_logits = logits[:, :-1, :].contiguous()
-    # shifted_labels 形状为 [B, T-1]，对应下一个 token 标签。
-    shifted_labels = labels[:, 1:].contiguous()
-    # 必须至少有一个监督 token。
-    if not torch.any(shifted_labels != ignore_index):
-        raise ValueError("labels contain no supervised token after causal shift")
-    # 展平成 [(B*(T-1)), vocab] 与 [(B*(T-1))] 计算交叉熵。
-    return F.cross_entropy(
-        shifted_logits.view(-1, shifted_logits.shape[-1]),
-        shifted_labels.view(-1),
-        ignore_index=ignore_index,
-    )
+    # 兼容旧测试和内部调用名；实际 loss 语义统一收敛到项目内 Qwen causal LM helper。
+    return qwen_causal_lm_loss(logits, labels, ignore_index=ignore_index)
 
 
 def _masked_causal_lm_loss_from_hidden(
@@ -7365,9 +7215,11 @@ def _resolve_device(device: torch.device | str) -> torch.device:
     # CUDA 不可用时立即报错。
     if resolved.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA device was requested, but this Python environment has CPU-only torch")
+
     # CUDA 路径确保 Triton allocator 已安装。
     if resolved.type == "cuda":
         ensure_triton_allocator_for_cuda(resolved)
+
     # 返回可用 device。
     return resolved
 

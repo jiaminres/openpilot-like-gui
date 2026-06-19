@@ -27,7 +27,7 @@ def test_build_adamw_for_layer_window_uses_requires_grad_parameters():
   model = FakeWrappedQwen()
   window = TrainingScheduleConfig(num_layers=4, train_layer_window_size=2, layer_types=("a", "b", "c", "d")).windows()[1]
 
-  bundle = build_adamw_for_layer_window(model, window, lr=1e-3, train_non_backbone=True)
+  bundle = build_adamw_for_layer_window(model, window, lr=1e-3)
 
   assert "model.language_model.layers.2.weight" in bundle.parameter_names
   assert "model.language_model.layers.3.weight" in bundle.parameter_names
@@ -37,13 +37,13 @@ def test_build_adamw_for_layer_window_uses_requires_grad_parameters():
   assert len(bundle.optimizer.param_groups[0]["params"]) == len(bundle.parameter_names)
 
 
-def test_build_adamw_for_layer_window_can_exclude_non_backbone():
+def test_build_adamw_for_layer_window_always_includes_non_backbone():
   model = FakeWrappedQwen()
   window = TrainingScheduleConfig(num_layers=4, train_layer_window_size=2, layer_types=("a", "b", "c", "d")).windows()[0]
 
-  bundle = build_adamw_for_layer_window(model, window, lr=1e-3, train_non_backbone=False)
+  bundle = build_adamw_for_layer_window(model, window, lr=1e-3)
 
-  assert "bridge.weight" not in bundle.parameter_names
+  assert "bridge.weight" in bundle.parameter_names
   assert "model.language_model.layers.0.weight" in bundle.parameter_names
   assert "model.language_model.layers.2.weight" not in bundle.parameter_names
 
@@ -51,7 +51,7 @@ def test_build_adamw_for_layer_window_can_exclude_non_backbone():
 def test_release_optimizer_references_clears_param_groups_and_state():
   model = FakeWrappedQwen()
   window = TrainingScheduleConfig(num_layers=4, train_layer_window_size=2, layer_types=("a", "b", "c", "d")).windows()[0]
-  bundle = build_adamw_for_layer_window(model, window, lr=1e-3, train_non_backbone=False)
+  bundle = build_adamw_for_layer_window(model, window, lr=1e-3)
   loss = sum(parameter.sum() for parameter in model.parameters() if parameter.requires_grad)
   loss.backward()
   bundle.optimizer.step()

@@ -439,8 +439,6 @@ def test_qwen_production_session_train_uses_shared_master_store(monkeypatch, tmp
   assert captured["use_parameter_transfer_slots"] is True
   assert captured["use_continuous_cache_adapter"] is True
   assert captured["continuous_cache_block_size_tokens"] == 128
-  assert captured["train_resident_non_backbone"] is True
-  assert captured["train_openpilot_visual_resident"] is True
   assert captured["total_steps"] == 3
   assert "qwen_production_parameter_source=full_artifact" in output
   assert "qwen_production_resume_completed_epochs=1" in output

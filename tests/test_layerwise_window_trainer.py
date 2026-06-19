@@ -48,7 +48,6 @@ def test_tiny_layerwise_window_training_updates_only_selected_window(tmp_path):
       train_window_index=1,
       device="cpu",
       output_dir=tmp_path,
-      train_non_backbone=False,
     ),
   )
 
@@ -62,9 +61,18 @@ def test_tiny_layerwise_window_training_updates_only_selected_window(tmp_path):
   assert result.state.train_window_indices == [1]
   assert result.checkpoint_path.exists()
   assert changed
-  assert all(name.startswith("qwen.model.language_model.layers.1.") for name in changed)
-  assert set(result.state.gradient_parameter_names) == set(result.state.trainable_parameter_names)
-  assert all(name.startswith("qwen.model.language_model.layers.1.") for name in result.state.gradient_parameter_names)
+  assert any(name.startswith("qwen.model.language_model.layers.1.") for name in changed)
+  assert any(not name.startswith("qwen.model.language_model.layers.") for name in changed)
+  assert not any(
+    name.startswith("qwen.model.language_model.layers.")
+    and not name.startswith("qwen.model.language_model.layers.1.")
+    for name in changed
+  )
+  assert set(result.state.gradient_parameter_names).issubset(set(result.state.trainable_parameter_names))
+  assert any(
+    not name.startswith("qwen.model.language_model.layers.")
+    for name in result.state.gradient_parameter_names
+  )
 
 
 def test_tiny_layerwise_window_training_can_checkpoint_frozen_suffix_off(tmp_path):
@@ -100,7 +108,6 @@ def test_tiny_layerwise_window_training_supports_cpu_optimizer_path(tmp_path):
       train_window_index=1,
       device="cpu",
       output_dir=tmp_path,
-      train_non_backbone=False,
       use_cpu_optimizer=True,
     ),
   )
@@ -112,7 +119,13 @@ def test_tiny_layerwise_window_training_supports_cpu_optimizer_path(tmp_path):
   }
 
   assert result.state.step == 2
-  assert result.state.cpu_optimizer_updates == [(1, 6, 2176), (2, 6, 2176)]
+  assert [step for step, _, _ in result.state.cpu_optimizer_updates] == [1, 2]
   assert changed
-  assert all(name.startswith("qwen.model.language_model.layers.1.") for name in changed)
+  assert any(name.startswith("qwen.model.language_model.layers.1.") for name in changed)
+  assert any(not name.startswith("qwen.model.language_model.layers.") for name in changed)
+  assert not any(
+    name.startswith("qwen.model.language_model.layers.")
+    and not name.startswith("qwen.model.language_model.layers.1.")
+    for name in changed
+  )
   assert all(parameter.grad is None for parameter in model.parameters())

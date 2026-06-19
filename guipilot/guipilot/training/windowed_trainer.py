@@ -27,8 +27,6 @@ class WindowedTrainerConfig:
   output_dir: Path = Path("outputs") / "windowed-tiny-train"
   # master_dtype 是 CPU master 参数副本的 dtype。
   master_dtype: torch.dtype = torch.float32
-  # train_non_backbone 控制非主干参数是否和当前窗口一起训练。
-  train_non_backbone: bool = True
 
   def validate(self) -> None:
     # 学习率必须为正，保证 optimizer step 有有效步长。
@@ -111,7 +109,6 @@ def train_windowed_supervised(
       window,
       lr=config.learning_rate,
       weight_decay=0.0,
-      train_non_backbone=config.train_non_backbone,
     )
 
     # 当前窗口连续训练 window.steps 次，除非先达到 max_steps。

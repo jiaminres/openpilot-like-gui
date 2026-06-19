@@ -11,6 +11,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
+from guipilot.models.qwen_weight_mapping import QwenWeightNameMapping
 from guipilot.training.layers import parameter_layer_index
 from guipilot.training.parameter_store import CpuMasterParameterStore, ParameterSpec
 
@@ -88,15 +89,34 @@ def production_checkpoint_dir(
   return Path(output_dir) / f"{suffix}-{completed_epochs:06d}"
 
 
-def save_parameter_store_safetensors(path: str | Path, store: CpuMasterParameterStore) -> Path:
+def save_parameter_store_safetensors(
+  path: str | Path,
+  store: CpuMasterParameterStore,
+  *,
+  name_mapping: QwenWeightNameMapping | None = None,
+  export_external_names: bool = False,
+) -> Path:
   # resolved 是目标 safetensors 路径。
   resolved = Path(path)
   # 不允许保存空 store。
   if not store.names:
     # 空权重文件不能用于 resume。
     raise ValueError("cannot save an empty parameter store")
-  # tensors 是 CPU contiguous 参数副本，保持原参数名。
-  tensors = {name: store.tensor(name).detach().cpu().contiguous() for name in store.names}
+  # tensors 是 CPU contiguous 参数副本；默认保持本地参数名，显式导出时映射回外部 Qwen 名。
+  tensors: dict[str, torch.Tensor] = {}
+  # 逐参数保存，方便检测映射后的重名。
+  for name in store.names:
+    # output_name 是 safetensors 中实际写出的 tensor 名。
+    output_name = (
+      name_mapping.external_name_from_model_parameter(name)
+      if export_external_names and name_mapping is not None
+      else name
+    )
+    # 映射后的重名会覆盖权重，必须直接拒绝。
+    if output_name in tensors:
+      raise ValueError(f"duplicate exported parameter name: {output_name}")
+    # 保存 CPU contiguous 副本。
+    tensors[output_name] = store.tensor(name).detach().cpu().contiguous()
   # 确保父目录存在。
   resolved.parent.mkdir(parents=True, exist_ok=True)
   # tmp_path 用于原子写入。

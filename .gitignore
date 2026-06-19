@@ -1,7 +1,7 @@
 # Local runtime artifacts
 logs/
 .cache/
-models/
+/models/
 checkpoints/
 outputs/
 guipilot/build/

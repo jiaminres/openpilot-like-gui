@@ -9,6 +9,7 @@ from typing import Iterable
 import torch
 from safetensors import safe_open
 
+from guipilot.models.qwen_weight_mapping import DEFAULT_QWEN_WEIGHT_NAME_MAPPING, QwenWeightNameMapping
 from guipilot.quant import is_routed_expert_qat_parameter
 from guipilot.training.layers import parameter_layer_index
 from guipilot.training.parameter_store import CpuMasterParameterStore, ParameterSpec
@@ -64,6 +65,9 @@ class SafetensorsTensorEntry:
 
   def model_parameter_name(self, *, prefix: str = "qwen.") -> str:
     return f"{prefix}{self.name}" if prefix else self.name
+
+  def mapped_model_parameter_name(self, mapping: QwenWeightNameMapping = DEFAULT_QWEN_WEIGHT_NAME_MAPPING) -> str:
+    return mapping.model_parameter_name(self.name)
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,6 +187,7 @@ def load_cpu_master_store_from_safetensors(
   layer_indices: Iterable[int] | None = None,
   dtype: torch.dtype = torch.bfloat16,
   model_name_prefix: str = "qwen.",
+  name_mapping: QwenWeightNameMapping | None = None,
   pin_backbone_layers: int = 0,
 ) -> CpuMasterParameterStore:
   if names is not None and layer_indices is not None:
@@ -197,11 +202,12 @@ def load_cpu_master_store_from_safetensors(
 
   tensors: dict[str, torch.Tensor] = {}
   specs: dict[str, ParameterSpec] = {}
+  mapping = name_mapping if name_mapping is not None else QwenWeightNameMapping(model_prefix=model_name_prefix)
 
   for shard, entries in manifest.entries_by_shard(selected).items():
     with safe_open(str(manifest.model_path / shard), framework="pt", device="cpu") as f:
       for entry in entries:
-        model_name = entry.model_parameter_name(prefix=model_name_prefix)
+        model_name = entry.mapped_model_parameter_name(mapping)
         tensor = f.get_tensor(entry.name).to(dtype=dtype).clone()
         pinned = False
         if entry.layer_index is not None and entry.layer_index < pin_backbone_layers:

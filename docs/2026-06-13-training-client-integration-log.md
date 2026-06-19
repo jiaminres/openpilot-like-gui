@@ -5874,8 +5874,8 @@ memory_bridge.*
 
 Implemented:
 
-- Added `include_openpilot_visual_resident`.
-- `production-session-train` now enables this flag unconditionally.
+- Added the old openpilot visual resident override.
+- `production-session-train` enabled that override unconditionally at that stage.
 - The training probe now materializes and saves the openpilot visual memory
   resident modules even when the first/current sample has no historical frames.
 
@@ -11749,32 +11749,36 @@ Implementation direction:
   train on every production step that has supervised labels.
 ```
 
-## 2026-06-19 Resident Training Flag Naming Correction
+## 2026-06-19 Resident Non-Backbone Always-Train Correction
 
 ```text
 Confirmed correction:
-  The previous `include_*_resident` naming was misleading after the production
-  non-backbone requirement was clarified. A module can be resident for forward
-  even when it is frozen, so `include` does not accurately describe whether the
-  parameter participates in optimization.
+  The previous resident/non-backbone training switches were still too verbose.
+  Production training does not need a user or code path decision for whether
+  non-backbone parameters train.
 
-Required naming:
-  train_resident_non_backbone:
-    Whether production training updates the resident non-backbone set:
-      Qwen input embedding
-      Qwen final norm
-      Qwen lm_head
-      Qwen native visual tower when native visual inputs exist
-      openpilot_like memory_encoder / memory_bridge
+Required behavior:
+  Resident non-backbone parameters always participate in production training:
+    Qwen input embedding
+    Qwen final norm
+    Qwen lm_head
+    Qwen native visual tower when the model has one
+    openpilot_like memory_encoder / memory_bridge
 
-  train_openpilot_visual_resident:
-    Whether the openpilot_like visual resident modules are explicitly trained.
-    In production, enabling this also implies resident non-backbone training.
+  The only parameter-training strategy that should remain configurable is the
+  oversized Qwen main-backbone strategy, because the backbone requires rotating
+  windows/resident bucket scheduling for memory reasons.
 
-Forward residency rule:
-  Frozen resident modules may still be loaded to device when a batch needs them
-  for forward semantics. Training flags must only control gradient/optimizer
-  participation, not whether a required forward module exists on device.
+Implementation correction:
+  Remove public and internal boolean switches that decide whether resident
+  non-backbone modules train.
+
+  Remove the frozen resident forward-only branch from the production training
+  loop. A resident non-backbone optimizer is mandatory in the Qwen production
+  step.
+
+  Prefix execution keeps autograd so loss can flow back to Qwen embeddings,
+  Qwen native visual parameters, and openpilot_like visual memory modules.
 ```
 
 ## 2026-06-19 Megatron-LM Bucket Overlap Reference And Resident Slot Correction
@@ -12146,4 +12150,937 @@ Verification:
     .\.venv\Scripts\python.exe -m pytest tests\test_resident_window.py tests\test_qwen_window_training.py -q
     .\.venv\Scripts\python.exe -m pytest -q
     .\.venv\Scripts\python.exe -m pytest tests\test_qwen_window_training.py::test_qwen_train_loop_uses_shared_master_store_for_manager_and_optimizer -q
+```
+
+## 2026-06-19 Local Qwen3.6 Model Construction Migration
+
+```text
+Confirmed requirement:
+  The production training path should not depend on HuggingFace AutoConfig /
+  AutoModelForImageTextToText to build the Qwen3.6 model graph.
+
+  The project needs a local construction boundary so Qwen layer layout,
+  resident parameter scheduling, KV cache semantics, continuous batch metadata,
+  native visual tower handling, lm_head / embedding training and future custom
+  kernels can be modified inside this repository.
+
+Migration rule:
+  Stage 1 removes AutoConfig / AutoModelForImageTextToText.from_config from the
+  training model construction path.
+
+  The project now directly reads local config.json and explicitly constructs
+  the concrete qwen3_5_moe module graph through a local builder entry:
+    guipilot.models.qwen3_5_moe_local
+
+  This keeps parameter names compatible with current safetensors, resident
+  manager, CPU master store, checkpoint and production artifact code:
+    model.language_model.embed_tokens.weight
+    model.language_model.layers.N.*
+    model.visual.*
+    lm_head.weight
+
+Backend hard requirements:
+  The local builder sets:
+    attn_implementation = flash_attention_2
+    experts_implementation = grouped_mm
+
+  These are still validated by the existing production operator stack checks.
+  The training program must fail loudly if kernels are unavailable; it must not
+  fallback to eager/sdpa/manual slow paths.
+
+Current boundary:
+  This stage changes construction ownership but intentionally preserves module
+  shapes and parameter names.
+
+  Some Qwen mathematical implementation pieces are still provided by the
+  installed Transformers qwen3_5_moe classes and helper functions. The next
+  migration stages should progressively move those pieces into project-owned
+  modules or project-owned adapter layers:
+    - DynamicCache and causal mask creation;
+    - Qwen full attention and linear attention forward bindings;
+    - Qwen MoE grouped expert execution;
+    - native visual tower forward and M-RoPE position helpers;
+    - loss / logits path when it blocks resident scheduling.
+
+Verification:
+  Added tests for local Qwen config loading and local model graph construction.
+
+  Passed:
+    .\.venv\Scripts\python.exe -m py_compile guipilot\guipilot\models\qwen3_5_moe_local.py guipilot\guipilot\models\qwen_gui_vla.py tests\test_qwen_local_model.py
+    .\.venv\Scripts\python.exe -m pytest tests\test_qwen_local_model.py -q
+    .\.venv\Scripts\python.exe -m pytest tests\test_layerwise_forward.py tests\test_runtime_models.py tests\test_training_layers.py tests\test_training_operators.py -q
+    .\.venv\Scripts\python.exe -m pytest tests\test_qwen_window_training.py -q
+    .\.venv\Scripts\python.exe -m pytest tests\test_training_cli.py -q
+    PYTHONPATH=guipilot python - << real local Qwen meta graph check
+
+  Real local Qwen meta graph check:
+    type(model.qwen).__name__ = Qwen3_5MoeForConditionalGeneration
+    len(model.qwen.model.language_model.layers) = 40
+    text config _attn_implementation = flash_attention_2
+    text config _experts_implementation = grouped_mm
+    first layer parameter is_meta = True
+```
+
+## 2026-06-19 Local Qwen Weight Name Mapping Boundary
+
+```text
+Confirmed requirement:
+  Qwen weight loading/export must have a project-owned name mapping boundary.
+
+  The current base model safetensors use upstream Qwen parameter names:
+    model.language_model.layers.N.*
+    model.language_model.embed_tokens.weight
+    model.visual.*
+    lm_head.weight
+
+  The current GuiVLAModel local parameter names add the wrapper prefix:
+    qwen.model.language_model.layers.N.*
+    qwen.model.language_model.embed_tokens.weight
+    qwen.model.visual.*
+    qwen.lm_head.weight
+
+  This mapping must not remain scattered as ad-hoc string concatenation in the
+  training code.
+
+Implemented:
+  Added guipilot.models.qwen_weight_mapping.QwenWeightNameMapping.
+
+  The mapping currently encodes:
+    external Qwen safetensors name -> local GuiVLAModel parameter name
+    local GuiVLAModel parameter name -> external Qwen safetensors name
+    resident qwen_visual.* module state -> local qwen.model.visual.* master name
+
+  load_cpu_master_store_from_safetensors now accepts name_mapping while keeping
+  the old model_name_prefix argument for compatibility.
+
+  load_non_backbone_resident_from_manifest uses the same mapping for model
+  parameter existence checks and store loading.
+
+  production artifact overlay and full base-manifest coverage checks use the
+  mapping instead of direct qwen. string construction.
+
+  save_parameter_store_safetensors keeps local names by default for existing
+  resume artifacts, and can explicitly export external/base Qwen names with:
+    export_external_names=True
+
+Current boundary:
+  Existing production resume artifacts remain local-name artifacts because they
+  are intended for this trainer.
+
+  The explicit external-name export path is available for future HF-compatible
+  or local-Qwen standalone export, but the GUI production artifact still saves
+  qwen_model.safetensors with local project parameter names unless that artifact
+  format is intentionally changed later.
+
+Verification:
+  Added tests for:
+    - custom Qwen model prefix mapping during safetensors load;
+    - resident qwen_visual.* to qwen.model.visual.* mapping;
+    - non-backbone resident load using a custom mapping;
+    - save_parameter_store_safetensors external Qwen-name export.
+
+  Passed:
+    .\.venv\Scripts\python.exe -m py_compile guipilot\guipilot\models\qwen_weight_mapping.py guipilot\guipilot\training\safetensors_manifest.py guipilot\guipilot\training\non_backbone.py guipilot\guipilot\training\production_checkpoint.py
+    .\.venv\Scripts\python.exe -m pytest tests\test_production_checkpoint.py tests\test_safetensors_manifest.py tests\test_non_backbone.py tests\test_training_cli.py -q
+```
+
+## 2026-06-19 Project-Owned Local Qwen Config Object
+
+```text
+Confirmed requirement:
+  Reading local config.json should not only produce a Transformers config.
+
+  The project needs its own Qwen config object so future local attention, MoE,
+  visual tower, KV cache and resident scheduling code can depend on stable
+  project-owned fields rather than on Transformers config internals.
+
+Implemented:
+  Added project-owned local config views in
+  guipilot.models.qwen3_5_moe_local:
+    LocalQwen3_5MoeConfig
+    LocalQwen3_5MoeTextConfig
+    LocalQwen3_5MoeVisionConfig
+
+  load_local_qwen3_5_moe_config() reads config.json directly and validates:
+    model_type == qwen3_5_moe
+    text_config is present
+    vision_config is present
+
+  The local config exposes the fields needed by current and upcoming local
+  implementation work:
+    text hidden_size
+    text num_hidden_layers
+    text layer_types
+    text vocab_size
+    vision hidden_size
+    vision out_hidden_size
+    vision depth
+    image/video/vision boundary token ids
+
+  local_qwen3_5_moe_config_to_transformers() is the explicit transitional
+  bridge from project-owned config to the current Transformers-backed module
+  class. This keeps the compatibility layer visible and easy to delete later.
+
+Compatibility:
+  load_qwen3_5_moe_config_from_local_json() still returns the transitional
+  Transformers config for current callers, but it now does so through the
+  project-owned LocalQwen3_5MoeConfig path.
+
+Verification:
+  Added tests that load a local config JSON into the project-owned config,
+  inspect key fields, and convert it to the transitional config with
+  flash_attention_2/grouped_mm enabled.
+
+  Passed:
+    .\.venv\Scripts\python.exe -m py_compile guipilot\guipilot\models\qwen3_5_moe_local.py tests\test_qwen_local_model.py
+    .\.venv\Scripts\python.exe -m pytest tests\test_qwen_local_model.py tests\test_layerwise_forward.py tests\test_qwen_window_training.py -q
+```
+
+## 2026-06-19 Project-Owned Qwen Causal LM Loss
+
+```text
+Confirmed requirement:
+  Layerwise production forward must not depend on qwen.loss_function.
+
+  The Qwen implementation is being moved under project control, so loss
+  calculation must also be project-owned. This avoids keeping a hidden
+  dependency on Transformers model internals after local Qwen construction and
+  forward paths are replaced.
+
+Implemented:
+  Added guipilot.training.losses.qwen_causal_lm_loss().
+
+  The helper owns:
+    - causal shift semantics;
+    - ignore_index=-100 handling;
+    - tail logits_to_keep alignment against the full label sequence;
+    - explicit no-supervised-token failure.
+
+  qwen_moe layerwise forward now calls qwen_causal_lm_loss() instead of
+  qwen.loss_function(...).
+
+  _masked_causal_lm_loss remains as a compatibility wrapper for existing
+  training tests and internal callers, but delegates to the same project-owned
+  loss helper.
+
+Current boundary:
+  This removes one more Transformers runtime dependency from the training
+  forward path.
+
+  The bottom Qwen layer modules and several mask/cache helpers are still in the
+  transitional adapter layer and must be migrated in later stages of this
+  larger update.
+
+Verification:
+  Added tests for:
+    - full-sequence causal LM shift;
+    - tail logits_to_keep alignment;
+    - all-ignore labels failure;
+    - qwen_moe layerwise forward not calling qwen.loss_function.
+
+  Passed:
+    .\.venv\Scripts\python.exe -m py_compile guipilot\guipilot\training\losses.py guipilot\guipilot\training\layerwise_forward.py tests\test_training_losses.py tests\test_layerwise_forward.py
+    .\.venv\Scripts\python.exe -m pytest tests\test_training_losses.py tests\test_layerwise_forward.py tests\test_qwen_window_training.py -q
+```
+
+## 2026-06-19 Project-Owned Qwen Runtime Mask Helpers
+
+```text
+Confirmed requirement:
+  Qwen layerwise training should not keep directly importing
+  transformers.models.qwen3_5_moe.modeling_qwen3_5_moe for mask helpers.
+
+  Runtime helper ownership needs to move into the project so later local Qwen
+  layers, resident scheduling, KV cache and continuous batch code can evolve
+  without hidden Transformers module dependencies.
+
+Implemented:
+  qwen3_5_moe_runtime now provides project-owned:
+    qwen_create_causal_mask()
+    qwen_apply_mask_to_padding_states()
+
+  require_qwen3_5_moe_runtime() now returns those local helpers.
+
+  DynamicCache remains an explicit transitional boundary and is imported from
+  transformers.cache_utils, not from Qwen's modeling module. Replacing the cache
+  object requires a separate cache-protocol migration because Qwen layers call
+  cache update/get-mask-size methods directly.
+
+Mask behavior:
+  FlashAttention path:
+    - returns None when no padding exists, preserving the causal FA fast path;
+    - returns a 2D bool padding mask when padding exists;
+    - rejects packed position_ids instead of silently allowing cross-segment
+      visibility.
+
+  eager/sdpa test/debug path:
+    - builds a 4D additive causal mask [B, 1, Q, KV];
+    - applies padding on the key dimension;
+    - blocks packed segments when position_ids indicate multiple packed
+      sequences inside one row.
+
+Verification:
+  Added tests for:
+    - Qwen padding hidden-state masking semantics;
+    - FlashAttention no-padding and padding masks;
+    - eager additive causal/padding mask;
+    - packed segment blocking;
+    - runtime adapter exposing project-owned helpers.
+
+  Passed:
+    .\.venv\Scripts\python.exe -m py_compile guipilot\guipilot\models\qwen3_5_moe_runtime.py tests\test_qwen_runtime.py
+    .\.venv\Scripts\python.exe -m pytest tests\test_qwen_runtime.py tests\test_layerwise_forward.py tests\test_qwen_window_training.py -q
+```
+
+## 2026-06-19 Local GuiVLAModel.from_pretrained Path
+
+```text
+Confirmed requirement:
+  GuiVLAModel.from_pretrained should not use
+  AutoModelForImageTextToText.from_pretrained.
+
+  Even the convenience loading path should go through the project-owned local
+  Qwen builder so the codebase has one explicit model construction boundary.
+
+Implemented:
+  GuiVLAModel.from_pretrained now:
+    - rejects unsupported HuggingFace AutoModel kwargs;
+    - requires local_files_only=True;
+    - rejects device_map="auto" and complex HF device maps;
+    - resolves dtype from explicit torch_dtype or local config.json;
+    - constructs Qwen through build_local_qwen3_5_moe_from_model_path();
+    - streams local safetensors shards with safe_open;
+    - copies tensors into the constructed Qwen module before GUI vocab resize;
+    - verifies unexpected, missing and shape-mismatched tensors instead of
+      silently accepting a partial load.
+
+  The loader prefers model.safetensors.index.json when available, so base Qwen
+  shards are selected from the official weight map. Without an index, it falls
+  back to all *.safetensors files in the model directory.
+
+Current boundary:
+  This removes the AutoModel construction/loading path from GuiVLAModel.
+
+  The underlying transitional Qwen module class is still provided by
+  transformers.models.qwen3_5_moe through the local builder. Replacing the
+  actual layer class implementation remains a later stage.
+
+Verification:
+  Added a tiny local safetensors test showing that from_pretrained uses the
+  local builder, loads saved base rows, and then preserves those rows through
+  GUI vocab resize.
+
+  Passed:
+    .\.venv\Scripts\python.exe -m py_compile guipilot\guipilot\models\qwen_gui_vla.py tests\test_qwen_local_model.py
+    .\.venv\Scripts\python.exe -m pytest tests\test_qwen_local_model.py tests\test_layerwise_forward.py tests\test_qwen_runtime.py -q
+```
+
+## 2026-06-19 Default GUI VLA Forward Uses Project Layerwise Path
+
+```text
+Confirmed requirement:
+  GUI VLA default forward should not call self.qwen(...) and silently re-enter
+  the underlying HuggingFace Qwen forward path.
+
+  The training main path must converge on the project-owned layerwise forward
+  because that path is where resident scheduling, local loss, local masks,
+  continuous cache and future custom kernels are controlled.
+
+Implemented:
+  GuiVLAModel.forward now routes to:
+    guipilot.training.layerwise_forward.gui_vla_layerwise_forward()
+
+  It passes through:
+    input_ids
+    attention_mask
+    labels
+    openpilot_like history visual inputs
+    Qwen native current image/video inputs
+    logits_to_keep
+    remaining runtime kwargs
+
+  The previous eager prepare_inputs_embeds call was removed from
+  GuiVLAModel.forward so visual memory encoding is not performed twice.
+
+Boundary:
+  This removes the default self.qwen(...) call from the GUI VLA wrapper.
+
+  The underlying layer modules may still be transitional Qwen classes, but the
+  top-level VLA forward surface now enters the project-controlled layerwise
+  execution path by default.
+
+Verification:
+  Added a test with a fake Qwen module whose forward() raises immediately.
+  GuiVLAModel.forward still produces logits/loss through layerwise forward,
+  proving it does not call qwen.forward.
+
+  Passed:
+    .\.venv\Scripts\python.exe -m py_compile guipilot\guipilot\models\qwen_gui_vla.py tests\test_layerwise_forward.py
+    .\.venv\Scripts\python.exe -m pytest tests\test_layerwise_forward.py tests\test_qwen_local_model.py tests\test_qwen_runtime.py tests\test_training_losses.py -q
+```
+
+## 2026-06-19 Local Qwen Model Class Boundary
+
+```text
+Confirmed requirement:
+  The local Qwen construction path must not leave an easy fallback where code
+  can call the underlying Qwen model directly and re-enter the original
+  HuggingFace forward path.
+
+Implemented:
+  build_local_qwen3_5_moe_for_conditional_generation() now constructs a
+  project-owned subclass boundary:
+    GuiPilotQwen3_5MoeForConditionalGeneration
+
+  The class currently inherits the transitional Qwen3_5Moe module structure so
+  safetensors names, resident parameter paths and native visual helper methods
+  remain compatible.
+
+  Its direct forward() is disabled and raises:
+    Direct Qwen forward is disabled in GuiPilot local Qwen
+
+  This forces callers to use:
+    GuiVLAModel.forward()
+    gui_vla_layerwise_forward()
+
+Boundary:
+  This does not yet replace every Qwen layer math module with project-native
+  implementations. It creates a project-owned class boundary and hard-blocks
+  the main fallback path that would bypass resident scheduling, local loss,
+  local masks and future local KV/cache logic.
+
+Verification:
+  Added tests that:
+    - local builder returns GuiPilotQwen3_5MoeForConditionalGeneration;
+    - parameter names still match expected Qwen safetensors paths;
+    - direct model(input_ids=...) raises instead of running HF forward.
+
+  Passed:
+    .\.venv\Scripts\python.exe -m py_compile guipilot\guipilot\models\qwen3_5_moe_local.py guipilot\guipilot\models\__init__.py tests\test_qwen_local_model.py
+    .\.venv\Scripts\python.exe -m pytest tests\test_qwen_local_model.py tests\test_layerwise_forward.py -q
+```
+
+## 2026-06-19 Transformers Qwen Transition Bridge Isolation
+
+```text
+Confirmed requirement:
+  Remaining unavoidable Transformers Qwen imports should be isolated behind a
+  clearly named transition bridge, not spread through local model construction
+  code.
+
+Implemented:
+  Added:
+    guipilot.models.qwen3_5_moe_hf_bridge
+
+  The bridge is now the only production-code file that directly imports:
+    transformers.models.qwen3_5_moe.configuration_qwen3_5_moe
+    transformers.models.qwen3_5_moe.modeling_qwen3_5_moe
+
+  qwen3_5_moe_local now depends on project-named bridge helpers:
+    build_transformers_qwen3_5_moe_config()
+    transformers_qwen3_5_moe_conditional_generation_base_class()
+
+Boundary:
+  This does not remove the transitional dependency yet.
+
+  It makes the remaining dependency explicit and localized, so replacing the
+  actual Qwen config/model class implementation later does not require hunting
+  through training, VLA wrapper, safetensors, resident or runtime code.
+
+Verification:
+  Search after the change shows direct qwen3_5_moe Transformers imports only in
+  the bridge file; the remaining test reference is an operator fallback string.
+
+  Passed:
+    .\.venv\Scripts\python.exe -m py_compile guipilot\guipilot\models\qwen3_5_moe_hf_bridge.py guipilot\guipilot\models\qwen3_5_moe_local.py tests\test_qwen_local_model.py
+    .\.venv\Scripts\python.exe -m pytest tests\test_qwen_local_model.py tests\test_layerwise_forward.py -q
+```
+
+## 2026-06-19 Qwen Layer Execution Runtime Boundary
+
+```text
+Confirmed requirement:
+  Training code should not scatter direct calls to Qwen implementation details
+  such as:
+    text_model._update_linear_attn_mask()
+    text_model.rotary_emb()
+    decoder_layer(...)
+    text_model.norm()
+
+  These calls are part of the execution contract that future local Qwen layer,
+  cache and custom-kernel implementations need to own.
+
+Implemented:
+  Extended guipilot.models.qwen3_5_moe_runtime with project-owned execution
+  helpers:
+    qwen_update_linear_attention_mask()
+    qwen_rotary_position_embeddings()
+    qwen_decoder_layer_forward()
+    qwen_final_norm()
+    qwen_layer_type()
+    qwen_layer_types()
+
+  require_qwen3_5_moe_runtime() now exposes these execution helpers along with
+  cache/mask helpers.
+
+  Updated:
+    guipilot.training.layerwise_forward
+    guipilot.training.qwen_window_training
+
+  The ordinary layerwise forward path and the Qwen window training path now use
+  runtime helpers for linear masks, RoPE generation, decoder layer forward,
+  layer type collection and final norm.
+
+Boundary:
+  Profile-only code that intentionally expands a Qwen layer into norm,
+  attention and MLP sub-stages is still explicit by design because it measures
+  internal performance hotspots.
+
+  The normal production execution route is now narrower: replacing Qwen layer
+  execution behavior later can be done at the runtime helper boundary rather
+  than by editing every training loop.
+
+Verification:
+  Added runtime helper tests for:
+    - linear mask helper;
+    - rotary position embedding helper;
+    - decoder layer forward helper;
+    - final norm helper;
+    - runtime adapter exposing those helpers.
+
+  Search after the change shows no remaining direct calls to:
+    text_model._update_linear_attn_mask
+    text_model.rotary_emb
+    text_model.norm(
+    direct layer(...) fallback in the normal Qwen training path
+
+  Passed:
+    .\.venv\Scripts\python.exe -m py_compile guipilot\guipilot\models\qwen3_5_moe_runtime.py guipilot\guipilot\training\layerwise_forward.py guipilot\guipilot\training\qwen_window_training.py tests\test_qwen_runtime.py tests\test_layerwise_forward.py
+    .\.venv\Scripts\python.exe -m pytest tests\test_qwen_runtime.py tests\test_layerwise_forward.py tests\test_qwen_window_training.py -q
+```
+
+## 2026-06-19 Qwen Native Visual Runtime Boundary
+
+```text
+Confirmed requirement:
+  Native Qwen visual and M-RoPE preparation must also pass through the project
+  runtime boundary. The layerwise training path should not keep its own copied
+  helper implementations for:
+    Qwen image feature extraction
+    Qwen video feature extraction
+    placeholder mask computation
+    Qwen native visual 3D position id computation
+    native visual tower device placement
+
+Implemented:
+  Extended guipilot.models.qwen3_5_moe_runtime with:
+    qwen_native_image_embeds()
+    qwen_native_video_embeds()
+    qwen_placeholder_mask()
+    qwen_compute_3d_position_ids()
+    qwen_ensure_native_visual_device()
+
+  require_qwen3_5_moe_runtime() now exposes the native visual helpers along with
+  the existing local mask and layer execution helpers.
+
+  Updated guipilot.training.layerwise_forward so prepare_qwen_layerwise_inputs_embeds()
+  calls the runtime helpers instead of keeping duplicate local implementations.
+
+Boundary:
+  The helpers still call transitional Qwen methods such as get_image_features(),
+  get_video_features(), get_placeholder_mask() and compute_3d_position_ids().
+  The important change is that these calls are now centralized in the runtime
+  adapter, so future project-native visual tower / M-RoPE replacement does not
+  require rewriting the training input-preparation path.
+
+Verification:
+  Added runtime tests that:
+    - require_qwen3_5_moe_runtime() exposes the native visual helpers;
+    - image/video helper outputs are aligned to inputs_embeds device and dtype;
+    - placeholder mask and 3D position helper calls pass through the runtime
+      boundary with the expected metadata.
+
+  Search after the change shows layerwise_forward no longer defines the old
+  _qwen_native_image_embeds / _qwen_native_video_embeds /
+  _qwen_placeholder_mask / _ensure_qwen_native_visual_device helpers.
+
+  Passed:
+    .\.venv\Scripts\python.exe -m py_compile guipilot\guipilot\models\qwen3_5_moe_runtime.py guipilot\guipilot\training\layerwise_forward.py tests\test_qwen_runtime.py tests\test_layerwise_forward.py
+    .\.venv\Scripts\python.exe -m pytest tests\test_qwen_runtime.py tests\test_layerwise_forward.py tests\test_qwen_window_training.py -q
+```
+
+## 2026-06-19 Local Qwen Config Ownership
+
+```text
+Confirmed requirement:
+  Local Qwen construction should be controlled by project code rather than
+  HuggingFace AutoConfig / AutoModel or the Qwen-specific HF config class.
+
+Implemented:
+  LocalQwen3_5MoeConfig, LocalQwen3_5MoeTextConfig and
+  LocalQwen3_5MoeVisionConfig are now project-owned PretrainedConfig
+  subclasses.
+
+  load_qwen3_5_moe_config_from_local_json() now returns the project config
+  directly. It no longer converts the JSON payload into
+  transformers.models.qwen3_5_moe.configuration_qwen3_5_moe.Qwen3_5MoeConfig.
+
+  Removed the old local_qwen3_5_moe_config_to_transformers() public export and
+  removed the Qwen3_5MoeConfig import from the HF transition bridge.
+
+  The remaining HF bridge now imports only the transitional model class:
+    transformers.models.qwen3_5_moe.modeling_qwen3_5_moe.Qwen3_5MoeForConditionalGeneration
+
+  The project-owned dynamic subclass explicitly allows grouped_mm expert
+  implementation selection. This avoids the HF source-code decorator heuristic
+  rejecting the project subclass.
+
+  Runtime dtype fields from local JSON are normalized for module construction:
+    "bfloat16" -> torch.bfloat16
+    "float16"  -> torch.float16
+    "float32"  -> torch.float32
+
+Boundary:
+  This still uses the transitional HF Qwen model/layer classes as the bottom
+  implementation. The config object, builder entry, direct forward policy,
+  masks, loss, layerwise execution route and native visual preparation are now
+  project-owned surfaces.
+
+Verification:
+  Search after the change shows no production import of:
+    transformers.models.qwen3_5_moe.configuration_qwen3_5_moe
+    Qwen3_5MoeConfig
+    local_qwen3_5_moe_config_to_transformers
+
+  Real local Qwen meta graph check passed against:
+    C:\Users\13642\.cache\huggingface\manual_models\Qwen3.6-35B-A3B
+
+  Result:
+    config_class=LocalQwen3_5MoeConfig
+    text_class=LocalQwen3_5MoeTextConfig
+    vision_class=LocalQwen3_5MoeVisionConfig
+    text_dtype=torch.bfloat16
+    model_class=GuiPilotQwen3_5MoeForConditionalGeneration
+    layers=40
+    vision_depth=27
+    first_layer=Qwen3_5MoeDecoderLayer
+
+  Passed:
+    .\.venv\Scripts\python.exe -m py_compile guipilot\guipilot\models\qwen3_5_moe_local.py guipilot\guipilot\models\qwen3_5_moe_hf_bridge.py guipilot\guipilot\models\__init__.py tests\test_qwen_local_model.py
+    .\.venv\Scripts\python.exe -m pytest tests\test_qwen_local_model.py -q
+```
+
+## 2026-06-19 Local Qwen Top-Level Model Ownership
+
+```text
+Confirmed requirement:
+  The project should not depend on the HuggingFace Qwen top-level
+  ForConditionalGeneration wrapper. That class contains forward/generation
+  policy that the GUI VLA training path must not accidentally re-enter.
+
+Implemented:
+  Added project-owned top-level model classes:
+    GuiPilotQwen3_5MoeModel
+    GuiPilotQwen3_5MoeForConditionalGeneration
+
+  build_local_qwen3_5_moe_for_conditional_generation() now returns the project
+  class directly instead of dynamically subclassing HF
+  Qwen3_5MoeForConditionalGeneration.
+
+  GuiPilotQwen3_5MoeModel owns the current training-facing top-level behavior:
+    - model.visual
+    - model.language_model
+    - get_input_embeddings()
+    - get_image_features()
+    - get_video_features()
+    - get_placeholder_mask()
+    - get_rope_index()
+    - compute_3d_position_ids()
+
+  GuiPilotQwen3_5MoeForConditionalGeneration owns:
+    - model
+    - lm_head
+    - get_input_embeddings()
+    - resize_token_embeddings()
+    - disabled direct forward()
+
+  GuiPilotQwen3_5MoeModel.forward() is also disabled. Training must enter
+  through GuiVLAModel.forward() / gui_vla_layerwise_forward(), not through the
+  root Qwen model wrapper.
+
+  resize_token_embeddings() preserves meta-device construction semantics. If
+  the old embedding is on meta, the resized embedding/lm_head are also created
+  on meta and no real large tensor is allocated.
+
+  The HF transition bridge now exposes only the current bottom block classes:
+    Qwen3_5MoeTextModel
+    Qwen3_5MoeVisionModel
+
+Boundary:
+  The project still borrows the Qwen text and native visual block
+  implementations for now. The top-level model shell, direct-forward policy,
+  native visual preparation, M-RoPE helper and vocab resize behavior are now
+  project-owned.
+
+Verification:
+  Search after the change shows no bridge import of:
+    Qwen3_5MoeForConditionalGeneration
+
+  Real local Qwen meta graph check passed against:
+    C:\Users\13642\.cache\huggingface\manual_models\Qwen3.6-35B-A3B
+
+  Result:
+    model_class=GuiPilotQwen3_5MoeForConditionalGeneration
+    root_class=GuiPilotQwen3_5MoeModel
+    layers=40
+    vision_depth=27
+    first_layer=Qwen3_5MoeDecoderLayer
+    first_param=model.visual.patch_embed.proj.weight
+    embedding=torch.Size([248320, 2048])
+    lm_head=torch.Size([248320, 2048])
+
+  Passed:
+    .\.venv\Scripts\python.exe -m py_compile guipilot\guipilot\models\qwen3_5_moe_local.py guipilot\guipilot\models\qwen3_5_moe_hf_bridge.py tests\test_qwen_local_model.py
+    .\.venv\Scripts\python.exe -m pytest tests\test_qwen_local_model.py -q
+    .\.venv\Scripts\python.exe -m pytest tests\test_qwen_local_model.py tests\test_qwen_runtime.py tests\test_layerwise_forward.py -q
+    .\.venv\Scripts\python.exe -m pytest tests\test_qwen_local_model.py tests\test_qwen_runtime.py tests\test_layerwise_forward.py tests\test_qwen_window_training.py -q
+```
+
+## 2026-06-19 Local Qwen Text Container Ownership
+
+```text
+Confirmed requirement:
+  The Qwen text-model container should be project-owned so resident scheduling,
+  KV cache, continuous batch and layerwise training can attach to a stable local
+  module graph instead of a HuggingFace TextModel wrapper.
+
+Implemented:
+  Added:
+    GuiPilotQwen3_5MoeTextModel
+
+  The local text container owns:
+    - embed_tokens
+    - layers
+    - norm
+    - rotary_emb
+    - gradient_checkpointing flag
+    - _update_linear_attn_mask()
+    - disabled direct forward()
+
+  GuiPilotQwen3_5MoeModel now constructs:
+    self.language_model = GuiPilotQwen3_5MoeTextModel(config.text_config)
+
+  The HF transition bridge no longer imports:
+    Qwen3_5MoeTextModel
+
+  It now imports only the bottom text building blocks still being migrated:
+    Qwen3_5MoeDecoderLayer
+    Qwen3_5MoeRMSNorm
+    Qwen3_5MoeTextRotaryEmbedding
+
+Boundary:
+  Individual decoder-layer math, RMSNorm math and RoPE implementation are still
+  transitional. The text model container and all paths inspected by resident
+  scheduling now belong to the project.
+
+Verification:
+  Search after the change shows no bridge import of:
+    Qwen3_5MoeTextModel
+
+  Real local Qwen meta graph check passed against:
+    C:\Users\13642\.cache\huggingface\manual_models\Qwen3.6-35B-A3B
+
+  Result:
+    model_class=GuiPilotQwen3_5MoeForConditionalGeneration
+    root_class=GuiPilotQwen3_5MoeModel
+    text_class=GuiPilotQwen3_5MoeTextModel
+    layers=40
+    vision_depth=27
+    first_layer=Qwen3_5MoeDecoderLayer
+    first_param=model.visual.patch_embed.proj.weight
+    embedding=torch.Size([248320, 2048])
+    lm_head=torch.Size([248320, 2048])
+
+  Passed:
+    .\.venv\Scripts\python.exe -m py_compile guipilot\guipilot\models\qwen3_5_moe_local.py guipilot\guipilot\models\qwen3_5_moe_hf_bridge.py tests\test_qwen_local_model.py
+    .\.venv\Scripts\python.exe -m pytest tests\test_qwen_local_model.py -q
+    .\.venv\Scripts\python.exe -m pytest tests\test_qwen_local_model.py tests\test_qwen_runtime.py tests\test_layerwise_forward.py tests\test_qwen_window_training.py -q
+```
+
+## 2026-06-19 Local Qwen Native Visual Container Ownership
+
+```text
+Confirmed requirement:
+  The Qwen native visual tower should be a project-owned container. The
+  training path must not rely on HuggingFace Qwen3_5MoeVisionModel as a black
+  box because resident scheduling, native image/video feature extraction, future
+  KV/cache metadata, and custom visual-token handling need stable local module
+  ownership.
+
+Implemented:
+  Added:
+    GuiPilotQwen3_5MoeVisionModel
+
+  The local native visual container owns:
+    - patch_embed
+    - pos_embed
+    - rotary_pos_emb
+    - blocks
+    - merger
+    - spatial_merge_size / patch_size / spatial_merge_unit
+    - dtype property
+    - gradient_checkpointing flag
+    - local forward(hidden_states, grid_thw, **kwargs)
+
+  GuiPilotQwen3_5MoeModel now constructs:
+    self.visual = GuiPilotQwen3_5MoeVisionModel(config.vision_config)
+
+  GuiPilotQwen3_5MoeModel.get_image_features() and get_video_features() now call
+  the project-owned visual container and only keep the bottom visual block math
+  as a transitional dependency.
+
+  The HF transition bridge no longer imports:
+    Qwen3_5MoeVisionModel
+
+  It now imports only the bottom visual building blocks still being migrated:
+    Qwen3_5MoeVisionPatchEmbed
+    Qwen3_5MoeVisionRotaryEmbedding
+    Qwen3_5MoeVisionBlock
+    Qwen3_5MoeVisionPatchMerger
+
+Boundary:
+  The native visual container, feature extraction split logic, and module graph
+  ownership are now local. Individual visual block math, patch embedding,
+  rotary embedding, and patch merger kernels remain transitional HF bottom
+  blocks until the project has its own optimized implementations.
+
+Verification:
+  Search after the change shows no bridge import of:
+    Qwen3_5MoeVisionModel
+
+  Unit coverage added:
+    - project local Qwen class keeps visual attribute path
+    - direct Qwen forward remains disabled
+    - native visual container can encode a tiny image and returns pooler output
+
+  Real local Qwen meta graph check passed against:
+    C:\Users\13642\.cache\huggingface\manual_models\Qwen3.6-35B-A3B
+
+  Result through GuiVLAModel.from_config_on_meta:
+    model_class=GuiPilotQwen3_5MoeForConditionalGeneration
+    root_class=GuiPilotQwen3_5MoeModel
+    text_class=GuiPilotQwen3_5MoeTextModel
+    vision_class=GuiPilotQwen3_5MoeVisionModel
+    layers=40
+    vision_depth=27
+    first_layer=Qwen3_5MoeDecoderLayer
+    first_visual_block=Qwen3_5MoeVisionBlock
+    first_param=model.visual.patch_embed.proj.weight
+    visual_patch=torch.Size([1152, 3, 2, 16, 16])
+    embedding=torch.Size([252926, 2048])
+    lm_head=torch.Size([252926, 2048])
+
+  Passed:
+    .\.venv\Scripts\python.exe -m py_compile guipilot\guipilot\models\qwen3_5_moe_local.py guipilot\guipilot\models\qwen3_5_moe_hf_bridge.py guipilot\guipilot\models\qwen3_5_moe_runtime.py guipilot\guipilot\training\layerwise_forward.py tests\test_qwen_local_model.py
+    .\.venv\Scripts\python.exe -m pytest tests\test_qwen_local_model.py -q
+    .\.venv\Scripts\python.exe -m pytest tests\test_qwen_local_model.py tests\test_qwen_runtime.py tests\test_layerwise_forward.py tests\test_qwen_window_training.py -q
+```
+
+## 2026-06-19 Local Qwen Model Implementation Ownership
+
+```text
+Confirmed requirement:
+  The training project should own the Qwen3.6 GUI VLA model implementation
+  instead of constructing or forwarding through HuggingFace Qwen model classes.
+  This is required so resident scheduling, KV-cache, continuous batch,
+  H2D/D2H transfer, operator enforcement and future custom training kernels can
+  be modified in project code without chasing upstream Qwen container internals.
+
+Implemented:
+  Removed the transitional qwen3_5_moe_hf_bridge module.
+
+  Production code no longer imports:
+    transformers.models.qwen3_5_moe
+
+  Project-owned Qwen modules now include:
+    LocalQwen3_5MoeConfig
+    LocalQwen3_5MoeTextConfig
+    LocalQwen3_5MoeVisionConfig
+    GuiPilotQwen3_5MoeForConditionalGeneration
+    GuiPilotQwen3_5MoeModel
+    GuiPilotQwen3_5MoeTextModel
+    GuiPilotQwen3_5MoeDecoderLayer
+    GuiPilotQwen3_5MoeGatedDeltaNet
+    GuiPilotQwen3_5MoeAttention
+    GuiPilotQwen3_5MoeSparseMoeBlock
+    GuiPilotQwen3_5MoeTopKRouter
+    GuiPilotQwen3_5MoeExperts
+    GuiPilotQwen3_5MoeMLP
+    GuiPilotQwen3_5MoeRMSNorm
+    GuiPilotQwen3_5MoeRMSNormGated
+    GuiPilotQwen3_5MoeTextRotaryEmbedding
+    GuiPilotQwen3_5MoeVisionModel
+    GuiPilotQwen3_5MoeVisionPatchEmbed
+    GuiPilotQwen3_5MoeVisionRotaryEmbedding
+    GuiPilotQwen3_5MoeVisionAttention
+    GuiPilotQwen3_5MoeVisionMLP
+    GuiPilotQwen3_5MoeVisionBlock
+    GuiPilotQwen3_5MoeVisionPatchMerger
+
+  The local implementation preserves Qwen-compatible parameter paths such as:
+    model.language_model.layers.N.linear_attn.*
+    model.language_model.layers.N.self_attn.*
+    model.language_model.layers.N.mlp.experts.*
+    model.visual.blocks.N.*
+    model.visual.patch_embed.*
+    lm_head.weight
+
+  Local from_pretrained / from_config_on_meta now construct this project-owned
+  module graph directly from local config.json and safetensors. The direct Qwen
+  forward methods remain disabled; training and inference must enter through the
+  GUI VLA layerwise/runtime path.
+
+Boundary:
+  The project still reuses generic ecosystem utilities and kernels:
+    - transformers PretrainedConfig protocol
+    - transformers ACT2FN activation map
+    - transformers ALL_ATTENTION_FUNCTIONS attention dispatch
+    - transformers use_experts_implementation grouped-mm dispatch
+    - transformers vision_utils position/grid helpers
+    - causal-conv1d optional fast path
+    - flash-linear-attention optional gated-delta fast path
+
+  These are utilities/operator dispatch points, not HuggingFace Qwen model
+  containers. Production training remains responsible for requiring the fast
+  operator stack and failing loudly when required kernels are unavailable.
+
+Verification:
+  Search after the change shows no production import of:
+    transformers.models.qwen3_5_moe
+    qwen3_5_moe_hf_bridge
+
+  Real local Qwen meta graph check passed against:
+    C:\Users\13642\.cache\huggingface\manual_models\Qwen3.6-35B-A3B
+
+  Result through GuiVLAModel.from_config_on_meta:
+    model_class=GuiPilotQwen3_5MoeForConditionalGeneration
+    root_class=GuiPilotQwen3_5MoeModel
+    text_class=GuiPilotQwen3_5MoeTextModel
+    vision_class=GuiPilotQwen3_5MoeVisionModel
+    layers=40
+    vision_depth=27
+    first_layer=GuiPilotQwen3_5MoeDecoderLayer
+    first_linear_attn=GuiPilotQwen3_5MoeGatedDeltaNet
+    first_moe=GuiPilotQwen3_5MoeSparseMoeBlock
+    first_visual_block=GuiPilotQwen3_5MoeVisionBlock
+    first_visual_attn=GuiPilotQwen3_5MoeVisionAttention
+    first_param=model.visual.patch_embed.proj.weight
+    visual_patch=torch.Size([1152, 3, 2, 16, 16])
+    embedding=torch.Size([252926, 2048])
+    lm_head=torch.Size([252926, 2048])
+
+  Passed:
+    .\.venv\Scripts\python.exe -m py_compile guipilot\guipilot\models\qwen3_5_moe_local.py tests\test_qwen_local_model.py
+    .\.venv\Scripts\python.exe -m pytest tests\test_qwen_local_model.py -q
+    .\.venv\Scripts\python.exe -m pytest tests\test_qwen_local_model.py tests\test_qwen_runtime.py tests\test_layerwise_forward.py tests\test_qwen_window_training.py -q
 ```

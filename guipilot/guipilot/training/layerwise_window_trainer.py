@@ -31,8 +31,6 @@ class LayerwiseWindowTrainerConfig:
   device: str = "cuda"
   # output_dir 保存该窗口训练的最终 checkpoint。
   output_dir: Path = Path("outputs") / "layerwise-window-train"
-  # train_non_backbone 控制非主干参数是否和窗口层一起训练。
-  train_non_backbone: bool = False
   # checkpoint_frozen_suffix 控制冻结后缀是否用 checkpoint 降低激活保存量。
   checkpoint_frozen_suffix: bool = True
   # use_cpu_optimizer 控制是否走 CPU AdamW 状态存储和梯度桶路径。
@@ -106,7 +104,7 @@ def train_tiny_layerwise_window_supervised(
   # 取出本次只训练的窗口。
   window = windows[config.train_window_index]
   # 按窗口设置 requires_grad，并得到可训练参数统计。
-  trainability = set_trainability_for_layer_window(model, window, train_non_backbone=config.train_non_backbone)
+  trainability = set_trainability_for_layer_window(model, window)
   # named_trainable 保存当前窗口所有 requires_grad=True 的参数。
   named_trainable = [(name, parameter) for name, parameter in model.named_parameters() if parameter.requires_grad]
   # 如果没有任何参数可训练，说明窗口选择或参数命名规则有问题。
@@ -203,6 +201,18 @@ def train_tiny_layerwise_window_supervised(
         gradients.update(gradient_bucket.gradients(slot.slot_id))
         # CPU Adam 输入已接收该 slot 数据，释放 bucket 槽位。
         gradient_bucket.release(slot.slot_id)
+      # 非主干参数不属于 layer bucket；它们的梯度仍留在模型参数上，必须单独并入 CPU Adam。
+      for name, parameter in model.named_parameters():
+        # 只处理当前 optimizer 管理的参数，跳过窗口外主干冻结参数。
+        if name not in window_names:
+          continue
+        # layer bucket 已经清空过的窗口主干参数没有 grad，这里自然跳过。
+        if parameter.grad is None:
+          continue
+        # CPU AdamW 消费 CPU 梯度副本，避免持有 autograd 图或设备梯度引用。
+        gradients[name] = parameter.grad.detach().to(device="cpu").clone()
+        # 梯度已进入 CPU 输入，清空模型侧 grad。
+        parameter.grad = None
       # CPU AdamW 用梯度更新 CPU master 参数，返回更新统计。
       summary = cpu_optimizer.apply_gradients(gradients)
       # 记录 CPU Adam 更新规模，供测试确认 CPU optimizer 路径执行过。

@@ -3,6 +3,7 @@ import json
 import torch
 from safetensors.torch import save_file
 
+from guipilot.models.qwen_weight_mapping import QwenWeightNameMapping
 from guipilot.training import build_safetensors_manifest, load_cpu_master_store_from_safetensors
 
 
@@ -91,6 +92,34 @@ def test_load_cpu_master_store_from_safetensors_by_layer(tmp_path):
   tensor = store.tensor("qwen.model.language_model.layers.0.mlp.experts.gate_up_proj")
   assert torch.equal(tensor, torch.arange(16, dtype=torch.float32).reshape(2, 2, 4))
   assert store.spec("qwen.model.language_model.layers.0.mlp.experts.gate_up_proj").layer_index == 0
+
+
+def test_load_cpu_master_store_from_safetensors_uses_qwen_name_mapping(tmp_path):
+  manifest = build_safetensors_manifest(write_fake_sharded_model(tmp_path))
+  mapping = QwenWeightNameMapping(model_prefix="local_qwen.")
+
+  store = load_cpu_master_store_from_safetensors(
+    manifest,
+    names=["lm_head.weight"],
+    dtype=torch.float32,
+    name_mapping=mapping,
+  )
+
+  assert store.names == ("local_qwen.lm_head.weight",)
+  assert torch.equal(store.tensor("local_qwen.lm_head.weight"), torch.zeros(3, 4, dtype=torch.float32))
+
+
+def test_qwen_weight_name_mapping_round_trips_external_and_resident_names():
+  mapping = QwenWeightNameMapping(model_prefix="qwen.")
+
+  assert mapping.model_parameter_name("model.language_model.layers.0.self_attn.q_proj.weight") == (
+    "qwen.model.language_model.layers.0.self_attn.q_proj.weight"
+  )
+  assert mapping.external_name_from_model_parameter("qwen.lm_head.weight") == "lm_head.weight"
+  assert mapping.resident_qwen_visual_name_to_model_parameter("qwen_visual.patch_embed.proj.weight") == (
+    "qwen.model.visual.patch_embed.proj.weight"
+  )
+  assert mapping.resident_qwen_visual_name_to_model_parameter("memory_bridge.weight") is None
 
 
 def test_load_cpu_master_store_from_safetensors_rejects_ambiguous_selection(tmp_path):

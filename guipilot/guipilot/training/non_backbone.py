@@ -8,6 +8,7 @@ import torch
 from torch import nn
 
 from guipilot.models.qwen_gui_vla import DEFAULT_QWEN36_LOCAL_PATH
+from guipilot.models.qwen_weight_mapping import QwenWeightNameMapping
 from guipilot.training.parameter_store import CpuMasterParameterStore
 from guipilot.training.safetensors_manifest import (
   SafetensorsModelManifest,
@@ -50,6 +51,7 @@ def load_qwen_non_backbone_resident(
   dtype: torch.dtype = torch.bfloat16,
   include_visual: bool = True,
   model_name_prefix: str = "qwen.",
+  name_mapping: QwenWeightNameMapping | None = None,
   max_materialized_bytes: int | None = None,
   cuda_safety_margin_bytes: int = 1 * 1024**3,
 ) -> NonBackboneResidentStore:
@@ -61,6 +63,7 @@ def load_qwen_non_backbone_resident(
     dtype=dtype,
     include_visual=include_visual,
     model_name_prefix=model_name_prefix,
+    name_mapping=name_mapping,
     max_materialized_bytes=max_materialized_bytes,
     cuda_safety_margin_bytes=cuda_safety_margin_bytes,
   )
@@ -74,10 +77,12 @@ def load_non_backbone_resident_from_manifest(
   dtype: torch.dtype = torch.bfloat16,
   include_visual: bool = True,
   model_name_prefix: str = "qwen.",
+  name_mapping: QwenWeightNameMapping | None = None,
   max_materialized_bytes: int | None = None,
   cuda_safety_margin_bytes: int = 1 * 1024**3,
 ) -> NonBackboneResidentStore:
   model_parameter_names = set(dict(model.named_parameters()))
+  mapping = name_mapping if name_mapping is not None else QwenWeightNameMapping(model_prefix=model_name_prefix)
   selected: list[str] = []
   skipped_tensor_count = 0
   for entry in manifest.entries.values():
@@ -85,7 +90,7 @@ def load_non_backbone_resident_from_manifest(
       continue
     if not include_visual and ".visual" in entry.name:
       continue
-    if f"{model_name_prefix}{entry.name}" not in model_parameter_names:
+    if mapping.model_parameter_name(entry.name) not in model_parameter_names:
       skipped_tensor_count += 1
       continue
     selected.append(entry.name)
@@ -97,6 +102,7 @@ def load_non_backbone_resident_from_manifest(
     names=selected,
     dtype=dtype,
     model_name_prefix=model_name_prefix,
+    name_mapping=mapping,
   )
   load_seconds = perf_counter() - load_started
 

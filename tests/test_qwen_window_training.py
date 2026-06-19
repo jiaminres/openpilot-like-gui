@@ -1811,19 +1811,17 @@ def test_resident_visual_modules_update_with_gpu_style_optimizer():
   assert all(parameter.grad is None for parameter in visual_modules.parameters())
 
 
-def test_resident_visual_training_can_select_qwen_native_visual_only():
+def test_resident_non_backbone_training_includes_native_visual_when_available():
   model = FakeGuiVLAWithNativeVisual()
   visual_modules, optimizer = _prepare_resident_visual_training(
     model,
     device=torch.device("cpu"),
     dtype=torch.float32,
     learning_rate=1e-3,
-    train_openpilot_visual=False,
-    train_qwen_native_visual=True,
   )
   before = model.qwen.model.visual.weight.detach().clone()
 
-  assert list(visual_modules.keys()) == ["qwen_visual"]
+  assert set(visual_modules.keys()) == {"memory_encoder", "memory_bridge", "qwen_visual"}
   loss = model.qwen.model.visual(torch.ones(1, 2)).sum()
   loss.backward()
   assert model.qwen.model.visual.weight.grad is not None
@@ -1834,7 +1832,7 @@ def test_resident_visual_training_can_select_qwen_native_visual_only():
   assert model.qwen.model.visual.weight.grad is None
 
 
-def test_resident_non_backbone_training_selects_qwen_text_modules():
+def test_resident_non_backbone_training_includes_qwen_text_modules_by_default():
   model = build_tiny_gui_vla_model()
   for parameter in model.qwen.parameters():
     parameter.requires_grad = False
@@ -1844,13 +1842,12 @@ def test_resident_non_backbone_training_selects_qwen_text_modules():
     device=torch.device("cpu"),
     dtype=torch.float32,
     learning_rate=1e-3,
-    train_qwen_text_non_backbone=True,
-    train_openpilot_visual=False,
-    train_qwen_native_visual=False,
   )
 
   assert "qwen_input_embeddings" in resident_modules
   assert "qwen_lm_head" in resident_modules
+  assert "memory_encoder" in resident_modules
+  assert "memory_bridge" in resident_modules
   assert all(parameter.requires_grad for parameter in resident_modules.parameters())
   assert any(name.startswith("qwen_input_embeddings.") for name in optimizer.names)
   assert any(name.startswith("qwen_lm_head.") for name in optimizer.names)
@@ -2030,7 +2027,7 @@ def test_qwen_rotating_schedule_honors_start_window_index(monkeypatch, tmp_path)
   assert result.window_indices == (1, 0, 1)
 
 
-def test_qwen_rotating_schedule_trains_resident_non_backbone_on_every_window(monkeypatch, tmp_path):
+def test_qwen_rotating_schedule_omits_non_backbone_training_switches(monkeypatch, tmp_path):
   schedule = TrainingScheduleConfig(
     num_layers=4,
     train_layer_window_size=2,
@@ -2060,13 +2057,11 @@ def test_qwen_rotating_schedule_trains_resident_non_backbone_on_every_window(mon
     total_steps=5,
     text_pair_cycler=object(),
     metrics_jsonl_path=tmp_path / "metrics.jsonl",
-    train_openpilot_visual_resident=True,
     device="cpu",
   )
 
   assert [call["train_window_index"] for call in calls] == [0, 1, 0]
-  assert [call["train_resident_non_backbone"] for call in calls] == [True, True, True]
-  assert [call["train_openpilot_visual_resident"] for call in calls] == [True, True, True]
+  assert all(call["use_parameter_transfer_slots"] is False for call in calls)
 
 
 def test_qwen_rotating_schedule_carries_reusable_prefix_state_across_segments(monkeypatch, tmp_path):
@@ -2344,7 +2339,7 @@ def test_qwen_train_loop_can_pass_continuous_cache_adapter_to_train_step(monkeyp
   assert captured["cache_builder_kwargs"]["layer_types"] == ("linear_attention", "linear_attention")
 
 
-def test_qwen_train_loop_can_force_openpilot_visual_resident_without_history(monkeypatch, tmp_path):
+def test_qwen_train_loop_always_trains_resident_non_backbone_without_history(monkeypatch, tmp_path):
   master_store = CpuMasterParameterStore.from_model(FakeBackboneParameterRoot(), dtype=torch.float32)
   captured = {}
   resident_state: dict[str, object] = {}
@@ -2390,7 +2385,6 @@ def test_qwen_train_loop_can_force_openpilot_visual_resident_without_history(mon
     dtype=torch.float32,
     master_parameter_store=master_store,
     resident_training_state=resident_state,
-    train_openpilot_visual_resident=True,
   )
 
   assert captured["materialize_gui_modules"] is True
@@ -2617,7 +2611,6 @@ def test_qwen_train_loop_checkpoint_restores_resident_visual_state(monkeypatch, 
     metrics_jsonl_path=tmp_path / "first_metrics.jsonl",
     device="cpu",
     dtype=torch.float32,
-    train_openpilot_visual_resident=True,
   )
   checkpoint_path = first.checkpoint_paths[0]
 
@@ -2642,7 +2635,6 @@ def test_qwen_train_loop_checkpoint_restores_resident_visual_state(monkeypatch, 
     metrics_jsonl_path=tmp_path / "resume_metrics.jsonl",
     device="cpu",
     dtype=torch.float32,
-    train_openpilot_visual_resident=True,
   )
 
   assert resumed.start_step == 1
@@ -2849,6 +2841,8 @@ class FakeGuiVLAForResidentCheckpoint(torch.nn.Module):
 class FakeGuiVLAWithNativeVisual(torch.nn.Module):
   def __init__(self) -> None:
     super().__init__()
+    self.memory_encoder = torch.nn.Linear(2, 2, bias=False)
+    self.memory_bridge = torch.nn.Linear(2, 2, bias=False)
     self.qwen = SimpleNamespace(model=SimpleNamespace(visual=torch.nn.Linear(2, 2, bias=False)))
 
 

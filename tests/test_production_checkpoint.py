@@ -4,6 +4,7 @@ from pathlib import Path
 import torch
 from torch import nn
 
+from guipilot.models.qwen_weight_mapping import QwenWeightNameMapping
 from guipilot.training.parameter_store import CpuMasterParameterStore
 from guipilot.training.production_checkpoint import (
   FULL_EPOCH_CHECKPOINT,
@@ -71,6 +72,24 @@ def test_production_checkpoint_manifest_verifies_full_weight_files(tmp_path):
   restored = load_parameter_store_safetensors(weights)
   assert restored.names == store.names
   assert torch.equal(restored.tensor(store.names[0]), store.tensor(store.names[0]))
+
+
+def test_save_parameter_store_safetensors_can_export_external_qwen_names(tmp_path):
+  model = nn.Module()
+  model.qwen = nn.Module()
+  model.qwen.lm_head = nn.Linear(2, 3, bias=False)
+  store = CpuMasterParameterStore.from_model(model, dtype=torch.float32)
+
+  path = save_parameter_store_safetensors(
+    tmp_path / "qwen-external.safetensors",
+    store,
+    name_mapping=QwenWeightNameMapping(model_prefix="qwen."),
+    export_external_names=True,
+  )
+  restored = load_parameter_store_safetensors(path)
+
+  assert restored.names == ("lm_head.weight",)
+  assert torch.equal(restored.tensor("lm_head.weight"), store.tensor("qwen.lm_head.weight"))
 
 
 def test_production_checkpoint_manifest_normalizes_relative_weight_paths(monkeypatch, tmp_path):

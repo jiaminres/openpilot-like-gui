@@ -2,13 +2,10 @@ import json
 
 import numpy as np
 
-import scripts.evaluate_gui_action_checkpoint as eval_script
 from guipilot.capture import rgb_frames_to_yuv420_history_clips
 from guipilot.eval import evaluate_gui_action_jsonl
 from guipilot.inference.runtime_models import ScriptedRuntimeModel
-from guipilot.models import build_tiny_gui_vla_model
 from guipilot.models.gui_tokens import gui_token_id
-from guipilot.training import TrainerState, save_training_checkpoint
 
 
 def test_evaluate_gui_action_jsonl_reports_exact_match(tmp_path):
@@ -43,70 +40,6 @@ def test_evaluate_gui_action_jsonl_reports_mismatch(tmp_path):
   assert report.token_exact_count == 0
   assert report.control_exact_count == 0
   assert report.token_exact_accuracy == 0.0
-
-
-def test_evaluate_gui_action_checkpoint_script_json(tmp_path, capsys):
-  recording_dir = tmp_path / "recording"
-  checkpoint_path = tmp_path / "checkpoint.pt"
-  report_path = tmp_path / "eval_report.json"
-  dataset_path = _write_gui_action_jsonl(
-    recording_dir,
-    frames=[np.zeros((64, 128, 3), dtype=np.uint8), np.full((64, 128, 3), 32, dtype=np.uint8)],
-  )
-  save_training_checkpoint(checkpoint_path, build_tiny_gui_vla_model(), optimizer=None, state=TrainerState(step=0))
-
-  result = eval_script.main(
-    [
-      "--gui-action-jsonl",
-      str(dataset_path),
-      "--checkpoint",
-      str(checkpoint_path),
-      "--output-json",
-      str(report_path),
-      "--json",
-    ]
-  )
-
-  payload = json.loads(capsys.readouterr().out)
-  assert result == 0
-  written = json.loads(report_path.read_text(encoding="utf-8"))
-  assert payload["ok"] is True
-  assert payload["schema"] == "guipilot.gui_action_eval"
-  assert payload["model"] == "tiny-vla"
-  assert payload["sample_count"] == 1
-  assert payload["gate"]["passed"] is True
-  assert written["checkpoint"] == str(checkpoint_path)
-  assert 0.0 <= payload["token_exact_accuracy"] <= 1.0
-  assert payload["model_call_count"] >= 3
-  assert payload["samples"][0]["target_offsets"] == [11, 27, 4399, 19, 21, 28, 12]
-
-
-def test_evaluate_gui_action_checkpoint_fail_on_threshold_returns_2(tmp_path, capsys):
-  recording_dir = tmp_path / "recording"
-  checkpoint_path = tmp_path / "checkpoint.pt"
-  dataset_path = _write_gui_action_jsonl(
-    recording_dir,
-    frames=[np.zeros((64, 128, 3), dtype=np.uint8), np.full((64, 128, 3), 32, dtype=np.uint8)],
-  )
-  save_training_checkpoint(checkpoint_path, build_tiny_gui_vla_model(), optimizer=None, state=TrainerState(step=0))
-
-  result = eval_script.main(
-    [
-      "--gui-action-jsonl",
-      str(dataset_path),
-      "--checkpoint",
-      str(checkpoint_path),
-      "--min-samples",
-      "2",
-      "--fail-on-threshold",
-      "--json",
-    ]
-  )
-
-  payload = json.loads(capsys.readouterr().out)
-  assert result == 2
-  assert payload["gate"]["passed"] is False
-  assert any("sample_count 1 < required 2" in failure for failure in payload["gate"]["failures"])
 
 
 def _noop_action_ids():

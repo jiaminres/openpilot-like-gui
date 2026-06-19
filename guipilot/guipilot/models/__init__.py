@@ -30,7 +30,6 @@ from guipilot.models.qwen3_5_moe_local import (
 from guipilot.models.qwen3_5_moe_runtime import Qwen3_5MoeRuntime, require_qwen3_5_moe_runtime
 from guipilot.models.qwen_gui_vla import GuiVLAModel, GuiVLAModelConfig
 from guipilot.models.qwen_weight_mapping import DEFAULT_QWEN_WEIGHT_NAME_MAPPING, QwenWeightNameMapping
-from guipilot.models.tiny import build_tiny_gui_vla_model
 
 __all__ = [
   "FINAL_VOCAB_SIZE",
@@ -62,5 +61,4 @@ __all__ = [
   "GuiVLAModelConfig",
   "DEFAULT_QWEN_WEIGHT_NAME_MAPPING",
   "QwenWeightNameMapping",
-  "build_tiny_gui_vla_model",
 ]

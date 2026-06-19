@@ -32,13 +32,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
   parser.add_argument("--capture-height", type=int)
   parser.add_argument("--memory-slots", type=int, default=2)
   parser.add_argument("--max-mouse-delta", type=int, default=4)
-  parser.add_argument("--model", choices=("scripted", "tiny-vla", "qwen-layerwise"), default="scripted")
+  parser.add_argument("--model", choices=("scripted", "qwen-layerwise"), default="scripted")
   parser.add_argument("--model-path", type=Path, default=DEFAULT_QWEN36_LOCAL_PATH)
   parser.add_argument("--qwen-window-size", type=int, default=6)
   parser.add_argument("--cuda-safety-margin-gb", type=float, default=5.0)
   parser.add_argument("--checkpoint", type=Path)
   parser.add_argument("--device", default="cpu")
-  parser.add_argument("--seed", type=int, default=123)
   parser.add_argument("--json", action="store_true", dest="json_output")
   parser.add_argument("--executor", choices=("dry-run", "native"), default="dry-run")
   parser.add_argument("--allow-real-input", action="store_true")
@@ -59,7 +58,6 @@ def main(argv: list[str] | None = None) -> int:
     args.model,
     steps=args.steps,
     device=args.device,
-    seed=args.seed,
     checkpoint_path=args.checkpoint,
     model_path=args.model_path,
     qwen_window_size=args.qwen_window_size,

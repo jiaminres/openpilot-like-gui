@@ -1,7 +1,7 @@
 import torch
 
-from guipilot.models import build_tiny_gui_vla_model
 from guipilot.training import TrainingScheduleConfig, WindowedTrainerConfig, train_windowed_supervised
+from tests.tiny_vla import build_tiny_gui_vla_model
 
 
 def tiny_schedule(steps: int = 1) -> TrainingScheduleConfig:

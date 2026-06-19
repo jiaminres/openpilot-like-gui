@@ -5,8 +5,9 @@ import torch
 
 from guipilot.capture import rgb_frames_to_yuv420_history_clips
 from guipilot.inference import GuiVisualMemorySlot, QwenActionLogitsProvider, build_gui_prompt
-from guipilot.models import FINAL_VOCAB_SIZE, build_tiny_gui_vla_model
+from guipilot.models import FINAL_VOCAB_SIZE
 from guipilot.models.gui_tokens import gui_token_id
+from tests.tiny_vla import build_tiny_gui_vla_model
 
 
 def test_qwen_provider_runs_tiny_gui_vla_with_visual_memory():

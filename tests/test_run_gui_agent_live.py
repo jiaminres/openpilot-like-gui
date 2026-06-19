@@ -5,7 +5,6 @@ import pytest
 import scripts.run_gui_agent_live as live
 from guipilot.deployment import EVAL_REPORT_SCHEMA
 from guipilot.inference.runtime_models import RuntimeModelHandle, ScriptedRuntimeModel
-from guipilot.models.gui_tokens import INTENTION_BEGIN_OFFSET, INTENTION_END_OFFSET
 
 
 def test_run_gui_agent_live_synthetic_json(capsys):
@@ -42,27 +41,6 @@ def test_run_gui_agent_live_synthetic_text(capsys):
 def test_run_gui_agent_live_requires_complete_region_args():
   with pytest.raises(ValueError, match="must be provided together"):
     live.main(["--source", "synthetic", "--left", "0", "--top", "0"])
-
-
-def test_run_gui_agent_live_tiny_vla_synthetic_json(capsys):
-  result = live.main(
-    ["--source", "synthetic", "--json", "--model", "tiny-vla", "--steps", "1", "--width", "128", "--height", "64"]
-  )
-
-  payload = json.loads(capsys.readouterr().out)
-  assert result == 0
-  assert payload["ok"] is True
-  assert payload["model"] == "tiny-vla"
-  assert payload["model_call_count"] >= 3
-  assert payload["last_history_shape"] == [1, 2, 12, 32, 64]
-  assert payload["steps"][0]["frame_shape"] == [64, 128, 3]
-  assert payload["steps"][0]["token_offsets"][:3] == [INTENTION_BEGIN_OFFSET, INTENTION_END_OFFSET, 11]
-  assert payload["steps"][0]["token_offsets"][-1] == 12
-
-
-def test_run_gui_agent_live_tiny_vla_requires_matching_size():
-  with pytest.raises(ValueError, match="tiny-vla expects RGB size 128x64"):
-    live.main(["--source", "synthetic", "--model", "tiny-vla", "--steps", "1", "--width", "16", "--height", "8"])
 
 
 def test_run_gui_agent_live_qwen_layerwise_synthetic_option(monkeypatch, capsys):

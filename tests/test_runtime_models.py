@@ -4,9 +4,8 @@ from types import SimpleNamespace
 
 import guipilot.inference.runtime_models as runtime_models
 from guipilot.inference import build_runtime_model
-from guipilot.models import build_tiny_gui_vla_model
 from guipilot.models.gui_tokens import FINAL_VOCAB_SIZE, GUI_FRAME_MEMORY_PAD_ID
-from guipilot.training import TrainerState, save_training_checkpoint
+from tests.tiny_vla import build_tiny_gui_vla_model
 
 
 def test_build_runtime_model_scripted_records_calls():
@@ -16,16 +15,6 @@ def test_build_runtime_model_scripted_records_calls():
   assert handle.device == "cpu"
   assert handle.call_count == 0
   assert handle.expected_rgb_width is None
-
-
-def test_build_runtime_model_tiny_vla_has_expected_input_size():
-  handle = build_runtime_model("tiny-vla", steps=1, device="cpu", seed=123)
-
-  assert handle.name == "tiny-vla"
-  assert handle.device == "cpu"
-  assert handle.call_count == 0
-  assert handle.expected_rgb_width == 128
-  assert handle.expected_rgb_height == 64
 
 
 def test_build_runtime_model_qwen_layerwise_uses_resident_layerwise_forward(monkeypatch):
@@ -78,21 +67,8 @@ def test_build_runtime_model_rejects_unknown_name():
     build_runtime_model("missing", steps=1)
 
 
-def test_build_runtime_model_tiny_vla_loads_checkpoint(tmp_path):
-  model = build_tiny_gui_vla_model()
-  with torch.no_grad():
-    model.qwen.get_input_embeddings().weight[0].fill_(1.25)
-  checkpoint_path = tmp_path / "checkpoint.pt"
-  save_training_checkpoint(checkpoint_path, model, optimizer=None, state=TrainerState(step=1))
-
-  handle = build_runtime_model("tiny-vla", steps=1, checkpoint_path=checkpoint_path)
-
-  loaded = handle.model.model.qwen.get_input_embeddings().weight[0]
-  assert torch.allclose(loaded, torch.full_like(loaded, 1.25))
-
-
 def test_build_runtime_model_rejects_checkpoint_for_scripted(tmp_path):
-  with pytest.raises(ValueError, match="checkpoint_path is currently supported only for tiny-vla"):
+  with pytest.raises(ValueError, match="checkpoint_path is not supported by production runtime models"):
     build_runtime_model("scripted", steps=1, checkpoint_path=tmp_path / "checkpoint.pt")
 
 

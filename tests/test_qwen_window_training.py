@@ -7,7 +7,6 @@ from types import MethodType, SimpleNamespace
 import guipilot.training.qwen_window_training as training_mod
 from guipilot.data import GuiTextPairBatch
 from guipilot.data.text_pair import IGNORE_INDEX
-from guipilot.models import build_tiny_gui_vla_model
 from guipilot.models.gui_tokens import GUI_FRAME_MEMORY_PAD_ID, gui_token_id
 from guipilot.training.cpu_adamw import CpuAdamWUpdateSummary
 from guipilot.training.metrics import load_training_metrics_jsonl
@@ -23,12 +22,11 @@ from guipilot.training.qwen_window_training import (
   _local_layer_span_chunks,
   _masked_causal_lm_loss,
   _masked_causal_lm_loss_from_hidden,
-  _cycler_may_use_visual_memory,
   _EvictedParameterGradientCapture,
   _apply_captured_layer_gradients,
   _prefetch_future_chunks,
   _prepare_qwen_training_inputs_embeds,
-  _prepare_resident_visual_training,
+  _prepare_resident_non_backbone_training,
   _prepare_qwen_session_continuous_cache_training_batch,
   _run_qwen_checkpointed_chunks,
   _run_qwen_detached_replay_to_cache,
@@ -38,6 +36,7 @@ from guipilot.training.qwen_window_training import (
   train_qwen_schedule,
   train_qwen_rotating_schedule,
 )
+from tests.tiny_vla import build_tiny_gui_vla_model
 
 
 class StaticBatchCycler:
@@ -1744,26 +1743,6 @@ def test_prepare_qwen_training_inputs_embeds_injects_gui_visual_memory():
   assert torch.isfinite(embeds).all()
 
 
-def test_cycler_may_use_visual_memory_checks_future_session_samples():
-  first_batch = GuiTextPairBatch(
-    input_ids=torch.tensor([[gui_token_id(11)]], dtype=torch.long),
-    labels=torch.tensor([[gui_token_id(11)]], dtype=torch.long),
-    attention_mask=torch.ones((1, 1), dtype=torch.long),
-    context_lengths=(0,),
-    target_lengths=(1,),
-    target_chunk_starts=(0,),
-    history_clips=None,
-  )
-  cycler = SimpleNamespace(
-    samples=(
-      SimpleNamespace(history_frame_pairs=()),
-      SimpleNamespace(history_frame_pairs=(("prev.png", "cur.png"),)),
-    )
-  )
-
-  assert _cycler_may_use_visual_memory(cycler, first_batch) is True
-
-
 def test_qwen_window_training_requires_qwen_native_visual_methods_for_pixels():
   model = build_tiny_gui_vla_model()
   batch = GuiTextPairBatch(
@@ -1782,11 +1761,11 @@ def test_qwen_window_training_requires_qwen_native_visual_methods_for_pixels():
     _prepare_qwen_training_inputs_embeds(model, batch, batch.input_ids, torch.device("cpu"))
 
 
-def test_resident_visual_modules_update_with_gpu_style_optimizer():
+def test_resident_non_backbone_modules_update_with_cpu_optimizer():
   model = build_tiny_gui_vla_model()
   for parameter in model.qwen.parameters():
     parameter.requires_grad = False
-  visual_modules, optimizer = _prepare_resident_visual_training(
+  resident_modules, optimizer = _prepare_resident_non_backbone_training(
     model,
     device=torch.device("cpu"),
     dtype=torch.float32,
@@ -1801,19 +1780,19 @@ def test_resident_visual_modules_update_with_gpu_style_optimizer():
   assert output.loss is not None
   output.loss.backward()
 
-  visual_grad_params = [parameter for parameter in visual_modules.parameters() if parameter.grad is not None]
-  assert visual_grad_params
-  assert all(parameter.grad.device.type == "cpu" for parameter in visual_grad_params)
+  resident_grad_params = [parameter for parameter in resident_modules.parameters() if parameter.grad is not None]
+  assert resident_grad_params
+  assert all(parameter.grad.device.type == "cpu" for parameter in resident_grad_params)
   optimizer.step()
   optimizer.zero_grad(set_to_none=True)
 
   assert not torch.allclose(model.memory_bridge.proj2.weight, before)
-  assert all(parameter.grad is None for parameter in visual_modules.parameters())
+  assert all(parameter.grad is None for parameter in resident_modules.parameters())
 
 
 def test_resident_non_backbone_training_includes_native_visual_when_available():
   model = FakeGuiVLAWithNativeVisual()
-  visual_modules, optimizer = _prepare_resident_visual_training(
+  resident_modules, optimizer = _prepare_resident_non_backbone_training(
     model,
     device=torch.device("cpu"),
     dtype=torch.float32,
@@ -1821,7 +1800,7 @@ def test_resident_non_backbone_training_includes_native_visual_when_available():
   )
   before = model.qwen.model.visual.weight.detach().clone()
 
-  assert set(visual_modules.keys()) == {"memory_encoder", "memory_bridge", "qwen_visual"}
+  assert set(resident_modules.keys()) == {"memory_encoder", "memory_bridge", "qwen_visual"}
   loss = model.qwen.model.visual(torch.ones(1, 2)).sum()
   loss.backward()
   assert model.qwen.model.visual.weight.grad is not None
@@ -1837,7 +1816,7 @@ def test_resident_non_backbone_training_includes_qwen_text_modules_by_default():
   for parameter in model.qwen.parameters():
     parameter.requires_grad = False
 
-  resident_modules, optimizer = _prepare_resident_visual_training(
+  resident_modules, optimizer = _prepare_resident_non_backbone_training(
     model,
     device=torch.device("cpu"),
     dtype=torch.float32,
@@ -2355,8 +2334,8 @@ def test_qwen_train_loop_always_trains_resident_non_backbone_without_history(mon
       names=(),
     )
 
-  def fake_train_step(*, visual_optimizer, **kwargs):
-    captured["visual_optimizer_present"] = visual_optimizer is not None
+  def fake_train_step(*, resident_non_backbone_optimizer, **kwargs):
+    captured["resident_non_backbone_optimizer_present"] = resident_non_backbone_optimizer is not None
     return _QwenTrainStepInternalResult(
       loss=1.0,
       update=CpuAdamWUpdateSummary(updated_tensors=0, updated_params=0, step=1),
@@ -2388,7 +2367,7 @@ def test_qwen_train_loop_always_trains_resident_non_backbone_without_history(mon
   )
 
   assert captured["materialize_gui_modules"] is True
-  assert captured["visual_optimizer_present"] is True
+  assert captured["resident_non_backbone_optimizer_present"] is True
   assert "module_state" in resident_state
   assert any(str(name).startswith("memory_encoder.") for name in resident_state["module_state"])
   assert any(str(name).startswith("memory_bridge.") for name in resident_state["module_state"])
@@ -2572,14 +2551,14 @@ def test_qwen_train_loop_checkpoint_restores_resident_visual_state(monkeypatch, 
     stats = SimpleNamespace(total_params=4, tensor_count=1, layer_indices=(0, 1))
     return store, stats
 
-  def fake_train_step(*, model, cpu_optimizer, visual_optimizer, batch, **kwargs):
-    if visual_optimizer is not None:
-      checkpoint_state_seen_by_resume.append(bool(visual_optimizer.state_dict()["state"]))
-      visual_optimizer.zero_grad(set_to_none=True)
+  def fake_train_step(*, model, cpu_optimizer, resident_non_backbone_optimizer, batch, **kwargs):
+    if resident_non_backbone_optimizer is not None:
+      checkpoint_state_seen_by_resume.append(bool(resident_non_backbone_optimizer.state_dict()["state"]))
+      resident_non_backbone_optimizer.zero_grad(set_to_none=True)
       visual_loss = sum(parameter.float().sum() for parameter in model.memory_bridge.parameters())
       visual_loss.backward()
-      visual_optimizer.step()
-      visual_optimizer.zero_grad(set_to_none=True)
+      resident_non_backbone_optimizer.step()
+      resident_non_backbone_optimizer.zero_grad(set_to_none=True)
     gradients = {"weight": torch.ones_like(cpu_optimizer.parameter_store.tensor("weight"))}
     update = cpu_optimizer.apply_gradients(gradients)
     return _QwenTrainStepInternalResult(

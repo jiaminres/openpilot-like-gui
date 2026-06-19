@@ -1,6 +1,5 @@
 import torch
 
-from guipilot.models import build_tiny_gui_vla_model
 from guipilot.training import (
   LayerwiseWindowTrainerConfig,
   TrainingScheduleConfig,
@@ -8,6 +7,7 @@ from guipilot.training import (
   train_tiny_layerwise_window_supervised,
 )
 from guipilot.training.trainer import default_tiny_batch_factory
+from tests.tiny_vla import build_tiny_gui_vla_model
 
 
 def tiny_schedule() -> TrainingScheduleConfig:

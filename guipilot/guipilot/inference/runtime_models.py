@@ -7,7 +7,6 @@ from typing import Any
 
 import torch
 
-from guipilot.models import build_tiny_gui_vla_model
 from guipilot.models.qwen_gui_vla import DEFAULT_QWEN36_LOCAL_PATH, GuiVLAModel, GuiVLAModelConfig
 from guipilot.models.gui_tokens import FINAL_VOCAB_SIZE, gui_token_id
 from guipilot.training import (
@@ -56,32 +55,16 @@ def build_runtime_model(
   *,
   steps: int,
   device: str = "cpu",
-  seed: int = 123,
   checkpoint_path: str | Path | None = None,
   model_path: str | Path = DEFAULT_QWEN36_LOCAL_PATH,
   qwen_window_size: int = 6,
   cuda_safety_margin_gb: float = 5.0,
 ) -> RuntimeModelHandle:
-  if checkpoint_path is not None and name != "tiny-vla":
-    raise ValueError("checkpoint_path is currently supported only for tiny-vla runtime models")
+  if checkpoint_path is not None:
+    raise ValueError("checkpoint_path is not supported by production runtime models")
   if name == "scripted":
     model = ScriptedRuntimeModel(list(SCRIPTED_ACTION_OFFSETS) * max(1, steps))
     return RuntimeModelHandle(name=name, model=model, device="cpu")
-  if name == "tiny-vla":
-    torch.manual_seed(seed)
-    model = build_tiny_gui_vla_model().to(device)
-    if checkpoint_path is not None:
-      from guipilot.training import load_training_checkpoint
-
-      load_training_checkpoint(Path(checkpoint_path), model, optimizer=None, map_location=device)
-    model.eval()
-    return RuntimeModelHandle(
-      name=name,
-      model=InstrumentedRuntimeModel(model),
-      device=device,
-      expected_rgb_width=128,
-      expected_rgb_height=64,
-    )
   if name == "qwen-layerwise":
     model = QwenLayerwiseRuntimeModel(
       model_path=model_path,
@@ -98,25 +81,6 @@ def build_runtime_model(
       expected_rgb_height=vision.image_height * 2,
     )
   raise ValueError(f"Unsupported runtime model: {name}")
-
-
-class InstrumentedRuntimeModel:
-  def __init__(self, model: Any):
-    self.model = model
-    self.call_count = 0
-    self.last_history_shape = None
-    self.last_frame_indices = None
-    self.last_dt_buckets = None
-
-  def __call__(self, **kwargs):
-    self.call_count += 1
-    history_clips = kwargs.get("history_clips")
-    frame_indices = kwargs.get("frame_indices")
-    dt_buckets = kwargs.get("dt_buckets")
-    self.last_history_shape = list(history_clips.shape) if history_clips is not None else None
-    self.last_frame_indices = frame_indices.detach().cpu().tolist() if frame_indices is not None else None
-    self.last_dt_buckets = dt_buckets.detach().cpu().tolist() if dt_buckets is not None else None
-    return self.model(**kwargs)
 
 
 class ScriptedRuntimeModel:

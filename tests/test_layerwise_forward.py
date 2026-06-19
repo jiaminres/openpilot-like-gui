@@ -3,11 +3,11 @@ from types import SimpleNamespace
 from types import MethodType
 
 import guipilot.training.layerwise_forward as layerwise_forward_mod
-from guipilot.models import build_tiny_gui_vla_model
 from guipilot.models.gui_tokens import GUI_FRAME_MEMORY_PAD_ID
 from guipilot.models.qwen_gui_vla import GuiVLAModel
 from guipilot.training import gui_vla_layerwise_forward
 from guipilot.training.layerwise_forward import prepare_qwen_layerwise_inputs_embeds
+from tests.tiny_vla import build_tiny_gui_vla_model
 
 
 def test_tiny_layerwise_forward_matches_regular_forward():

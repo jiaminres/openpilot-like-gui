@@ -1,7 +1,6 @@
 import torch
 
 from guipilot.data import GuiTextPairBatch
-from guipilot.models import build_tiny_gui_vla_model
 from guipilot.training import (
   SupervisedTrainerConfig,
   TrainerState,
@@ -9,6 +8,7 @@ from guipilot.training import (
   load_training_checkpoint,
   train_supervised,
 )
+from tests.tiny_vla import build_tiny_gui_vla_model
 
 
 def test_tiny_supervised_training_saves_and_loads_checkpoint(tmp_path):

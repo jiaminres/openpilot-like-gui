@@ -36,7 +36,7 @@ def test_cpu_master_parameter_store_summarizes_backbone_and_non_backbone():
 
 def test_cpu_master_parameter_store_plans_layer_order_pinning_by_budget():
   model = FakeWrappedQwen()
-  store = CpuMasterParameterStore.from_model(model, dtype=torch.bfloat16)
+  store = CpuMasterParameterStore.from_model(model, dtype=torch.bfloat16, bucket_max_bytes=8)
 
   plan = store.plan_pinning_by_budget(16)
 
@@ -51,7 +51,7 @@ def test_cpu_master_parameter_store_plans_layer_order_pinning_by_budget():
 
 def test_cpu_master_parameter_store_prioritizes_preferred_layers_for_pinning():
   model = FakeWrappedQwen()
-  store = CpuMasterParameterStore.from_model(model, dtype=torch.bfloat16)
+  store = CpuMasterParameterStore.from_model(model, dtype=torch.bfloat16, bucket_max_bytes=8)
 
   plan = store.plan_pinning_by_budget(16, preferred_layer_indices=(2, 0, 1))
 
@@ -236,3 +236,46 @@ def test_cpu_master_parameter_store_evict_rejects_unknown_name():
     assert "Parameter store has no tensor named" in str(exc)
   else:
     raise AssertionError("Expected evict_from_model to reject unknown store names")
+
+
+def test_cpu_master_parameter_store_uses_contiguous_byte_bucket_views():
+  model = FakeWrappedQwen()
+  store = CpuMasterParameterStore.from_model(model, dtype=torch.float32)
+
+  name = "model.language_model.layers.1.weight"
+  bucket_index = store.bucket_indices_for_layers([1])[0]
+  bucket = store.bucket_layout.buckets[bucket_index]
+  tensor_spec = store.bucket_layout.specs_by_name[name]
+  parameter = store.tensor(name)
+  storage = store.bucket_storage(bucket_index)
+
+  assert name in bucket.names
+  assert len(bucket.names) > 1
+  assert parameter.untyped_storage().data_ptr() == storage.untyped_storage().data_ptr()
+  assert parameter.data_ptr() == storage.data_ptr() + tensor_spec.offset_bytes
+
+
+def test_cpu_master_parameter_store_splits_byte_buckets_by_capacity():
+  model = FakeWrappedQwen()
+  store = CpuMasterParameterStore.from_model(model, dtype=torch.float32, bucket_max_bytes=16)
+
+  layer_0_bucket = store.bucket_indices_for_layers([0])[0]
+  layer_1_bucket = store.bucket_indices_for_layers([1])[0]
+  layer_2_bucket = store.bucket_indices_for_layers([2])[0]
+
+  assert layer_0_bucket != layer_1_bucket
+  assert layer_1_bucket != layer_2_bucket
+  assert store.bucket_layout.buckets[layer_0_bucket].total_bytes <= 16
+  assert store.bucket_layout.buckets[layer_1_bucket].total_bytes <= 16
+
+
+def test_cpu_master_parameter_store_subset_shares_parent_bucket_view():
+  model = FakeWrappedQwen()
+  store = CpuMasterParameterStore.from_model(model, dtype=torch.float32)
+  name = "model.language_model.layers.2.weight"
+  subset = store.subset([name])
+
+  subset.tensor(name).fill_(12.0)
+
+  assert torch.equal(store.tensor(name), torch.full((2, 2), 12.0))
+  assert subset.bucket_storage(subset.bucket_indices_for_layers([2])[0]).data_ptr() == store.bucket_storage(store.bucket_indices_for_layers([2])[0]).data_ptr()

@@ -31,13 +31,42 @@ class FakeWrappedQwen(nn.Module):
     self.head = nn.Linear(2, 1, bias=False)
 
 
+class FakeTwoModuleLayer(nn.Module):
+  def __init__(self, *, device: str | torch.device | None = None):
+    super().__init__()
+    self.first = nn.Linear(2, 2, bias=False, device=device)
+    self.second = nn.Linear(2, 2, bias=False, device=device)
+
+  def forward(self, value):
+    return self.second(self.first(value))
+
+
+class FakeTwoModuleLanguageModel(nn.Module):
+  def __init__(self, *, device: str | torch.device | None = None):
+    super().__init__()
+    self.layers = nn.ModuleList([FakeTwoModuleLayer(device=device)])
+
+
+class FakeTwoModuleRoot(nn.Module):
+  def __init__(self, *, device: str | torch.device | None = None):
+    super().__init__()
+    self.language_model = FakeTwoModuleLanguageModel(device=device)
+
+
+class FakeTwoModuleWrappedQwen(nn.Module):
+  def __init__(self, *, device: str | torch.device | None = None):
+    super().__init__()
+    self.model = FakeTwoModuleRoot(device=device)
+
+
 def make_schedule() -> TrainingScheduleConfig:
   return TrainingScheduleConfig(
     num_layers=3,
     train_layer_window_size=1,
     train_layer_window_steps=1,
     gradient_bucket_layers=4,
-    backbone_prefetch_layers=4,
+    gpu_resident_chunk_layers=4,
+    checkpoint_recompute_layers=4,
     gradient_accumulation_steps=1,
     layer_types=("linear_attention", "linear_attention", "full_attention"),
   )
@@ -50,6 +79,42 @@ def make_store_factory(source_model: nn.Module):
     tensors = {name: full_store.tensor(name).clone() for name in names}
     specs = {name: full_store.spec(name) for name in names}
     store = CpuMasterParameterStore(tensors, specs)
+    plan = LayerWindowLoadPlan(
+      layer_indices=window.layer_indices,
+      tensor_count=len(names),
+      shard_files=("fake.safetensors",),
+      total_params=sum(store.spec(name).numel for name in names),
+      total_bytes=sum(store.spec(name).numel * 4 for name in names),
+      qat_target_tensors=0,
+      qat_target_params=0,
+    )
+    return store, plan
+
+  return factory
+
+
+def make_one_layer_schedule() -> TrainingScheduleConfig:
+  return TrainingScheduleConfig(
+    num_layers=1,
+    train_layer_window_size=1,
+    train_layer_window_steps=1,
+    gradient_bucket_layers=4,
+    gpu_resident_chunk_layers=4,
+    checkpoint_recompute_layers=4,
+    gradient_accumulation_steps=1,
+    layer_types=("linear_attention",),
+  )
+
+
+def make_bucket_store_factory(source_model: nn.Module):
+  def factory(window):
+    full_store = CpuMasterParameterStore.from_model(
+      source_model,
+      dtype=torch.float32,
+      bucket_max_bytes=16,
+    )
+    names = full_store.names_for_layers(window.layer_indices)
+    store = full_store.subset(names)
     plan = LayerWindowLoadPlan(
       layer_indices=window.layer_indices,
       tensor_count=len(names),
@@ -380,6 +445,131 @@ def test_multi_resident_manager_prefetches_and_materializes_shared_slot():
     dict(target.named_parameters())["model.language_model.layers.0.weight"].detach(),
     torch.full((2, 2), 9.0),
   )
+
+
+def test_multi_resident_manager_lazy_bucket_window_rolls_forward_chain_to_slot_limit():
+  source = FakeTwoModuleWrappedQwen()
+  target = FakeTwoModuleWrappedQwen(device="meta")
+  with torch.no_grad():
+    source.model.language_model.layers[0].first.weight.fill_(2.0)
+    source.model.language_model.layers[0].second.weight.fill_(3.0)
+  transfer_pool = LayerParameterTransferPool(
+    target,
+    capacity_layers=1,
+    max_layer_bytes=16,
+    device="cpu",
+  )
+  schedule = make_one_layer_schedule()
+  manager = MultiLayerWindowResidentManager(
+    target,
+    schedule,
+    make_bucket_store_factory(source),
+    device="cpu",
+    dtype=torch.float32,
+    use_parameter_transfer_slots=True,
+    parameter_transfer_pool=transfer_pool,
+  )
+
+  with manager.lazy_parameter_window(schedule.windows()[0]) as active:
+    params = dict(target.named_parameters())
+    assert len(active.transfer_results) == 1
+    assert params["model.language_model.layers.0.first.weight"].is_meta is False
+    assert params["model.language_model.layers.0.second.weight"].is_meta
+
+    with torch.no_grad():
+      first_output = target.model.language_model.layers[0].first(torch.eye(2))
+
+    params = dict(target.named_parameters())
+    assert torch.equal(first_output, torch.full((2, 2), 2.0))
+    assert params["model.language_model.layers.0.first.weight"].is_meta is False
+
+    with torch.no_grad():
+      second_output = target.model.language_model.layers[0].second(first_output)
+
+    params = dict(target.named_parameters())
+    assert torch.equal(second_output, torch.full((2, 2), 12.0))
+    assert params["model.language_model.layers.0.first.weight"].is_meta
+    assert params["model.language_model.layers.0.second.weight"].is_meta is False
+
+  params = dict(target.named_parameters())
+  assert params["model.language_model.layers.0.first.weight"].is_meta
+  assert params["model.language_model.layers.0.second.weight"].is_meta
+
+
+def test_lazy_bucket_window_reloads_saved_bucket_for_backward_then_releases():
+  class CallbackGradientCapture:
+    def __init__(self) -> None:
+      self.callbacks: dict[int, object] = {}
+      self.handles = []
+      self.registered: set[int] = set()
+      self.completed: list[int] = []
+
+    def register_bucket_complete_callback(self, bucket_index: int, callback) -> None:
+      self.callbacks[int(bucket_index)] = callback
+
+    def register_active_window(self, model: nn.Module, active) -> None:
+      params = dict(model.named_parameters())
+      for name in active.names:
+        parameter = params[name]
+        if parameter.is_meta or id(parameter) in self.registered:
+          continue
+        self.registered.add(id(parameter))
+        bucket_index = active.store.bucket_layout.specs_by_name[name].bucket_index
+
+        def hook(grad, bucket_index=bucket_index):
+          self.completed.append(int(bucket_index))
+          callback = self.callbacks.get(int(bucket_index))
+          if callback is not None:
+            callback()
+          return grad
+
+        self.handles.append(parameter.register_hook(hook))
+
+  source = FakeTwoModuleWrappedQwen()
+  target = FakeTwoModuleWrappedQwen(device="meta")
+  with torch.no_grad():
+    source.model.language_model.layers[0].first.weight.copy_(torch.eye(2) * 2.0)
+    source.model.language_model.layers[0].second.weight.copy_(torch.eye(2) * 3.0)
+  transfer_pool = LayerParameterTransferPool(
+    target,
+    capacity_layers=1,
+    max_layer_bytes=16,
+    device="cpu",
+  )
+  schedule = make_one_layer_schedule()
+  manager = MultiLayerWindowResidentManager(
+    target,
+    schedule,
+    make_bucket_store_factory(source),
+    device="cpu",
+    dtype=torch.float32,
+    use_parameter_transfer_slots=True,
+    parameter_transfer_pool=transfer_pool,
+  )
+  capture = CallbackGradientCapture()
+  runtime = manager.lazy_parameter_window(schedule.windows()[0], gradient_capture=capture)
+  runtime.__enter__()
+
+  value = torch.eye(2, requires_grad=True)
+  with runtime.saved_tensors_context():
+    hidden = target.model.language_model.layers[0].first(value)
+    assert dict(target.named_parameters())["model.language_model.layers.0.first.weight"].is_meta is False
+    output = target.model.language_model.layers[0].second(hidden)
+    params = dict(target.named_parameters())
+    assert params["model.language_model.layers.0.first.weight"].is_meta
+    assert params["model.language_model.layers.0.second.weight"].is_meta is False
+
+  runtime.close()
+  assert manager.active_windows == (0,)
+  assert dict(target.named_parameters())["model.language_model.layers.0.second.weight"].is_meta
+
+  output.sum().backward()
+
+  assert manager.active_windows == ()
+  assert set(capture.completed) == set(capture.callbacks)
+  params = dict(target.named_parameters())
+  assert params["model.language_model.layers.0.first.weight"].is_meta
+  assert params["model.language_model.layers.0.second.weight"].is_meta
 
 
 def test_multi_resident_manager_close_releases_prefetched_slot():

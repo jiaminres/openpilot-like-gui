@@ -8,7 +8,7 @@ import os
 import psutil
 import shutil
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -62,7 +62,11 @@ from guipilot.training.qwen_window_training import (
   train_qwen_window,
 )
 from guipilot.training.safetensors_manifest import build_safetensors_manifest, load_cpu_master_store_from_safetensors
-from guipilot.training.schedule import TrainingScheduleConfig
+from guipilot.training.schedule import (
+  TrainingScheduleConfig,
+  estimate_h2d_staging_bucket_slots,
+  estimate_resident_parameter_bucket_slots,
+)
 
 
 DEFAULT_AUTO_PINNED_HOST_PARAM_BYTES = 48 * 1024**3
@@ -87,14 +91,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
   )
   parser.add_argument("--train-window-index", type=int, default=0)
   parser.add_argument("--train-window-count", type=int, default=1)
-  parser.add_argument("--train-layer-window-size", type=int, default=1)
-  parser.add_argument("--train-layer-window-steps", type=int, default=100)
-  parser.add_argument("--gradient-bucket-layers", type=int, default=4)
-  parser.add_argument("--gpu-resident-chunk-layers", type=int, default=None)
-  parser.add_argument("--checkpoint-recompute-layers", type=int, default=None)
-  parser.add_argument("--h2d-prefetch-distance-layers", type=int, default=1)
-  parser.add_argument("--backbone-prefetch-layers", type=int, default=None)
-  parser.add_argument("--gradient-accumulation-steps", type=int, default=1)
+  parser.add_argument("--max-resident-parameter-gb", type=float, default=0.0)
   parser.add_argument("--max-context-tokens", type=int, default=32_768)
   parser.add_argument("--max-target-loss-tokens", type=int, default=1_024)
   parser.add_argument("--micro-batch-size", type=int, default=1)
@@ -119,9 +116,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
   parser.add_argument("--profile-steps", type=int, default=3)
   parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
   parser.add_argument("--use-cpu-optimizer", action="store_true")
-  parser.add_argument("--pinned-memory-budget-gb", type=float, default=0.0)
-  parser.add_argument("--resident-vram-limit-gb", type=float, default=0.0)
-  parser.add_argument("--cuda-safety-margin-gb", type=float, default=5.0)
   parser.add_argument("--resume-from", type=Path, default=None)
   parser.add_argument("--dry-run", action="store_true")
   return parser
@@ -150,22 +144,9 @@ def config_from_args(args: argparse.Namespace) -> TrainingRuntimeConfig:
     raise ValueError("continuous-cache-block-size-tokens must be positive")
   if args.profile_steps < 0:
     raise ValueError("profile-steps cannot be negative")
-  gpu_resident_chunk_layers = args.gpu_resident_chunk_layers
-  checkpoint_recompute_layers = args.checkpoint_recompute_layers
-  if args.backbone_prefetch_layers is not None:
-    if gpu_resident_chunk_layers is None:
-      gpu_resident_chunk_layers = args.backbone_prefetch_layers
-    if checkpoint_recompute_layers is None:
-      checkpoint_recompute_layers = args.backbone_prefetch_layers
-  schedule = TrainingScheduleConfig(
-    train_layer_window_size=args.train_layer_window_size,
-    train_layer_window_steps=args.train_layer_window_steps,
-    gradient_bucket_layers=args.gradient_bucket_layers,
-    gpu_resident_chunk_layers=1 if gpu_resident_chunk_layers is None else gpu_resident_chunk_layers,
-    checkpoint_recompute_layers=4 if checkpoint_recompute_layers is None else checkpoint_recompute_layers,
-    h2d_prefetch_distance_layers=args.h2d_prefetch_distance_layers,
-    gradient_accumulation_steps=args.gradient_accumulation_steps,
-  )
+  if args.max_resident_parameter_gb < 0:
+    raise ValueError("max-resident-parameter-gb cannot be negative")
+  schedule = TrainingScheduleConfig()
   sequence = SequencePackingConfig(
     max_context_tokens=args.max_context_tokens,
     max_target_loss_tokens=args.max_target_loss_tokens,
@@ -176,7 +157,7 @@ def config_from_args(args: argparse.Namespace) -> TrainingRuntimeConfig:
     output_dir=args.output_dir,
     schedule=schedule,
     sequence=sequence,
-    pinned_memory_budget_gb=args.pinned_memory_budget_gb,
+    max_resident_parameter_gb=args.max_resident_parameter_gb,
     dry_run=args.dry_run,
   )
   config.validate()
@@ -195,14 +176,7 @@ def main(argv: list[str] | None = None) -> int:
   print(f"train_window_index={args.train_window_index}")
   print(f"train_window_count={args.train_window_count}")
   print(f"output_dir={config.output_dir}")
-  print(f"train_layer_window_size={config.schedule.train_layer_window_size}")
-  print(f"train_layer_window_steps={config.schedule.train_layer_window_steps}")
-  print(f"gradient_bucket_layers={config.schedule.gradient_bucket_layers}")
-  print(f"gpu_resident_chunk_layers={config.schedule.gpu_resident_chunk_layers}")
-  print(f"checkpoint_recompute_layers={config.schedule.checkpoint_recompute_layers}")
-  print(f"h2d_prefetch_distance_layers={config.schedule.h2d_prefetch_distance_layers}")
-  print(f"backbone_prefetch_layers={config.schedule.backbone_prefetch_layers}")
-  print(f"gradient_accumulation_steps={config.schedule.gradient_accumulation_steps}")
+  print(f"max_resident_parameter_gb={config.max_resident_parameter_gb}")
   print(f"max_context_tokens={config.sequence.max_context_tokens}")
   print(f"max_target_loss_tokens={config.sequence.max_target_loss_tokens}")
   print(f"micro_batch_size={config.sequence.micro_batch_size}")
@@ -231,9 +205,6 @@ def main(argv: list[str] | None = None) -> int:
   print(f"use_cpu_optimizer={effective_cpu_optimizer}")
   if args.qwen_mode == "production-session-train":
     print("optimizer_state_location=cpu")
-  print(f"pinned_memory_budget_gb={config.pinned_memory_budget_gb}")
-  print(f"resident_vram_limit_gb={args.resident_vram_limit_gb}")
-  print(f"cuda_safety_margin_gb={args.cuda_safety_margin_gb}")
   print(f"resume_from={args.resume_from}")
   print("layer_windows=" + ",".join(f"{w.start}-{w.end_exclusive - 1}" for w in config.schedule.windows()))
 
@@ -282,8 +253,8 @@ def _run_qwen_train_window_backend(args: argparse.Namespace, config: TrainingRun
     device=args.device,
     dtype=torch.bfloat16,
     learning_rate=args.learning_rate,
-    max_materialized_bytes=_gb_to_bytes(args.resident_vram_limit_gb) if args.resident_vram_limit_gb > 0 else None,
-    cuda_safety_margin_bytes=_gb_to_bytes(args.cuda_safety_margin_gb),
+    max_materialized_bytes=_max_resident_parameter_bytes(config),
+    cuda_safety_margin_bytes=0,
     qat_routed_experts=args.qat_routed_experts,
     checkpoint_dir=config.output_dir if args.checkpoint_interval > 0 else None,
     checkpoint_interval_steps=args.checkpoint_interval,
@@ -341,8 +312,8 @@ def _run_qwen_train_schedule_backend(args: argparse.Namespace, config: TrainingR
     device=args.device,
     dtype=torch.bfloat16,
     learning_rate=args.learning_rate,
-    max_materialized_bytes=_gb_to_bytes(args.resident_vram_limit_gb) if args.resident_vram_limit_gb > 0 else None,
-    cuda_safety_margin_bytes=_gb_to_bytes(args.cuda_safety_margin_gb),
+    max_materialized_bytes=_max_resident_parameter_bytes(config),
+    cuda_safety_margin_bytes=0,
     qat_routed_experts=args.qat_routed_experts,
     checkpoint_dir=config.output_dir if args.checkpoint_interval > 0 else None,
     checkpoint_interval_steps=args.checkpoint_interval,
@@ -499,6 +470,8 @@ def _run_qwen_production_session_train_backend_locked(args: argparse.Namespace, 
     config,
     dtype=dtype,
   )
+  config = _config_with_derived_schedule_for_store(config, master_store)
+  resident_parameter_limit_bytes = _resident_parameter_materialization_limit_bytes(config, master_store)
   _print_train_profile_stage("startup.load_parameter_store", stage_start, enabled=profile_enabled)
   stage_start = time.perf_counter()
   pinned_host_param_budget = _resolve_pinned_host_parameter_budget_if_possible(args, config, master_store)
@@ -658,7 +631,7 @@ def _run_qwen_production_session_train_backend_locked(args: argparse.Namespace, 
     device=args.device,
     dtype=dtype,
     learning_rate=args.learning_rate,
-    max_materialized_bytes=None,
+    max_materialized_bytes=resident_parameter_limit_bytes,
     cuda_safety_margin_bytes=0,
     qat_routed_experts=args.qat_routed_experts,
     checkpoint_dir=config.output_dir if args.checkpoint_interval > 0 else None,
@@ -677,7 +650,8 @@ def _run_qwen_production_session_train_backend_locked(args: argparse.Namespace, 
     use_parameter_transfer_slots=True,
     use_continuous_cache_adapter=True,
     continuous_cache_block_size_tokens=args.continuous_cache_block_size_tokens,
-    include_openpilot_visual_resident=True,
+    train_resident_non_backbone=True,
+    train_openpilot_visual_resident=True,
   )
   _print_train_profile_stage("train_loop.total", stage_start, enabled=profile_enabled)
   _print_train_profile_stage("startup_and_train.total", profile_start, enabled=profile_enabled)
@@ -706,6 +680,137 @@ def _run_qwen_production_session_train_backend_locked(args: argparse.Namespace, 
   return 0
 
 
+def _config_with_derived_schedule_for_store(
+  config: TrainingRuntimeConfig,
+  master_store: CpuMasterParameterStore,
+) -> TrainingRuntimeConfig:
+  # max_resident_parameter_bytes 是唯一外部可控的参数驻留预算。
+  max_resident_parameter_bytes = _max_resident_parameter_bytes(config)
+  # schedule 细节由参数 bucket 布局和驻留预算推导。
+  schedule = _derive_schedule_from_resident_parameter_budget(
+    config.schedule,
+    master_store,
+    max_resident_parameter_bytes=max_resident_parameter_bytes,
+  )
+  # 输出简短派生结果，供日志确认实际生产配置。
+  resident_slots = estimate_resident_parameter_bucket_slots(schedule)
+  resident_limit_bytes = _resident_parameter_materialization_limit_bytes(replace(config, schedule=schedule), master_store)
+  print(
+    "qwen_production_derived_schedule="
+    f"max_resident_parameter_bytes:{0 if max_resident_parameter_bytes is None else max_resident_parameter_bytes},"
+    f"resident_materialization_limit_bytes:{0 if resident_limit_bytes is None else resident_limit_bytes},"
+    f"resident_bucket_slots:{resident_slots},"
+    f"current_bucket_slots:{schedule.gpu_resident_chunk_layers},"
+    f"prefetch_bucket_slots:{schedule.h2d_prefetch_distance_layers},"
+    f"checkpoint_recompute_layers:{schedule.checkpoint_recompute_layers},"
+    f"gradient_bucket_layers:{schedule.gradient_bucket_layers}",
+    flush=True,
+  )
+  # TrainingRuntimeConfig 是 frozen dataclass，replace 返回新配置。
+  return replace(config, schedule=schedule)
+
+
+def _resident_parameter_materialization_limit_bytes(
+  config: TrainingRuntimeConfig,
+  master_store: object,
+) -> int | None:
+  if not isinstance(master_store, CpuMasterParameterStore):
+    return _max_resident_parameter_bytes(config)
+  parameter_bucket_bytes = [
+    master_store.bucket_storage(bucket.index).numel()
+    for bucket in master_store.bucket_layout.buckets
+    if bucket.layer_indices
+  ]
+  if not parameter_bucket_bytes:
+    raise RuntimeError("Cannot derive resident parameter materialization limit without backbone buckets")
+  resident_slots = estimate_resident_parameter_bucket_slots(config.schedule)
+  if resident_slots <= 0:
+    raise RuntimeError("resident parameter slot count must be positive")
+  bucket_slot_budget = int(resident_slots) * int(max(parameter_bucket_bytes))
+  current_window_budget = _max_backbone_layer_window_bytes(
+    master_store,
+    layer_count=config.schedule.gpu_resident_chunk_layers,
+  )
+  return max(bucket_slot_budget, current_window_budget)
+
+
+def _max_backbone_layer_window_bytes(
+  master_store: CpuMasterParameterStore,
+  *,
+  layer_count: int,
+) -> int:
+  if layer_count <= 0:
+    raise ValueError("layer_count must be positive")
+  bytes_by_layer: dict[int, int] = {}
+  for name in master_store.names:
+    spec = master_store.spec(name)
+    if spec.layer_index is None:
+      continue
+    tensor = master_store.tensor(name)
+    layer_index = int(spec.layer_index)
+    bytes_by_layer[layer_index] = bytes_by_layer.get(layer_index, 0) + tensor.numel() * tensor.element_size()
+  if not bytes_by_layer:
+    raise RuntimeError("Cannot derive resident parameter window bytes without backbone parameters")
+  max_layer = max(bytes_by_layer)
+  max_window_bytes = 0
+  for start in range(0, max_layer + 1, layer_count):
+    window_bytes = sum(bytes_by_layer.get(layer_index, 0) for layer_index in range(start, start + layer_count))
+    max_window_bytes = max(max_window_bytes, window_bytes)
+  return max_window_bytes
+
+
+def _derive_schedule_from_resident_parameter_budget(
+  base_schedule: TrainingScheduleConfig,
+  master_store: CpuMasterParameterStore,
+  *,
+  max_resident_parameter_bytes: int | None,
+) -> TrainingScheduleConfig:
+  # parameter_bucket_bytes 只统计主干参数 bucket；非主干 resident 模块由独立路径常驻训练。
+  parameter_bucket_bytes = [
+    master_store.bucket_storage(bucket.index).numel()
+    for bucket in master_store.bucket_layout.buckets
+    if bucket.layer_indices
+  ]
+  # 必须能看到主干参数 bucket。
+  if not parameter_bucket_bytes:
+    raise RuntimeError("Cannot derive training schedule: master store has no backbone parameter buckets")
+  # max_bucket_bytes 是单个 bucket 最坏驻留字节，用它推导可同时驻留的 bucket 数。
+  max_bucket_bytes = max(parameter_bucket_bytes)
+  max_current_layer_bytes = _max_backbone_layer_window_bytes(master_store, layer_count=1)
+  # 预算为 None/0 时采用内部默认：当前 bucket + 一个 future bucket。
+  if max_resident_parameter_bytes is None or max_resident_parameter_bytes <= 0:
+    resident_slots = 2
+  else:
+    # 当前 layer entry 仍会一次 materialize 一个 layer 的所有 byte buckets。
+    required_single_window_bytes = max(max_bucket_bytes, max_current_layer_bytes)
+    if max_resident_parameter_bytes < required_single_window_bytes:
+      raise RuntimeError(
+        "max resident parameter budget is smaller than one resident parameter window: "
+        f"budget={max_resident_parameter_bytes} required={required_single_window_bytes}"
+      )
+    # 用最大 bucket 做保守估算，保证任意 slot 组合不超过用户预算。
+    resident_slots = max(1, max_resident_parameter_bytes // max_bucket_bytes)
+  # 参数传输以 byte bucket 为单位；Qwen layer entry 仍用单层 chunk 触发 materialize。
+  chunk_layers = 1
+  # prefetch_distance 是剩余 slot 可容纳的 future bucket 数。
+  prefetch_distance = max(0, resident_slots - chunk_layers)
+  # checkpoint 重算块跟随当前 resident chunk，避免重算跨越不可驻留范围。
+  checkpoint_layers = 1
+  # 梯度 bucket 保持内部固定值，避免把 CPU/GPU 梯度容量暴露给客户端。
+  gradient_bucket_layers = 4
+  return TrainingScheduleConfig(
+    num_layers=base_schedule.num_layers,
+    train_layer_window_size=base_schedule.train_layer_window_size,
+    train_layer_window_steps=base_schedule.train_layer_window_steps,
+    gradient_bucket_layers=gradient_bucket_layers,
+    gpu_resident_chunk_layers=chunk_layers,
+    checkpoint_recompute_layers=checkpoint_layers,
+    h2d_prefetch_distance_layers=prefetch_distance,
+    gradient_accumulation_steps=base_schedule.gradient_accumulation_steps,
+    layer_types=base_schedule.layer_types,
+  )
+
+
 def _resolve_pinned_host_parameter_budget_if_possible(
   args: argparse.Namespace,
   config: TrainingRuntimeConfig,
@@ -716,50 +821,34 @@ def _resolve_pinned_host_parameter_budget_if_possible(
   if args.device != "cuda":
     return None
   transfer_buffers = _estimate_pinned_transfer_buffer_bytes(master_store, config.schedule)
-  requested_pinned_budget = _gb_to_bytes(config.pinned_memory_budget_gb) if config.pinned_memory_budget_gb > 0 else None
   loaded_host_param_bytes = sum(
     master_store.tensor(name).numel() * master_store.tensor(name).element_size()
     for name in master_store.names
   )
-  if requested_pinned_budget is None:
-    available_ram = _current_available_cpu_ram_bytes()
-    host_param_budget_target = min(
-      loaded_host_param_bytes,
-      DEFAULT_AUTO_PINNED_HOST_PARAM_BYTES,
-      max(0, available_ram - transfer_buffers - _gb_to_bytes(4.0)),
-    )
-    effective_budget = transfer_buffers + host_param_budget_target
-    pinned_runtime_margin = min(
-      max(0, available_ram - effective_budget),
-      _runtime_pinned_memory_margin_bytes(
-        effective_budget + _gb_to_bytes(4.0),
-        minimum_required_bytes=transfer_buffers,
-      ),
-    )
-    resolved_pinned_budget = effective_budget + pinned_runtime_margin
-  else:
-    resolved_pinned_budget = requested_pinned_budget
-    if resolved_pinned_budget < transfer_buffers:
-      raise RuntimeError(
-        "Requested pinned memory budget is below required transfer buffers: "
-        f"requested={resolved_pinned_budget} required={transfer_buffers}"
-      )
-    pinned_runtime_margin = _runtime_pinned_memory_margin_bytes(
-      resolved_pinned_budget,
+  available_ram = _current_available_cpu_ram_bytes()
+  host_param_budget_target = min(
+    loaded_host_param_bytes,
+    DEFAULT_AUTO_PINNED_HOST_PARAM_BYTES,
+    max(0, available_ram - transfer_buffers - _gb_to_bytes(4.0)),
+  )
+  effective_budget = transfer_buffers + host_param_budget_target
+  pinned_runtime_margin = min(
+    max(0, available_ram - effective_budget),
+    _runtime_pinned_memory_margin_bytes(
+      effective_budget + _gb_to_bytes(4.0),
       minimum_required_bytes=transfer_buffers,
-    )
-    effective_budget = max(transfer_buffers, resolved_pinned_budget - pinned_runtime_margin)
-    host_param_budget_target = max(0, effective_budget - transfer_buffers)
+    ),
+  )
+  resolved_pinned_budget = effective_budget + pinned_runtime_margin
   if effective_budget < transfer_buffers:
     raise RuntimeError(
       "Requested pinned memory budget is below required transfer buffers: "
       f"requested={effective_budget} required={transfer_buffers}"
     )
   host_param_budget = max(0, min(host_param_budget_target, effective_budget - transfer_buffers))
-  budget_mode = "explicit" if requested_pinned_budget is not None else "auto_capped"
   print(
     "pinned_memory_budget_resolved="
-    f"mode:{budget_mode},"
+    "mode:auto_capped,"
     f"bytes:{resolved_pinned_budget},"
     f"gib:{resolved_pinned_budget / 1024**3:.3f}"
   )
@@ -796,7 +885,18 @@ def _estimate_pinned_transfer_buffer_bytes(
   layer_sizes = sorted(bytes_by_layer.values(), reverse=True)
   if not layer_sizes:
     return 512 * 1024**2
-  h2d_stage_bytes = sum(layer_sizes[: max(1, min(schedule.gpu_resident_chunk_layers, len(layer_sizes)))])
+  bucket_sizes = sorted(
+    (
+      master_store.bucket_storage(bucket.index).numel()
+      for bucket in master_store.bucket_layout.buckets
+      if bucket.layer_indices
+    ),
+    reverse=True,
+  )
+  if not bucket_sizes:
+    return 512 * 1024**2
+  h2d_stage_slots = estimate_h2d_staging_bucket_slots(schedule)
+  h2d_stage_bytes = sum(bucket_sizes[: max(1, min(h2d_stage_slots, len(bucket_sizes)))])
   d2h_gradient_bucket_bytes = sum(layer_sizes[: max(1, min(schedule.gradient_bucket_layers, len(layer_sizes)))])
   metadata_bytes = 512 * 1024**2
   return int(h2d_stage_bytes + d2h_gradient_bucket_bytes + metadata_bytes)
@@ -1234,6 +1334,13 @@ def _run_qwen_dataset_inspect_backend(args: argparse.Namespace, config: Training
 
 def _gb_to_bytes(value: float) -> int:
   return int(value * 1024**3)
+
+
+def _max_resident_parameter_bytes(config: TrainingRuntimeConfig) -> int | None:
+  # 0 表示自动推导，不设置硬上限。
+  if config.max_resident_parameter_gb <= 0:
+    return None
+  return _gb_to_bytes(config.max_resident_parameter_gb)
 
 
 def _runtime_pinned_memory_margin_bytes(

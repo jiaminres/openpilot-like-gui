@@ -16,7 +16,8 @@ def tiny_schedule() -> TrainingScheduleConfig:
     train_layer_window_size=1,
     train_layer_window_steps=1,
     gradient_bucket_layers=4,
-    backbone_prefetch_layers=4,
+    gpu_resident_chunk_layers=4,
+    checkpoint_recompute_layers=4,
     gradient_accumulation_steps=1,
     layer_types=("linear_attention", "linear_attention", "linear_attention", "full_attention"),
   )

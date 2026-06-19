@@ -18,8 +18,8 @@ class TrainingRuntimeConfig:
   sequence: SequencePackingConfig = SequencePackingConfig()
   # output_dir 是训练指标、checkpoint 和导出权重的默认写入根目录。
   output_dir: Path = Path("outputs") / "train"
-  # pinned_memory_budget_gb 为 0 时走自动预算；非零值表示用户显式限制 pinned 总预算。
-  pinned_memory_budget_gb: float = 0.0
+  # max_resident_parameter_gb 为 0 时由程序自动推导；非零值表示 GPU 可同时驻留的主干参数上限。
+  max_resident_parameter_gb: float = 0.0
   # dry_run 让入口只验证配置和数据路径，不执行真实反向与权重更新。
   dry_run: bool = False
 
@@ -28,7 +28,7 @@ class TrainingRuntimeConfig:
     self.schedule.validate()
     # 再校验序列打包，避免训练样本进入模型前出现非法上下文长度。
     self.sequence.validate()
-    # pinned 预算不能为负数；0 已被约定为自动预算模式。
-    if self.pinned_memory_budget_gb < 0:
-      # 负预算无法映射到任何合法 pinned 分配策略，直接阻止训练启动。
-      raise ValueError("pinned_memory_budget_gb cannot be negative")
+    # 最大驻留参数预算不能为负数；0 表示自动模式。
+    if self.max_resident_parameter_gb < 0:
+      # 负预算无法映射到合法显存资源约束。
+      raise ValueError("max_resident_parameter_gb cannot be negative")

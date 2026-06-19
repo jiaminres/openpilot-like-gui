@@ -20,6 +20,8 @@ class GradientBucketSlot:
   tensor_count: int
   # numel 是该槽位内所有梯度张量的元素总数。
   numel: int
+  # bucket_index 是 Megatron-style 参数 bucket 编号；旧 layer 路径为 None。
+  bucket_index: int | None = None
 
 
 class LayerGradientBucket:

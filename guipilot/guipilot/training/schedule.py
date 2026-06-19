@@ -46,33 +46,12 @@ class TrainingScheduleConfig:
     gpu_resident_chunk_layers: int = 1
     # checkpoint_recompute_layers 表示 checkpoint 重算时按多少层作为一个重算块。
     checkpoint_recompute_layers: int = 4
-    # h2d_prefetch_distance_layers 表示训练循环最多提前多少层发起 H2D 预取请求。
+    # h2d_prefetch_distance_layers 表示训练循环最多提前多少层发起 H2D 预取请求；0 表示预算不足时关闭预取。
     h2d_prefetch_distance_layers: int = 1
-    # backbone_prefetch_layers 是旧参数别名，保留用于兼容早期命令行和测试。
-    backbone_prefetch_layers: int | None = None
     # gradient_accumulation_steps 预留给多步累积，当前生产路径默认每 step 更新一次。
     gradient_accumulation_steps: int = 1
     # layer_types 决定每层使用 full attention 还是 linear attention 训练路径。
     layer_types: tuple[str, ...] = DEFAULT_QWEN36_LAYER_TYPES
-
-    def __post_init__(self) -> None:
-        # 新配置未显式传旧别名时，把旧字段同步为当前 GPU 驻留块大小，方便旧代码读取。
-        if self.backbone_prefetch_layers is None:
-            # frozen dataclass 只能通过 object.__setattr__ 写入派生兼容字段。
-            object.__setattr__(self, "backbone_prefetch_layers", self.gpu_resident_chunk_layers)
-            # 兼容字段写完后直接返回，避免把默认旧别名误判为用户输入。
-            return
-        # 如果用户同时传旧别名和新字段，训练配置语义会冲突，必须拒绝启动。
-        if self.gpu_resident_chunk_layers != 1 or self.checkpoint_recompute_layers != 4:
-            # 旧别名只能单独使用，不能和新 ring / recompute 字段混用。
-            raise ValueError(
-                "backbone_prefetch_layers is a deprecated alias; do not combine it with "
-                "gpu_resident_chunk_layers or checkpoint_recompute_layers"
-            )
-        # 旧别名被单独传入时，把它升级为新的 GPU 驻留块大小。
-        object.__setattr__(self, "gpu_resident_chunk_layers", self.backbone_prefetch_layers)
-        # 旧别名历史上同时控制 checkpoint 粒度，因此这里保持向后兼容。
-        object.__setattr__(self, "checkpoint_recompute_layers", self.backbone_prefetch_layers)
 
     def validate(self) -> None:
         # 主干层数必须为正，否则无法生成任何 layer window。
@@ -107,10 +86,10 @@ class TrainingScheduleConfig:
         if self.checkpoint_recompute_layers < 1:
             # 非正重算粒度会让 checkpoint 分组生成非法区间。
             raise ValueError("checkpoint_recompute_layers must be positive")
-        # H2D 预取距离必须为正，保证预取调度能向未来 layer 推进。
-        if self.h2d_prefetch_distance_layers < 1:
-            # 零预取距离会退化为无效调度参数。
-            raise ValueError("h2d_prefetch_distance_layers must be positive")
+        # H2D 预取距离不能为负；0 表示由驻留预算决定关闭 future bucket overlap。
+        if self.h2d_prefetch_distance_layers < 0:
+            # 负预取距离没有调度语义。
+            raise ValueError("h2d_prefetch_distance_layers cannot be negative")
         # 梯度累积步数必须为正，保证 loss 缩放和 optimizer step 有明确周期。
         if self.gradient_accumulation_steps <= 0:
             # 非正累积步数无法定义何时提交梯度。
@@ -160,17 +139,26 @@ def build_layer_windows(config: TrainingScheduleConfig = TrainingScheduleConfig(
     return tuple(windows)
 
 
-def estimate_resident_parameter_slot_layers(config: TrainingScheduleConfig) -> int:
-    """返回 GPU layer 参数 ring 需要同时容纳的层数。"""
-    # 复用配置校验，保证估算值不会来自非法驻留块大小。
+def estimate_resident_parameter_bucket_slots(config: TrainingScheduleConfig) -> int:
+    """返回 GPU 参数 bucket ring 需要同时容纳的 bucket slot 数。"""
     config.validate()
-    # 当前规范要求参数 slot 数固定等于 gpu_resident_chunk_layers。
-    return config.gpu_resident_chunk_layers
+    # Megatron 的 overlap param gather 语义要求 current bucket 与 future bucket
+    # 能同时存在；否则预取没有额外 slot，会退化成同步 materialize。
+    return config.gpu_resident_chunk_layers + config.h2d_prefetch_distance_layers
+
+
+def estimate_resident_parameter_slot_layers(config: TrainingScheduleConfig) -> int:
+    """兼容旧调用；生产语义已经是 parameter bucket slot 数。"""
+    return estimate_resident_parameter_bucket_slots(config)
+
+
+def estimate_h2d_staging_bucket_slots(config: TrainingScheduleConfig) -> int:
+    """返回 pinned H2D staging ring 需要同时容纳的 bucket slot 数。"""
+    # staging ring 与 GPU 参数 slot ring 保持同等容量，避免 pinned staging
+    # 先成为 future bucket H2D 的瓶颈。
+    return estimate_resident_parameter_bucket_slots(config)
 
 
 def estimate_h2d_staging_slot_layers(config: TrainingScheduleConfig) -> int:
-    """返回 pinned H2D staging ring 需要同时容纳的层数。"""
-    # 复用配置校验，保证 staging 容量估算与训练调度共享同一约束。
-    config.validate()
-    # staging ring 与 GPU 驻留块保持同样层数，避免预取容量口径分裂。
-    return config.gpu_resident_chunk_layers
+    """兼容旧调用；生产语义已经是 H2D bucket staging slot 数。"""
+    return estimate_h2d_staging_bucket_slots(config)

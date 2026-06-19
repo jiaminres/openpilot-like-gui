@@ -11,6 +11,7 @@ import torch
 from torch import nn
 
 from guipilot.training.layers import parameter_layer_index
+from guipilot.training.parameter_store import ParameterBucketTensorSpec
 
 
 class ReadyEvent(Protocol):
@@ -78,6 +79,8 @@ class LayerParameterTransferResult:
   ready_event: ReadyEvent
   # staging_slot_id 是占用的 staging ring 槽位；直接传输时为 None。
   staging_slot_id: int | None = None
+  # bucket_index 是 Megatron 风格参数 bucket 编号；旧 layer 路径为 None。
+  bucket_index: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +95,8 @@ class AsyncGradientBucketSlot:
   tensor_count: int
   # numel 是该桶内梯度总元素数。
   numel: int
+  # bucket_index 是 Megatron-style 参数 bucket 编号；旧 layer 路径为 None。
+  bucket_index: int | None = None
 
 
 @dataclass(slots=True)
@@ -497,7 +502,7 @@ class LayerParameterSlotPool:
     # 返回当前可 acquire 的 slot 数。
     return self._empty_slots.qsize()
 
-  def acquire_for_h2d(self, *, layer_index: int, block: bool = True) -> LayerParameterSlot:
+  def acquire_for_h2d(self, *, layer_index: int | None, block: bool = True) -> LayerParameterSlot:
     # 从可用队列拿一个 slot；队列为空时根据 block 决定等待或抛错。
     try:
       # slot_id 是即将接收 layer 参数的槽位。
@@ -871,6 +876,78 @@ class LayerParameterTransferPool:
       # 保留原异常。
       raise
 
+  def load_bucket(
+    self,
+    parameter_store,
+    *,
+    bucket_index: int,
+    bind_to_model: bool = True,
+    block: bool = True,
+  ) -> LayerParameterTransferResult:
+    # bucket_names 是该 bucket 中当前 store 可见的参数名。
+    selected_names = parameter_store.bucket_names(bucket_index)
+    # bucket 必须至少包含一个可见参数。
+    if not selected_names:
+      # 空 bucket 不应该进入 H2D 调度链。
+      raise ValueError(f"No parameter names found for bucket {bucket_index}")
+    # bucket_specs 直接复用 CPU master bucket 的 offset，保证 CPU/GPU view 布局一致。
+    bucket_specs = parameter_store.bucket_tensor_specs(bucket_index)
+    # staged specs 是 GPU slot 内 view 元数据。
+    specs = tuple(_bucket_tensor_spec_to_staged_spec(spec) for spec in bucket_specs)
+    # bytes_used 是整段 bucket storage 要搬运的字节数。
+    bytes_used = max((spec.offset_bytes + spec.num_bytes for spec in specs), default=0)
+    # bucket 不能超过单个 GPU slot 容量。
+    if bytes_used > self.max_layer_bytes:
+      # 这说明 resident 参数预算推导出的 bucket slot 太小。
+      raise RuntimeError(
+        "Parameter bucket slot capacity exceeded: "
+        f"bucket={bucket_index} needed={bytes_used} capacity={self.max_layer_bytes}"
+      )
+
+    # 使用 bucket 覆盖的第一层作为可选调试层号；bucket 本身才是调度单位。
+    bucket = parameter_store.bucket_layout.buckets[bucket_index]
+    layer_index = int(bucket.layer_indices[0]) if bucket.layer_indices else None
+    # acquire 一个参数 slot，并标记为 H2D_PENDING。
+    slot = self.slot_pool.acquire_for_h2d(layer_index=layer_index, block=block)
+    # 复用 slot 前等待上一次 kernel/reuse event 完成。
+    self._wait_slot_reuse_event(slot.slot_id)
+    # storage 是目标设备上的 flat uint8 slot。
+    storage = self._slot_storage[slot.slot_id]
+    # 出错时释放 slot。
+    try:
+      # 从 CPU 连续 bucket storage 到 GPU slot 进行整段 H2D。
+      ready_event, staged_count, direct_count, staging_slot_id = self._copy_bucket_storage_to_slot(
+        slot.slot_id,
+        storage,
+        parameter_store.bucket_storage(bucket_index),
+        bytes_used=bytes_used,
+        tensor_count=len(selected_names),
+        block=block,
+      )
+      # H2D 提交后标记 READY。
+      ready_slot = self.slot_pool.mark_ready(slot.slot_id)
+      # 记录 slot 内参数布局。
+      self._slot_specs[slot.slot_id] = specs
+      # 立即把模型参数绑定到 GPU slot view。
+      if bind_to_model:
+        self.bind_slot_to_model(ready_slot.slot_id)
+      # 返回 transfer 结果。
+      return LayerParameterTransferResult(
+        slot=ready_slot,
+        names=selected_names,
+        specs=specs,
+        bytes_used=bytes_used,
+        staged_tensor_count=staged_count,
+        direct_tensor_count=direct_count,
+        ready_event=ready_event,
+        staging_slot_id=staging_slot_id,
+        bucket_index=bucket_index,
+      )
+    except Exception:
+      # 异常时释放 slot，避免 ring 泄漏。
+      self.release_loaded_slot(slot.slot_id, allow_h2d_pending=True)
+      raise
+
   def bind_slot_to_model(self, slot_id: int) -> None:
     # specs 是该 slot 内参数布局。
     specs = self._slot_specs[slot_id]
@@ -1060,6 +1137,92 @@ class LayerParameterTransferPool:
         # CPU copy 已完成，可以立即释放。
         self._release_staging_slot(staging_slot_id)
 
+  def _copy_bucket_storage_to_slot(
+    self,
+    slot_id: int,
+    storage: torch.Tensor,
+    source_storage: torch.Tensor,
+    *,
+    bytes_used: int,
+    tensor_count: int,
+    block: bool,
+  ) -> tuple[ReadyEvent, int, int, int | None]:
+    # source_storage 必须是 CPU uint8 bucket storage。
+    if source_storage.device.type != "cpu":
+      # CPU master bucket 不能来自 GPU。
+      raise RuntimeError("Parameter bucket source storage must be on CPU")
+    # 只搬运有效字节前缀。
+    source_slice = source_storage[:bytes_used]
+    target_slice = storage[:bytes_used]
+    # CUDA 下 pageable source 或强制 staging 时需要 pinned staging slot。
+    needs_staging = self.force_staging or (self.device.type == "cuda" and not source_storage.is_pinned())
+    # 获取 staging slot。
+    staging_slot_id: int | None = self._acquire_staging_slot(block=block) if needs_staging else None
+    # CUDA 目标路径。
+    if self.device.type == "cuda":
+      # 获取 H2D stream。
+      stream = self.h2d_stream
+      if stream is None:
+        # 延迟创建并复用。
+        stream = torch.cuda.Stream(device=self.device)
+        self.h2d_stream = stream
+      try:
+        # H2D copy 入专用 stream。
+        with torch.cuda.stream(stream):
+          # 直接从 pinned CPU bucket H2D。
+          if staging_slot_id is None:
+            target_slice.copy_(source_slice, non_blocking=True)
+            staged_count = 0
+            direct_count = tensor_count
+          # 先同步写入 pinned staging，再异步 H2D。
+          else:
+            staging_offset = staging_slot_id * self.max_layer_bytes
+            staging_end = staging_offset + bytes_used
+            if staging_end > self.staging_buffer.capacity_bytes:  # type: ignore[union-attr]
+              # staging ring 容量不足。
+              raise RuntimeError(
+                "Parameter bucket exceeds H2D staging slot capacity: "
+                f"needed={bytes_used} capacity={self.max_layer_bytes}"
+              )
+            staging_slice = self.staging_buffer.storage[staging_offset:staging_end]  # type: ignore[union-attr]
+            staging_slice.copy_(source_slice)
+            target_slice.copy_(staging_slice, non_blocking=True)
+            staged_count = tensor_count
+            direct_count = 0
+          # event 记录整段 bucket H2D 完成。
+          event = torch.cuda.Event()
+          event.record(stream)
+        ready_event = CudaReadyEvent(event)
+        if staging_slot_id is not None:
+          # staging slot 需要等待 H2D 完成后释放。
+          self._register_staging_slot(slot_id, staging_slot_id, ready_event)
+        return ready_event, staged_count, direct_count, staging_slot_id
+      except Exception:
+        # 异常路径归还 staging slot。
+        if staging_slot_id is not None:
+          self._release_staging_slot(staging_slot_id)
+        raise
+
+    # CPU 目标路径用于单元测试。
+    try:
+      if staging_slot_id is None:
+        target_slice.copy_(source_slice)
+        return CpuReadyEvent(), 0, tensor_count, None
+      # CPU force_staging 路径。
+      staging_offset = staging_slot_id * self.max_layer_bytes
+      staging_end = staging_offset + bytes_used
+      if self.staging_buffer is None or staging_end > self.staging_buffer.capacity_bytes:
+        # staging buffer 不足。
+        raise RuntimeError("Parameter bucket exceeds H2D staging slot capacity")
+      staging_slice = self.staging_buffer.storage[staging_offset:staging_end]
+      staging_slice.copy_(source_slice)
+      target_slice.copy_(staging_slice)
+      return CpuReadyEvent(), tensor_count, 0, None
+    finally:
+      # CPU copy 同步完成，可立即释放 staging slot。
+      if staging_slot_id is not None:
+        self._release_staging_slot(staging_slot_id)
+
   def _acquire_staging_slot(self, *, block: bool) -> int:
     # staging_buffer 和队列必须存在。
     if self.staging_buffer is None or self._empty_staging_slots is None:
@@ -1129,6 +1292,17 @@ class LayerParameterTransferPool:
 def _build_staged_specs(tensors: Mapping[str, torch.Tensor]) -> tuple[StagedTensorSpec, ...]:
   # 参数 H2D 只接受 CPU master tensor。
   return _build_staged_specs_from_tensors(tensors, require_cpu=True)
+
+
+def _bucket_tensor_spec_to_staged_spec(spec: ParameterBucketTensorSpec) -> StagedTensorSpec:
+  # GPU slot 使用与 CPU master bucket 完全相同的 offset/shape/dtype。
+  return StagedTensorSpec(
+    name=spec.name,
+    shape=spec.shape,
+    dtype=spec.dtype,
+    offset_bytes=spec.offset_bytes,
+    num_bytes=spec.num_bytes,
+  )
 
 
 def _build_staged_specs_from_tensors(

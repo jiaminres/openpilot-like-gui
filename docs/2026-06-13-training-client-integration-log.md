@@ -11699,3 +11699,451 @@ Validation:
     tests/test_gui_recorder_app.py
     tests/test_resource_self_check.py
 ```
+
+## 2026-06-19 Production Non-Backbone Resident Training Requirement
+
+```text
+Confirmed correction:
+  The current production trainer must not train only Qwen layer windows while
+  leaving output/input non-backbone parameters frozen. Loss reduction depends on
+  the final token classifier and the newly designed GUI/action token rows, and
+  visual grounding depends on both the current-frame Qwen native visual tower
+  and the openpilot_like historical visual encoder/bridge.
+
+Required production behavior:
+  Qwen main backbone:
+    trained by rotating layer windows as before.
+
+  Non-backbone resident production parameters:
+    Qwen input embedding / token embedding
+    Qwen final norm
+    Qwen lm_head
+    Qwen native visual tower when native image/video inputs are present
+    openpilot_like memory_encoder
+    openpilot_like memory_bridge
+
+  These non-backbone parameters must be resident on GPU for forward/backward and
+  must be trainable during production training. They are no longer controlled by
+  the openpilot_like second-vision switch alone.
+
+Gradient/storage rule:
+  Non-backbone resident parameters must not reuse the main-backbone layer
+  gradient bucket. Their tensor shapes differ from the layer-window weights, and
+  using the same flat bucket would require shape packing/unpacking that hurts
+  direct H2D/D2H copies.
+
+  The implementation should maintain a separate resident non-backbone optimizer
+  and separate resident non-backbone gradient staging path. This means there are
+  two gradient staging families in memory:
+    1. main-backbone layer gradient buckets
+    2. resident non-backbone parameter-shaped gradient staging
+
+Implementation direction:
+  Replace the narrow "resident visual optimizer" semantics with "resident
+  non-backbone optimizer" semantics. The existing CPU AdamW resident updater can
+  be reused, but its module selection must include embedding/final norm/lm_head
+  and the visual modules listed above.
+
+  The old behavior where visual modules are trained only on layer window 0 is
+  no longer compliant for production. Resident non-backbone parameters should
+  train on every production step that has supervised labels.
+```
+
+## 2026-06-19 Resident Training Flag Naming Correction
+
+```text
+Confirmed correction:
+  The previous `include_*_resident` naming was misleading after the production
+  non-backbone requirement was clarified. A module can be resident for forward
+  even when it is frozen, so `include` does not accurately describe whether the
+  parameter participates in optimization.
+
+Required naming:
+  train_resident_non_backbone:
+    Whether production training updates the resident non-backbone set:
+      Qwen input embedding
+      Qwen final norm
+      Qwen lm_head
+      Qwen native visual tower when native visual inputs exist
+      openpilot_like memory_encoder / memory_bridge
+
+  train_openpilot_visual_resident:
+    Whether the openpilot_like visual resident modules are explicitly trained.
+    In production, enabling this also implies resident non-backbone training.
+
+Forward residency rule:
+  Frozen resident modules may still be loaded to device when a batch needs them
+  for forward semantics. Training flags must only control gradient/optimizer
+  participation, not whether a required forward module exists on device.
+```
+
+## 2026-06-19 Megatron-LM Bucket Overlap Reference And Resident Slot Correction
+
+```text
+Reference:
+  Downloaded NVIDIA Megatron-LM into third_party/Megatron-LM for implementation
+  reference.
+
+  Source commit:
+    d1410e15e164923f23b8e1a3384bf22c29640fcc
+
+  Relevant implementation points:
+    megatron/core/distributed/distributed_data_parallel.py
+      - links bucket groups so the next parameter gather can be dispatched while
+        the current bucket is used for compute.
+
+    megatron/core/distributed/param_and_grad_buffer.py
+      - groups parameters and gradients into buckets and tracks asynchronous
+        param gather / grad sync handles.
+
+    megatron/core/distributed/fsdp/src/megatron_fsdp/param_and_grad_buffer.py
+      - uses bucket_status, param_gather_event_map, wait_bucket_ready, and
+        release_bucket to keep current/future parameter buckets separate and
+        to avoid releasing buckets that are still communicating or in use.
+
+Correction for this project:
+  The previous implementation made gpu_resident_chunk_layers serve both as:
+    1. current compute/materialize chunk size
+    2. total GPU parameter slot capacity
+
+  This makes H2D prefetch ineffective. With chunk=4 and total slot capacity=4,
+  the current chunk occupies all slots, so the next chunk has no room to be
+  prefetched and the pipeline degenerates toward synchronous materialize/compute.
+
+  New rule:
+    gpu_resident_chunk_layers:
+      current compute/materialize chunk size only.
+
+    h2d_prefetch_distance_layers:
+      future layer budget that may be prefetched while current chunk computes.
+
+    resident parameter slot capacity:
+      gpu_resident_chunk_layers + h2d_prefetch_distance_layers
+
+    H2D staging slot capacity:
+      same as resident parameter slot capacity.
+
+  Prefetch scheduler rule:
+    Only enqueue a future chunk when free_parameter_transfer_slots is at least
+    future_chunk.size. This avoids starting a block=False H2D prefetch that
+    acquires some layer slots and then blocks waiting for the remaining slots.
+
+Expected effect:
+  current chunk and future chunk can coexist, allowing H2D to overlap with GPU
+  compute instead of waiting until current chunk eviction.
+```
+
+## 2026-06-19 Production Training Control Surface Simplification
+
+```text
+Confirmed correction:
+  Public GUI/CLI training controls must not expose the old low-level knobs:
+    train_layer_window_size
+    train_layer_window_steps
+    gradient_bucket_layers
+    gpu_resident_chunk_layers
+    checkpoint_recompute_layers
+    h2d_prefetch_distance_layers
+    backbone_prefetch_layers
+    pinned_memory_budget_gb
+    resident_vram_limit_gb
+    cuda_safety_margin_gb
+
+  The only user-facing resource control retained for the production training
+  parameter pipeline is:
+    max_resident_parameter_gb
+
+Meaning:
+  max_resident_parameter_gb defines the maximum main-backbone parameter bytes
+  that may be resident/materialized for the GPU parameter pipeline. A value of
+  0 means automatic derivation.
+
+Internal derivation:
+  The trainer derives the actual bucket window, H2D prefetch distance,
+  checkpoint recompute chunk, and gradient bucket capacity from:
+    - contiguous parameter bucket layout;
+    - largest bucket byte size;
+    - max_resident_parameter_gb when provided;
+    - conservative internal defaults when max_resident_parameter_gb is 0.
+
+Implementation requirement:
+  Old public parameters and compatibility aliases are removed from the GUI and
+  production CLI. They may remain only as internal schedule fields needed by
+  the training implementation, not as client-visible controls.
+```
+
+## 2026-06-19 Megatron-Style Parameter Bucket/View Implementation
+
+```text
+Implementation direction:
+  CPU master parameters are packed into contiguous bucket storages. Individual
+  parameter tensors are views into those storages, similar to Megatron's
+  param-and-grad-buffer design.
+
+  The GPU transfer path loads by bucket instead of copying every parameter
+  tensor independently:
+    CPU bucket storage -> GPU slot storage -> parameter views bound into model
+
+  Subset stores created for a layer/window must preserve views into the parent
+  bucket storage rather than repacking tensors. This keeps the chain suitable
+  for H2D/D2H bucket traversal and avoids scattered copies.
+
+Production rule:
+  Parameter residency is controlled by bucket bytes and max_resident_parameter_gb.
+  The client does not manually decide layer chunk size, prefetch distance, or
+  recompute granularity. Those values are derived by the trainer and printed as
+  a concise derived schedule line for diagnosis.
+
+Verification requirement:
+  After code changes, run unit tests and one short training-main-process test.
+  The purpose is to ensure the production training process still starts, builds
+  its parameter store, derives the schedule, and enters the train loop normally.
+```
+
+## 2026-06-19 Production Bucket Gradient Path And Resident Limit Enforcement
+
+```text
+Implemented correction:
+  The production Qwen training step now treats the async D2H gradient path as
+  the only valid main-backbone optimizer path.
+
+  Gradient capture groups parameters by CpuMasterParameterStore bucket layout:
+    parameter name -> bucket_index -> preallocated CPU/pinned gradient slot
+
+  GradientBucketSlot metrics now include:
+    bucket_index
+
+  layer_index and layer_type remain as readable metadata only. They no longer
+  define the production D2H/CPU Adam grouping boundary.
+
+Removed path:
+  The explicit layer-gradient fallback in qwen_window_training was deleted.
+  If a supervised step produces no captured gradients, the trainer raises an
+  error instead of silently using a slower or semantically different path.
+
+Resident hard limit:
+  production-session-train now passes a concrete max_materialized_bytes value
+  into train_qwen_rotating_schedule.
+
+  The value is derived from:
+    estimate_resident_parameter_slot_layers(derived_schedule)
+    * max(backbone_parameter_bucket_bytes)
+
+  This makes the internally derived max_resident_parameter_gb schedule an
+  enforceable resident manager limit, not only a printed diagnostic.
+
+Verification requirement:
+  Unit tests must cover:
+    async captured gradient bucket_index output;
+    multi-tensor bucket capture;
+    production CLI passing resident max_materialized_bytes.
+
+  After these tests pass, run a short production-session-train process against
+  local session data to confirm the training main process still starts and
+  completes a minimal train loop.
+```
+
+## 2026-06-19 Byte-Capacity Parameter Buckets
+
+```text
+Confirmed implementation update:
+  CpuMasterParameterStore now defaults to byte-capacity parameter buckets instead
+  of layer-count buckets.
+
+  Default bucket capacity:
+    DEFAULT_PARAMETER_BUCKET_MAX_BYTES = 512 MiB
+
+  Bucket construction rule:
+    - preserve model.named_parameters() order;
+    - append tensors into the current contiguous CPU uint8 bucket until the next
+      tensor would exceed bucket_max_bytes;
+    - if one tensor is larger than bucket_max_bytes, that tensor owns a bucket by
+      itself;
+    - bucket prev/next links follow this byte bucket chain.
+
+Resident/H2D update:
+  Resident materialization with transfer slots now asks the current store subset
+  for visible_bucket_indices() instead of deriving buckets directly from
+  window.layer_indices.
+
+  LayerWindow still defines which model layers are being visited/trained, but
+  the H2D transfer unit is now the contiguous parameter bucket.
+
+Compatibility boundary:
+  The Qwen layer execution path still enters resident materialization by layer
+  chunk. Therefore the resident hard limit must be no smaller than the larger of:
+    - resident_bucket_slots * max(parameter_bucket_bytes);
+    - the maximum currently materialized layer-window parameter bytes.
+
+  This keeps the current production path honest while the next optimization
+  stage moves parameter gather/evict closer to per-module/per-bucket hooks.
+
+CLI/log wording:
+  The derived schedule log now reports:
+    resident_bucket_slots
+    current_bucket_slots
+    prefetch_bucket_slots
+
+  Old helper names remain only as compatibility aliases inside Python code.
+```
+
+## 2026-06-19 Megatron-Like Lazy Parameter Bucket Runtime
+
+```text
+Confirmed goal:
+  Move the Qwen training compute path closer to Megatron-style parameter gather:
+  parameters should be gathered when the current compute module needs them,
+  while later parameter buckets are prefetched by the runtime.
+
+Implemented scope:
+  The first production implementation uses contiguous CpuMasterParameterStore
+  parameter buckets as the gather unit.
+
+  It does not yet split every individual nn.Parameter into an independent slot.
+  The current unit is:
+    contiguous parameter bucket -> GPU slot -> module direct-parameter demand
+
+Runtime behavior:
+  MultiLayerWindowResidentManager now exposes lazy_parameter_window().
+
+  Entering a lazy window:
+    - loads the CPU master store and bucket layout;
+    - registers forward_pre_hook on modules that directly own parameters in the
+      current window;
+    - does not immediately H2D all parameters in the window.
+
+  When a module is about to compute:
+    - runtime waits for the buckets that contain that module's direct
+      parameters;
+    - post_materialize runs for those ready bucket names only;
+    - gradient capture is registered after a bucket becomes real;
+    - the next visible bucket is prefetched if a transfer slot is free.
+
+  Closing the lazy window:
+    - waits pending bucket transfers;
+    - evicts all window parameters back to meta;
+    - records the slot reuse event and releases transfer slots.
+
+Qwen integration:
+  Lazy bucket runtime is now wired into:
+    - no_grad prefix/suffix chunk replay;
+    - non-checkpoint grad window execution when keep_resident_on_grad is false;
+    - checkpoint forward and checkpoint recompute paths.
+
+  The normal eager materialize path remains for configurations without shared
+  parameter transfer slots, and for keep_resident_on_grad cases that still need
+  cross-backward resident semantics.
+
+Manual Qwen linear-attention path:
+  The read-only training cache path manually reads Qwen linear-attention
+  parameters such as A_log, dt_bias, conv1d.weight and conv1d.bias.
+
+  Because these reads can bypass PyTorch child-module forward hooks, the Qwen
+  hand-written paths now receive a parameter runtime and explicitly call
+  ensure_module() before direct parameter access.
+
+Current boundary:
+  This stage overlaps H2D with compute at bucket/module granularity but still
+  keeps the resident hard-limit estimate conservative for the whole active
+  window. The next deeper Megatron step can lower the hard limit by making
+  bucket eviction happen immediately after safe module-level use and by adding
+  per-parameter/per-bucket autograd hooks for backward-side gather/evict.
+
+Verification:
+  Added a resident-manager unit test where a single layer owns two modules split
+  across two parameter buckets. The lazy window enters with both parameters on
+  meta and only loads buckets when the module is executed.
+
+  Passed:
+    .\.venv\Scripts\python.exe -m py_compile guipilot\guipilot\training\resident_window.py guipilot\guipilot\training\qwen_window_training.py
+    .\.venv\Scripts\python.exe -m pytest tests\test_resident_window.py -q
+    .\.venv\Scripts\python.exe -m pytest tests\test_qwen_window_training.py -q
+    .\.venv\Scripts\python.exe -m pytest -q
+```
+
+## 2026-06-19 Megatron-Like Rolling Linked-List Bucket Runtime
+
+```text
+Finalized requirement:
+  The production resident parameter path must behave like a bounded rolling
+  linked-list of contiguous parameter buckets.
+
+  It must not wait for a whole layer window to materialize, and it must not keep
+  every bucket in the active window resident until the end if there is a safe
+  earlier release point.
+
+Forward H2D rule:
+  On lazy window enter, the runtime walks visible_bucket_indices() in bucket
+  chain order and starts H2D until the GPU parameter slot ring is full.
+
+  When compute reaches a module:
+    - ensure_module() waits for the bucket(s) directly owned by that module;
+    - after a slot is released, the prefetch cursor continues walking the bucket
+      chain until the slot ring is full again.
+
+no_grad / replay release rule:
+  no_grad forward does not need parameter values for autograd.
+
+  Therefore, before computing bucket N, all earlier loaded buckets in the same
+  lazy window may be evicted to meta and their GPU parameter slots may be
+  released with a CUDA reuse event.
+
+  The H2D stream must wait on that reuse event before overwriting the slot.
+
+grad-enabled release rule:
+  A grad-enabled forward cannot blindly release and overwrite a weight slot
+  after the module forward, because PyTorch backward may need that same weight
+  value to compute grad_input.
+
+  The implemented solution uses torch.autograd.graph.saved_tensors_hooks:
+    - pack_hook detects tensors backed by a resident parameter bucket slot;
+    - instead of saving the GPU tensor directly, it stores a bucket token:
+        bucket_index, dtype, shape, stride, offset_elements;
+    - the forward bucket can then be evicted/released after the module is
+      crossed;
+    - unpack_hook re-H2D loads the original bucket from CPU master and returns
+      an as_strided view matching the saved tensor.
+
+  This preserves autograd semantics while still allowing forward-side slot
+  reuse.
+
+Backward release rule:
+  _EvictedParameterGradientCapture now supports register_bucket_complete_callback().
+
+  When all gradients for a parameter bucket have arrived:
+    - the callback releases the reloaded parameter bucket slot;
+    - the release records a CUDA event before the slot can be reused;
+    - the CPU AdamW consumer receives only complete parameter buckets.
+
+  Incomplete active buckets are no longer silently enqueued at finish_async().
+  Closing an incomplete bucket raises an error, because partial CPU Adam updates
+  would violate training semantics.
+
+Qwen integration:
+  saved_tensors_context() is active around lazy grad-enabled compute in:
+    - non-checkpoint grad window execution;
+    - checkpoint backward recompute execution.
+
+  no_grad prefix/replay paths use rolling release without saved tensor hooks.
+
+Test coverage:
+  Added resident runtime test:
+    capacity=1, two parameter buckets in one layer, no_grad forward releases the
+    first bucket before loading the second.
+
+  Added resident backward test:
+    capacity=1, grad-enabled forward saves bucket tokens, releases forward
+    buckets, backward reloads required bucket values, and gradient hooks release
+    buckets after completion.
+
+  Added Qwen checkpoint test:
+    checkpoint recompute with capacity=1 and two parameter buckets completes
+    backward, updates CPU AdamW for both buckets, releases all GPU parameter
+    slots, and leaves model parameters on meta.
+
+Verification:
+  Passed:
+    .\.venv\Scripts\python.exe -m pytest tests\test_resident_window.py tests\test_qwen_window_training.py -q
+    .\.venv\Scripts\python.exe -m pytest -q
+    .\.venv\Scripts\python.exe -m pytest tests\test_qwen_window_training.py::test_qwen_train_loop_uses_shared_master_store_for_manager_and_optimizer -q
+```

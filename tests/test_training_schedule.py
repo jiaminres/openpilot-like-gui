@@ -17,8 +17,7 @@ def test_default_training_windows_match_confirmed_plan():
   assert config.gpu_resident_chunk_layers == 1
   assert config.checkpoint_recompute_layers == 4
   assert config.h2d_prefetch_distance_layers == 1
-  assert config.backbone_prefetch_layers == 1
-  assert estimate_resident_parameter_slot_layers(config) == 1
+  assert estimate_resident_parameter_slot_layers(config) == 2
 
 
 def test_qwen36_layer_type_pattern():
@@ -43,11 +42,10 @@ def test_schedule_splits_residency_and_checkpoint_recompute_layers():
 
   assert config.gpu_resident_chunk_layers == 1
   assert config.checkpoint_recompute_layers == 4
-  assert config.backbone_prefetch_layers == 1
-  assert estimate_resident_parameter_slot_layers(config) == 1
+  assert estimate_resident_parameter_slot_layers(config) == 2
 
 
-def test_schedule_resident_and_h2d_stage_capacity_follow_resident_chunk_only():
+def test_schedule_resident_and_h2d_stage_capacity_include_prefetch_distance():
   config = TrainingScheduleConfig(
     train_layer_window_size=6,
     gpu_resident_chunk_layers=3,
@@ -57,27 +55,8 @@ def test_schedule_resident_and_h2d_stage_capacity_follow_resident_chunk_only():
 
   config.validate()
 
-  assert estimate_resident_parameter_slot_layers(config) == 3
-  assert estimate_h2d_staging_slot_layers(config) == 3
-
-
-def test_schedule_legacy_backbone_prefetch_alias_fills_both_chunk_sizes():
-  config = TrainingScheduleConfig(backbone_prefetch_layers=2)
-
-  config.validate()
-
-  assert config.gpu_resident_chunk_layers == 2
-  assert config.checkpoint_recompute_layers == 2
-  assert config.backbone_prefetch_layers == 2
-
-
-def test_schedule_rejects_combining_legacy_alias_with_new_chunk_args():
-  with pytest.raises(ValueError, match="deprecated alias"):
-    TrainingScheduleConfig(
-      gpu_resident_chunk_layers=3,
-      checkpoint_recompute_layers=4,
-      backbone_prefetch_layers=2,
-    )
+  assert estimate_resident_parameter_slot_layers(config) == 8
+  assert estimate_h2d_staging_slot_layers(config) == 8
 
 
 def test_schedule_rejects_nonpositive_chunk_sizes():
@@ -86,4 +65,4 @@ def test_schedule_rejects_nonpositive_chunk_sizes():
   with pytest.raises(ValueError, match="checkpoint_recompute_layers"):
     TrainingScheduleConfig(checkpoint_recompute_layers=0).validate()
   with pytest.raises(ValueError, match="h2d_prefetch_distance_layers"):
-    TrainingScheduleConfig(h2d_prefetch_distance_layers=0).validate()
+    TrainingScheduleConfig(h2d_prefetch_distance_layers=-1).validate()

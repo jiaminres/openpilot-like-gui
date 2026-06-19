@@ -9,6 +9,9 @@ from torch import nn
 from guipilot.training.layers import parameter_layer_index
 
 
+DEFAULT_PARAMETER_BUCKET_MAX_BYTES = 512 * 1024 * 1024
+
+
 @dataclass(frozen=True, slots=True)
 class ParameterSpec:
   # name 是参数在 model.named_parameters() 中的完整路径。
@@ -56,14 +59,128 @@ class ParameterPinningPlan:
   skipped_bytes: int
 
 
+@dataclass(frozen=True, slots=True)
+class ParameterBucketTensorSpec:
+  # name 是参数完整名。
+  name: str
+  # shape 是参数原始形状。
+  shape: tuple[int, ...]
+  # dtype 是参数在 CPU master 中的 dtype。
+  dtype: torch.dtype
+  # numel 是参数元素数。
+  numel: int
+  # layer_index 是主干层号；非主干为 None。
+  layer_index: int | None
+  # bucket_index 是该参数所在的连续 bucket 编号。
+  bucket_index: int
+  # offset_bytes 是该参数在 bucket storage 内的字节偏移。
+  offset_bytes: int
+  # num_bytes 是该参数占用的字节数。
+  num_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class ParameterBucket:
+  # index 是 bucket 在完整参数链中的编号。
+  index: int
+  # names 是 bucket 内参数名，顺序等于连续 storage 中的布局顺序。
+  names: tuple[str, ...]
+  # layer_indices 是 bucket 覆盖的主干层号；非主干 bucket 为空。
+  layer_indices: tuple[int, ...]
+  # tensor_specs 描述每个参数在 bucket storage 中的 view。
+  tensor_specs: tuple[ParameterBucketTensorSpec, ...]
+  # total_bytes 是 bucket storage 的有效字节数。
+  total_bytes: int
+  # prev_bucket_index 指向执行链上的前一个 bucket。
+  prev_bucket_index: int | None
+  # next_bucket_index 指向执行链上的后一个 bucket。
+  next_bucket_index: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class ParameterBucketLayout:
+  # buckets 是按执行顺序排列的 bucket 链。
+  buckets: tuple[ParameterBucket, ...]
+  # specs_by_name 用参数名快速定位 bucket offset。
+  specs_by_name: dict[str, ParameterBucketTensorSpec]
+
+  @property
+  def total_bytes(self) -> int:
+    # 总字节数等于所有 bucket 字节数之和。
+    return sum(bucket.total_bytes for bucket in self.buckets)
+
+  @property
+  def max_bucket_bytes(self) -> int:
+    # 空布局返回 0。
+    return max((bucket.total_bytes for bucket in self.buckets), default=0)
+
+  def bucket_for_name(self, name: str) -> ParameterBucket:
+    # 先按参数名找到 spec，再取对应 bucket。
+    spec = self.specs_by_name[name]
+    return self.buckets[spec.bucket_index]
+
+  def bucket_indices_for_layers(self, layer_indices: Iterable[int]) -> tuple[int, ...]:
+    # layers 是目标主干层集合。
+    layers = set(int(layer_index) for layer_index in layer_indices)
+    # 按 bucket 链顺序返回覆盖这些层的 bucket。
+    return tuple(
+      bucket.index
+      for bucket in self.buckets
+      if any(layer_index in layers for layer_index in bucket.layer_indices)
+    )
+
+  def bucket_indices_for_names(self, names: Iterable[str]) -> tuple[int, ...]:
+    selected_names = set(names)
+    selected_bucket_indices = {
+      spec.bucket_index
+      for name, spec in self.specs_by_name.items()
+      if name in selected_names
+    }
+    return tuple(
+      bucket.index
+      for bucket in self.buckets
+      if bucket.index in selected_bucket_indices
+    )
+
+
 class CpuMasterParameterStore:
   """保存窗口训练所需的 CPU master 参数镜像。"""
 
-  def __init__(self, tensors: dict[str, torch.Tensor], specs: dict[str, ParameterSpec]):
-    # _tensors 持有真正的 CPU 参数张量，可能是 pinned 或 pageable。
+  def __init__(
+    self,
+    tensors: dict[str, torch.Tensor],
+    specs: dict[str, ParameterSpec],
+    *,
+    bucket_layout: ParameterBucketLayout | None = None,
+    bucket_storages: tuple[torch.Tensor, ...] = (),
+    pack_buckets: bool = True,
+    bucket_layer_count: int = 1,
+    bucket_max_bytes: int | None = DEFAULT_PARAMETER_BUCKET_MAX_BYTES,
+  ):
+    # 默认把 CPU master 参数打包成连续 bucket；subset 会关闭打包以共享父 store 的 view。
+    if pack_buckets:
+      tensors, specs, bucket_layout, bucket_storages = _pack_parameter_tensors_into_buckets(
+        tensors,
+        specs,
+        bucket_layer_count=bucket_layer_count,
+        bucket_max_bytes=bucket_max_bytes,
+      )
+    elif bucket_layout is None:
+      # 兼容非打包构造路径，仍生成 bucket 元数据便于调度查询。
+      bucket_layout = _build_external_parameter_bucket_layout(
+        tensors,
+        specs,
+        bucket_layer_count=bucket_layer_count,
+        bucket_max_bytes=bucket_max_bytes,
+      )
+    # _tensors 持有 CPU 参数 view；生产路径中这些 view 指向 _bucket_storages。
     self._tensors = tensors
     # _specs 持有每个参数的形状、层号和 pinned 状态。
     self._specs = specs
+    # _bucket_layout 描述参数 bucket 链和每个参数的 offset。
+    self._bucket_layout = bucket_layout
+    # _bucket_storages 是连续 CPU 参数数组，每个参数都是其中一段 view。
+    self._bucket_storages = bucket_storages
 
   @classmethod
   def from_model(
@@ -73,6 +190,8 @@ class CpuMasterParameterStore:
     dtype: torch.dtype = torch.bfloat16,
     pin_backbone_layers: int = 0,
     names: Iterable[str] | None = None,
+    bucket_layer_count: int = 1,
+    bucket_max_bytes: int | None = DEFAULT_PARAMETER_BUCKET_MAX_BYTES,
   ) -> "CpuMasterParameterStore":
     # tensors 累积从模型参数复制出的 CPU master 张量。
     tensors: dict[str, torch.Tensor] = {}
@@ -127,13 +246,33 @@ class CpuMasterParameterStore:
       if missing:
         # 直接失败，避免 store 静默缺少后续训练需要的参数。
         raise KeyError(f"Model is missing selected parameters: {sorted(missing)}")
-    # 返回持有 CPU master 张量和元数据的 store。
-    return cls(tensors, specs)
+    # 返回持有连续 CPU master bucket 和参数 view 的 store。
+    return cls(
+      tensors,
+      specs,
+      bucket_layer_count=bucket_layer_count,
+      bucket_max_bytes=bucket_max_bytes,
+    )
 
   @property
   def names(self) -> tuple[str, ...]:
     # names 按 dict 插入顺序返回，保持与模型参数遍历顺序一致。
     return tuple(self._tensors.keys())
+
+  @property
+  def bucket_layout(self) -> ParameterBucketLayout:
+    # 返回 Megatron 风格参数 bucket 链布局。
+    return self._bucket_layout
+
+  @property
+  def bucket_count(self) -> int:
+    # 返回当前 store 可见的 bucket 数。
+    return len(self._bucket_layout.buckets)
+
+  @property
+  def bucket_storages(self) -> tuple[torch.Tensor, ...]:
+    # 返回连续 CPU bucket storage。
+    return self._bucket_storages
 
   def subset(self, names: Iterable[str]) -> "CpuMasterParameterStore":
     # selected 固定调用方请求的参数名顺序。
@@ -144,10 +283,13 @@ class CpuMasterParameterStore:
     if missing:
       # 直接失败，避免返回不完整 subset。
       raise KeyError(f"Parameter store missing tensors: {missing}")
-    # 构造只共享指定张量引用和 spec 的子 store。
+    # 构造只共享指定张量 view 和 spec 的子 store；不重新打包，避免断开全局 master buffer。
     return CpuMasterParameterStore(
       {name: self._tensors[name] for name in selected},
       {name: self._specs[name] for name in selected},
+      bucket_layout=self._bucket_layout,
+      bucket_storages=self._bucket_storages,
+      pack_buckets=False,
     )
 
   def tensor(self, name: str) -> torch.Tensor:
@@ -163,6 +305,33 @@ class CpuMasterParameterStore:
     layers = set(layer_indices)
     # 只返回 layer_index 落在集合内的参数名，非主干参数不会被选中。
     return tuple(name for name, spec in self._specs.items() if spec.layer_index in layers)
+
+  def bucket_indices_for_layers(self, layer_indices: Iterable[int]) -> tuple[int, ...]:
+    # 按 bucket 链顺序返回覆盖目标层的 bucket 下标。
+    return self._bucket_layout.bucket_indices_for_layers(layer_indices)
+
+  def bucket_indices_for_names(self, names: Iterable[str]) -> tuple[int, ...]:
+    return self._bucket_layout.bucket_indices_for_names(names)
+
+  def visible_bucket_indices(self) -> tuple[int, ...]:
+    return self._bucket_layout.bucket_indices_for_names(self._tensors)
+
+  def bucket_names(self, bucket_index: int) -> tuple[str, ...]:
+    # 返回指定 bucket 中属于当前 store 的参数名。
+    bucket = self._bucket_layout.buckets[bucket_index]
+    return tuple(name for name in bucket.names if name in self._tensors)
+
+  def bucket_storage(self, bucket_index: int) -> torch.Tensor:
+    # 返回连续 CPU master bucket storage。
+    if not self._bucket_storages:
+      # 非打包兼容路径没有底层连续数组。
+      raise RuntimeError("Parameter store was not constructed with contiguous bucket storages")
+    return self._bucket_storages[bucket_index]
+
+  def bucket_tensor_specs(self, bucket_index: int) -> tuple[ParameterBucketTensorSpec, ...]:
+    # 返回指定 bucket 中属于当前 store 的参数 view 元数据。
+    bucket = self._bucket_layout.buckets[bucket_index]
+    return tuple(spec for spec in bucket.tensor_specs if spec.name in self._tensors)
 
   def summary(self) -> ParameterStoreSummary:
     # total 统计 store 中所有参数元素数。
@@ -190,6 +359,13 @@ class CpuMasterParameterStore:
     if budget_bytes < 0:
       # 负预算是调用方配置错误，不能解释为 0。
       raise ValueError("budget_bytes cannot be negative")
+    # 连续 bucket 布局下，pinning 以 bucket 为单位，避免同一 bucket 被拆散。
+    if self._bucket_storages:
+      return _plan_bucket_pinning_by_budget(
+        self,
+        budget_bytes,
+        preferred_layer_indices=preferred_layer_indices,
+      )
     # selected 记录预算内可以 pin 或已 pinned 的参数名。
     selected: list[str] = []
     # skipped 记录预算不足时被保留为 pageable 的参数名。
@@ -233,6 +409,10 @@ class CpuMasterParameterStore:
     )
 
   def pin_by_plan(self, plan: ParameterPinningPlan) -> ParameterPinningPlan:
+    # 连续 bucket store 必须按 bucket pin，保持所有参数 view 仍来自同一个数组。
+    if self._bucket_storages:
+      return _pin_buckets_by_plan(self, plan)
+
     # pinned_bytes 只统计本次实际从 pageable 转为 pinned 的新增字节。
     pinned_bytes = 0
     # 按计划逐个参数执行 pin_memory。
@@ -414,6 +594,394 @@ class CpuMasterParameterStore:
     for name, tensor in state.items():
       # tensor: checkpoint dtype/device -> 当前 master dtype/device，同形状 copy_。
       self._tensors[name].copy_(tensor.to(dtype=self._tensors[name].dtype))
+
+
+def _pack_parameter_tensors_into_buckets(
+  tensors: dict[str, torch.Tensor],
+  specs: dict[str, ParameterSpec],
+  *,
+  bucket_layer_count: int,
+  bucket_max_bytes: int | None,
+) -> tuple[dict[str, torch.Tensor], dict[str, ParameterSpec], ParameterBucketLayout, tuple[torch.Tensor, ...]]:
+  # bucket_layer_count 控制一个连续参数 bucket 覆盖多少个主干 layer。
+  if bucket_layer_count <= 0:
+    # 非正 layer 数无法构造 bucket 分组。
+    raise ValueError("bucket_layer_count must be positive")
+  # groups 是按执行顺序排列的参数名分组。
+  groups = _parameter_bucket_groups(
+    tensors,
+    specs,
+    bucket_layer_count=bucket_layer_count,
+    bucket_max_bytes=bucket_max_bytes,
+  )
+  # packed_tensors 保存每个参数在连续 bucket storage 中的 view。
+  packed_tensors: dict[str, torch.Tensor] = {}
+  # packed_specs 会同步 pinned 状态。
+  packed_specs: dict[str, ParameterSpec] = {}
+  # bucket_storages 保存每个 bucket 的 uint8 CPU storage。
+  bucket_storages: list[torch.Tensor] = []
+  # bucket_specs_by_name 保存全局参数到 bucket spec 的映射。
+  bucket_specs_by_name: dict[str, ParameterBucketTensorSpec] = {}
+  # pending_buckets 先暂存不含 prev/next 的数据，最后统一补链。
+  pending_buckets: list[tuple[tuple[str, ...], tuple[int, ...], tuple[ParameterBucketTensorSpec, ...], int]] = []
+
+  # 逐 bucket 打包参数。
+  for bucket_index, names in enumerate(groups):
+    # offset 是 bucket 内下一个参数可写入的字节位置。
+    offset = 0
+    # tensor_specs 累积当前 bucket 的参数 view 元数据。
+    tensor_specs: list[ParameterBucketTensorSpec] = []
+    # layer_indices 记录当前 bucket 覆盖的主干层。
+    layer_indices = tuple(
+      sorted(
+        {
+          int(specs[name].layer_index)
+          for name in names
+          if specs[name].layer_index is not None
+        }
+      )
+    )
+    # 先计算每个参数 offset 和 bucket 总大小。
+    for name in names:
+      # tensor 必须存在且在 CPU。
+      tensor = tensors[name]
+      if tensor.device.type != "cpu":
+        # CPU master bucket 不能接收非 CPU tensor。
+        raise RuntimeError(f"Cannot pack non-CPU tensor {name} into CPU master bucket")
+      # 打包前要求 contiguous，避免 view 语义和实际 storage 不一致。
+      source = tensor.contiguous()
+      # 如果 contiguous 产生新张量，用它替换本地来源。
+      tensors[name] = source
+      # item_size 用于 offset 对齐。
+      item_size = source.element_size()
+      # offset 按 dtype 字节数对齐，保证 uint8 storage 可以 view 成原 dtype。
+      offset = _align_to(offset, item_size)
+      # num_bytes 是当前参数字节数。
+      num_bytes = source.numel() * item_size
+      # 保存参数 view spec。
+      tensor_spec = ParameterBucketTensorSpec(
+        name=name,
+        shape=tuple(source.shape),
+        dtype=source.dtype,
+        numel=source.numel(),
+        layer_index=specs[name].layer_index,
+        bucket_index=bucket_index,
+        offset_bytes=offset,
+        num_bytes=num_bytes,
+      )
+      tensor_specs.append(tensor_spec)
+      bucket_specs_by_name[name] = tensor_spec
+      # 前进到下一个参数。
+      offset += num_bytes
+
+    # bucket_bytes 是当前 bucket 的连续 storage 长度。
+    bucket_bytes = offset
+    # 如果该 bucket 所有源参数都已 pinned，则尝试创建 pinned storage。
+    should_pin_bucket = bool(names) and all(tensors[name].is_pinned() for name in names)
+    # 分配 bucket storage。
+    storage = _empty_cpu_uint8_storage(bucket_bytes, pin_memory=should_pin_bucket)
+    # 把每个源参数复制到 storage view，并把 _tensors 替换为 view。
+    for tensor_spec in tensor_specs:
+      # view 是 CPU master 参数真正持有的 storage view。
+      view = _parameter_bucket_storage_view(storage, tensor_spec)
+      # copy_ 保存原参数值。
+      view.copy_(tensors[tensor_spec.name])
+      # 保存 view。
+      packed_tensors[tensor_spec.name] = view
+      # spec 的 pinned 状态以最终 storage view 为准。
+      packed_specs[tensor_spec.name] = replace(specs[tensor_spec.name], pinned=view.is_pinned())
+    # 保存 bucket storage。
+    bucket_storages.append(storage)
+    # 暂存 bucket 元数据。
+    pending_buckets.append((tuple(names), layer_indices, tuple(tensor_specs), bucket_bytes))
+
+  # 构造带 prev/next 指针的 bucket 链。
+  buckets: list[ParameterBucket] = []
+  for index, (names, layer_indices, tensor_specs, total_bytes) in enumerate(pending_buckets):
+    # 前后 bucket 指针用于链式 H2D/D2H 调度。
+    prev_index = index - 1 if index > 0 else None
+    next_index = index + 1 if index + 1 < len(pending_buckets) else None
+    buckets.append(
+      ParameterBucket(
+        index=index,
+        names=names,
+        layer_indices=layer_indices,
+        tensor_specs=tensor_specs,
+        total_bytes=total_bytes,
+        prev_bucket_index=prev_index,
+        next_bucket_index=next_index,
+      )
+    )
+  # 返回打包后的 view store。
+  return (
+    packed_tensors,
+    packed_specs,
+    ParameterBucketLayout(buckets=tuple(buckets), specs_by_name=bucket_specs_by_name),
+    tuple(bucket_storages),
+  )
+
+
+def _build_external_parameter_bucket_layout(
+  tensors: dict[str, torch.Tensor],
+  specs: dict[str, ParameterSpec],
+  *,
+  bucket_layer_count: int,
+  bucket_max_bytes: int | None,
+) -> ParameterBucketLayout:
+  # 外部 layout 只建立 offset 元数据，不重新分配 storage。
+  groups = _parameter_bucket_groups(
+    tensors,
+    specs,
+    bucket_layer_count=bucket_layer_count,
+    bucket_max_bytes=bucket_max_bytes,
+  )
+  buckets: list[ParameterBucket] = []
+  specs_by_name: dict[str, ParameterBucketTensorSpec] = {}
+  for bucket_index, names in enumerate(groups):
+    # offset 是虚拟 bucket 内字节位置。
+    offset = 0
+    tensor_specs: list[ParameterBucketTensorSpec] = []
+    layer_indices = tuple(
+      sorted(
+        {
+          int(specs[name].layer_index)
+          for name in names
+          if specs[name].layer_index is not None
+        }
+      )
+    )
+    for name in names:
+      tensor = tensors[name]
+      item_size = tensor.element_size()
+      offset = _align_to(offset, item_size)
+      num_bytes = tensor.numel() * item_size
+      tensor_spec = ParameterBucketTensorSpec(
+        name=name,
+        shape=tuple(tensor.shape),
+        dtype=tensor.dtype,
+        numel=tensor.numel(),
+        layer_index=specs[name].layer_index,
+        bucket_index=bucket_index,
+        offset_bytes=offset,
+        num_bytes=num_bytes,
+      )
+      tensor_specs.append(tensor_spec)
+      specs_by_name[name] = tensor_spec
+      offset += num_bytes
+    buckets.append(
+      ParameterBucket(
+        index=bucket_index,
+        names=tuple(names),
+        layer_indices=layer_indices,
+        tensor_specs=tuple(tensor_specs),
+        total_bytes=offset,
+        prev_bucket_index=bucket_index - 1 if bucket_index > 0 else None,
+        next_bucket_index=bucket_index + 1 if bucket_index + 1 < len(groups) else None,
+      )
+    )
+  return ParameterBucketLayout(buckets=tuple(buckets), specs_by_name=specs_by_name)
+
+
+def _parameter_bucket_groups(
+  tensors: dict[str, torch.Tensor],
+  specs: dict[str, ParameterSpec],
+  *,
+  bucket_layer_count: int,
+  bucket_max_bytes: int | None,
+) -> tuple[tuple[str, ...], ...]:
+  if bucket_max_bytes is not None:
+    return _parameter_bucket_groups_by_bytes(
+      tensors,
+      specs,
+      bucket_max_bytes=bucket_max_bytes,
+    )
+  # group_map 按 key 聚合参数名。
+  group_map: dict[tuple[int, int | str], list[str]] = {}
+  # 按 tensors 插入顺序遍历，保持同一 bucket 内参数顺序稳定。
+  for name in tensors:
+    # spec 必须存在。
+    spec = specs[name]
+    # 主干按连续 layer 分桶，非主干每个参数独立分桶并排在主干之后。
+    if spec.layer_index is None:
+      # group type 1 表示非主干。
+      group_key: tuple[int, int | str] = (1, name)
+    else:
+      # group type 0 表示主干层 bucket。
+      group_key = (0, int(spec.layer_index) // bucket_layer_count)
+    group_map.setdefault(group_key, []).append(name)
+  # 返回按执行顺序排序的分组。
+  return tuple(tuple(group_map[key]) for key in sorted(group_map))
+
+
+def _parameter_bucket_groups_by_bytes(
+  tensors: dict[str, torch.Tensor],
+  specs: dict[str, ParameterSpec],
+  *,
+  bucket_max_bytes: int,
+) -> tuple[tuple[str, ...], ...]:
+  if bucket_max_bytes <= 0:
+    raise ValueError("bucket_max_bytes must be positive")
+  del specs
+  groups: list[tuple[str, ...]] = []
+  current_names: list[str] = []
+  current_bytes = 0
+  for name, tensor in tensors.items():
+    item_size = tensor.element_size()
+    aligned_offset = _align_to(current_bytes, item_size)
+    tensor_bytes = tensor.numel() * item_size
+    next_bytes = aligned_offset + tensor_bytes
+    if current_names and next_bytes > bucket_max_bytes:
+      groups.append(tuple(current_names))
+      current_names = []
+      current_bytes = 0
+      aligned_offset = 0
+      next_bytes = tensor_bytes
+    current_names.append(name)
+    current_bytes = next_bytes
+  if current_names:
+    groups.append(tuple(current_names))
+  return tuple(groups)
+
+
+def _empty_cpu_uint8_storage(size_bytes: int, *, pin_memory: bool) -> torch.Tensor:
+  # 空 bucket 仍返回长度 0 storage。
+  if size_bytes < 0:
+    # 负容量无意义。
+    raise ValueError("size_bytes cannot be negative")
+  # 需要 pinned 时先尝试 pinned 分配。
+  if pin_memory:
+    try:
+      # uint8 storage 的 numel 就是字节数。
+      storage = torch.empty(size_bytes, dtype=torch.uint8, device="cpu", pin_memory=True)
+      # 只有实际 pinned 才接受。
+      if storage.is_pinned():
+        return storage
+    except RuntimeError:
+      # 兼容无 CUDA/pinned allocator 的测试环境，回退到普通 CPU storage。
+      pass
+  # 普通 pageable CPU storage。
+  return torch.empty(size_bytes, dtype=torch.uint8, device="cpu")
+
+
+def _parameter_bucket_storage_view(storage: torch.Tensor, spec: ParameterBucketTensorSpec) -> torch.Tensor:
+  # end 是参数 view 的右开字节位置。
+  end = spec.offset_bytes + spec.num_bytes
+  # 越界说明 layout 和 storage 不匹配。
+  if spec.offset_bytes < 0 or end > storage.numel():
+    raise RuntimeError(f"Parameter bucket spec exceeds storage: {spec.name}")
+  # 将 uint8 storage 解释回参数 dtype/shape。
+  return storage[spec.offset_bytes:end].view(spec.dtype).view(spec.shape)
+
+
+def _plan_bucket_pinning_by_budget(
+  store: CpuMasterParameterStore,
+  budget_bytes: int,
+  *,
+  preferred_layer_indices: Iterable[int] | None,
+) -> ParameterPinningPlan:
+  # selected 保存预算内的 bucket 参数名。
+  selected: list[str] = []
+  # skipped 保存预算外的 bucket 参数名。
+  skipped: list[str] = []
+  # used 累计新增 pinned bucket 字节。
+  used = 0
+  # skipped_bytes 累计跳过 bucket 字节。
+  skipped_bytes = 0
+  # seen_buckets 避免同一 bucket 被多个参数重复处理。
+  seen_buckets: set[int] = set()
+  # 按原有 pinning 优先级遍历参数名。
+  for name in _pinning_order(store._specs, preferred_layer_indices=preferred_layer_indices):
+    # 当前 store 不含该参数时跳过。
+    if name not in store._tensors:
+      continue
+    # 找到该参数所在 bucket。
+    bucket = store.bucket_layout.bucket_for_name(name)
+    # 每个 bucket 只处理一次。
+    if bucket.index in seen_buckets:
+      continue
+    seen_buckets.add(bucket.index)
+    # bucket_names 只包含当前 store 可见参数。
+    bucket_names = tuple(item for item in bucket.names if item in store._tensors)
+    # 已 pinned 的 bucket 不消耗新增预算。
+    storage = store.bucket_storage(bucket.index)
+    bucket_bytes = storage.numel()
+    if storage.is_pinned():
+      selected.extend(bucket_names)
+      continue
+    # 预算足够时选择整个 bucket。
+    if used + bucket_bytes <= budget_bytes:
+      selected.extend(bucket_names)
+      used += bucket_bytes
+    # 预算不足时跳过整个 bucket。
+    else:
+      skipped.extend(bucket_names)
+      skipped_bytes += bucket_bytes
+  # 返回 bucket 级 pinning 计划。
+  return ParameterPinningPlan(
+    names=tuple(selected),
+    pinned_bytes=used,
+    skipped_names=tuple(skipped),
+    skipped_bytes=skipped_bytes,
+  )
+
+
+def _pin_buckets_by_plan(store: CpuMasterParameterStore, plan: ParameterPinningPlan) -> ParameterPinningPlan:
+  # plan names 映射到唯一 bucket。
+  bucket_indices = []
+  seen: set[int] = set()
+  for name in plan.names:
+    # 忽略当前 store 不存在的参数。
+    if name not in store._tensors:
+      continue
+    bucket_index = store.bucket_layout.specs_by_name[name].bucket_index
+    if bucket_index not in seen:
+      seen.add(bucket_index)
+      bucket_indices.append(bucket_index)
+  # pinned_bytes 统计本次真正新增 pinned storage 字节。
+  pinned_bytes = 0
+  # applied_names 记录实际被保持在 pinned bucket 的参数。
+  applied_names: list[str] = []
+  # 逐 bucket 转 pinned。
+  for bucket_index in bucket_indices:
+    # 当前 bucket storage。
+    storage = store._bucket_storages[bucket_index]
+    # 未 pinned 时复制到 pinned storage。
+    if not storage.is_pinned():
+      pinned_storage = storage.pin_memory()
+      if not pinned_storage.is_pinned():
+        # 生产路径不能静默退回 pageable。
+        raise RuntimeError(f"Failed to pin parameter bucket {bucket_index}")
+      # 替换 bucket storage。
+      storages = list(store._bucket_storages)
+      storages[bucket_index] = pinned_storage
+      store._bucket_storages = tuple(storages)
+      # 重新绑定当前 store 可见的参数 view。
+      storage = pinned_storage
+      pinned_bytes += storage.numel()
+    # 更新该 bucket 内参数 view 和 pinned spec。
+    for tensor_spec in store.bucket_layout.buckets[bucket_index].tensor_specs:
+      if tensor_spec.name not in store._tensors:
+        continue
+      store._tensors[tensor_spec.name] = _parameter_bucket_storage_view(storage, tensor_spec)
+      if not store._specs[tensor_spec.name].pinned:
+        store._specs[tensor_spec.name] = replace(store._specs[tensor_spec.name], pinned=True)
+      applied_names.append(tensor_spec.name)
+  # 返回实际 pinning 结果。
+  return ParameterPinningPlan(
+    names=tuple(applied_names),
+    pinned_bytes=pinned_bytes,
+    skipped_names=plan.skipped_names,
+    skipped_bytes=plan.skipped_bytes,
+  )
+
+
+def _align_to(value: int, alignment: int) -> int:
+  # alignment <= 1 时无需对齐。
+  if alignment <= 1:
+    return value
+  # 已对齐则返回原值，否则补齐到下一个 alignment 边界。
+  remainder = value % alignment
+  return value if remainder == 0 else value + alignment - remainder
 
 
 def _replace_parameter(model: nn.Module, name: str, tensor: torch.Tensor, *, requires_grad: bool) -> None:

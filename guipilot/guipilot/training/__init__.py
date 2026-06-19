@@ -67,6 +67,9 @@ from guipilot.training.non_backbone import (
 from guipilot.training.optimizer import WindowOptimizerBundle, build_adamw_for_layer_window, release_optimizer_references
 from guipilot.training.parameter_store import (
   CpuMasterParameterStore,
+  ParameterBucket,
+  ParameterBucketLayout,
+  ParameterBucketTensorSpec,
   ParameterPinningPlan,
   ParameterSpec,
   ParameterStoreSummary,
@@ -135,7 +138,9 @@ from guipilot.training.schedule import (
   LayerWindow,
   TrainingScheduleConfig,
   build_layer_windows,
+  estimate_h2d_staging_bucket_slots,
   estimate_h2d_staging_slot_layers,
+  estimate_resident_parameter_bucket_slots,
   estimate_resident_parameter_slot_layers,
 )
 from guipilot.training.trainer import (
@@ -197,6 +202,9 @@ __all__ = [
   "PRODUCTION_CHECKPOINT_FORMAT",
   "PRODUCTION_CHECKPOINT_VERSION",
   "ParameterSpec",
+  "ParameterBucket",
+  "ParameterBucketLayout",
+  "ParameterBucketTensorSpec",
   "ParameterPinningPlan",
   "ParameterStoreSummary",
   "PinnedTensorStagingBuffer",
@@ -250,7 +258,9 @@ __all__ = [
   "commit_qwen_cache_adapter_sample_working_state",
   "commit_qwen_cache_adapter_working_state",
   "default_tiny_batch_factory",
+  "estimate_h2d_staging_bucket_slots",
   "estimate_h2d_staging_slot_layers",
+  "estimate_resident_parameter_bucket_slots",
   "estimate_resident_parameter_slot_layers",
   "ensure_triton_allocator_for_cuda",
   "find_latest_qwen_window_training_checkpoint",

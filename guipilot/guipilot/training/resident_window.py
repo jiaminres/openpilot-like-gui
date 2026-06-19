@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter
@@ -65,6 +66,16 @@ class ActiveResidentWindow:
   def names(self) -> tuple[str, ...]:
     # 参数名直接来自 CPU master store。
     return self.store.names
+
+
+@dataclass(frozen=True, slots=True)
+class _SavedBucketTensor:
+  runtime: "_LazyParameterBucketWindow"
+  bucket_index: int
+  shape: tuple[int, ...]
+  stride: tuple[int, ...]
+  dtype: torch.dtype
+  offset_elements: int
 
 
 def _cuda_memory_debug_fields(device: torch.device) -> str:
@@ -425,6 +436,20 @@ class MultiLayerWindowResidentManager:
   def prefetch_enabled(self) -> bool:
     # 只有启用 transfer slots 且提供共享 pool 时才能真正预取。
     return self.use_parameter_transfer_slots and self.parameter_transfer_pool is not None
+
+  @property
+  def supports_lazy_parameter_buckets(self) -> bool:
+    return self.use_parameter_transfer_slots and self.parameter_transfer_pool is not None
+
+  def lazy_parameter_window(
+    self,
+    window: LayerWindow,
+    *,
+    gradient_capture: object | None = None,
+  ) -> "_LazyParameterBucketWindow":
+    if not self.supports_lazy_parameter_buckets:
+      raise RuntimeError("Lazy parameter buckets require shared parameter transfer slots")
+    return _LazyParameterBucketWindow(self, window, gradient_capture=gradient_capture)
 
   @property
   def free_parameter_transfer_slots(self) -> int:
@@ -814,6 +839,348 @@ class MultiLayerWindowResidentManager:
       )
 
 
+class _LazyParameterBucketWindow:
+  def __init__(
+    self,
+    manager: MultiLayerWindowResidentManager,
+    window: LayerWindow,
+    *,
+    gradient_capture: object | None,
+  ) -> None:
+    self.manager = manager
+    self.window = window
+    self.gradient_capture = gradient_capture
+    self.active: ActiveResidentWindow | None = None
+    self._handles: list[object] = []
+    self._results_by_bucket: dict[int, LayerParameterTransferResult] = {}
+    self._ready_buckets: set[int] = set()
+    self._post_materialized_buckets: set[int] = set()
+    self._released_buckets: set[int] = set()
+    self._backward_release_registered_buckets: set[int] = set()
+    self._pending_backward_buckets: set[int] = set()
+    self._visible_bucket_indices: tuple[int, ...] = ()
+    self._bucket_position: dict[int, int] = {}
+    self._bucket_indices_by_module_id: dict[int, tuple[int, ...]] = {}
+    self._prefetch_cursor_position = 0
+    self._defer_close_until_backward = False
+    self._saved_tensor_hooks_active = False
+    self._grad_saved_tensor_release_enabled = False
+    self._closed = False
+
+  def __enter__(self) -> ActiveResidentWindow:
+    window_index = self.window.index
+    if window_index in self.manager._active or window_index in self.manager._prefetched:
+      raise RuntimeError(f"Window {window_index} is already active or prefetched")
+    load_started = perf_counter()
+    store, plan = self.manager.store_factory(self.window)
+    load_seconds = perf_counter() - load_started
+    expected_bytes = _expected_materialized_bytes(store, plan, self.manager.dtype)
+    self.manager._assert_materialize_fits(expected_bytes)
+    self.manager._expected_bytes_by_window[window_index] = expected_bytes
+    self._visible_bucket_indices = store.visible_bucket_indices()
+    self._bucket_position = {bucket_index: position for position, bucket_index in enumerate(self._visible_bucket_indices)}
+    stats = ResidentWindowStats(
+      window_index=window_index,
+      layer_indices=self.window.layer_indices,
+      names=store.names,
+      tensor_count=len(store.names),
+      total_params=sum(store.spec(name).numel for name in store.names),
+      load_seconds=load_seconds,
+      materialize_seconds=0.0,
+    )
+    self.active = ActiveResidentWindow(
+      window=self.window,
+      store=store,
+      plan=plan,
+      stats=stats,
+      transfer_pool=self.manager.parameter_transfer_pool,
+      transfer_results=(),
+    )
+    self.manager._active[window_index] = self.active
+    self._register_module_pre_hooks()
+    self._prefetch_until_full()
+    return self.active
+
+  def __exit__(self, exc_type, exc, traceback) -> None:
+    del exc_type, exc, traceback
+    self.close()
+
+  def close(self) -> None:
+    if self._closed:
+      return
+    self._closed = True
+    for handle in self._handles:
+      remove = getattr(handle, "remove", None)
+      if remove is not None:
+        remove()
+    self._handles.clear()
+    active = self.active
+    if active is None:
+      return
+    grad_deferred = torch.is_grad_enabled() and self.gradient_capture is not None
+    if grad_deferred and not self._grad_saved_tensor_release_enabled:
+      self._defer_close_until_backward = True
+      self._finish_deferred_close_if_done()
+      return
+    started = perf_counter()
+    for bucket_index in tuple(self._results_by_bucket):
+      self._release_bucket(bucket_index, wait_ready=True, prefetch_after_release=False)
+    stats = _replace_stats(active.stats, evict_seconds=perf_counter() - started)
+    if grad_deferred:
+      self._defer_close_until_backward = True
+      active.stats = stats
+      self._finish_deferred_close_if_done()
+    else:
+      self.manager._active.pop(active.window.index, None)
+      self.manager._expected_bytes_by_window.pop(active.window.index, None)
+      self.active = None
+
+  def _register_module_pre_hooks(self) -> None:
+    active = self._require_active()
+    modules = dict(self.manager.model.named_modules())
+    buckets_by_module: dict[nn.Module, set[int]] = {}
+    for name in active.names:
+      module_name = name.rsplit(".", 1)[0] if "." in name else ""
+      module = modules.get(module_name)
+      if module is None:
+        raise KeyError(f"Model has no module for parameter {name}")
+      bucket_index = active.store.bucket_layout.specs_by_name[name].bucket_index
+      buckets_by_module.setdefault(module, set()).add(bucket_index)
+    for module, bucket_indices in buckets_by_module.items():
+      ordered = tuple(bucket_index for bucket_index in self._visible_bucket_indices if bucket_index in bucket_indices)
+      self._bucket_indices_by_module_id[id(module)] = ordered
+      self._handles.append(module.register_forward_pre_hook(self._make_pre_hook(ordered)))
+
+  def _make_pre_hook(self, bucket_indices: tuple[int, ...]):
+    def hook(module: nn.Module, inputs: tuple[object, ...]) -> None:
+      del module, inputs
+      self.ensure_buckets(bucket_indices)
+
+    return hook
+
+  def ensure_buckets(self, bucket_indices: Iterable[int]) -> None:
+    requested = tuple(int(bucket_index) for bucket_index in bucket_indices)
+    if not requested:
+      return
+    if not torch.is_grad_enabled() or self._saved_tensor_hooks_active:
+      self._release_buckets_before(min(requested))
+    self._prefetch_until_full()
+    for bucket_index in requested:
+      self._ensure_bucket_ready(bucket_index, register_gradient_hooks=True)
+    self._prefetch_until_full()
+
+  def ensure_module(self, module: nn.Module) -> None:
+    bucket_indices = self._bucket_indices_by_module_id.get(id(module), ())
+    if bucket_indices:
+      self.ensure_buckets(bucket_indices)
+
+  @contextmanager
+  def saved_tensors_context(self):
+    if self.gradient_capture is None:
+      yield
+      return
+    previous = self._saved_tensor_hooks_active
+    self._saved_tensor_hooks_active = True
+    self._grad_saved_tensor_release_enabled = True
+    try:
+      with torch.autograd.graph.saved_tensors_hooks(self._pack_saved_tensor, self._unpack_saved_tensor):
+        yield
+    finally:
+      self._saved_tensor_hooks_active = previous
+
+  def _ensure_bucket_ready(self, bucket_index: int, *, register_gradient_hooks: bool) -> None:
+    if bucket_index in self._ready_buckets:
+      return
+    result = self._results_by_bucket.get(bucket_index)
+    if result is None:
+      result = self._start_bucket_transfer(bucket_index, block=True)
+    pool = self._require_transfer_pool()
+    pool.wait_ready(result)
+    self._ready_buckets.add(bucket_index)
+    self._run_post_materialize_for_bucket(bucket_index)
+    if register_gradient_hooks:
+      self._register_gradient_hooks_for_ready_bucket(bucket_index)
+
+  def _prefetch_until_full(self) -> None:
+    while (
+      self._prefetch_cursor_position < len(self._visible_bucket_indices)
+      and self.manager.free_parameter_transfer_slots > 0
+    ):
+      bucket_index = self._visible_bucket_indices[self._prefetch_cursor_position]
+      self._prefetch_cursor_position += 1
+      if bucket_index in self._released_buckets or bucket_index in self._results_by_bucket:
+        continue
+      self._start_bucket_transfer(bucket_index, block=False)
+
+  def _start_bucket_transfer(self, bucket_index: int, *, block: bool) -> LayerParameterTransferResult:
+    active = self._require_active()
+    pool = self._require_transfer_pool()
+    result = pool.load_bucket(active.store, bucket_index=bucket_index, block=block)
+    self._released_buckets.discard(bucket_index)
+    self._results_by_bucket[bucket_index] = result
+    active.transfer_results = tuple(
+      self._results_by_bucket[index]
+      for index in self._visible_bucket_indices
+      if index in self._results_by_bucket
+    )
+    return result
+
+  def _run_post_materialize_for_bucket(self, bucket_index: int) -> None:
+    if bucket_index in self._post_materialized_buckets:
+      return
+    if self.manager.post_materialize is not None:
+      active = self._require_active()
+      names = active.store.bucket_names(bucket_index)
+      if names:
+        self.manager.post_materialize(self.manager.model, active.window, names)
+    self._post_materialized_buckets.add(bucket_index)
+
+  def _register_gradient_hooks_for_ready_bucket(self, bucket_index: int) -> None:
+    if self.gradient_capture is None:
+      return
+    register = getattr(self.gradient_capture, "register_active_window", None)
+    if register is not None:
+      register(self.manager.model, self._require_active())
+    register_callback = getattr(self.gradient_capture, "register_bucket_complete_callback", None)
+    if register_callback is not None and bucket_index not in self._backward_release_registered_buckets:
+      self._backward_release_registered_buckets.add(bucket_index)
+      self._pending_backward_buckets.add(bucket_index)
+      register_callback(bucket_index, lambda bucket_index=bucket_index: self._release_bucket_after_backward(bucket_index))
+
+  def _release_buckets_before(self, bucket_index: int) -> None:
+    boundary_position = self._bucket_position.get(bucket_index)
+    if boundary_position is None:
+      return
+    releasable = tuple(
+      candidate
+      for candidate in self._visible_bucket_indices[:boundary_position]
+      if candidate in self._results_by_bucket
+    )
+    for candidate in releasable:
+      self._release_bucket(candidate, wait_ready=True, prefetch_after_release=False)
+
+  def _release_bucket_after_backward(self, bucket_index: int) -> None:
+    self._pending_backward_buckets.discard(int(bucket_index))
+    self._release_bucket(bucket_index, wait_ready=False, prefetch_after_release=True)
+    self._finish_deferred_close_if_done()
+
+  def _release_bucket(
+    self,
+    bucket_index: int,
+    *,
+    wait_ready: bool,
+    prefetch_after_release: bool,
+  ) -> None:
+    result = self._results_by_bucket.get(bucket_index)
+    if result is None:
+      return
+    active = self._require_active()
+    pool = self._require_transfer_pool()
+    if wait_ready:
+      pool.wait_ready(result)
+    names = active.store.bucket_names(bucket_index)
+    if names:
+      active.store.evict_from_model(self.manager.model, names)
+    reuse_ready_event = self._record_reuse_ready_event()
+    if self.manager.device.type == "cuda" and reuse_ready_event is None:
+      torch.cuda.current_stream(self.manager.device).synchronize()
+    pool.release_loaded_slot(result.slot.slot_id, reuse_ready_event=reuse_ready_event)
+    self._results_by_bucket.pop(bucket_index, None)
+    self._ready_buckets.discard(bucket_index)
+    self._released_buckets.add(bucket_index)
+    active.transfer_results = tuple(
+      self._results_by_bucket[index]
+      for index in self._visible_bucket_indices
+      if index in self._results_by_bucket
+    )
+    if prefetch_after_release:
+      self._prefetch_until_full()
+    self._finish_deferred_close_if_done()
+
+  def _record_reuse_ready_event(self) -> ReadyEvent | None:
+    if self.manager.device.type != "cuda":
+      return None
+    event = torch.cuda.Event()
+    event.record(torch.cuda.current_stream(self.manager.device))
+    return CudaReadyEvent(event)
+
+  def _finish_deferred_close_if_done(self) -> None:
+    if (
+      not self._defer_close_until_backward
+      or self.active is None
+      or self._results_by_bucket
+      or self._pending_backward_buckets
+    ):
+      return
+    active = self.active
+    self.manager._active.pop(active.window.index, None)
+    self.manager._expected_bytes_by_window.pop(active.window.index, None)
+    self.active = None
+
+  def _pack_saved_tensor(self, tensor: torch.Tensor):
+    bucket_index = self._bucket_index_for_tensor(tensor)
+    if bucket_index is None:
+      return tensor
+    result = self._results_by_bucket[bucket_index]
+    pool = self._require_transfer_pool()
+    slot_storage = pool.slot_storage(result.slot.slot_id)
+    element_size = int(tensor.element_size())
+    offset_bytes = int(tensor.data_ptr()) - int(slot_storage.data_ptr())
+    if offset_bytes < 0 or offset_bytes % element_size != 0:
+      return tensor
+    return _SavedBucketTensor(
+      runtime=self,
+      bucket_index=int(bucket_index),
+      shape=tuple(int(dim) for dim in tensor.shape),
+      stride=tuple(int(stride) for stride in tensor.stride()),
+      dtype=tensor.dtype,
+      offset_elements=offset_bytes // element_size,
+    )
+
+  def _unpack_saved_tensor(self, packed):
+    if not isinstance(packed, _SavedBucketTensor):
+      return packed
+    return packed.runtime._unpack_bucket_tensor(packed)
+
+  def _unpack_bucket_tensor(self, packed: _SavedBucketTensor) -> torch.Tensor:
+    self._ensure_bucket_ready(int(packed.bucket_index), register_gradient_hooks=False)
+    result = self._results_by_bucket[int(packed.bucket_index)]
+    slot_storage = self._require_transfer_pool().slot_storage(result.slot.slot_id)
+    typed_storage = slot_storage.view(packed.dtype)
+    return torch.as_strided(
+      typed_storage,
+      size=packed.shape,
+      stride=packed.stride,
+      storage_offset=packed.offset_elements,
+    )
+
+  def _bucket_index_for_tensor(self, tensor: torch.Tensor) -> int | None:
+    if tensor.is_meta:
+      return None
+    tensor_ptr = int(tensor.data_ptr())
+    tensor_bytes = int(tensor.numel()) * int(tensor.element_size())
+    for bucket_index, result in self._results_by_bucket.items():
+      slot_storage = self._require_transfer_pool().slot_storage(result.slot.slot_id)
+      if tensor.device != slot_storage.device:
+        continue
+      start = int(slot_storage.data_ptr())
+      end = start + int(slot_storage.numel())
+      if start <= tensor_ptr and tensor_ptr + tensor_bytes <= end:
+        return int(bucket_index)
+    return None
+
+  def _require_active(self) -> ActiveResidentWindow:
+    if self.active is None:
+      raise RuntimeError("Lazy parameter bucket window is not active")
+    return self.active
+
+  def _require_transfer_pool(self) -> LayerParameterTransferPool:
+    pool = self.manager.parameter_transfer_pool
+    if pool is None:
+      raise RuntimeError("Lazy parameter bucket window requires a transfer pool")
+    return pool
+
+
 def build_qwen_safetensors_resident_manager(
   model: nn.Module,
   *,
@@ -1011,29 +1378,28 @@ def _load_store_with_transfer_slots(
   wait_for_ready: bool = True,
   block: bool = True,
 ) -> tuple[LayerParameterTransferPool, tuple[LayerParameterTransferResult, ...]]:
+  # bucket_indices follows the current store subset, not the layer window shape.
+  bucket_indices = store.visible_bucket_indices()
   # 没有外部 transfer_pool 时，为当前窗口创建临时 pool。
   if transfer_pool is None:
-    # max_layer_bytes 是该 store 中单层最大参数字节数，至少为 1。
-    max_layer_bytes = max(1, _max_layer_bytes(store))
-    # 临时 pool 容量等于 window.size，保证当前窗口所有层可同时装载。
+    # max_layer_bytes 实际表示单个参数 bucket slot 的最大字节数，至少为 1。
+    max_layer_bytes = max(1, _max_parameter_bucket_bytes(store, bucket_indices))
+    # 临时 pool 容量等于 bucket 数，保证当前窗口所有 bucket 可同时装载。
     transfer_pool = LayerParameterTransferPool(
       model,
-      capacity_layers=max(1, window.size),
+      capacity_layers=max(1, len(bucket_indices)),
       max_layer_bytes=max_layer_bytes,
       device=device,
     )
-  # results 收集每层 H2D transfer 结果。
+  # results 收集每个 bucket H2D transfer 结果。
   results: list[LayerParameterTransferResult] = []
-  # 按 layer 顺序加载窗口内参数。
-  for layer_index in window.layer_indices:
-    # names 是当前层在 store 中的参数名。
-    names = store.names_for_layers([layer_index])
-    # 没有参数的层直接跳过。
-    if not names:
-      # 继续下一层。
+  # 按 bucket 链顺序加载窗口内参数。
+  for bucket_index in bucket_indices:
+    # 没有当前 store 可见参数的 bucket 直接跳过。
+    if not store.bucket_names(bucket_index):
       continue
-    # load_layer 发起 H2D 并把模型参数绑定到 slot view。
-    result = transfer_pool.load_layer(store, layer_index=layer_index, names=names, block=block)
+    # load_bucket 发起整段 H2D 并把模型参数绑定到 slot view。
+    result = transfer_pool.load_bucket(store, bucket_index=bucket_index, block=block)
     # 保存 result，后续等待 ready 或释放 slot。
     results.append(result)
   # materialize 路径需要等待所有 H2D 完成。
@@ -1101,3 +1467,14 @@ def _max_layer_bytes(store: CpuMasterParameterStore) -> int:
     bytes_by_layer[spec.layer_index] = bytes_by_layer.get(spec.layer_index, 0) + tensor.numel() * tensor.element_size()
   # 返回单层最大字节数；空 store 返回 0。
   return max(bytes_by_layer.values(), default=0)
+
+
+def _max_parameter_bucket_bytes(store: CpuMasterParameterStore, bucket_indices: Iterable[int]) -> int:
+  # 按 bucket storage 的真实字节数估算单 slot 容量。
+  bucket_bytes = []
+  for bucket_index in bucket_indices:
+    # 只统计当前 store 可见且有主干参数的 bucket。
+    if not store.bucket_names(bucket_index):
+      continue
+    bucket_bytes.append(store.bucket_storage(bucket_index).numel())
+  return max(bucket_bytes, default=_max_layer_bytes(store))

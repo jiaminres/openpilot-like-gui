@@ -157,6 +157,33 @@ def test_layer_parameter_transfer_pool_loads_layer_into_preallocated_slot():
   assert parameter.detach().data_ptr() == pool.slot_view(result.slot.slot_id, result.specs[0]).data_ptr()
 
 
+def test_layer_parameter_transfer_pool_loads_contiguous_parameter_bucket():
+  source = FakeWrappedQwen()
+  target = FakeWrappedQwen()
+  with torch.no_grad():
+    source.model.language_model.layers[1].weight.fill_(11.0)
+    target.model.language_model.layers[1].weight.zero_()
+  store = CpuMasterParameterStore.from_model(source, dtype=torch.float32)
+  bucket_index = store.bucket_indices_for_layers([1])[0]
+  pool = LayerParameterTransferPool(
+    target,
+    capacity_layers=1,
+    max_layer_bytes=64,
+    device="cpu",
+  )
+
+  result = pool.load_bucket(store, bucket_index=bucket_index)
+  pool.wait_ready(result)
+
+  parameter = target.model.language_model.layers[1].weight
+  assert result.bucket_index == bucket_index
+  assert result.direct_tensor_count == len(result.names)
+  assert result.staged_tensor_count == 0
+  assert torch.equal(parameter.detach(), torch.full((2, 2), 11.0))
+  spec_by_name = {spec.name: spec for spec in result.specs}
+  assert parameter.detach().data_ptr() == pool.slot_view(result.slot.slot_id, spec_by_name["model.language_model.layers.1.weight"]).data_ptr()
+
+
 def test_layer_parameter_transfer_pool_can_force_staging_before_slot_copy():
   source = FakeWrappedQwen()
   target = FakeWrappedQwen()

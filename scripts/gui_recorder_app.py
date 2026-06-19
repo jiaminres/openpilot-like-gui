@@ -241,11 +241,7 @@ def build_production_training_command(
   output_dir: Path,
   target_epochs: str,
   max_context_tokens: str,
-  train_layer_window_size: str,
-  train_layer_window_steps: str,
-  gradient_bucket_layers: str,
-  gpu_resident_chunk_layers: str,
-  checkpoint_recompute_layers: str,
+  max_resident_parameter_gb: str,
   continuous_cache_block_size_tokens: str,
   micro_batch_size: str,
   supervision_policy: str,
@@ -270,16 +266,8 @@ def build_production_training_command(
     str(target_epochs),
     "--max-context-tokens",
     str(max_context_tokens),
-    "--train-layer-window-size",
-    str(train_layer_window_size),
-    "--train-layer-window-steps",
-    str(train_layer_window_steps),
-    "--gradient-bucket-layers",
-    str(gradient_bucket_layers),
-    "--gpu-resident-chunk-layers",
-    str(gpu_resident_chunk_layers),
-    "--checkpoint-recompute-layers",
-    str(checkpoint_recompute_layers),
+    "--max-resident-parameter-gb",
+    str(max_resident_parameter_gb),
     "--continuous-cache-block-size-tokens",
     str(continuous_cache_block_size_tokens),
     "--micro-batch-size",
@@ -292,10 +280,6 @@ def build_production_training_command(
     str(learning_rate),
     "--device",
     "cuda",
-    "--pinned-memory-budget-gb",
-    "0",
-    "--resident-vram-limit-gb",
-    "0",
     "--metrics-jsonl",
     str(metrics_path),
   ]
@@ -355,6 +339,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
   parser.add_argument("--training-target-epochs", type=int, default=None)
   parser.add_argument("--training-metrics-path", type=Path, default=None)
   parser.add_argument("--training-session-dirs", type=str, default=None)
+  parser.add_argument("--training-max-resident-parameter-gb", type=float, default=0.0)
   parser.add_argument("--training-full-save-interval-steps", type=int, default=None)
   parser.add_argument("--training-micro-batch-size", type=int, default=None)
   parser.add_argument("--training-supervision-policy", choices=("all", "keyframes"), default="keyframes")
@@ -1032,13 +1017,9 @@ def run_desktop_app(args: argparse.Namespace) -> None:
       self.training_output_dir = tk.StringVar(value=str(training_output_dir))
       self.training_target_epochs = tk.StringVar(value=str(args.training_target_epochs or 5))
       self.training_max_context_tokens = tk.StringVar(value="32768")
-      self.training_window_layers = tk.StringVar(value="1")
-      self.training_window_steps = tk.StringVar(value="100")
+      self.training_max_resident_parameter_gb = tk.StringVar(value=str(args.training_max_resident_parameter_gb or 0))
       self.training_full_save_interval_steps = tk.StringVar(value=str(args.training_full_save_interval_steps or 100))
       self.training_learning_rate = tk.StringVar(value="0.00001")
-      self.training_gradient_bucket_layers = tk.StringVar(value="4")
-      self.training_gpu_resident_chunk_layers = tk.StringVar(value="2")
-      self.training_checkpoint_recompute_layers = tk.StringVar(value="2")
       self.training_continuous_cache_block_size = tk.StringVar(value="128")
       self.training_micro_batch_size = tk.StringVar(value=str(args.training_micro_batch_size or 4))
       self.training_supervision_policy = tk.StringVar(value=str(args.training_supervision_policy or "keyframes"))
@@ -1602,22 +1583,13 @@ def run_desktop_app(args: argparse.Namespace) -> None:
       )
       supervision_menu.pack(fill=tk.X, pady=(0, 8), ipady=3)
 
-      window = tk.Frame(rail_inner, background="#FFFFFF")
-      window.pack(fill=tk.X, pady=(0, 8))
-      self._record_small_entry(window, "Window layers", self.training_window_layers, 0)
-      self._record_small_entry(window, "Window steps", self.training_window_steps, 1)
-
       advanced = tk.Frame(rail_inner, background="#FFFFFF")
       advanced.pack(fill=tk.X, pady=(0, 10))
       self._record_label(advanced, "高级显存参数")
       self._record_label(advanced, "Learning rate")
       self._record_entry(advanced, self.training_learning_rate).pack(fill=tk.X, pady=(0, 6))
-      self._record_label(advanced, "Gradient bucket layers")
-      self._record_entry(advanced, self.training_gradient_bucket_layers).pack(fill=tk.X, pady=(0, 6))
-      self._record_label(advanced, "GPU chunk layers")
-      self._record_entry(advanced, self.training_gpu_resident_chunk_layers).pack(fill=tk.X, pady=(0, 6))
-      self._record_label(advanced, "Recompute layers")
-      self._record_entry(advanced, self.training_checkpoint_recompute_layers).pack(fill=tk.X, pady=(0, 6))
+      self._record_label(advanced, "Max resident params (GB)")
+      self._record_entry(advanced, self.training_max_resident_parameter_gb).pack(fill=tk.X, pady=(0, 6))
       self._record_label(advanced, "Cache block tokens")
       self._record_entry(advanced, self.training_continuous_cache_block_size).pack(fill=tk.X, pady=(0, 6))
       tk.Checkbutton(
@@ -2052,11 +2024,7 @@ def run_desktop_app(args: argparse.Namespace) -> None:
         output_dir=output_dir,
         target_epochs=self.training_target_epochs.get(),
         max_context_tokens=self.training_max_context_tokens.get(),
-        train_layer_window_size=self.training_window_layers.get(),
-        train_layer_window_steps=self.training_window_steps.get(),
-        gradient_bucket_layers=self.training_gradient_bucket_layers.get(),
-        gpu_resident_chunk_layers=self.training_gpu_resident_chunk_layers.get(),
-        checkpoint_recompute_layers=self.training_checkpoint_recompute_layers.get(),
+        max_resident_parameter_gb=self.training_max_resident_parameter_gb.get(),
         continuous_cache_block_size_tokens=self.training_continuous_cache_block_size.get(),
         micro_batch_size=self.training_micro_batch_size.get(),
         supervision_policy=self.training_supervision_policy.get(),

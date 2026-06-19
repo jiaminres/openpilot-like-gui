@@ -25,7 +25,6 @@ def test_training_cli_defaults_match_confirmed_plan():
   assert config.schedule.gpu_resident_chunk_layers == 1
   assert config.schedule.checkpoint_recompute_layers == 4
   assert config.schedule.h2d_prefetch_distance_layers == 1
-  assert config.schedule.backbone_prefetch_layers == 1
   assert config.schedule.gradient_accumulation_steps == 1
   assert config.sequence.max_context_tokens == 32_768
   assert config.sequence.max_target_loss_tokens == 1_024
@@ -38,9 +37,7 @@ def test_training_cli_defaults_match_confirmed_plan():
   assert args.train_window_index == 0
   assert args.train_window_count == 1
   assert args.use_cpu_optimizer is False
-  assert config.pinned_memory_budget_gb == 0.0
-  assert args.resident_vram_limit_gb == 0.0
-  assert args.cuda_safety_margin_gb == 5.0
+  assert config.max_resident_parameter_gb == 0.0
   assert args.metrics_jsonl is None
   assert args.debug_profile is False
   assert args.layer_profile is False
@@ -139,63 +136,11 @@ def test_training_cli_rejects_nonpositive_train_window_count():
     raise AssertionError("config_from_args should reject nonpositive train window count")
 
 
-def test_training_cli_configures_resident_and_checkpoint_chunks_independently():
-  args = build_arg_parser().parse_args(
-    [
-      "--gpu-resident-chunk-layers",
-      "1",
-      "--checkpoint-recompute-layers",
-      "4",
-      "--dry-run",
-    ]
-  )
+def test_training_cli_configures_max_resident_parameter_budget():
+  args = build_arg_parser().parse_args(["--max-resident-parameter-gb", "12.5", "--dry-run"])
   config = config_from_args(args)
 
-  assert config.schedule.gpu_resident_chunk_layers == 1
-  assert config.schedule.checkpoint_recompute_layers == 4
-  assert config.schedule.backbone_prefetch_layers == 1
-
-
-def test_training_cli_configures_h2d_prefetch_and_pinned_budget():
-  args = build_arg_parser().parse_args(
-    [
-      "--h2d-prefetch-distance-layers",
-      "3",
-      "--pinned-memory-budget-gb",
-      "12.5",
-      "--dry-run",
-    ]
-  )
-  config = config_from_args(args)
-
-  assert config.schedule.h2d_prefetch_distance_layers == 3
-  assert config.pinned_memory_budget_gb == 12.5
-
-
-def test_training_cli_legacy_prefetch_alias_fills_missing_chunk_args():
-  args = build_arg_parser().parse_args(["--backbone-prefetch-layers", "2", "--dry-run"])
-  config = config_from_args(args)
-
-  assert config.schedule.gpu_resident_chunk_layers == 2
-  assert config.schedule.checkpoint_recompute_layers == 2
-  assert config.schedule.backbone_prefetch_layers == 2
-
-
-def test_training_cli_legacy_prefetch_alias_only_fills_missing_chunk_arg():
-  args = build_arg_parser().parse_args(
-    [
-      "--backbone-prefetch-layers",
-      "4",
-      "--gpu-resident-chunk-layers",
-      "1",
-      "--dry-run",
-    ]
-  )
-  config = config_from_args(args)
-
-  assert config.schedule.gpu_resident_chunk_layers == 1
-  assert config.schedule.checkpoint_recompute_layers == 4
-  assert config.schedule.backbone_prefetch_layers == 1
+  assert config.max_resident_parameter_gb == 12.5
 
 
 def test_training_cli_rejects_tiny_backends_from_production_entrypoint():
@@ -365,10 +310,6 @@ def test_qwen_train_schedule_uses_schedule_windows(monkeypatch, tmp_path, capsys
       "train-schedule",
       "--text-pair-jsonl",
       str(dataset_path),
-      "--train-layer-window-size",
-      "2",
-      "--train-layer-window-steps",
-      "3",
       "--train-window-index",
       "4",
       "--train-window-count",
@@ -403,10 +344,10 @@ def test_qwen_train_schedule_uses_schedule_windows(monkeypatch, tmp_path, capsys
 
   output = capsys.readouterr().out
   assert result == 0
-  assert captured["schedule"].train_layer_window_size == 2
+  assert captured["schedule"].train_layer_window_size == config.schedule.train_layer_window_size
   assert captured["start_window_index"] == 4
   assert captured["window_count"] == 2
-  assert captured["steps_per_window"] == 3
+  assert captured["steps_per_window"] == config.schedule.train_layer_window_steps
   assert captured["text_pair_cycler"] is fake_cycler
   assert captured["metrics_jsonl_path"] == tmp_path / "out" / "qwen-train-schedule-metrics.jsonl"
   assert captured["checkpoint_interval_steps"] == 1
@@ -464,6 +405,7 @@ def test_qwen_production_session_train_uses_shared_master_store(monkeypatch, tmp
     "_load_production_backbone_master_store",
     lambda args, config, *, dtype: (fake_store, "full_artifact", fake_artifact),
   )
+  monkeypatch.setattr(cli, "_config_with_derived_schedule_for_store", lambda config, master_store: config)
   monkeypatch.setattr(cli, "load_qwen_tokenizer_for_gui", lambda model_path: object())
   monkeypatch.setattr(
     cli,
@@ -497,13 +439,84 @@ def test_qwen_production_session_train_uses_shared_master_store(monkeypatch, tmp
   assert captured["use_parameter_transfer_slots"] is True
   assert captured["use_continuous_cache_adapter"] is True
   assert captured["continuous_cache_block_size_tokens"] == 128
-  assert captured["include_openpilot_visual_resident"] is True
+  assert captured["train_resident_non_backbone"] is True
+  assert captured["train_openpilot_visual_resident"] is True
   assert captured["total_steps"] == 3
   assert "qwen_production_parameter_source=full_artifact" in output
   assert "qwen_production_resume_completed_epochs=1" in output
   assert "qwen_production_resume_epoch_step=0" in output
   assert "qwen_production_continuous_cache_adapter=True" in output
   assert "qwen_production_continuous_cache_block_size_tokens=128" in output
+
+
+def test_qwen_production_session_train_passes_resident_parameter_limit(monkeypatch, tmp_path, capsys):
+  output_dir = tmp_path / "out"
+  args = build_arg_parser().parse_args(
+    [
+      "--backend",
+      "qwen",
+      "--qwen-mode",
+      "production-session-train",
+      "--session-dir",
+      str(tmp_path / "session"),
+      "--target-epochs",
+      "1",
+      "--output-dir",
+      str(output_dir),
+      "--device",
+      "cpu",
+      "--max-steps",
+      "1",
+    ]
+  )
+  config = config_from_args(args)
+
+  class TinyLayer(nn.Module):
+    def __init__(self):
+      super().__init__()
+      self.weight = nn.Parameter(torch.ones((2, 2), dtype=torch.float32))
+
+  class TinyRoot(nn.Module):
+    def __init__(self):
+      super().__init__()
+      self.qwen = nn.Module()
+      self.qwen.model = nn.Module()
+      self.qwen.model.language_model = nn.Module()
+      self.qwen.model.language_model.layers = nn.ModuleList([TinyLayer(), TinyLayer()])
+
+  master_store = CpuMasterParameterStore.from_model(TinyRoot(), dtype=torch.float32)
+  captured = {}
+
+  monkeypatch.setattr(
+    cli,
+    "_load_production_backbone_master_store",
+    lambda args, config, *, dtype: (master_store, "base_model", None),
+  )
+  monkeypatch.setattr(cli, "load_qwen_tokenizer_for_gui", lambda model_path: object())
+  monkeypatch.setattr(
+    cli,
+    "build_session_training_cycler",
+    lambda *args, **kwargs: SimpleNamespace(samples=("a",)),
+  )
+
+  def fake_train(*args, **kwargs):
+    captured.update(kwargs)
+    return FakeQwenTrainScheduleResult(metrics_path=kwargs["metrics_jsonl_path"])
+
+  monkeypatch.setattr(cli, "train_qwen_rotating_schedule", fake_train)
+
+  result = cli._run_qwen_production_session_train_backend(args, config)
+
+  output = capsys.readouterr().out
+  expected_limit = cli._resident_parameter_materialization_limit_bytes(
+    SimpleNamespace(schedule=captured["schedule"]),
+    master_store,
+  )
+  assert result == 0
+  assert captured["master_parameter_store"] is master_store
+  assert captured["max_materialized_bytes"] == expected_limit
+  assert expected_limit > 0
+  assert "resident_materialization_limit_bytes:" in output
 
 
 def test_qwen_production_session_train_resumes_from_current_epoch_step(monkeypatch, tmp_path):
@@ -548,6 +561,7 @@ def test_qwen_production_session_train_resumes_from_current_epoch_step(monkeypat
     "_load_production_backbone_master_store",
     lambda args, config, *, dtype: (object(), "full_artifact", fake_artifact),
   )
+  monkeypatch.setattr(cli, "_config_with_derived_schedule_for_store", lambda config, master_store: config)
   monkeypatch.setattr(cli, "_resident_training_state_from_artifact", lambda artifact, *, dtype: {})
   monkeypatch.setattr(cli, "_load_reusable_prefix_state_from_artifact", lambda *args, **kwargs: "restored-cache")
   monkeypatch.setattr(cli, "load_qwen_tokenizer_for_gui", lambda model_path: object())
@@ -604,6 +618,7 @@ def test_qwen_production_session_train_noops_when_target_epoch_already_complete(
     "_load_production_backbone_master_store",
     lambda args, config, *, dtype: (object(), "full_artifact", fake_artifact),
   )
+  monkeypatch.setattr(cli, "_config_with_derived_schedule_for_store", lambda config, master_store: config)
   monkeypatch.setattr(cli, "_resident_training_state_from_artifact", lambda artifact, *, dtype: {})
   monkeypatch.setattr(cli, "load_qwen_tokenizer_for_gui", lambda model_path: object())
   monkeypatch.setattr(
@@ -662,6 +677,7 @@ def test_qwen_production_session_train_normalizes_resume_step_when_session_combo
     "_load_production_backbone_master_store",
     lambda args, config, *, dtype: (object(), "full_artifact", fake_artifact),
   )
+  monkeypatch.setattr(cli, "_config_with_derived_schedule_for_store", lambda config, master_store: config)
   monkeypatch.setattr(cli, "_resident_training_state_from_artifact", lambda artifact, *, dtype: {})
   monkeypatch.setattr(cli, "load_qwen_tokenizer_for_gui", lambda model_path: object())
   monkeypatch.setattr(
@@ -720,6 +736,7 @@ def test_qwen_production_session_train_requires_cache_state_for_mid_epoch_resume
     "_load_production_backbone_master_store",
     lambda args, config, *, dtype: (object(), "full_artifact", fake_artifact),
   )
+  monkeypatch.setattr(cli, "_config_with_derived_schedule_for_store", lambda config, master_store: config)
   monkeypatch.setattr(cli, "_resident_training_state_from_artifact", lambda artifact, *, dtype: {})
   monkeypatch.setattr(cli, "_load_reusable_prefix_state_from_artifact", lambda *args, **kwargs: None)
   monkeypatch.setattr(cli, "load_qwen_tokenizer_for_gui", lambda model_path: object())
@@ -768,6 +785,7 @@ def test_qwen_production_session_train_passes_micro_batch_size(monkeypatch, tmp_
     "_load_production_backbone_master_store",
     lambda args, config, *, dtype: (object(), "base_model", None),
   )
+  monkeypatch.setattr(cli, "_config_with_derived_schedule_for_store", lambda config, master_store: config)
   monkeypatch.setattr(cli, "load_qwen_tokenizer_for_gui", lambda model_path: object())
 
   def fake_cycler(*args, **kwargs):
@@ -884,8 +902,6 @@ def test_pinned_budget_resolution_prints_resolved_cuda_budget(monkeypatch, tmp_p
       str(tmp_path / "session"),
       "--device",
       "cuda",
-      "--pinned-memory-budget-gb",
-      "0",
     ]
   )
   config = config_from_args(args)
@@ -951,9 +967,9 @@ def test_qwen_production_session_train_applies_pinned_host_param_plan(monkeypatc
   cli._apply_pinned_host_parameter_plan_if_possible(args, config, store, 16)
 
   output = capsys.readouterr().out
-  assert captured["plan"].pinned_bytes == 16
-  assert len(captured["plan"].names) == 1
-  assert "pinned_host_params_applied=bytes:16,tensors:1" in output
+  assert captured["plan"].pinned_bytes == 0
+  assert len(captured["plan"].names) == 0
+  assert "pinned_host_params_applied=bytes:0,tensors:0" in output
 
 
 def test_qwen_production_session_train_epoch_callback_saves_final_artifact(monkeypatch, tmp_path, capsys):
@@ -983,6 +999,7 @@ def test_qwen_production_session_train_epoch_callback_saves_final_artifact(monke
     "_load_production_backbone_master_store",
     lambda args, config, *, dtype: (object(), "base_model", None),
   )
+  monkeypatch.setattr(cli, "_config_with_derived_schedule_for_store", lambda config, master_store: config)
   monkeypatch.setattr(cli, "load_qwen_tokenizer_for_gui", lambda model_path: FakeTokenizer())
   monkeypatch.setattr(
     cli,
@@ -1042,6 +1059,7 @@ def test_qwen_production_session_train_fixed_step_callback_saves_step_artifact(m
     "_load_production_backbone_master_store",
     lambda args, config, *, dtype: (object(), "base_model", None),
   )
+  monkeypatch.setattr(cli, "_config_with_derived_schedule_for_store", lambda config, master_store: config)
   monkeypatch.setattr(cli, "load_qwen_tokenizer_for_gui", lambda model_path: FakeTokenizer())
   monkeypatch.setattr(
     cli,
@@ -1245,10 +1263,6 @@ def test_qwen_schedule_inspect_prints_resume_plan(monkeypatch, tmp_path, capsys)
       "qwen",
       "--qwen-mode",
       "schedule-inspect",
-      "--train-layer-window-size",
-      "2",
-      "--train-layer-window-steps",
-      "3",
       "--train-window-index",
       "4",
       "--train-window-count",
@@ -1273,10 +1287,10 @@ def test_qwen_schedule_inspect_prints_resume_plan(monkeypatch, tmp_path, capsys)
 
   output = capsys.readouterr().out
   assert result == 0
-  assert captured["schedule"].train_layer_window_size == 2
+  assert captured["schedule"].train_layer_window_size == config.schedule.train_layer_window_size
   assert captured["start_window_index"] == 4
   assert captured["window_count"] == 2
-  assert captured["steps_per_window"] == 3
+  assert captured["steps_per_window"] == config.schedule.train_layer_window_steps
   assert captured["resume_checkpoint_dir"] == tmp_path / "out"
   assert "qwen_backend_mode=schedule-inspect" in output
   assert "qwen_schedule_inspect_window_indices=(4, 5)" in output

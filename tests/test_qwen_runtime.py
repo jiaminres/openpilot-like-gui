@@ -71,39 +71,33 @@ def test_qwen_create_causal_mask_flash_returns_2d_padding_mask_when_needed():
   assert mask.tolist() == [[True, True, True], [True, True, False]]
 
 
-def test_qwen_create_causal_mask_eager_builds_additive_causal_padding_mask():
+def test_qwen_create_causal_mask_rejects_eager_additive_mask_path():
   config = SimpleNamespace(_attn_implementation="eager", is_causal=True)
   inputs_embeds = torch.zeros((1, 4, 8), dtype=torch.float32)
   attention_mask = torch.tensor([[1, 1, 1, 0]], dtype=torch.long)
 
-  mask = qwen_create_causal_mask(
-    config=config,
-    inputs_embeds=inputs_embeds,
-    attention_mask=attention_mask,
-    past_key_values=None,
-  )
-
-  assert mask.shape == (1, 1, 4, 4)
-  assert mask[0, 0, 2, 0].item() == 0.0
-  assert mask[0, 0, 0, 2].item() < -1e20
-  assert mask[0, 0, 3, 3].item() < -1e20
+  with pytest.raises(RuntimeError, match="flash_attention_2"):
+    qwen_create_causal_mask(
+      config=config,
+      inputs_embeds=inputs_embeds,
+      attention_mask=attention_mask,
+      past_key_values=None,
+    )
 
 
-def test_qwen_create_causal_mask_eager_blocks_packed_segments():
+def test_qwen_create_causal_mask_rejects_eager_packed_segments_path():
   config = SimpleNamespace(_attn_implementation="eager", is_causal=True)
   inputs_embeds = torch.zeros((1, 4, 8), dtype=torch.float32)
   position_ids = torch.tensor([[0, 1, 0, 1]], dtype=torch.long)
 
-  mask = qwen_create_causal_mask(
-    config=config,
-    inputs_embeds=inputs_embeds,
-    attention_mask=None,
-    past_key_values=None,
-    position_ids=position_ids,
-  )
-
-  assert mask[0, 0, 1, 0].item() == 0.0
-  assert mask[0, 0, 2, 1].item() < -1e20
+  with pytest.raises(RuntimeError, match="flash_attention_2"):
+    qwen_create_causal_mask(
+      config=config,
+      inputs_embeds=inputs_embeds,
+      attention_mask=None,
+      past_key_values=None,
+      position_ids=position_ids,
+    )
 
 
 def test_qwen_create_causal_mask_flash_rejects_packed_segments():

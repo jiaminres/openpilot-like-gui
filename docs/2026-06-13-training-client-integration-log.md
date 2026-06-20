@@ -13175,3 +13175,35 @@ Verification after cleanup:
 - Old-code keyword scan over `guipilot`, `tests`, and `scripts` returned no
   matches for the removed trainer/bucket entry points.
 - Full pytest passed after the cleanup.
+
+## 2026-06-20 Remove HF attention dispatch fallback
+
+The local Qwen3.5/3.6 MoE implementation must not route full attention through
+HuggingFace `ALL_ATTENTION_FUNCTIONS.get_interface`.
+
+Confirmed production rule:
+
+- Text full attention calls `flash_attn.flash_attn_func` directly when there is
+  no padding mask.
+- Text full attention calls `flash_attn.flash_attn_varlen_func` directly when a
+  2D padding mask is present.
+- Qwen native visual attention continues to call `flash_attn_varlen_func`
+  directly for packed visual tokens.
+- The local runtime no longer builds or accepts eager/additive 4D attention
+  masks for Qwen full attention.
+- Linear attention construction fails if `causal-conv1d` or
+  `flash-linear-attention` gated-delta symbols are missing; local torch fallback
+  functions were removed.
+- Operator-path checks now validate direct third-party symbols instead of the HF
+  attention registry.
+
+Verification:
+
+- `python -m py_compile` passed for the local Qwen model, runtime helper, and
+  operator stack files.
+- `pytest tests/test_qwen_runtime.py tests/test_training_operators.py -q`
+  passed.
+- `pytest tests/test_qwen_local_model.py -q` passed.
+- Direct CUDA smoke for text full attention passed for both no-mask
+  `flash_attn_func` and 2D-padding-mask `flash_attn_varlen_func` forward/backward
+  paths.

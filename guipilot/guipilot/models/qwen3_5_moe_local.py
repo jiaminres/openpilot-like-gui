@@ -21,6 +21,17 @@ from guipilot.models.qwen_vision_ops import (
     qwen_vision_position_embedding,
 )
 
+QWEN_PRODUCTION_ATTENTION_IMPL = "flash_attention_2"
+QWEN_PRODUCTION_EXPERTS_IMPL = "grouped_mm"
+
+
+def _force_qwen_production_backend_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    # 本地 Qwen 生产路径固定使用 flash-attn 全注意力和 grouped-mm MoE，不再从外部参数切换。
+    payload["_attn_implementation"] = QWEN_PRODUCTION_ATTENTION_IMPL
+    payload["_experts_implementation"] = QWEN_PRODUCTION_EXPERTS_IMPL
+    return payload
+
+
 try:
     # causal-conv1d 是线性注意力卷积状态更新的快速 CUDA 路径。
     from causal_conv1d import causal_conv1d_fn, causal_conv1d_update
@@ -63,6 +74,7 @@ class LocalQwen3_5MoeTextConfig(PretrainedConfig):
     def __init__(self, payload: dict[str, Any] | None = None, **kwargs: Any) -> None:
         # 合并默认值后再解析，保证测试小配置也具备完整文本字段。
         payload = _merge_config_payload(_default_text_payload(), payload, kwargs)
+        payload = _force_qwen_production_backend_payload(payload)
         # payload 保留完整配置副本，后续导出和后端字段同步都以它为源。
         self.payload = copy.deepcopy(payload)
         # PretrainedConfig 只接收通用字段，Qwen 私有字段由本类自己维护。
@@ -127,10 +139,10 @@ class LocalQwen3_5MoeTextConfig(PretrainedConfig):
         _normalize_runtime_config_fields(self, payload)
         # layer_types 决定每层使用 linear attention 还是 full attention。
         self.layer_types = tuple(str(item) for item in payload.get("layer_types", ()))
-        # 注意力后端名称由 attention 模块读取；生产只接受 flash_attention_2/3/4。
-        self._attn_implementation = payload.get("_attn_implementation", "flash_attention_2")
-        # 专家后端名称由 MoE 装饰器读取；生产训练要求 grouped-mm。
-        self._experts_implementation = payload.get("_experts_implementation", "grouped_mm")
+        # 注意力后端名称由 attention 模块读取；本地生产路径固定为 flash-attn。
+        self._attn_implementation = QWEN_PRODUCTION_ATTENTION_IMPL
+        # 专家后端名称由 MoE 装饰器读取；本地生产路径固定为 grouped-mm。
+        self._experts_implementation = QWEN_PRODUCTION_EXPERTS_IMPL
 
     def to_dict(self) -> dict[str, Any]:
         # 导出副本，避免调用方修改返回值影响配置对象内部状态。
@@ -156,6 +168,7 @@ class LocalQwen3_5MoeVisionConfig(PretrainedConfig):
     def __init__(self, payload: dict[str, Any] | None = None, **kwargs: Any) -> None:
         # 视觉默认值用于补齐 patch、merge、depth 等构图必需字段。
         payload = _merge_config_payload(_default_vision_payload(), payload, kwargs)
+        payload = _force_qwen_production_backend_payload(payload)
         # 保存原始字段副本，便于后续导出配置。
         self.payload = copy.deepcopy(payload)
         # 只把通用字段交给 PretrainedConfig。
@@ -187,9 +200,9 @@ class LocalQwen3_5MoeVisionConfig(PretrainedConfig):
         # 规范化 dtype 字段，保持视觉塔参数创建逻辑统一。
         _normalize_runtime_config_fields(self, payload)
         # 视觉 attention 读取该字段确认 flash-attn 后端。
-        self._attn_implementation = payload.get("_attn_implementation", "flash_attention_2")
+        self._attn_implementation = QWEN_PRODUCTION_ATTENTION_IMPL
         # 视觉塔不使用专家路由，但保留该字段以便三层配置同步。
-        self._experts_implementation = payload.get("_experts_implementation", "grouped_mm")
+        self._experts_implementation = QWEN_PRODUCTION_EXPERTS_IMPL
 
     def to_dict(self) -> dict[str, Any]:
         # 从 payload 副本导出，避免外部修改内部状态。
@@ -226,6 +239,7 @@ class LocalQwen3_5MoeConfig(PretrainedConfig):
     ) -> None:
         # 顶层 payload 合并默认值，补齐视觉 token id、tie_word_embeddings 等全局字段。
         payload = _merge_config_payload(_default_top_payload(), payload, kwargs)
+        payload = _force_qwen_production_backend_payload(payload)
         # model_path 记录本地模型目录，供日志、权重加载和 checkpoint 追踪来源。
         self.model_path = Path(model_path) \
             if model_path is not None else Path(payload.get("model_path", ""))
@@ -270,11 +284,7 @@ class LocalQwen3_5MoeConfig(PretrainedConfig):
         # 规范化顶层 dtype。
         _normalize_runtime_config_fields(self, payload)
         # 顶层后端字段统一覆盖 top/text/vision，避免三处配置跑出不同训练路径。
-        _sync_qwen_backend_fields(
-            (self, self.text_config, self.vision_config),
-            attn_implementation=payload.get("_attn_implementation", "flash_attention_2"),
-            experts_implementation=payload.get("_experts_implementation", "grouped_mm"),
-        )
+        _enforce_qwen_production_backend_fields((self, self.text_config, self.vision_config))
         # 顶层词表大小跟随文本 embedding 词表大小。
         self.vocab_size = self.text_config.vocab_size
 
@@ -500,22 +510,14 @@ def _torch_dtype_from_config(value: Any) -> torch.dtype:
     return mapping[normalized]
 
 
-def _sync_qwen_backend_fields(
-        configs: tuple[Any, ...],
-        *,
-        attn_implementation: str | None,
-        experts_implementation: str | None,
-) -> None:
+def _enforce_qwen_production_backend_fields(configs: tuple[Any, ...]) -> None:
     # 后端字段必须同时写入配置属性和 payload，保证运行时读取与导出配置一致。
     for config in configs:
         # 每个 config 可能是 top/text/vision 中任意一个本地配置对象。
         for key, value in (
-                ("_attn_implementation", attn_implementation),
-                ("_experts_implementation", experts_implementation),
+                ("_attn_implementation", QWEN_PRODUCTION_ATTENTION_IMPL),
+                ("_experts_implementation", QWEN_PRODUCTION_EXPERTS_IMPL),
         ):
-            # None 表示调用方不覆盖该字段，应保留配置自身已有值。
-            if value is None:
-                continue
             # 属性供 attention/MoE 模块运行时读取。
             setattr(config, key, value)
             # payload 供 to_dict、日志和 checkpoint 配置导出读取。
@@ -575,8 +577,6 @@ def load_qwen3_5_moe_config_from_local_json(
         model_path: str | Path,
         *,
         local_files_only: bool = True,
-        attn_implementation: str | None = "flash_attention_2",
-        experts_implementation: str | None = "grouped_mm",
 ) -> Any:
     """从本地 config.json 构造 Qwen3.5/3.6 MoE 配置对象。"""
 
@@ -584,11 +584,7 @@ def load_qwen3_5_moe_config_from_local_json(
     local_config = load_local_qwen3_5_moe_config(model_path, local_files_only=local_files_only)
 
     # 训练后端显式写入 top/text/vision 三层配置。
-    _sync_qwen_backend_fields(
-        (local_config, local_config.text_config, local_config.vision_config),
-        attn_implementation=attn_implementation,
-        experts_implementation=experts_implementation,
-    )
+    _enforce_qwen_production_backend_fields((local_config, local_config.text_config, local_config.vision_config))
     # 返回已完成后端同步的项目内本地 config。
     return local_config
 
@@ -1339,12 +1335,8 @@ def _apply_rotary_pos_emb(
 
 
 def _is_flash_attention_configured(config: Any) -> bool:
-    # 本地 Qwen 只允许 flash-attn 后端名；不再通过 HF registry 分发到 eager/sdpa。
-    return str(getattr(config, "_attn_implementation", "")) in {
-        "flash_attention_2",
-        "flash_attention_3",
-        "flash_attention_4",
-    }
+    # 本地 Qwen 只允许当前生产验证过的 flash-attn 后端名；不再接受 eager/sdpa 或未来占位名。
+    return str(getattr(config, "_attn_implementation", "")) == QWEN_PRODUCTION_ATTENTION_IMPL
 
 
 def _require_flash_attention_symbols() -> None:
@@ -2825,8 +2817,6 @@ def build_local_qwen3_5_moe_from_model_path(
         model_path: str | Path,
         *,
         local_files_only: bool = True,
-        attn_implementation: str | None = "flash_attention_2",
-        experts_implementation: str | None = "grouped_mm",
 ) -> Any:
     """从本地 Qwen 目录构造模型结构，权重加载由训练 resident/store 流程负责。"""
 
@@ -2834,8 +2824,6 @@ def build_local_qwen3_5_moe_from_model_path(
     config = load_qwen3_5_moe_config_from_local_json(
         model_path,
         local_files_only=local_files_only,
-        attn_implementation=attn_implementation,
-        experts_implementation=experts_implementation,
     )
 
     # 根据解析后的 config 创建模块图；init_empty_weights 外层可控制是否分配真实参数。

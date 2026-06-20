@@ -332,7 +332,7 @@ def qwen_create_causal_mask(
         key_value_length = query_length if attention_mask is None else int(attention_mask.shape[-1])
 
     # FlashAttention 接收 None 或 2D padding mask；全可见时返回 None，让 FA2 走 is_causal fast path。
-    if attention_impl in {"flash_attention_2", "flash_attention_3", "flash_attention_4"}:
+    if attention_impl == "flash_attention_2":
         # packing 需要额外 block mask，当前本地 helper 不允许静默忽略。
         if _qwen_position_ids_indicate_packing(position_ids, batch_size=batch_size):
             raise NotImplementedError("packed position_ids are not supported with FlashAttention local causal mask")

@@ -1,7 +1,5 @@
 ﻿from __future__ import annotations
 
-# importlib.util 用于在不真正导入模块的情况下检查 CUDA 扩展是否存在。
-import importlib.util
 # json 用于读取本地 safetensors index。
 import json
 # contextmanager 用于临时切换 PyTorch 默认 dtype。
@@ -111,7 +109,6 @@ class GuiVLAModel(nn.Module):
             torch_dtype: str | torch.dtype = "auto",
             device_map: str | dict[str, Any] | None = None,
             local_files_only: bool = True,
-            attn_implementation: str | None = "flash_attention_2",
             **kwargs: Any,
     ) -> "GuiVLAModel":
         # ------------------------------- 校验本地加载入口参数 -------------------------------
@@ -124,8 +121,6 @@ class GuiVLAModel(nn.Module):
 
         # 本地加载不实现 HuggingFace device_map 自动切分；resident 训练由专门 manager 负责显存驻留。
         target_device = _resolve_local_pretrained_device(device_map)
-        # flash_attention_2 仍是生产默认要求，避免本地构图后落到慢速注意力。
-        _configure_required_attention_impl({}, attn_implementation)
         # dtype 从显式参数或 config.json 推断，尽量在构图时直接分配目标 dtype 参数。
         resolved_dtype = _resolve_local_pretrained_dtype(
             model_path,
@@ -139,8 +134,6 @@ class GuiVLAModel(nn.Module):
             qwen = build_local_qwen3_5_moe_from_model_path(
                 model_path,
                 local_files_only=local_files_only,
-                attn_implementation=attn_implementation,
-                experts_implementation="grouped_mm",
             )
 
         # 逐 shard 读取本地 safetensors，并把 base Qwen 参数拷贝到刚构造出的模块图。
@@ -158,7 +151,6 @@ class GuiVLAModel(nn.Module):
             model_path: str | Path = DEFAULT_QWEN36_LOCAL_PATH,
             *,
             local_files_only: bool = True,
-            attn_implementation: str | None = "flash_attention_2",
     ) -> "GuiVLAModel":
         """在 meta 设备上构造完整模块图，避免初始化阶段直接占满内存。"""
 
@@ -179,8 +171,6 @@ class GuiVLAModel(nn.Module):
             qwen = build_local_qwen3_5_moe_from_model_path(
                 model_path,
                 local_files_only=local_files_only,
-                attn_implementation=attn_implementation,
-                experts_implementation="grouped_mm",
             )
 
             # memory_encoder 在 meta 上注册结构，后续加载/驻留流程会和整体模型一起 materialize。
@@ -625,20 +615,6 @@ def _qwen_causal_lm_loss(
         shifted_labels.reshape(-1),
         ignore_index=ignore_index,
     )
-
-
-def _configure_required_attention_impl(kwargs: dict[str, Any], attn_implementation: str | None) -> None:
-    # 外部已经显式指定 attn_implementation 时尊重调用方配置。
-    if "attn_implementation" in kwargs or attn_implementation is None:
-        return
-
-    # flash_attention_2 依赖 flash_attn_2_cuda 扩展，缺失时生产训练不能静默降级。
-    if attn_implementation == "flash_attention_2" and importlib.util.find_spec("flash_attn_2_cuda") is None:
-        raise RuntimeError(
-            "flash_attention_2 requires the flash_attn_2_cuda extension; install/build flash-attn before Qwen training")
-
-    # 将确认可用的注意力实现写入 HuggingFace 加载或构图参数。
-    kwargs["attn_implementation"] = attn_implementation
 
 
 def _resolve_local_pretrained_dtype(

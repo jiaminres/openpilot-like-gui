@@ -261,11 +261,7 @@ def test_build_local_qwen3_5_moe_keeps_training_attribute_paths(tmp_path: Path) 
   config_dir = tmp_path / "qwen"
   config_dir.mkdir()
   (config_dir / "config.json").write_text(json.dumps(_small_qwen_config()), encoding="utf-8")
-  config = load_qwen3_5_moe_config_from_local_json(
-    config_dir,
-    attn_implementation="eager",
-    experts_implementation="eager",
-  )
+  config = load_qwen3_5_moe_config_from_local_json(config_dir)
 
   model = build_local_qwen3_5_moe_for_conditional_generation(config)
   names = set(dict(model.named_parameters()))
@@ -328,11 +324,7 @@ def test_local_qwen_model_root_computes_placeholder_mask_and_3d_positions(tmp_pa
   config_dir = tmp_path / "qwen"
   config_dir.mkdir()
   (config_dir / "config.json").write_text(json.dumps(_small_qwen_config()), encoding="utf-8")
-  config = load_qwen3_5_moe_config_from_local_json(
-    config_dir,
-    attn_implementation="eager",
-    experts_implementation="eager",
-  )
+  config = load_qwen3_5_moe_config_from_local_json(config_dir)
   model = build_local_qwen3_5_moe_for_conditional_generation(config)
   input_ids = torch.tensor([[11, config.image_token_id, 12]], dtype=torch.long)
   inputs_embeds = torch.zeros((1, 3, config.text_config.hidden_size), dtype=torch.float32)
@@ -361,22 +353,18 @@ def test_local_qwen_model_root_computes_placeholder_mask_and_3d_positions(tmp_pa
   assert position_ids[:, 0, 2].tolist() == [2, 2, 2]
 
 
-def test_local_qwen_native_visual_container_rejects_eager_attention(tmp_path: Path) -> None:
+def test_local_qwen_native_visual_container_hard_requires_flash_attention(tmp_path: Path) -> None:
   config_dir = tmp_path / "qwen"
   config_dir.mkdir()
   (config_dir / "config.json").write_text(json.dumps(_small_qwen_config()), encoding="utf-8")
-  config = load_qwen3_5_moe_config_from_local_json(
-    config_dir,
-    attn_implementation="eager",
-    experts_implementation="eager",
-  )
+  config = load_qwen3_5_moe_config_from_local_json(config_dir)
   model = build_local_qwen3_5_moe_for_conditional_generation(config)
-  pixel_values = torch.zeros((1, 3 * 1 * 2 * 2), dtype=torch.float32)
-  image_grid_thw = torch.tensor([[1, 1, 1]], dtype=torch.long)
 
   assert type(model.model.visual).__name__ == "GuiPilotQwen3_5MoeVisionModel"
-  with pytest.raises(RuntimeError, match="Qwen native visual attention requires flash_attention_2"):
-    model.get_image_features(pixel_values, image_grid_thw, return_dict=True)
+  assert config._attn_implementation == "flash_attention_2"
+  assert config.text_config._attn_implementation == "flash_attention_2"
+  assert config.vision_config._attn_implementation == "flash_attention_2"
+  assert model.model.visual.config._attn_implementation == "flash_attention_2"
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for Qwen native visual flash path")
@@ -405,11 +393,7 @@ def test_local_qwen_native_visual_metadata_cache_reuses_same_grid(monkeypatch, t
   config_dir = tmp_path / "qwen"
   config_dir.mkdir()
   (config_dir / "config.json").write_text(json.dumps(_small_qwen_config()), encoding="utf-8")
-  config = load_qwen3_5_moe_config_from_local_json(
-    config_dir,
-    attn_implementation="eager",
-    experts_implementation="eager",
-  )
+  config = load_qwen3_5_moe_config_from_local_json(config_dir)
   model = build_local_qwen3_5_moe_for_conditional_generation(config)
   calls = {"bilinear": 0, "position": 0, "cu": 0}
   original_bilinear = qwen_local._qwen_vision_bilinear_indices_and_weights
@@ -445,11 +429,9 @@ def test_local_qwen_native_visual_metadata_cache_reuses_same_grid(monkeypatch, t
 def test_gui_vla_from_config_on_meta_uses_project_local_qwen_builder(monkeypatch, tmp_path: Path) -> None:
   captured: dict[str, object] = {}
 
-  def fake_build_local_qwen(model_path, *, local_files_only, attn_implementation, experts_implementation):
+  def fake_build_local_qwen(model_path, *, local_files_only):
     captured["model_path"] = model_path
     captured["local_files_only"] = local_files_only
-    captured["attn_implementation"] = attn_implementation
-    captured["experts_implementation"] = experts_implementation
     return _FakeLocalQwenForTest(vocab_size=8, hidden_size=2, num_layers=1)
 
   monkeypatch.setattr(qwen_gui_vla, "build_local_qwen3_5_moe_from_model_path", fake_build_local_qwen)
@@ -457,14 +439,11 @@ def test_gui_vla_from_config_on_meta_uses_project_local_qwen_builder(monkeypatch
   model = GuiVLAModel.from_config_on_meta(
     tmp_path,
     local_files_only=True,
-    attn_implementation=None,
   )
 
   assert captured == {
     "model_path": tmp_path,
     "local_files_only": True,
-    "attn_implementation": None,
-    "experts_implementation": "grouped_mm",
   }
   assert isinstance(model.qwen, _FakeLocalQwenForTest)
   assert model.qwen.config.vocab_size == FINAL_VOCAB_SIZE
@@ -482,11 +461,9 @@ def test_gui_vla_from_pretrained_uses_local_builder_and_safetensors(monkeypatch,
   )
   captured: dict[str, object] = {}
 
-  def fake_build_local_qwen(model_path, *, local_files_only, attn_implementation, experts_implementation):
+  def fake_build_local_qwen(model_path, *, local_files_only):
     captured["model_path"] = model_path
     captured["local_files_only"] = local_files_only
-    captured["attn_implementation"] = attn_implementation
-    captured["experts_implementation"] = experts_implementation
     return _FakeLocalQwenForTest(vocab_size=8, hidden_size=2, num_layers=1)
 
   monkeypatch.setattr(qwen_gui_vla, "build_local_qwen3_5_moe_from_model_path", fake_build_local_qwen)
@@ -495,14 +472,11 @@ def test_gui_vla_from_pretrained_uses_local_builder_and_safetensors(monkeypatch,
     tmp_path,
     torch_dtype=torch.float32,
     local_files_only=True,
-    attn_implementation=None,
   )
 
   assert captured == {
     "model_path": tmp_path,
     "local_files_only": True,
-    "attn_implementation": None,
-    "experts_implementation": "grouped_mm",
   }
   assert model.qwen.config.vocab_size == FINAL_VOCAB_SIZE
   assert torch.allclose(model.qwen.embed_tokens.weight[:8], source.embed_tokens.weight)

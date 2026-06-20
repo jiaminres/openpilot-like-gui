@@ -298,9 +298,9 @@ def qwen_create_causal_mask(
     # 当前生产训练不使用额外 mask factory；遇到复杂模式直接失败，避免样本间可见性错误。
     if or_mask_function is not None or and_mask_function is not None or block_sequence_ids is not None:
         raise NotImplementedError("custom Qwen mask functions are not supported by the local runtime helper")
-    # 4D mask 视为调用方已构造好的 additive/block mask，直接传递。
+    # 生产 flash-attn 路径不接收 HF additive/block 4D mask。
     if attention_mask is not None and attention_mask.ndim == 4:
-        return attention_mask
+        raise ValueError("Qwen flash attention does not accept additive 4D masks")
     # Qwen3.6 GUI VLA 是 decoder-only causal 模型；双向模式不属于当前生产训练路径。
     if not bool(getattr(config, "is_causal", True)):
         raise NotImplementedError("non-causal Qwen masks are not supported by the local runtime helper")
@@ -309,13 +309,12 @@ def qwen_create_causal_mask(
     batch_size = int(inputs_embeds.shape[0])
     query_length = int(inputs_embeds.shape[1])
     device = inputs_embeds.device
-    dtype = inputs_embeds.dtype
-    attention_impl = str(getattr(config, "_attn_implementation", "eager"))
+    attention_impl = str(getattr(config, "_attn_implementation", "flash_attention_2"))
 
     # 2D padding mask 转成当前设备上的 bool mask，语义为 True=可见 token。
     if attention_mask is not None:
         if attention_mask.ndim != 2:
-            raise ValueError("Qwen attention_mask must be 2D or 4D")
+            raise ValueError("Qwen flash attention_mask must be 2D")
         attention_mask = attention_mask.to(device=device, dtype=torch.bool)
 
     # cache 存在时，kv 长度优先由 cache 协议决定。
@@ -326,13 +325,10 @@ def qwen_create_causal_mask(
             query_offset = query_offset.to(device=device)
         # hybrid/full cache 若提供 get_mask_sizes，则使用它给出的 kv 长度和偏移。
         if hasattr(past_key_values, "get_mask_sizes"):
-            key_value_length, key_value_offset = past_key_values.get_mask_sizes(query_length, 0)
+            key_value_length, _ = past_key_values.get_mask_sizes(query_length, 0)
         else:
             key_value_length = int(query_offset) + query_length
-            key_value_offset = 0
     else:
-        query_offset = 0
-        key_value_offset = 0
         key_value_length = query_length if attention_mask is None else int(attention_mask.shape[-1])
 
     # FlashAttention 接收 None 或 2D padding mask；全可见时返回 None，让 FA2 走 is_causal fast path。
@@ -346,55 +342,7 @@ def qwen_create_causal_mask(
         flash_mask = attention_mask[:, -int(key_value_length):]
         return None if bool(flash_mask.all().item()) else flash_mask
 
-    # eager/sdpa 测试或调试路径构造 additive 4D mask：[B, 1, Q, KV]。
-    return _qwen_additive_causal_mask(
-        batch_size=batch_size,
-        query_length=query_length,
-        key_value_length=int(key_value_length),
-        query_offset=query_offset,
-        key_value_offset=key_value_offset,
-        dtype=dtype,
-        device=device,
-        attention_mask=attention_mask,
-        position_ids=position_ids,
-    )
-
-
-def _qwen_additive_causal_mask(
-        *,
-        batch_size: int,
-        query_length: int,
-        key_value_length: int,
-        query_offset: int | torch.Tensor,
-        key_value_offset: int | torch.Tensor,
-        dtype: torch.dtype,
-        device: torch.device,
-        attention_mask: torch.Tensor | None,
-        position_ids: torch.Tensor | None,
-) -> torch.Tensor:
-    # query_length=Q，key_value_length=KV，输出 additive mask [B, 1, Q, KV]。
-    # query/key 逻辑位置用于构造 causal 可见性：key_position <= query_position。
-    query_positions = torch.arange(query_length, device=device) + query_offset
-    key_positions = torch.arange(key_value_length, device=device) + key_value_offset
-    # allowed 形状 [Q, KV]，True 表示该 query 可以看到该 key。
-    allowed = key_positions.unsqueeze(0) <= query_positions.unsqueeze(1)
-    # 扩展到 batch 维。
-    allowed = allowed.view(1, 1, query_length, key_value_length).expand(batch_size, 1, -1, -1).clone()
-
-    # 无 cache 且 position_ids 呈 packed 序列时，禁止不同 packed segment 互相可见。
-    packed_sequence_ids = _qwen_packed_sequence_ids(position_ids, batch_size=batch_size)
-    if packed_sequence_ids is not None:
-        same_sequence = packed_sequence_ids[:, :, None] == packed_sequence_ids[:, None, :]
-        allowed = allowed & same_sequence[:, None, :, :]
-
-    # padding mask 只作用于 key 维。
-    if attention_mask is not None:
-        key_padding_mask = attention_mask[:, -key_value_length:]
-        allowed = allowed & key_padding_mask[:, None, None, :]
-
-    # additive mask 用 0 表示可见，用 dtype 最小值表示不可见。
-    min_dtype = torch.finfo(dtype).min
-    return torch.where(allowed, torch.tensor(0.0, device=device, dtype=dtype), min_dtype)
+    raise RuntimeError("Qwen full attention mask generation requires flash_attention_2")
 
 
 def _qwen_position_ids_indicate_packing(

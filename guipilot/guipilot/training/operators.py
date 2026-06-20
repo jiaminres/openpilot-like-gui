@@ -78,6 +78,10 @@ def require_training_operator_stack(
         # flash_attn_2_cuda 是第三方包 flash-attn 编译出的 CUDA 扩展入口。
         _require_import("flash_attn_2_cuda", errors)
 
+        # 项目本地 Qwen full_attention/视觉 attention 直接调用这些 flash-attn Python symbols。
+        if not _qwen_flash_attention_symbols_available(errors):
+            errors.append("Qwen flash attention fast path is unavailable: flash-attn Python symbols are incomplete")
+
     # triton 是 OpenAI/Triton runtime；triton-windows 是 Windows 兼容发行包。
     # liger-kernel 依赖 Triton kernel，用于训练时的 fused loss/softmax/CE 等优化路径。
     triton_version = _dist_version("triton", errors if require_liger else None)
@@ -167,32 +171,15 @@ def require_qwen_model_operator_paths(model: torch.nn.Module) -> None:
     if text_model is None:
         raise RuntimeError("Qwen model operator paths are invalid: " + "; ".join(errors))
 
-    # config 保存 Transformers Qwen 模型的 attention/MoE backend 配置。
+    # config 保存本地 Qwen 模型的 attention/MoE backend 配置。
     config = getattr(text_model, "config", None)
-    # _attn_implementation 应该由 Transformers 配成 flash_attention_2。
+    # _attn_implementation 必须配置为 flash_attention_2，实际调用由项目本地代码直连 flash-attn。
     attn_impl = getattr(config, "_attn_implementation", None)
     # full attention 必须走第三方包 flash-attn，而不是 eager/sdpa 等 fallback。
     if attn_impl != "flash_attention_2":
         errors.append(f"Qwen full_attention uses {attn_impl!r}; expected 'flash_attention_2'")
-    else:
-        # 配置名正确后，还要确认 Transformers registry 实际解析到 flash-attn 集成函数。
-        try:
-            # ALL_ATTENTION_FUNCTIONS 来自第三方包 transformers，负责把实现名映射到真实 attention 函数。
-            from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
-
-            # attention_interface 是当前 attn_impl 对应的真实函数。
-            attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(attn_impl, None)
-            # module_name 用于确认它来自 transformers.integrations.flash_attention。
-            module_name = getattr(attention_interface, "__module__", "")
-            # function_name 用于确认函数名是 flash_attention_forward。
-            function_name = getattr(attention_interface, "__name__", "")
-            # flash_attention_forward 是 Transformers 对第三方 flash-attn 的正式集成入口。
-            if module_name != "transformers.integrations.flash_attention" or function_name != "flash_attention_forward":
-                errors.append(
-                    f"Qwen full_attention resolved to {module_name}.{function_name}; expected flash_attention_forward")
-        # registry 查询失败会让 full_attention 路径不可确认，因此也作为生产错误。
-        except Exception as exc:
-            errors.append(f"Qwen full_attention interface check failed: {exc}")
+    elif not _qwen_flash_attention_symbols_available(None):
+        errors.append("Qwen full_attention requires flash_attn.flash_attn_func and flash_attn.flash_attn_varlen_func")
 
     # _experts_implementation 来自 Transformers Qwen MoE config，生产 MoE 必须设为 grouped_mm。
     experts_impl = getattr(config, "_experts_implementation", None)
@@ -289,6 +276,15 @@ def _qwen_linear_attention_available(errors: list[str] | None = None) -> tuple[b
 
     # 返回 FLA 和 causal-conv1d 两个子路径的可用性。
     return flash_ok, causal_ok
+
+
+def _qwen_flash_attention_symbols_available(errors: list[str] | None = None) -> bool:
+    # 这些 symbol 来自第三方包 flash-attn；项目本地 Qwen 不再通过 HF attention registry 间接分发。
+    ok = True
+    for attr_name in ("flash_attn_func", "flash_attn_varlen_func"):
+        if not _has_module_attr("flash_attn", attr_name, errors):
+            ok = False
+    return ok
 
 
 def _qwen_grouped_mm_available(errors: list[str] | None = None) -> bool:

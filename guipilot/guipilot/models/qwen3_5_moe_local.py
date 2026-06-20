@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 # 本文件实现项目自有的 Qwen3.5/3.6 MoE 模型结构。
-# 训练路径不再依赖 HuggingFace 的 Qwen 容器类，但仍复用通用配置协议、激活表和算子分发入口。
+# 训练路径不再依赖 HuggingFace 的 Qwen 容器类，但仍复用通用配置协议、激活表和 MoE 装饰器。
 import json
 import copy
 import itertools
@@ -13,9 +13,7 @@ import torch.nn.functional as F
 from torch import nn
 from transformers.activations import ACT2FN
 from transformers.integrations import use_experts_implementation
-from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.modeling_outputs import BaseModelOutputWithPooling
-from transformers.utils.generic import is_flash_attention_requested
 
 from guipilot.models.qwen_vision_ops import (
     apply_flash_attn_vision_rotary,
@@ -26,7 +24,7 @@ try:
     # causal-conv1d 是线性注意力卷积状态更新的快速 CUDA 路径。
     from causal_conv1d import causal_conv1d_fn, causal_conv1d_update
 except ImportError:
-    # 置空后由本文件的 torch fallback 接管；生产训练仍应在算子栈检查阶段要求 fast path。
+    # 置空后在构造线性注意力层时硬失败，生产训练不提供慢速替代路径。
     causal_conv1d_fn = None
     causal_conv1d_update = None
 
@@ -35,16 +33,17 @@ try:
     from fla.modules import FusedRMSNormGated
     from fla.ops.gated_delta_rule import chunk_gated_delta_rule, fused_recurrent_gated_delta_rule
 except ImportError:
-    # fallback 只用于测试和定位，生产训练不应静默依赖慢路径。
+    # 置空后在构造线性注意力层时硬失败，生产训练不提供慢速替代路径。
     FusedRMSNormGated = None
     chunk_gated_delta_rule = None
     fused_recurrent_gated_delta_rule = None
 
 try:
-    # flash_attn_varlen_func 是 Qwen 原生视觉塔 packed patch attention 的生产 CUDA 接口。
-    from flash_attn import flash_attn_varlen_func
+    # flash_attn_func 是文本 full attention 的生产 CUDA 接口；flash_attn_varlen_func 是 packed 视觉/补齐序列接口。
+    from flash_attn import flash_attn_func, flash_attn_varlen_func
 except ImportError:
-    # 生产训练不允许视觉 attention 回退到 HF/eager 路径；真正调用时会硬失败。
+    # 生产训练不允许 attention 回退到 HF/eager 路径；真正调用时会硬失败。
+    flash_attn_func = None
     flash_attn_varlen_func = None
 
 try:
@@ -127,9 +126,9 @@ class LocalQwen3_5MoeTextConfig(PretrainedConfig):
         _normalize_runtime_config_fields(self, payload)
         # layer_types 决定每层使用 linear attention 还是 full attention。
         self.layer_types = tuple(str(item) for item in payload.get("layer_types", ()))
-        # 注意力后端名称由 attention 模块读取，用于选择 flash/eager。
+        # 注意力后端名称由 attention 模块读取；生产只接受 flash_attention_2/3/4。
         self._attn_implementation = payload.get("_attn_implementation", "flash_attention_2")
-        # 专家后端名称由 MoE 装饰器读取，用于选择 grouped-mm/eager。
+        # 专家后端名称由 MoE 装饰器读取；生产训练要求 grouped-mm。
         self._experts_implementation = payload.get("_experts_implementation", "grouped_mm")
 
     def to_dict(self) -> dict[str, Any]:
@@ -186,7 +185,7 @@ class LocalQwen3_5MoeVisionConfig(PretrainedConfig):
         self.initializer_range = float(payload["initializer_range"])
         # 规范化 dtype 字段，保持视觉塔参数创建逻辑统一。
         _normalize_runtime_config_fields(self, payload)
-        # 视觉 attention 读取该字段决定使用 flash 还是 eager。
+        # 视觉 attention 读取该字段确认 flash-attn 后端。
         self._attn_implementation = payload.get("_attn_implementation", "flash_attention_2")
         # 视觉塔不使用专家路由，但保留该字段以便三层配置同步。
         self._experts_implementation = payload.get("_experts_implementation", "grouped_mm")
@@ -923,231 +922,12 @@ def _apply_mask_to_padding_states(
     if attention_mask is not None and attention_mask.shape[1] > 1 and attention_mask.shape[0] > 1:
         # 保存 dtype，mask 后恢复，避免 bool/int mask 改变计算 dtype。
         dtype = hidden_states.dtype
+
         # hidden_states: [B, T, D]，attention_mask: [B, T] 广播到最后一维。
         hidden_states = (hidden_states * attention_mask[:, :, None]).to(dtype)
+
     # 没有 padding 或单样本 decode 时直接返回原状态。
     return hidden_states
-
-
-def _torch_causal_conv1d_update(
-        hidden_states: torch.Tensor,
-        conv_state: torch.Tensor,
-        weight: torch.Tensor,
-        bias: torch.Tensor | None = None,
-        activation: str | None = None,
-) -> torch.Tensor:
-    # activation 固定为 silu，这里删除参数以保持 fallback 签名兼容。
-    del activation
-    # hidden_states: [B, C, T]，C 是 depthwise conv 通道数。
-    _, hidden_size, seq_len = hidden_states.shape
-    # state_len 是缓存的卷积历史长度。
-    state_len = conv_state.shape[-1]
-    # 将历史 conv_state 与当前 token 拼接，形成 causal conv 的左上下文。
-    hidden_states_new = torch.cat([conv_state, hidden_states], dim=-1).to(weight.dtype)
-    # 更新 conv_state，只保留最后 state_len 个时间步供下次 decode。
-    conv_state.copy_(hidden_states_new[:, :, -state_len:])
-    # depthwise conv1d: [B, C, T+state] -> [B, C, T_out]。
-    out = F.conv1d(hidden_states_new, weight.unsqueeze(1), bias, padding=0, groups=hidden_size)
-    # 取最后 seq_len 个位置并应用 silu，与 causal_conv1d 快速路径语义一致。
-    return F.silu(out[:, :, -seq_len:]).to(hidden_states.dtype)
-
-
-def _l2norm(x: torch.Tensor, dim: int = -1, eps: float = 1e-6) -> torch.Tensor:
-    # inv_norm: 输入在 dim 维的 L2 范数倒数。
-    inv_norm = torch.rsqrt((x * x).sum(dim=dim, keepdim=True) + eps)
-    # 返回按指定维度归一化后的张量，保持原形状。
-    return x * inv_norm
-
-
-def _torch_chunk_gated_delta_rule(
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        g: torch.Tensor,
-        beta: torch.Tensor,
-        chunk_size: int = 64,
-        initial_state: torch.Tensor | None = None,
-        output_final_state: bool = False,
-        use_qk_l2norm_in_kernel: bool = False,
-        **kwargs: Any,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
-    # kwargs 兼容 FLA kernel 的扩展参数；torch fallback 不使用。
-    del kwargs
-    # 记录输入 dtype，内部递推用 float32，输出恢复到原 dtype。
-    initial_dtype = query.dtype
-    # fallback 需要显式做 q/k L2 归一化，匹配 fast kernel 参数。
-    if use_qk_l2norm_in_kernel:
-        query = _l2norm(query, dim=-1, eps=1e-6)
-        key = _l2norm(key, dim=-1, eps=1e-6)
-    # 输入从 [B, T, H, K/V] 转为 [B, H, T, K/V]，方便按 head 和 chunk 计算。
-    query, key, value, beta, g = [
-        x.transpose(1, 2).contiguous().to(torch.float32) for x in (query, key, value, beta, g)
-    ]
-
-    # batch_size 是样本数，num_heads 是 value heads 数。
-    batch_size, num_heads, sequence_length, k_head_dim = key.shape
-    # v_head_dim 是每个 value head 的隐藏维度。
-    v_head_dim = value.shape[-1]
-    # pad_size 将序列补齐到 chunk_size 整数倍，便于按块递推。
-    pad_size = (chunk_size - sequence_length % chunk_size) % chunk_size
-    # query/key/value 在时间维右侧补齐。
-    query = F.pad(query, (0, 0, 0, pad_size))
-    key = F.pad(key, (0, 0, 0, pad_size))
-    value = F.pad(value, (0, 0, 0, pad_size))
-    # beta/g 是 [B, H, T]，只需要补时间维。
-    beta = F.pad(beta, (0, pad_size))
-    g = F.pad(g, (0, pad_size))
-    # total_sequence_length 是补齐后的长度。
-    total_sequence_length = sequence_length + pad_size
-    # query 按 head dim 缩放，匹配 attention 风格的数值尺度。
-    scale = 1 / (query.shape[-1] ** 0.5)
-    query = query * scale
-
-    # v_beta/k_beta 是 gated delta rule 的 beta 调制项。
-    v_beta = value * beta.unsqueeze(-1)
-    k_beta = key * beta.unsqueeze(-1)
-    # 将序列切成 [B, H, N_chunk, chunk_size, K/V]。
-    query, key, value, k_beta, v_beta = [
-        x.reshape(x.shape[0], x.shape[1], -1, chunk_size, x.shape[-1])
-        for x in (query, key, value, k_beta, v_beta)
-    ]
-    # g: [B, H, N_chunk, chunk_size]，与 chunk 后的 q/k/v 对齐。
-    g = g.reshape(g.shape[0], g.shape[1], -1, chunk_size)
-    # mask 用于块内下三角递推，禁止访问未来位置。
-    mask = torch.triu(torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=query.device), diagonal=0)
-
-    # g 做前缀和后可表示同一 chunk 内任意两个位置的衰减差。
-    g = g.cumsum(dim=-1)
-    # decay_mask: [B, H, N_chunk, chunk, chunk]，表示块内衰减系数。
-    decay_mask = ((g.unsqueeze(-1) - g.unsqueeze(-2)).tril().exp().float()).tril()
-    # attn 构造块内 delta 递推矩阵，先屏蔽当前及未来位置。
-    attn = -((k_beta @ key.transpose(-1, -2)) * decay_mask).masked_fill(mask, 0)
-    # 逐行修正块内递推矩阵，模拟 gated delta 的三角递推。
-    for i in range(1, chunk_size):
-        # row 是当前行已经计算出的历史依赖。
-        row = attn[..., i, :i].clone()
-        # sub 是当前行之前的三角子矩阵。
-        sub = attn[..., :i, :i].clone()
-        # 将历史递推贡献累加回当前行。
-        attn[..., i, :i] = row + (row.unsqueeze(-1) * sub).sum(-2)
-    # 加单位矩阵后，attn 可直接作用于 v_beta。
-    attn = attn + torch.eye(chunk_size, dtype=attn.dtype, device=attn.device)
-    # value 是块内 delta 修正后的 value。
-    value = attn @ v_beta
-    # k_cumdecay 用于跨 chunk 更新 recurrent state。
-    k_cumdecay = attn @ (k_beta * g.exp().unsqueeze(-1))
-    # 初始 recurrent state: [B, H, K, V]，没有历史时置零。
-    last_recurrent_state = (
-        torch.zeros(batch_size, num_heads, k_head_dim, v_head_dim, dtype=value.dtype, device=value.device)
-        if initial_state is None
-        else initial_state.to(value)
-    )
-    # core_attn_out 保存每个 chunk 的输出，形状同 value。
-    core_attn_out = torch.zeros_like(value)
-    # 第二个 mask 屏蔽严格未来位置，用于块内 attention 输出。
-    mask = torch.triu(torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=query.device), diagonal=1)
-
-    # 按 chunk 递推，跨 chunk 使用 last_recurrent_state 传递历史。
-    for i in range(0, total_sequence_length // chunk_size):
-        # q_i/k_i/v_i 是第 i 个 chunk 的 q/k/v。
-        q_i, k_i, v_i = query[:, :, i], key[:, :, i], value[:, :, i]
-        # attn 是当前 chunk 内的衰减 attention 权重。
-        attn = q_i @ k_i.transpose(-1, -2) * decay_mask[:, :, i]
-        # v_prime 是历史 recurrent state 对当前 key 的预测项。
-        v_prime = (k_cumdecay[:, :, i]) @ last_recurrent_state
-        # v_new 是需要写入状态的新增 delta。
-        v_new = v_i - v_prime
-        # attn_inter 是历史 recurrent state 对当前 query 的直接贡献。
-        attn_inter = (q_i * g[:, :, i, :, None].exp()) @ last_recurrent_state
-        # 当前 chunk 输出由历史贡献和块内 delta attention 组成。
-        core_attn_out[:, :, i] = attn_inter + attn @ v_new
-        # 更新 recurrent state，供下一个 chunk 或下次 decode 使用。
-        last_recurrent_state = (
-                last_recurrent_state * g[:, :, i, -1, None, None].exp()
-                + (k_i * (g[:, :, i, -1, None] - g[:, :, i]).exp()[..., None]).transpose(-1, -2) @ v_new
-        )
-
-    # 不需要导出最终状态时清空，保持函数语义与 fast kernel 一致。
-    if not output_final_state:
-        last_recurrent_state = None
-    # 合并 chunk 维度，恢复到 [B, H, T_pad, V]。
-    core_attn_out = core_attn_out.reshape(core_attn_out.shape[0], core_attn_out.shape[1], -1, core_attn_out.shape[-1])
-    # 去掉 padding，恢复原始 sequence_length。
-    core_attn_out = core_attn_out[:, :, :sequence_length]
-    # 输出恢复为 [B, T, H, V] 并转回输入 dtype。
-    return core_attn_out.transpose(1, 2).contiguous().to(initial_dtype), last_recurrent_state
-
-
-def _torch_recurrent_gated_delta_rule(
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        g: torch.Tensor,
-        beta: torch.Tensor,
-        initial_state: torch.Tensor | None,
-        output_final_state: bool,
-        use_qk_l2norm_in_kernel: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
-    # 记录输入 dtype，内部递推使用 float32。
-    initial_dtype = query.dtype
-    # recurrent decode 的 fallback 同样可选择 q/k L2 归一化。
-    if use_qk_l2norm_in_kernel:
-        query = _l2norm(query, dim=-1, eps=1e-6)
-        key = _l2norm(key, dim=-1, eps=1e-6)
-    # 输入从 [B, T, H, K/V] 转为 [B, H, T, K/V]。
-    query, key, value, beta, g = [
-        x.transpose(1, 2).contiguous().to(torch.float32) for x in (query, key, value, beta, g)
-    ]
-
-    # 解析 batch、head、序列长度和 key 维度。
-    batch_size, num_heads, sequence_length, k_head_dim = key.shape
-    # value 每个 head 的维度。
-    v_head_dim = value.shape[-1]
-    # query 按 key 维度缩放，匹配 fast path 数值。
-    scale = 1 / (query.shape[-1] ** 0.5)
-    query = query * scale
-    # core_attn_out: [B, H, T, V]，保存逐 token recurrent 输出。
-    core_attn_out = torch.zeros(
-        batch_size,
-        num_heads,
-        sequence_length,
-        v_head_dim,
-        dtype=value.dtype,
-        device=value.device,
-    )
-    # last_recurrent_state: [B, H, K, V]，没有历史时置零。
-    last_recurrent_state = (
-        torch.zeros(batch_size, num_heads, k_head_dim, v_head_dim, dtype=value.dtype, device=value.device)
-        if initial_state is None
-        else initial_state.to(value)
-    )
-
-    # 单步递推整段序列，主要用于 decode fallback。
-    for i in range(sequence_length):
-        # q_t/k_t/v_t 是当前时间步的 head 状态。
-        q_t = query[:, :, i]
-        k_t = key[:, :, i]
-        v_t = value[:, :, i]
-        # g_t 是当前时间步对历史状态的衰减系数。
-        g_t = g[:, :, i].exp().unsqueeze(-1).unsqueeze(-1)
-        # beta_t 控制本步 delta 写入强度。
-        beta_t = beta[:, :, i].unsqueeze(-1)
-        # 先按 g_t 衰减历史状态。
-        last_recurrent_state = last_recurrent_state * g_t
-        # kv_mem 是历史状态对当前 key 的预测。
-        kv_mem = (last_recurrent_state * k_t.unsqueeze(-1)).sum(dim=-2)
-        # delta 是当前 value 与历史预测的差值。
-        delta = (v_t - kv_mem) * beta_t
-        # 将 delta 写入 recurrent state。
-        last_recurrent_state = last_recurrent_state + k_t.unsqueeze(-1) * delta.unsqueeze(-2)
-        # 当前输出是 query 对更新后状态的读取。
-        core_attn_out[:, :, i] = (last_recurrent_state * q_t.unsqueeze(-1)).sum(dim=-2)
-
-    # 不需要最终状态时清空，保持与 fast recurrent kernel 一致。
-    if not output_final_state:
-        last_recurrent_state = None
-    # 输出恢复为 [B, T, H, V] 并转回输入 dtype。
-    return core_attn_out.transpose(1, 2).contiguous().to(initial_dtype), last_recurrent_state
 
 
 class GuiPilotQwen3_5MoeGatedDeltaNet(nn.Module):
@@ -1156,33 +936,51 @@ class GuiPilotQwen3_5MoeGatedDeltaNet(nn.Module):
     def __init__(self, config: LocalQwen3_5MoeTextConfig, layer_idx: int):
         # 初始化 nn.Module，确保所有投影层和状态参数被注册。
         super().__init__()
+
         # hidden_size 是输入/输出 token hidden 维度 D。
         self.hidden_size = config.hidden_size
+
         # num_v_heads 是 value/recurrent state 的 head 数。
         self.num_v_heads = config.linear_num_value_heads
+
         # num_k_heads 是 key/query 原始 head 数。
         self.num_k_heads = config.linear_num_key_heads
+
         # head_k_dim 是每个 key/query head 的维度 K。
         self.head_k_dim = config.linear_key_head_dim
+
         # head_v_dim 是每个 value head 的维度 V。
         self.head_v_dim = config.linear_value_head_dim
+
         # key_dim 是全部 key/query head 展平后的维度。
         self.key_dim = self.head_k_dim * self.num_k_heads
+
         # value_dim 是全部 value head 展平后的维度。
         self.value_dim = self.head_v_dim * self.num_v_heads
+
         # conv_kernel_size 控制 causal depthwise conv 的历史窗口。
         self.conv_kernel_size = config.linear_conv_kernel_dim
+
         # layer_idx 用于从 KV/linear cache 中读取本层状态。
         self.layer_idx = layer_idx
+
         # activation 传给 causal_conv1d fast path。
         self.activation = config.hidden_act
+
         # act 保留本地激活函数引用，后续扩展时可直接使用。
         self.act = ACT2FN[config.hidden_act]
+
         # layer_norm_epsilon 传给 gated RMSNorm。
         self.layer_norm_epsilon = config.rms_norm_eps
+
         # conv_dim 对应 q/k/v 拼接后的 depthwise conv 通道数。
         self.conv_dim = self.key_dim * 2 + self.value_dim
+
         # conv1d 对 q/k/v 拼接通道做 causal depthwise conv。
+        # groups=self.conv_dim 让每个输入通道对应一个独立卷积组：
+        # - in_channels=out_channels=groups=conv_dim；
+        # - 每个 q/k/v 通道只沿时间维使用自己的 kernel；
+        # - 不同通道之间不会在 Conv1d 内互相混合。
         self.conv1d = nn.Conv1d(
             in_channels=self.conv_dim,
             out_channels=self.conv_dim,
@@ -1191,40 +989,56 @@ class GuiPilotQwen3_5MoeGatedDeltaNet(nn.Module):
             groups=self.conv_dim,
             padding=self.conv_kernel_size - 1,
         )
+
         # dt_bias 参与衰减门 g 的时间步离散化。
         self.dt_bias = nn.Parameter(torch.ones(self.num_v_heads))
+
         # A 初始化为正数后取 log，forward 中再 exp 回正衰减系数。
         a = torch.empty(self.num_v_heads).uniform_(0, 16)
+
         # A_log 是可训练衰减参数。
         self.A_log = nn.Parameter(torch.log(a))
-        # norm 优先使用 fused RMSNormGated；不可用时使用本地 fallback。
-        self.norm = (
-            GuiPilotQwen3_5MoeRMSNormGated(self.head_v_dim, eps=self.layer_norm_epsilon)
-            if FusedRMSNormGated is None
-            else FusedRMSNormGated(
-                self.head_v_dim,
-                eps=self.layer_norm_epsilon,
-                activation=self.activation,
-                device=torch.cuda.current_device(),
-                dtype=config.dtype if config.dtype is not None else torch.get_default_dtype(),
-            )
+
+        if FusedRMSNormGated is None:
+            raise RuntimeError("Qwen linear attention requires flash-linear-attention FusedRMSNormGated")
+        if causal_conv1d_fn is None or causal_conv1d_update is None:
+            raise RuntimeError("Qwen linear attention requires causal-conv1d CUDA operators")
+        if chunk_gated_delta_rule is None or fused_recurrent_gated_delta_rule is None:
+            raise RuntimeError("Qwen linear attention requires flash-linear-attention gated-delta operators")
+
+        # norm 使用 flash-linear-attention 的 fused RMSNormGated，生产路径不提供本地 fallback。
+        self.norm = FusedRMSNormGated(
+            self.head_v_dim,
+            eps=self.layer_norm_epsilon,
+            activation=self.activation,
+            device=torch.cuda.current_device() if torch.cuda.is_available() else None,
+            dtype=config.dtype if config.dtype is not None else torch.get_default_dtype(),
         )
+
         # out_proj 将 [B, T, value_dim] 投回模型 hidden_size。
         self.out_proj = nn.Linear(self.value_dim, self.hidden_size, bias=False)
+
         # causal_conv1d_fn 是多 token prefill/chunk 的快速卷积路径。
         self.causal_conv1d_fn = causal_conv1d_fn
+
         # causal_conv1d_update 是单 token decode 的快速状态更新路径。
-        self.causal_conv1d_update = causal_conv1d_update or _torch_causal_conv1d_update
+        self.causal_conv1d_update = causal_conv1d_update
+
         # chunk_gated_delta_rule 处理训练/prefill 的多 token 线性注意力。
-        self.chunk_gated_delta_rule = chunk_gated_delta_rule or _torch_chunk_gated_delta_rule
+        self.chunk_gated_delta_rule = chunk_gated_delta_rule
+
         # recurrent_gated_delta_rule 处理带历史状态的单 token decode。
-        self.recurrent_gated_delta_rule = fused_recurrent_gated_delta_rule or _torch_recurrent_gated_delta_rule
+        self.recurrent_gated_delta_rule = fused_recurrent_gated_delta_rule
+
         # in_proj_qkv: [D] -> [K + K + V]，生成线性注意力的 q/k/v 基础通道。
         self.in_proj_qkv = nn.Linear(self.hidden_size, self.key_dim * 2 + self.value_dim, bias=False)
+
         # in_proj_z 生成 gated RMSNorm 的 value gate。
         self.in_proj_z = nn.Linear(self.hidden_size, self.value_dim, bias=False)
+
         # in_proj_b 生成 beta 写入强度。
         self.in_proj_b = nn.Linear(self.hidden_size, self.num_v_heads, bias=False)
+
         # in_proj_a 生成 g 衰减门的输入。
         self.in_proj_a = nn.Linear(self.hidden_size, self.num_v_heads, bias=False)
 
@@ -1237,8 +1051,10 @@ class GuiPilotQwen3_5MoeGatedDeltaNet(nn.Module):
     ) -> torch.Tensor:
         # hidden_states: [B, T, D]，先根据 padding mask 清零无效 token。
         hidden_states = _apply_mask_to_padding_states(hidden_states, attention_mask)
+
         # batch_size 是 B，seq_len 是当前 step 输入 token 数 T。
         batch_size, seq_len, _ = hidden_states.shape
+
         # use_precomputed_states 表示 cache 中已有本层 conv/recurrent 历史。
         use_precomputed_states = cache_params is not None and cache_params.has_previous_state(self.layer_idx)
 
@@ -1249,15 +1065,20 @@ class GuiPilotQwen3_5MoeGatedDeltaNet(nn.Module):
 
         # mixed_qkv: [B, T, K+K+V] -> [B, K+K+V, T]，以适配 Conv1d 输入布局。
         mixed_qkv = self.in_proj_qkv(hidden_states).transpose(1, 2)
+
         # z: [B, T, value_dim] -> [B, T, Hv, V]，作为 gated RMSNorm 的 gate。
         z = self.in_proj_z(hidden_states).reshape(batch_size, seq_len, -1, self.head_v_dim)
-        # b: [B, T, Hv]，后续 sigmoid 得到 beta。
+
+        # b: [B, T, Hv]，后续 sigmoid 得到 beta，用于控制当前 value 写入 recurrent state 的强度。
         b = self.in_proj_b(hidden_states)
+
         # a: [B, T, Hv]，后续与 A_log/dt_bias 组合得到衰减 g。
         a = self.in_proj_a(hidden_states)
 
         # 单 token 且有历史时，使用 conv_state 原地更新路径。
         if use_precomputed_states and seq_len == 1:
+            # PyTorch depthwise Conv1d 权重是 [conv_dim, 1, kernel]；
+            # causal-conv1d update 接口需要 [conv_dim, kernel]，所以 squeeze 掉单输入通道维。
             mixed_qkv = self.causal_conv1d_update(
                 mixed_qkv,
                 conv_state,
@@ -1269,40 +1090,48 @@ class GuiPilotQwen3_5MoeGatedDeltaNet(nn.Module):
             # 多 token 且有历史时，把 conv_state 拼到左侧，保证 causal conv 看到历史窗口。
             if use_precomputed_states:
                 mixed_qkv = torch.cat([conv_state, mixed_qkv], dim=-1)
+
             # 需要 cache 时，更新本层 conv_state 供后续 step 使用。
             if cache_params is not None:
                 new_conv_state = F.pad(mixed_qkv, (self.conv_kernel_size - mixed_qkv.shape[-1], 0))
                 cache_params.update_conv_state(new_conv_state, self.layer_idx)
-            # 优先使用 causal_conv1d fast path。
-            if self.causal_conv1d_fn is not None:
-                mixed_qkv = self.causal_conv1d_fn(
-                    x=mixed_qkv,
-                    weight=self.conv1d.weight.squeeze(1),
-                    bias=self.conv1d.bias,
-                    activation=self.activation,
-                    seq_idx=kwargs.get("seq_idx"),
-                )
-            else:
-                # fallback 使用 PyTorch depthwise conv，并裁剪到 causal 输出长度。
-                mixed_qkv = F.silu(self.conv1d(mixed_qkv)[:, :, : mixed_qkv.shape[-1]])
+
+            # 生产路径必须使用 causal_conv1d fast path。
+            # PyTorch depthwise Conv1d 权重是 [conv_dim, 1, kernel]；
+            # causal-conv1d chunk 接口需要 [conv_dim, kernel]，所以 squeeze 掉单输入通道维。
+            mixed_qkv = self.causal_conv1d_fn(
+                x=mixed_qkv,
+                weight=self.conv1d.weight.squeeze(1),
+                bias=self.conv1d.bias,
+                activation=self.activation,
+                seq_idx=kwargs.get("seq_idx"),
+            )
+
             # 有历史拼接时，只保留当前 seq_len 对应的输出。
             if use_precomputed_states:
                 mixed_qkv = mixed_qkv[:, :, -seq_len:]
 
         # mixed_qkv 恢复到 [B, T, K+K+V]，准备切分 q/k/v。
         mixed_qkv = mixed_qkv.transpose(1, 2)
+
         # query/key/value 分别是 [B, T, key_dim]、[B, T, key_dim]、[B, T, value_dim]。
         query, key, value = torch.split(mixed_qkv, [self.key_dim, self.key_dim, self.value_dim], dim=-1)
+
         # query: [B, T, Hk, K]。
         query = query.reshape(batch_size, seq_len, -1, self.head_k_dim)
+
         # key: [B, T, Hk, K]。
         key = key.reshape(batch_size, seq_len, -1, self.head_k_dim)
+
         # value: [B, T, Hv, V]。
         value = value.reshape(batch_size, seq_len, -1, self.head_v_dim)
+
         # beta: [B, T, Hv]，控制 delta 写入强度。
         beta = b.sigmoid()
+
         # g: [B, T, Hv]，负值衰减门，A_log 用 float32 避免低精度下溢。
         g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
+
         # 当 value head 多于 key head 时，复制 q/k 以对齐 Hv。
         if self.num_v_heads // self.num_k_heads > 1:
             query = query.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
@@ -1340,12 +1169,16 @@ class GuiPilotQwen3_5MoeGatedDeltaNet(nn.Module):
 
         # core_attn_out: [B, T, Hv, V] -> [B*T*Hv, V]，便于 gated RMSNorm。
         core_attn_out = core_attn_out.reshape(-1, self.head_v_dim)
+
         # z 同样展平到 [B*T*Hv, V]，与 core_attn_out 一一对应。
         z = z.reshape(-1, self.head_v_dim)
+
         # gated RMSNorm 对 value head 输出做归一化和 gate 调制。
         core_attn_out = self.norm(core_attn_out, z)
+
         # 恢复为 [B, T, value_dim]。
         core_attn_out = core_attn_out.reshape(batch_size, seq_len, -1)
+
         # 投影回 [B, T, D]，交给 decoder residual。
         return self.out_proj(core_attn_out)
 
@@ -1478,49 +1311,6 @@ class GuiPilotQwen3_5MoeVisionMLP(nn.Module):
         return self.linear_fc2(hidden_state)
 
 
-def _repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
-    # hidden_states: [B, Hkv, T, D]，用于多查询注意力复制 key/value head。
-    batch, num_key_value_heads, slen, head_dim = hidden_states.shape
-    # n_rep 为 1 时说明 key/value head 已经与 query head 对齐。
-    if n_rep == 1:
-        return hidden_states
-    # 先插入重复维，再 expand，避免真实复制数据。
-    hidden_states = hidden_states[:, :, None, :, :].expand(batch, num_key_value_heads, n_rep, slen, head_dim)
-    # 合并 head 维，得到 [B, Hq, T, D]。
-    return hidden_states.reshape(batch, num_key_value_heads * n_rep, slen, head_dim)
-
-
-def _qwen_eager_attention_forward(
-        module: nn.Module,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        attention_mask: torch.Tensor | None,
-        scaling: float,
-        dropout: float = 0.0,
-        **kwargs: Any,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    # kwargs 是 attention 分发接口的扩展参数，eager fallback 不使用。
-    del kwargs
-    # key_states: [B, Hq, T, D]，重复 key head 以匹配 query head。
-    key_states = _repeat_kv(key, module.num_key_value_groups)
-    # value_states: [B, Hq, T, D]，重复 value head 以匹配 query head。
-    value_states = _repeat_kv(value, module.num_key_value_groups)
-    # attn_weights: [B, Hq, Tq, Tk]。
-    attn_weights = torch.matmul(query, key_states.transpose(2, 3)) * scaling
-    # attention_mask 通常是 causal mask 或 padding mask。
-    if attention_mask is not None:
-        attn_weights = attn_weights + attention_mask
-    # softmax 强制 float32，提高注意力概率稳定性。
-    attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query.dtype)
-    # dropout 只在训练时生效。
-    attn_weights = nn.functional.dropout(attn_weights, p=dropout, training=module.training)
-    # attn_output: [B, Hq, Tq, D]。
-    attn_output = torch.matmul(attn_weights, value_states)
-    # 输出转为 [B, Tq, Hq, D]，与后续 reshape 约定一致。
-    return attn_output.transpose(1, 2).contiguous(), attn_weights
-
-
 def _rotate_half(x: torch.Tensor) -> torch.Tensor:
     # x1/x2 平分最后一维，配合 RoPE 做二维旋转。
     x1 = x[..., : x.shape[-1] // 2]
@@ -1545,6 +1335,107 @@ def _apply_rotary_pos_emb(
     k_embed = (k * cos) + (_rotate_half(k) * sin)
     # 返回旋转后的 q/k。
     return q_embed, k_embed
+
+
+def _is_flash_attention_configured(config: Any) -> bool:
+    # 本地 Qwen 只允许 flash-attn 后端名；不再通过 HF registry 分发到 eager/sdpa。
+    return str(getattr(config, "_attn_implementation", "")) in {
+        "flash_attention_2",
+        "flash_attention_3",
+        "flash_attention_4",
+    }
+
+
+def _require_flash_attention_symbols() -> None:
+    # 文本 full attention 需要普通 batch 接口，视觉和 padding 场景需要 varlen 接口。
+    if flash_attn_func is None or flash_attn_varlen_func is None:
+        raise RuntimeError("Qwen attention requires flash_attn.flash_attn_func and flash_attn.flash_attn_varlen_func")
+
+
+def _flash_attention_direct(
+        query_states: torch.Tensor,
+        key_states: torch.Tensor,
+        value_states: torch.Tensor,
+        attention_mask: torch.Tensor | None,
+        *,
+        dropout: float,
+        scaling: float,
+        causal: bool,
+) -> torch.Tensor:
+    # 输入 q/k/v 来自本地 attention 层，布局为 [B, H, T, Dh]。
+    _require_flash_attention_symbols()
+
+    # flash-attn Python 接口使用 [B, T, H, Dh]。
+    query = query_states.transpose(1, 2).contiguous()
+    key = key_states.transpose(1, 2).contiguous()
+    value = value_states.transpose(1, 2).contiguous()
+
+    # 无 padding 时走 flash_attn_func；它原生支持 GQA/MQA，即 Hq 可以是 Hkv 的整数倍。
+    if attention_mask is None:
+        output = flash_attn_func(
+            query,
+            key,
+            value,
+            dropout_p=dropout,
+            softmax_scale=scaling,
+            causal=causal,
+            return_attn_probs=False,
+        )
+        # 部分 flash-attn 版本在 return_attn_probs=False 时仍可能返回 tuple，统一取输出张量。
+        return output[0] if isinstance(output, tuple) else output
+
+    # 本地 runtime 只允许 2D bool padding mask；不接收 HF additive 4D mask。
+    if attention_mask.ndim != 2:
+        raise ValueError("Qwen flash attention_mask must be 2D bool padding mask")
+
+    batch_size, query_length, num_query_heads, head_dim = query.shape
+    key_value_length = key.shape[1]
+    mask = attention_mask.to(device=query.device, dtype=torch.bool)
+    if tuple(mask.shape) != (batch_size, key_value_length):
+        raise ValueError(
+            f"Qwen flash attention_mask shape must be {(batch_size, key_value_length)}, got {tuple(mask.shape)}")
+
+    # query 只对应 KV 右侧 query_length 个位置；若 query 位置被 padding，则不送入 varlen kernel。
+    query_mask = mask[:, -query_length:]
+    query_lengths = query_mask.sum(dim=1, dtype=torch.int32)
+    key_lengths = mask.sum(dim=1, dtype=torch.int32)
+
+    # 空序列不属于生产训练输入；直接失败能暴露数据构造问题。
+    if bool((query_lengths == 0).any().item()) or bool((key_lengths == 0).any().item()):
+        raise ValueError("Qwen flash attention does not accept empty query/key sequences")
+
+    # packed_q/k/v 分别是去除 padding 后的 [sum(T), H, Dh]。
+    packed_query = query.reshape(batch_size * query_length, num_query_heads, head_dim)[query_mask.reshape(-1)]
+    packed_key = key.reshape(batch_size * key_value_length, key.shape[2], head_dim)[mask.reshape(-1)]
+    packed_value = value.reshape(batch_size * key_value_length, value.shape[2], head_dim)[mask.reshape(-1)]
+
+    # cu_seqlens 是 flash-attn varlen 约定的 packed 序列边界。
+    cu_seqlens_q = F.pad(query_lengths.cumsum(dim=0, dtype=torch.int32), (1, 0))
+    cu_seqlens_k = F.pad(key_lengths.cumsum(dim=0, dtype=torch.int32), (1, 0))
+    max_query_length = int(query_lengths.max().item())
+    max_key_length = int(key_lengths.max().item())
+
+    # varlen 接口隔离 batch 内不同样本，causal=True 时由 flash-attn 处理前缀 KV 与当前 query 的对齐。
+    packed_output = flash_attn_varlen_func(
+        packed_query,
+        packed_key,
+        packed_value,
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        max_seqlen_q=max_query_length,
+        max_seqlen_k=max_key_length,
+        dropout_p=dropout,
+        softmax_scale=scaling,
+        causal=causal,
+        return_attn_probs=False,
+    )
+    if isinstance(packed_output, tuple):
+        packed_output = packed_output[0]
+
+    # scatter 回 [B, Tq, Hq, Dh]；padding query 的输出保持 0。
+    output = torch.zeros_like(query)
+    output.reshape(batch_size * query_length, num_query_heads, head_dim)[query_mask.reshape(-1)] = packed_output
+    return output
 
 
 class GuiPilotQwen3_5MoeVisionAttention(nn.Module):
@@ -1599,12 +1490,11 @@ class GuiPilotQwen3_5MoeVisionAttention(nn.Module):
             raise ValueError("position_embeddings is required for Qwen native visual attention")
 
         # 生产训练要求 Qwen 原生视觉 attention 必须走 flash attention，不能回退到 eager 慢路径。
-        if not is_flash_attention_requested(self.config):
+        if not _is_flash_attention_configured(self.config):
             raise RuntimeError("Qwen native visual attention requires flash_attention_2")
 
         # flash-attn Python 包必须直接提供 varlen CUDA 接口。
-        if flash_attn_varlen_func is None:
-            raise RuntimeError("Qwen native visual attention requires flash_attn.flash_attn_varlen_func")
+        _require_flash_attention_symbols()
 
         # seq_length 是视觉 token 总数 S。
         seq_length = hidden_states.shape[0]
@@ -1737,28 +1627,28 @@ class GuiPilotQwen3_5MoeAttention(nn.Module):
         if past_key_values is not None:
             key_states, value_states = past_key_values.update(key_states, value_states, self.layer_idx)
 
-        # 根据 config._attn_implementation 选择 flash/eager attention。
-        attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
-            self.config._attn_implementation,
-            _qwen_eager_attention_forward,
-        )
+        # 本地 full attention 直接调用第三方 flash-attn，不再经过 HF attention registry。
+        if not _is_flash_attention_configured(self.config):
+            raise RuntimeError("Qwen full attention requires flash_attention_2")
+
         # attn_output: [B, T, Hq, Dh]。
-        attn_output, attn_weights = attention_interface(
-            self,
+        attn_output = _flash_attention_direct(
             query_states,
             key_states,
             value_states,
             attention_mask,
             dropout=0.0 if not self.training else self.attention_dropout,
             scaling=self.scaling,
-            **kwargs,
+            causal=True,
         )
+        # kwargs 目前只用于兼容上层调用签名；flash-attn 直接路径不消费 HF 扩展参数。
+        del kwargs
         # 拼接所有 head，恢复到 [B, T, Hq*Dh]。
         attn_output = attn_output.reshape(*input_shape, -1).contiguous()
         # gate 通过 sigmoid 调制 attention 输出。
         attn_output = attn_output * torch.sigmoid(gate)
-        # 输出投回 [B, T, D]，同时返回可选 attention weights。
-        return self.o_proj(attn_output), attn_weights
+        # 输出投回 [B, T, D]；flash-attn 生产路径不返回 attention weights。
+        return self.o_proj(attn_output), None
 
 
 class GuiPilotQwen3_5MoeMLP(nn.Module):
@@ -1970,10 +1860,13 @@ class GuiPilotQwen3_5MoeDecoderLayer(nn.Module):
     def __init__(self, config: LocalQwen3_5MoeTextConfig, layer_idx: int):
         # 初始化 nn.Module，注册当前层的 attention、MoE 和 RMSNorm。
         super().__init__()
+
         # hidden_size 供外部调度器和调试逻辑读取当前层宽度。
         self.hidden_size = config.hidden_size
+
         # layer_type 决定本层走 linear_attention 还是 full_attention。
         self.layer_type = config.layer_types[layer_idx]
+
         # 线性注意力层使用 gated delta net，并携带 layer_idx 对齐 cache。
         if self.layer_type == "linear_attention":
             self.linear_attn = GuiPilotQwen3_5MoeGatedDeltaNet(config, layer_idx)
@@ -1983,10 +1876,13 @@ class GuiPilotQwen3_5MoeDecoderLayer(nn.Module):
         # 未知 layer_type 代表配置与本地实现不匹配，必须立即失败。
         else:
             raise ValueError(f"Unsupported Qwen layer type: {self.layer_type}")
+
         # mlp 是 Qwen MoE block，attention 后每个 token 都会进入专家路由。
         self.mlp = GuiPilotQwen3_5MoeSparseMoeBlock(config)
+
         # input_layernorm 用于 attention 前 PreNorm。
         self.input_layernorm = GuiPilotQwen3_5MoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+
         # post_attention_layernorm 用于 MoE 前 PreNorm。
         self.post_attention_layernorm = GuiPilotQwen3_5MoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
@@ -2001,6 +1897,7 @@ class GuiPilotQwen3_5MoeDecoderLayer(nn.Module):
     ) -> torch.Tensor:
         # residual 保存 attention 前输入，形状为 [B, T, D]。
         residual = hidden_states
+
         # attention 前归一化，输出形状保持 [B, T, D]。
         hidden_states = self.input_layernorm(hidden_states)
 
@@ -2027,15 +1924,20 @@ class GuiPilotQwen3_5MoeDecoderLayer(nn.Module):
 
         # attention 残差合并，形状保持 [B, T, D]。
         hidden_states = residual + hidden_states
+
         # residual 保存 MoE 前状态，用于第二个残差分支。
         residual = hidden_states
+
         # MoE 前归一化，输出形状保持 [B, T, D]。
         hidden_states = self.post_attention_layernorm(hidden_states)
+
         # 稀疏 MoE 输出 [B, T, D]；某些专家实现可能返回 tuple。
         hidden_states = self.mlp(hidden_states)
+
         # 兼容 grouped-mm 装饰器可能返回的附加信息，只保留 hidden states。
         if isinstance(hidden_states, tuple):
             hidden_states, _ = hidden_states
+
         # 合并 MoE 残差，得到当前 decoder layer 输出 [B, T, D]。
         return residual + hidden_states
 

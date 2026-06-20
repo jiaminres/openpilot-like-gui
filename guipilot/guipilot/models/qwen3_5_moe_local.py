@@ -41,6 +41,13 @@ except ImportError:
     fused_recurrent_gated_delta_rule = None
 
 try:
+    # flash_attn_varlen_func 是 Qwen 原生视觉塔 packed patch attention 的生产 CUDA 接口。
+    from flash_attn import flash_attn_varlen_func
+except ImportError:
+    # 生产训练不允许视觉 attention 回退到 HF/eager 路径；真正调用时会硬失败。
+    flash_attn_varlen_func = None
+
+try:
     # PretrainedConfig 是通用配置协议，不代表这里继续使用 HF Qwen 模型实现。
     from transformers import PretrainedConfig
 except ImportError as exc:
@@ -60,8 +67,62 @@ class LocalQwen3_5MoeTextConfig(PretrainedConfig):
         self.payload = copy.deepcopy(payload)
         # PretrainedConfig 只接收通用字段，Qwen 私有字段由本类自己维护。
         super().__init__(**_pretrained_common_kwargs(payload))
-        # 将 hidden_size、num_layers 等字段暴露为属性，保持模块构造读取方式简洁。
-        _assign_public_config_fields(self, payload)
+        # vocab_size 是文本 embedding/lm_head 的词表行数。
+        self.vocab_size = int(payload["vocab_size"])
+        # hidden_size 是语言模型主干 hidden 维度 D。
+        self.hidden_size = int(payload["hidden_size"])
+        # num_hidden_layers 是 decoder layer 层数。
+        self.num_hidden_layers = int(payload["num_hidden_layers"])
+        # num_attention_heads 是 full attention 的 query head 数。
+        self.num_attention_heads = int(payload["num_attention_heads"])
+        # num_key_value_heads 是 full attention 的 key/value head 数。
+        self.num_key_value_heads = int(payload["num_key_value_heads"])
+        # hidden_act 是 MLP/MoE 专家激活函数名。
+        self.hidden_act = str(payload["hidden_act"])
+        # max_position_embeddings 是文本 RoPE 最大位置长度。
+        self.max_position_embeddings = int(payload["max_position_embeddings"])
+        # initializer_range 是新增权重初始化标准差。
+        self.initializer_range = float(payload["initializer_range"])
+        # rms_norm_eps 是 RMSNorm 数值稳定项。
+        self.rms_norm_eps = float(payload["rms_norm_eps"])
+        # use_cache 控制推理时是否启用 KV/recurrent cache。
+        self.use_cache = bool(payload.get("use_cache", True))
+        # tie_word_embeddings 表示 embedding 和 lm_head 是否共享权重；当前生产路径为 False。
+        self.tie_word_embeddings = bool(payload.get("tie_word_embeddings", False))
+        # rope_parameters 保存 RoPE/MRoPE 的 theta、rotary factor 等参数。
+        self.rope_parameters = copy.deepcopy(payload["rope_parameters"])
+        # attention_bias 控制 q/k/v/o projection 是否带 bias。
+        self.attention_bias = bool(payload["attention_bias"])
+        # attention_dropout 是 attention probability dropout。
+        self.attention_dropout = float(payload["attention_dropout"])
+        # head_dim 是每个 full attention head 的维度 Dh。
+        self.head_dim = int(payload["head_dim"])
+        # linear_conv_kernel_dim 是线性注意力 causal conv 的 kernel 长度。
+        self.linear_conv_kernel_dim = int(payload["linear_conv_kernel_dim"])
+        # linear_key_head_dim 是 gated-delta key/query 每个 head 的维度。
+        self.linear_key_head_dim = int(payload["linear_key_head_dim"])
+        # linear_value_head_dim 是 gated-delta value 每个 head 的维度。
+        self.linear_value_head_dim = int(payload["linear_value_head_dim"])
+        # linear_num_key_heads 是 gated-delta key/query head 数。
+        self.linear_num_key_heads = int(payload["linear_num_key_heads"])
+        # linear_num_value_heads 是 gated-delta value head 数。
+        self.linear_num_value_heads = int(payload["linear_num_value_heads"])
+        # moe_intermediate_size 是每个路由专家的中间维度 I。
+        self.moe_intermediate_size = int(payload["moe_intermediate_size"])
+        # shared_expert_intermediate_size 是共享专家 dense MLP 中间维度。
+        self.shared_expert_intermediate_size = int(payload["shared_expert_intermediate_size"])
+        # num_experts_per_tok 是每个 token 路由到的专家数 top_k。
+        self.num_experts_per_tok = int(payload["num_experts_per_tok"])
+        # num_experts 是全部路由专家数量 E。
+        self.num_experts = int(payload["num_experts"])
+        # output_router_logits 控制是否导出 router logits。
+        self.output_router_logits = bool(payload.get("output_router_logits", False))
+        # router_aux_loss_coef 是 MoE 辅助 loss 系数。
+        self.router_aux_loss_coef = float(payload.get("router_aux_loss_coef", 0.0))
+        # pad/bos/eos token id 允许为 None。
+        self.pad_token_id = payload.get("pad_token_id")
+        self.bos_token_id = payload.get("bos_token_id")
+        self.eos_token_id = payload.get("eos_token_id")
         # dtype 字段统一转成 torch.dtype，避免构造参数时遇到字符串。
         _normalize_runtime_config_fields(self, payload)
         # layer_types 决定每层使用 linear attention 还是 full attention。
@@ -99,8 +160,30 @@ class LocalQwen3_5MoeVisionConfig(PretrainedConfig):
         self.payload = copy.deepcopy(payload)
         # 只把通用字段交给 PretrainedConfig。
         super().__init__(**_pretrained_common_kwargs(payload))
-        # 将视觉结构字段暴露为属性，例如 hidden_size、patch_size、depth。
-        _assign_public_config_fields(self, payload)
+        # depth 是 Qwen 原生视觉 Transformer block 层数。
+        self.depth = int(payload["depth"])
+        # hidden_size 是视觉塔 hidden 维度 Dv。
+        self.hidden_size = int(payload["hidden_size"])
+        # hidden_act 是视觉 MLP 激活函数名。
+        self.hidden_act = str(payload["hidden_act"])
+        # intermediate_size 是视觉 MLP 中间维度 Iv。
+        self.intermediate_size = int(payload["intermediate_size"])
+        # num_heads 是视觉 attention head 数。
+        self.num_heads = int(payload["num_heads"])
+        # in_channels 通常为 RGB 三通道。
+        self.in_channels = int(payload["in_channels"])
+        # patch_size 是空间 patch 边长。
+        self.patch_size = int(payload["patch_size"])
+        # spatial_merge_size 是视觉 token 合并到语言 token 前的空间合并比例。
+        self.spatial_merge_size = int(payload["spatial_merge_size"])
+        # temporal_patch_size 是视频/图像时间维 patch 长度。
+        self.temporal_patch_size = int(payload["temporal_patch_size"])
+        # out_hidden_size 是视觉 merger 输出到语言主干的 hidden 维度。
+        self.out_hidden_size = int(payload["out_hidden_size"])
+        # num_position_embeddings 是视觉二维 position table 行数。
+        self.num_position_embeddings = int(payload["num_position_embeddings"])
+        # initializer_range 是视觉塔新增权重初始化标准差。
+        self.initializer_range = float(payload["initializer_range"])
         # 规范化 dtype 字段，保持视觉塔参数创建逻辑统一。
         _normalize_runtime_config_fields(self, payload)
         # 视觉 attention 读取该字段决定使用 flash 还是 eager。
@@ -172,8 +255,18 @@ class LocalQwen3_5MoeConfig(PretrainedConfig):
         self.payload = copy.deepcopy(payload)
         # 顶层只把通用字段交给 PretrainedConfig。
         super().__init__(**_pretrained_common_kwargs(payload))
-        # 顶层普通字段暴露为属性，但跳过已经转为本地对象的子配置。
-        _assign_public_config_fields(self, payload, skip={"text_config", "vision_config"})
+        # architectures 保留导出时的模型架构标记。
+        self.architectures = copy.deepcopy(payload.get("architectures", []))
+        # image_token_id 是文本序列中当前图像 placeholder token。
+        self.image_token_id = int(payload["image_token_id"])
+        # video_token_id 是文本序列中当前视频 placeholder token。
+        self.video_token_id = int(payload["video_token_id"])
+        # vision_start_token_id 是 Qwen 原生视觉片段起始 token。
+        self.vision_start_token_id = int(payload["vision_start_token_id"])
+        # vision_end_token_id 是 Qwen 原生视觉片段结束 token。
+        self.vision_end_token_id = int(payload["vision_end_token_id"])
+        # tie_word_embeddings 顶层字段跟随文本配置，当前生产路径为 False。
+        self.tie_word_embeddings = bool(payload.get("tie_word_embeddings", False))
         # 规范化顶层 dtype。
         _normalize_runtime_config_fields(self, payload)
         # 顶层后端字段统一覆盖 top/text/vision，避免三处配置跑出不同训练路径。
@@ -209,38 +302,70 @@ class LocalQwen3_5MoeConfig(PretrainedConfig):
 def _default_text_payload() -> dict[str, Any]:
     # 默认文本配置对应 Qwen3.6-35B-A3B 的主干结构，用于缺字段兜底和小模型测试。
     return {
+        # model_type 标明这是 Qwen MoE 文本子配置。
         "model_type": "qwen3_5_moe_text",
+        # vocab_size 是 Qwen3.6 基座原生词表大小；GUI 特殊 token 会在 GuiVLAModel 中继续扩展。
         "vocab_size": 248320,
+        # hidden_size=2048 是文本主干每个 token hidden state 的宽度。
         "hidden_size": 2048,
+        # num_hidden_layers=40 是 Qwen3.6-35B-A3B 文本 decoder 层数。
         "num_hidden_layers": 40,
+        # num_attention_heads=16 是 full attention 层的 query head 数。
         "num_attention_heads": 16,
+        # num_key_value_heads=2 表示 full attention 使用 GQA，KV head 少于 query head。
         "num_key_value_heads": 2,
+        # hidden_act=silu 用于文本 MLP、MoE 专家和线性注意力内部激活。
         "hidden_act": "silu",
+        # max_position_embeddings 是文本 RoPE 的默认最大位置表长度。
         "max_position_embeddings": 32768,
+        # initializer_range 是新增参数沿用的 Qwen 初始化标准差。
         "initializer_range": 0.02,
+        # rms_norm_eps 是 RMSNorm 数值稳定项。
         "rms_norm_eps": 1e-6,
+        # use_cache=True 表示推理时默认允许 KV/recurrent cache。
         "use_cache": True,
+        # Qwen3.6 这里不共享 embedding 和 lm_head 权重。
         "tie_word_embeddings": False,
+        # rope_parameters 控制 MRoPE/文本 RoPE 的频率和旋转比例。
         "rope_parameters": {
+            # rope_theta 是 RoPE 频率底数。
             "rope_theta": 10000.0,
+            # partial_rotary_factor=0.25 表示每个 head 只有 1/4 维度参与旋转。
             "partial_rotary_factor": 0.25,
+            # default 表示标准 RoPE 类型，不启用 YaRN/longrope 等扩展。
             "rope_type": "default",
         },
+        # attention_bias=False 表示 q/k/v/o projection 默认不带 bias。
         "attention_bias": False,
+        # attention_dropout=0 表示训练 attention 概率不做 dropout。
         "attention_dropout": 0.0,
+        # head_dim=256，所以 full attention query 总宽度为 16*256=4096，再由 gate 调制回 hidden。
         "head_dim": 256,
+        # linear_conv_kernel_dim 是 linear attention 输入 qkv 前的 causal depthwise conv 窗口。
         "linear_conv_kernel_dim": 4,
+        # linear_key_head_dim 是 gated-delta query/key 每个 head 的维度。
         "linear_key_head_dim": 128,
+        # linear_value_head_dim 是 gated-delta value 每个 head 的维度。
         "linear_value_head_dim": 128,
+        # linear_num_key_heads 是 gated-delta query/key head 数。
         "linear_num_key_heads": 16,
+        # linear_num_value_heads 是 gated-delta value head 数。
         "linear_num_value_heads": 32,
+        # moe_intermediate_size 是每个路由专家的 hidden -> intermediate 宽度。
         "moe_intermediate_size": 512,
+        # shared_expert_intermediate_size 是每层共享专家的中间宽度。
         "shared_expert_intermediate_size": 512,
+        # num_experts_per_tok=8 表示每个 token 路由到 top-8 专家。
         "num_experts_per_tok": 8,
+        # num_experts=256 是每层 MoE 的路由专家总数。
         "num_experts": 256,
+        # output_router_logits=False 表示默认不把 router logits 放入输出对象。
         "output_router_logits": False,
+        # router_aux_loss_coef 是 MoE 负载均衡辅助 loss 系数。
         "router_aux_loss_coef": 0.001,
+        # Qwen3.6 layer pattern: 每 4 层中前 3 层 linear attention，第 4 层 full attention。
         "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"] * 10,
+        # pad/bos/eos 由 tokenizer 或外部训练样本决定，本地默认保持 None。
         "pad_token_id": None,
         "bos_token_id": None,
         "eos_token_id": None,
@@ -250,18 +375,31 @@ def _default_text_payload() -> dict[str, Any]:
 def _default_vision_payload() -> dict[str, Any]:
     # 默认视觉配置对应 Qwen 原生视觉塔，用于构造当前高保真图像分支。
     return {
+        # model_type 标明这是 Qwen 原生视觉塔子配置。
         "model_type": "qwen3_5_moe_vision",
+        # depth=27 是 Qwen3.6 原生视觉 Transformer block 数。
         "depth": 27,
+        # hidden_size=1152 是视觉 token hidden 维度 Dv。
         "hidden_size": 1152,
+        # gelu_pytorch_tanh 是 Qwen 视觉 MLP 使用的 GELU 近似实现。
         "hidden_act": "gelu_pytorch_tanh",
+        # intermediate_size=4304 是视觉 MLP 的扩展维度 Iv。
         "intermediate_size": 4304,
+        # num_heads=16，所以视觉 attention 每个 head 维度为 1152/16=72。
         "num_heads": 16,
+        # in_channels=3 表示 Qwen 原生视觉塔输入 RGB patch。
         "in_channels": 3,
+        # patch_size=16 表示空间上每 16x16 像素形成一个 patch。
         "patch_size": 16,
+        # spatial_merge_size=2 表示 2x2 个视觉 token merge 成一个语言侧视觉 token。
         "spatial_merge_size": 2,
+        # temporal_patch_size=2 表示视频/图像时间维每 2 帧合成一个 3D patch；单图通常由预处理补齐。
         "temporal_patch_size": 2,
+        # out_hidden_size=3584 是 Qwen3.6 文本输入视觉 token 的 hidden 宽度。
         "out_hidden_size": 3584,
+        # num_position_embeddings=2304，对应 48x48 二维视觉位置表。
         "num_position_embeddings": 2304,
+        # initializer_range 是视觉塔新增参数初始化标准差。
         "initializer_range": 0.02,
     }
 
@@ -269,14 +407,23 @@ def _default_vision_payload() -> dict[str, Any]:
 def _default_top_payload() -> dict[str, Any]:
     # 顶层默认配置保存多模态 token id，并嵌入 text/vision 两个子配置。
     return {
+        # architectures 与 Qwen 原 config.json 保持兼容，导出时可识别条件生成模型形态。
         "architectures": ["Qwen3_5MoeForConditionalGeneration"],
+        # model_type 是顶层 Qwen3.5/3.6 MoE 配置标识。
         "model_type": "qwen3_5_moe",
+        # image_token_id 是文本序列中被当前图像 embedding 替换的 placeholder。
         "image_token_id": 248056,
+        # video_token_id 是文本序列中被当前视频 embedding 替换的 placeholder。
         "video_token_id": 248057,
+        # vision_start_token_id 标记原生视觉片段开始。
         "vision_start_token_id": 248053,
+        # vision_end_token_id 标记原生视觉片段结束。
         "vision_end_token_id": 248054,
+        # 顶层同样声明不共享 embedding/lm_head 权重。
         "tie_word_embeddings": False,
+        # text_config 内嵌 Qwen3.6-35B-A3B 文本主干默认配置。
         "text_config": _default_text_payload(),
+        # vision_config 内嵌 Qwen 原生视觉塔默认配置。
         "vision_config": _default_vision_payload(),
     }
 
@@ -318,23 +465,6 @@ def _pretrained_common_kwargs(payload: dict[str, Any]) -> dict[str, Any]:
     }
     # Qwen 私有字段由本地配置对象维护，不传给 PretrainedConfig。
     return {key: copy.deepcopy(payload[key]) for key in common_keys if key in payload}
-
-
-def _assign_public_config_fields(
-        config: PretrainedConfig,
-        payload: dict[str, Any],
-        *,
-        skip: set[str] | None = None,
-) -> None:
-    # skipped 中的字段由本地配置对象专门维护，不直接设置为普通属性。
-    skipped = {"_attn_implementation", "_experts_implementation", *(skip or set())}
-    # 遍历 payload 中的普通字段并暴露到 config 对象上。
-    for key, value in payload.items():
-        # 跳过后端字段和已转成对象的子配置字段。
-        if key in skipped:
-            continue
-        # 深拷贝后赋值，避免外部字典变化影响 config。
-        setattr(config, key, copy.deepcopy(value))
 
 
 def _normalize_runtime_config_fields(config: PretrainedConfig, payload: dict[str, Any]) -> None:
@@ -567,6 +697,7 @@ def _qwen_vision_position_ids(
 ) -> torch.Tensor:
     # device 跟随 grid_thw，确保后续 RoPE 表在同一设备上索引。
     device = grid_thw.device
+
     # spatial_merge_size 支持 int 或按图像提供的 tensor。
     if isinstance(spatial_merge_size, int):
         # int 形式扩展为每个视觉片段一个 merge size。
@@ -574,14 +705,18 @@ def _qwen_vision_position_ids(
 
     # position_parts 收集每个视觉片段的 [S_i, 2] row/col 位置。
     position_parts: list[torch.Tensor] = []
+
     # 同步遍历每个视觉片段的 grid 和对应 merge size。
     for grid, merge_size_value in zip(grid_thw.tolist(), spatial_merge_size.tolist()):
         # temporal/height/width 是当前视觉片段的 patch 网格。
         temporal, height, width = (int(grid[0]), int(grid[1]), int(grid[2]))
+
         # merge_size_value 是当前片段使用的空间合并步长。
         merge_size = int(merge_size_value)
+
         # hpos_ids: [H, W]，每个 patch 的高度坐标。
         hpos_ids = torch.arange(height, device=device).unsqueeze(1).expand(-1, width)
+
         # hpos_ids 按 merge block 顺序重排成 [H*W]。
         hpos_ids = hpos_ids.reshape(
             height // merge_size,
@@ -589,8 +724,10 @@ def _qwen_vision_position_ids(
             width // merge_size,
             merge_size,
         ).transpose(1, 2).flatten()
+
         # wpos_ids: [H, W]，每个 patch 的宽度坐标。
         wpos_ids = torch.arange(width, device=device).unsqueeze(0).expand(height, -1)
+
         # wpos_ids 按 merge block 顺序重排成 [H*W]。
         wpos_ids = wpos_ids.reshape(
             height // merge_size,
@@ -598,10 +735,12 @@ def _qwen_vision_position_ids(
             width // merge_size,
             merge_size,
         ).transpose(1, 2).flatten()
+
         # 当前片段 position_ids: [T*H*W, 2]，时间帧复用同一空间位置表。
         position_parts.append(torch.stack([hpos_ids, wpos_ids], dim=-1).repeat(temporal, 1))
 
     # 拼接全部图像/视频片段，得到 packed 视觉 token 的位置表。
+    # [S_total, 2]
     return torch.cat(position_parts, dim=0)
 
 
@@ -609,9 +748,15 @@ def _qwen_vision_cu_seqlens(
         grid_thw: torch.Tensor,
 ) -> torch.Tensor:
     # 每个时间帧是一段视觉 attention 序列，长度为 H*W。
+    # 示例 1: grid_thw=[[2, 3, 4]] 表示 T=2、H=3、W=4，
+    # 每帧 12 个 token，因此 per_frame_lengths=[12, 12]，cu_seqlens=[0, 12, 24]。
+    # 示例 2: grid_thw=[[1, 2, 2], [2, 3, 3]] 表示三段帧序列长度 [4, 9, 9]，
+    # cu_seqlens=[0, 4, 13, 22]，flash-attn 据此得到 packed token 的帧边界。
     per_frame_lengths = torch.repeat_interleave(grid_thw[:, 1] * grid_thw[:, 2], grid_thw[:, 0])
+
     # 累加得到每段视觉序列的右边界，dtype 与 flash attention cu_seqlens 约定一致。
     cu_seqlens = per_frame_lengths.cumsum(dim=0, dtype=grid_thw.dtype if torch.jit.is_tracing() else torch.int32)
+
     # 左侧补 0，得到 packed cu_seqlens。
     return F.pad(cu_seqlens, (1, 0), value=0)
 
@@ -1214,12 +1359,16 @@ class GuiPilotQwen3_5MoeVisionRotaryEmbedding(nn.Module):
     def __init__(self, dim: int, theta: float = 10000.0) -> None:
         # 初始化 nn.Module，保证 inv_freq buffer 被注册。
         super().__init__()
+
         # dim 是参与视觉 RoPE 的 head 维度。
         self.dim = dim
+
         # theta 控制频率衰减尺度。
         self.theta = theta
+
         # inv_freq: [dim/2]，用于 position_ids 生成视觉 RoPE 相位。
         inv_freq = 1.0 / (theta ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
+
         # inv_freq 可由 config 重建，不作为持久 checkpoint 参数。
         self.register_buffer("inv_freq", inv_freq, persistent=False)
 
@@ -1290,9 +1439,15 @@ class GuiPilotQwen3_5MoeVisionPatchMerger(nn.Module):
         self.linear_fc2 = nn.Linear(self.hidden_size, config.out_hidden_size)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # x: [S, Dv]，按 spatial merge 规则 reshape 到 [S/merge, Dv*merge]。
-        x = self.norm(x.view(-1, self.hidden_size) if self.use_postshuffle_norm else x).view(-1, self.hidden_size)
-        # 输出: [S/merge, D_text]，可替换到 image/video token 位置。
+        # x: [S, Dv]，S 必须已经按 spatial merge 顺序排列，连续 merge^2 个 token 会被拼成一个输出 token。
+        if self.use_postshuffle_norm:
+            # post-shuffle norm: 先拼成 [S/(merge^2), Dv*(merge^2)]，再在 merged hidden 维度做 LayerNorm。
+            x = self.norm(x.reshape(-1, self.hidden_size))
+        else:
+            # Qwen 默认路径: 先在每个视觉 token 的 Dv 维度做 LayerNorm，再拼成 merged hidden。
+            x = self.norm(x).reshape(-1, self.hidden_size)
+
+        # 输出: [S/(merge^2), D_text]，可替换到 image/video token 位置。
         return self.linear_fc2(self.act_fn(self.linear_fc1(x)))
 
 
@@ -1314,8 +1469,13 @@ class GuiPilotQwen3_5MoeVisionMLP(nn.Module):
         self.act_fn = ACT2FN[config.hidden_act]
 
     def forward(self, hidden_state: torch.Tensor) -> torch.Tensor:
-        # hidden_state: [S, Dv] -> [S, Dv]。
-        return self.linear_fc2(self.act_fn(self.linear_fc1(hidden_state)))
+        # hidden_state: [S, Dv]，S 是 packed 视觉 token 数。
+        # linear_fc1: [S, Dv] -> [S, Iv]。
+        hidden_state = self.linear_fc1(hidden_state)
+        # act_fn 保持 [S, Iv]。
+        hidden_state = self.act_fn(hidden_state)
+        # linear_fc2: [S, Iv] -> [S, Dv]。
+        return self.linear_fc2(hidden_state)
 
 
 def _repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
@@ -1361,13 +1521,6 @@ def _qwen_eager_attention_forward(
     return attn_output.transpose(1, 2).contiguous(), attn_weights
 
 
-def _qwen_missing_flash_attention_forward(*args: Any, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:
-    # 删除未使用参数；这个函数只作为 flash 后端缺失时的严格失败入口。
-    del args, kwargs
-    # 生产训练不允许 Qwen 原生视觉 attention 回退到 eager/sdpa 慢路径。
-    raise RuntimeError("Qwen native visual attention requires registered flash_attention_2 backend")
-
-
 def _rotate_half(x: torch.Tensor) -> torch.Tensor:
     # x1/x2 平分最后一维，配合 RoPE 做二维旋转。
     x1 = x[..., : x.shape[-1] // 2]
@@ -1400,24 +1553,34 @@ class GuiPilotQwen3_5MoeVisionAttention(nn.Module):
     def __init__(self, config: LocalQwen3_5MoeVisionConfig) -> None:
         # 初始化 nn.Module，注册 qkv/proj 权重。
         super().__init__()
+
         # dim 是视觉 hidden 维度。
         self.dim = config.hidden_size
+
         # num_heads 是视觉 attention head 数。
         self.num_heads = config.num_heads
+
         # head_dim 是每个 head 的维度。
         self.head_dim = self.dim // self.num_heads
+
         # 视觉 attention 的 key/value head 与 query head 数一致。
         self.num_key_value_groups = 1
+
         # qkv 一次性生成 query/key/value 三组投影。
         self.qkv = nn.Linear(self.dim, self.dim * 3, bias=True)
+
         # proj 将 attention 输出投回视觉 hidden 维度。
         self.proj = nn.Linear(self.dim, self.dim)
+
         # scaling 是 attention logits 的缩放系数。
         self.scaling = self.head_dim ** -0.5
+
         # config 提供 attention 后端实现名。
         self.config = config
+
         # 视觉 attention 默认不使用 dropout。
         self.attention_dropout = 0.0
+
         # 视觉 patch attention 不是 causal attention。
         self.is_causal = False
 
@@ -1428,56 +1591,64 @@ class GuiPilotQwen3_5MoeVisionAttention(nn.Module):
             position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
             **kwargs: Any,
     ) -> torch.Tensor:
+        # 当前直接调用 flash-attn 第三方 CUDA 接口，不消费 HF attention 分发参数。
+        del kwargs
+
         # 视觉 attention 必须有视觉 RoPE 位置编码。
         if position_embeddings is None:
             raise ValueError("position_embeddings is required for Qwen native visual attention")
+
         # 生产训练要求 Qwen 原生视觉 attention 必须走 flash attention，不能回退到 eager 慢路径。
         if not is_flash_attention_requested(self.config):
             raise RuntimeError("Qwen native visual attention requires flash_attention_2")
+
+        # flash-attn Python 包必须直接提供 varlen CUDA 接口。
+        if flash_attn_varlen_func is None:
+            raise RuntimeError("Qwen native visual attention requires flash_attn.flash_attn_varlen_func")
+
         # seq_length 是视觉 token 总数 S。
         seq_length = hidden_states.shape[0]
+
         # qkv: [S, Dv] -> [3, S, H, Dh]。
         query_states, key_states, value_states = (
-            self.qkv(hidden_states).reshape(seq_length, 3, self.num_heads, -1).permute(1, 0, 2, 3).unbind(0)
+            self.qkv(hidden_states)
+            .reshape(seq_length, 3, self.num_heads, -1)
+            .permute(1, 0, 2, 3)
+            .unbind(0)
         )
+
         # position_embeddings 是 flash-attn RoPE 需要的 half-dim cos/sin。
         cos, sin = position_embeddings
+
         # 对视觉 q/k 应用 flash-attn 的可反向 RoPE kernel。
         query_states, key_states = apply_flash_attn_vision_rotary(query_states, key_states, cos, sin)
-        # query_states: [S, H, Dh] -> [1, H, S, Dh]，适配 attention 分发接口。
-        query_states = query_states.transpose(0, 1).unsqueeze(0)
-        # key_states: [S, H, Dh] -> [1, H, S, Dh]。
-        key_states = key_states.transpose(0, 1).unsqueeze(0)
-        # value_states: [S, H, Dh] -> [1, H, S, Dh]。
-        value_states = value_states.transpose(0, 1).unsqueeze(0)
 
-        # attention_interface 必须来自已注册的 flash_attention_2 后端；默认入口只负责报错，不执行慢路径。
-        attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
-            self.config._attn_implementation,
-            _qwen_missing_flash_attention_forward,
-        )
+        # flash_attn_varlen_func 原生接受 packed 视觉布局 [S, H, Dh]，不需要转成 HF 的 [B, H, S, Dh]。
+        query_states = query_states.contiguous()
+        key_states = key_states.contiguous()
+        value_states = value_states.contiguous()
 
         # max_seqlen 是当前 packed batch 中最长视觉序列长度。
-        max_seqlen = (cu_seqlens[1:] - cu_seqlens[:-1]).max()
-        # flash attention 可直接使用 packed cu_seqlens 处理多张图/视频 patch。
-        attn_output, _ = attention_interface(
-            self,
+        max_seqlen = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
+
+        # flash-attn varlen 接口直接使用 cu_seqlens 隔离多张图/视频 patch，输出 [S, H, Dh]。
+        attn_output = flash_attn_varlen_func(
             query_states,
             key_states,
             value_states,
-            attention_mask=None,
-            scaling=self.scaling,
-            dropout=0.0 if not self.training else self.attention_dropout,
-            cu_seq_lens_q=cu_seqlens,
-            cu_seq_lens_k=cu_seqlens,
-            max_length_q=max_seqlen,
-            max_length_k=max_seqlen,
-            is_causal=False,
-            **kwargs,
+            cu_seqlens_q=cu_seqlens,
+            cu_seqlens_k=cu_seqlens,
+            max_seqlen_q=max_seqlen,
+            max_seqlen_k=max_seqlen,
+            dropout_p=0.0 if not self.training else self.attention_dropout,
+            softmax_scale=self.scaling,
+            causal=False,
+            return_attn_probs=False,
         )
 
-        # attn_output: [1, S, H, Dh] -> [S, Dv]。
+        # attn_output: [S, H, Dh] -> [S, Dv]。
         attn_output = attn_output.reshape(seq_length, -1).contiguous()
+
         # 输出投影回视觉 hidden 维度。
         return self.proj(attn_output)
 
@@ -1612,8 +1783,13 @@ class GuiPilotQwen3_5MoeMLP(nn.Module):
         self.act_fn = ACT2FN[config.hidden_act]
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # x: [N, D]，输出仍为 [N, D]。
-        return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+        # x: [N, D]，N 是展平后的 token 数。
+        # gate_proj: [N, D] -> [N, I]，再经过激活函数形成门控分支。
+        gate = self.act_fn(self.gate_proj(x))
+        # up_proj: [N, D] -> [N, I]，提供被门控的内容分支。
+        up = self.up_proj(x)
+        # Hadamard 乘法保持 [N, I]，down_proj 再投回 [N, D]。
+        return self.down_proj(gate * up)
 
 
 @use_experts_implementation
@@ -1642,6 +1818,7 @@ class GuiPilotQwen3_5MoeExperts(nn.Module):
             top_k_index: torch.Tensor,
             top_k_weights: torch.Tensor,
     ) -> torch.Tensor:
+        # hidden_states: [N, D]，top_k_index/top_k_weights: [N, top_k]。
         # final_hidden_states: [N, D]，按 token 累加多个专家贡献。
         final_hidden_states = torch.zeros_like(hidden_states)
         # expert_mask 只用于路由索引，不需要梯度。
@@ -1706,7 +1883,7 @@ class GuiPilotQwen3_5MoeTopKRouter(nn.Module):
         router_top_value /= router_top_value.sum(dim=-1, keepdim=True)
         # router_scores 恢复 logits dtype，供专家输出加权。
         router_scores = router_top_value.to(router_logits.dtype)
-        # 返回 logits、top-k 权重和专家索引。
+        # 返回 router_logits=[N, E]、router_scores=[N, top_k]、router_indices=[N, top_k]。
         return router_logits, router_scores, router_indices
 
 
@@ -1770,16 +1947,21 @@ class GuiPilotQwen3_5MoeVisionBlock(nn.Module):
             position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
             **kwargs: Any,
     ) -> torch.Tensor:
-        # attention 残差分支保持 [S, Dv] packed 视觉 token 布局。
-        hidden_states = hidden_states + self.attn(
+        # hidden_states: [S, Dv]，S 是 packed 视觉 token 总数。
+        # norm1 保持 [S, Dv]；attn 输出 [S, Dv]。
+        attn_output = self.attn(
             self.norm1(hidden_states),
             cu_seqlens=cu_seqlens,
             position_embeddings=position_embeddings,
             **kwargs,
         )
+        # attention 残差合并后仍为 [S, Dv]。
+        hidden_states = hidden_states + attn_output
 
+        # norm2 保持 [S, Dv]；MLP 执行 [S, Dv] -> [S, Iv] -> [S, Dv]。
+        mlp_output = self.mlp(self.norm2(hidden_states))
         # MLP 残差分支输出仍为 [S, Dv]，供下一层视觉 block 使用。
-        return hidden_states + self.mlp(self.norm2(hidden_states))
+        return hidden_states + mlp_output
 
 
 class GuiPilotQwen3_5MoeDecoderLayer(nn.Module):
@@ -1824,6 +2006,7 @@ class GuiPilotQwen3_5MoeDecoderLayer(nn.Module):
 
         # 线性注意力层消费线性注意力 cache state，不使用文本 RoPE。
         if self.layer_type == "linear_attention":
+            # linear_attn: [B, T, D] -> [B, T, D]。
             hidden_states = self.linear_attn(
                 hidden_states=hidden_states,
                 cache_params=past_key_values,
@@ -1832,6 +2015,7 @@ class GuiPilotQwen3_5MoeDecoderLayer(nn.Module):
             )
         # 全注意力层消费 full KV cache 和 MRoPE position embeddings。
         elif self.layer_type == "full_attention":
+            # self_attn: [B, T, D] -> [B, T, D]，attention weights 在训练主路径不使用。
             hidden_states, _ = self.self_attn(
                 hidden_states=hidden_states,
                 attention_mask=attention_mask,
@@ -1852,7 +2036,7 @@ class GuiPilotQwen3_5MoeDecoderLayer(nn.Module):
         # 兼容 grouped-mm 装饰器可能返回的附加信息，只保留 hidden states。
         if isinstance(hidden_states, tuple):
             hidden_states, _ = hidden_states
-        # 合并 MoE 残差，得到当前 decoder layer 输出。
+        # 合并 MoE 残差，得到当前 decoder layer 输出 [B, T, D]。
         return residual + hidden_states
 
 
@@ -1862,27 +2046,33 @@ class GuiPilotQwen3_5MoeTextModel(nn.Module):
     def __init__(self, config: LocalQwen3_5MoeTextConfig):
         # 初始化 nn.Module，注册 embedding、decoder layers、final norm 和 RoPE 模块。
         super().__init__()
-        # config 供训练调度器、layerwise forward 和导出逻辑读取。
+
+        # config 供训练调度器、GUI VLA forward 和导出逻辑读取。
         self.config = config
+
         # embed_tokens 将 token id 映射为 [B, T, D] 文本 embedding。
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, config.pad_token_id)
+
         # layers 按配置的 num_hidden_layers 构造完整 decoder 主干。
         self.layers = nn.ModuleList(
             [GuiPilotQwen3_5MoeDecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
         )
+
         # norm 是语言模型输出前的 final RMSNorm。
         self.norm = GuiPilotQwen3_5MoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+
         # rotary_emb 生成文本 full attention 使用的 MRoPE cos/sin。
         self.rotary_emb = GuiPilotQwen3_5MoeTextRotaryEmbedding(config=config)
+
         # gradient_checkpointing 字段保留给外部训练控制读取。
         self.gradient_checkpointing = False
 
     def forward(self, *args: Any, **kwargs: Any) -> Any:
-        # 禁止直接调用容器 forward，防止绕过项目的 layerwise/resident 调度路径。
+        # 禁止直接调用容器 forward，防止绕过项目的 GUI VLA/resident 调度路径。
         del args, kwargs
-        # 训练和推理必须走 GUI VLA 包装层或 layerwise forward。
+        # 训练和推理必须走 GUI VLA 包装层。
         raise RuntimeError(
-            "Direct Qwen text model forward is disabled; use gui_vla_layerwise_forward"
+            "Direct Qwen text model forward is disabled; use GuiVLAModel.forward"
         )
 
     def _update_linear_attn_mask(
@@ -1892,12 +2082,14 @@ class GuiPilotQwen3_5MoeTextModel(nn.Module):
     ) -> torch.Tensor | None:
         # 默认沿用上游 attention_mask。
         linear_attn_mask = attention_mask
+
         # 有历史 recurrent state 或 mask 全 1 时，线性注意力不需要显式 mask。
         if (past_key_values is not None and past_key_values.has_previous_state()) or (
                 attention_mask is not None and torch.all(attention_mask == 1)
         ):
             # None 表示线性注意力 fast path 可按无 padding 情况执行。
             linear_attn_mask = None
+
         # 返回线性注意力专用 mask。
         return linear_attn_mask
 
@@ -1999,6 +2191,7 @@ class GuiPilotQwen3_5MoeVisionModel(nn.Module):
         position_ids = _qwen_vision_position_ids(grid_thw, self.spatial_merge_size)
 
         cu_seqlens = _qwen_vision_cu_seqlens(grid_thw)
+
         metadata = (bilinear_indices, bilinear_weights, position_ids, cu_seqlens)
 
         # 简单 FIFO 上限足够覆盖当前 GUI 固定分辨率场景，避免引入复杂 LRU 逻辑。
@@ -2013,16 +2206,19 @@ class GuiPilotQwen3_5MoeVisionModel(nn.Module):
                 hidden_states: torch.Tensor,
                 grid_thw: torch.Tensor,
                 **kwargs: Any) -> BaseModelOutputWithPooling:
+        # hidden_states 是 Qwen native 视觉 patch 输入，布局为 [S, C*T_patch*H_patch*W_patch]。
+        # grid_thw: [N_media, 3]，每行是一个图像/视频片段的 [T_grid, H_grid, W_grid]。
         # return_dict 由本地返回对象固定控制，这里移除外部重复参数。
         kwargs.pop("return_dict", None)
 
         # 视觉 metadata 只依赖 grid/device/配置，可缓存复用。
-        bilinear_indices, bilinear_weights, position_ids, cu_seqlens = self._get_or_build_metadata(grid_thw)
+        bilinear_indices, bilinear_weights, position_ids, cu_seqlens = (
+            self._get_or_build_metadata(grid_thw))
 
         # pos_embeds: [S, Dv]，通过带 backward 的视觉 position interpolation 算子得到。
         pos_embeds = qwen_vision_position_embedding(self.pos_embed.weight, bilinear_indices, bilinear_weights)
 
-        # patch_embed: 像素 patch -> [S, Dv]。
+        # patch_embed: [S, C*T_patch*H_patch*W_patch] -> [S, Dv]。
         hidden_states = self.patch_embed(hidden_states)
 
         # 将视觉位置 embedding 加到 patch embedding 上。
@@ -2053,10 +2249,10 @@ class GuiPilotQwen3_5MoeVisionModel(nn.Module):
                 **kwargs,
             )
 
-        # merger 将视觉 hidden states 池化/合并到语言模型 hidden size。
+        # merger: [S, Dv] -> [S/(merge^2), D_text]。
         merged_hidden_states = self.merger(hidden_states)
 
-        # last_hidden_state 保留视觉塔输出，pooler_output 作为语言模型视觉 token。
+        # last_hidden_state=[S, Dv]，pooler_output=[S/(merge^2), D_text]。
         return BaseModelOutputWithPooling(
             last_hidden_state=hidden_states,
             pooler_output=merged_hidden_states,
@@ -2093,10 +2289,10 @@ class GuiPilotQwen3_5MoeModel(nn.Module):
     def forward(self, *args: Any, **kwargs: Any) -> Any:
         # 顶层直接 forward 会绕过 GUI VLA 的视觉 memory 和训练调度，因此禁用。
         del args, kwargs
-        # 调用方必须使用 GuiVLAModel.forward 或 layerwise forward。
+        # 调用方必须使用 GuiVLAModel.forward。
         raise RuntimeError(
             "Direct Qwen model forward is disabled in GuiPilot local Qwen; "
-            "use GuiVLAModel.forward or gui_vla_layerwise_forward"
+            "use GuiVLAModel.forward"
         )
 
     def get_vision_position_ids(
@@ -2352,7 +2548,7 @@ class GuiPilotQwen3_5MoeModel(nn.Module):
         # 纯文本且无历史 delta 时不需要三维 position_ids。
         else:
             position_ids = None
-        # 返回 position_ids 或 None，由 layerwise forward 决定是否生成 RoPE。
+        # 返回 position_ids 或 None，由 GUI VLA forward 决定是否生成 RoPE。
         return position_ids
 
 
@@ -2441,12 +2637,12 @@ class GuiPilotQwen3_5MoeForConditionalGeneration(nn.Module):
         return self.model.get_image_features(pixel_values, image_grid_thw, **kwargs)
 
     def forward(self, *args: Any, **kwargs: Any) -> Any:
-        # 禁止直接调用本地 Qwen 外壳，避免绕过 GUI VLA 的训练数据构造和 layerwise 调度。
+        # 禁止直接调用本地 Qwen 外壳，避免绕过 GUI VLA 的训练数据构造和 resident 调度。
         del args, kwargs
-        # 调用方必须走 GuiVLAModel.forward 或 gui_vla_layerwise_forward。
+        # 调用方必须走 GuiVLAModel.forward。
         raise RuntimeError(
             "Direct Qwen forward is disabled in GuiPilot local Qwen; "
-            "use GuiVLAModel.forward or gui_vla_layerwise_forward"
+            "use GuiVLAModel.forward"
         )
 
 

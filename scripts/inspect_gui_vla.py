@@ -9,8 +9,13 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "guipilot"))
 
 from guipilot.models.qwen_gui_vla import GuiVLAModel
+from guipilot.models.qwen_lora import DEFAULT_QWEN36_QKV_LORA_RANK, attach_qwen_text_qkv_lora
 from guipilot.quant import summarize_qat_parameters
-from guipilot.training import TrainingScheduleConfig, build_safetensors_manifest, set_trainability_for_layer_window
+from guipilot.training import (
+  TrainingScheduleConfig,
+  build_safetensors_manifest,
+  set_trainability_for_lora_resident_training,
+)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -32,7 +37,8 @@ def main(argv: list[str] | None = None) -> int:
     raise SystemExit(f"window-index must be in [0, {len(windows) - 1}]")
 
   qat_summary = summarize_qat_parameters(model)
-  train_summary = set_trainability_for_layer_window(model, windows[args.window_index])
+  attach_qwen_text_qkv_lora(model.qwen, rank=DEFAULT_QWEN36_QKV_LORA_RANK)
+  train_summary = set_trainability_for_lora_resident_training(model)
 
   qwen_params = sum(parameter.numel() for parameter in model.qwen.parameters())
   vision_params = sum(parameter.numel() for parameter in model.memory_encoder.parameters())
@@ -52,8 +58,9 @@ def main(argv: list[str] | None = None) -> int:
   print(f"qat_target_tensors={qat_summary.target_tensors}")
   print(f"qat_target_params={qat_summary.target_params}")
   print(f"window={windows[args.window_index].start}-{windows[args.window_index].end_exclusive - 1}")
-  print(f"trainable_params_for_window={train_summary.trainable_params}")
-  print(f"trainable_backbone_params_for_window={train_summary.trainable_backbone_params}")
+  print(f"trainable_params_lora_resident={train_summary.trainable_params}")
+  print(f"trainable_lora_params={train_summary.trainable_lora_params}")
+  print(f"trainable_backbone_lora_params={train_summary.trainable_backbone_params}")
   print(f"trainable_non_backbone_params={train_summary.trainable_non_backbone_params}")
   plan = manifest.load_plan_for_layers(windows[args.window_index].layer_indices)
   print(f"window_safetensors_tensor_count={plan.tensor_count}")

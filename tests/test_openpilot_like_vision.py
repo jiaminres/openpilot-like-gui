@@ -5,7 +5,7 @@ import torch
 from guipilot.models.openpilot_like_vision import OpenpilotLikeVisionConfig, OpenpilotLikeVisionEncoder
 
 
-def _tiny_vision_config() -> OpenpilotLikeVisionConfig:
+def _small_vision_config() -> OpenpilotLikeVisionConfig:
   return OpenpilotLikeVisionConfig(
     image_height=32,
     image_width=64,
@@ -26,8 +26,8 @@ def _tiny_vision_config() -> OpenpilotLikeVisionConfig:
 
 def test_training_clip_chunked_forward_matches_full_batch_and_keeps_gradients():
   torch.manual_seed(0)
-  chunked = OpenpilotLikeVisionEncoder(replace(_tiny_vision_config(), training_clip_chunk_size=1))
-  full = OpenpilotLikeVisionEncoder(replace(_tiny_vision_config(), training_clip_chunk_size=8))
+  chunked = OpenpilotLikeVisionEncoder(replace(_small_vision_config(), training_clip_chunk_size=1))
+  full = OpenpilotLikeVisionEncoder(replace(_small_vision_config(), training_clip_chunk_size=8))
   full.load_state_dict(chunked.state_dict())
   chunked.train()
   full.train()

@@ -28,7 +28,12 @@ from guipilot.models.qwen3_5_moe_local import (
   local_qwen3_5_moe_model_class,
 )
 from guipilot.models.qwen3_5_moe_runtime import Qwen3_5MoeRuntime, require_qwen3_5_moe_runtime
-from guipilot.models.qwen_gui_vla import GuiVLAModel, GuiVLAModelConfig
+from guipilot.models.qwen_gui_vla import (
+  GuiVLAModel,
+  GuiVLAModelConfig,
+  prepare_gui_vla_inputs_embeds,
+  split_qwen_text_and_rope_position_ids,
+)
 from guipilot.models.qwen_weight_mapping import DEFAULT_QWEN_WEIGHT_NAME_MAPPING, QwenWeightNameMapping
 
 __all__ = [
@@ -59,6 +64,8 @@ __all__ = [
   "require_qwen3_5_moe_runtime",
   "GuiVLAModel",
   "GuiVLAModelConfig",
+  "prepare_gui_vla_inputs_embeds",
+  "split_qwen_text_and_rope_position_ids",
   "DEFAULT_QWEN_WEIGHT_NAME_MAPPING",
   "QwenWeightNameMapping",
 ]

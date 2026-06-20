@@ -67,6 +67,7 @@ def qwen_apply_mask_to_padding_states(
 ) -> torch.Tensor:
     """Mask padding hidden states before Qwen linear attention."""
 
+    # hidden_states: [B, T, D]；attention_mask: [B, T]，输出仍为 [B, T, D]。
     # Qwen 原实现只在 batch>1 且 seq>1 时处理 padding；这里保持同一语义，避免单样本推理额外改值。
     if attention_mask is not None and attention_mask.shape[1] > 1 and attention_mask.shape[0] > 1:
         # attention_mask 是 [B, T]，扩展到 [B, T, 1] 后按 hidden dtype 恢复。
@@ -95,6 +96,7 @@ def qwen_rotary_position_embeddings(
 ) -> Any:
     """Return Qwen RoPE/M-RoPE position embeddings for decoder layers."""
 
+    # hidden_states: [B, T, D]；rope_position_ids 通常为 [3, B, T]，返回每层 attention 使用的 cos/sin。
     # rotary_emb 是 Qwen text_model 的位置编码入口；后续本地实现只需替换这里。
     if not hasattr(text_model, "rotary_emb"):
         raise NotImplementedError("Qwen text model must expose rotary_emb")
@@ -114,6 +116,7 @@ def qwen_decoder_layer_forward(
 ) -> torch.Tensor:
     """Run one Qwen decoder layer through the project runtime boundary."""
 
+    # hidden_states: [B, T, D]；layer 输出仍为 [B, T, D]。
     # 当前过渡期仍调用 layer.forward；训练主路径不再在各处手写这组参数。
     return layer(
         hidden_states,
@@ -129,6 +132,7 @@ def qwen_decoder_layer_forward(
 def qwen_final_norm(text_model: torch.nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
     """Apply Qwen language-model final normalization."""
 
+    # hidden_states: [B, T, D]；final norm 不改变形状。
     # final norm 是 logits/loss 前的固定边界。
     if not hasattr(text_model, "norm"):
         raise NotImplementedError("Qwen text model must expose norm")
@@ -144,6 +148,7 @@ def qwen_native_image_embeds(
 ) -> torch.Tensor:
     """Encode current native Qwen image inputs into token embeddings."""
 
+    # pixel_values 是 Qwen native vision patch 输入；inputs_embeds: [B, T, D_qwen] 只用于 device/dtype 对齐。
     # image_grid_thw 是 Qwen vision tower 需要的图像网格元数据。
     if image_grid_thw is None:
         raise ValueError("image_grid_thw is required when pixel_values are provided")
@@ -154,7 +159,7 @@ def qwen_native_image_embeds(
     qwen_ensure_native_visual_device(qwen, pixel_values.device)
     # image_outputs.pooler_output 是按图像分组的视觉 token embedding 列表。
     image_outputs = qwen.get_image_features(pixel_values, image_grid_thw, return_dict=True, **kwargs)
-    # 拼接为 [N_image_tokens, hidden] 并对齐到输入 embedding 的 device/dtype。
+    # 拼接为 [N_image_tokens, D_qwen] 并对齐到输入 embedding 的 device/dtype。
     return torch.cat(image_outputs.pooler_output, dim=0).to(inputs_embeds.device, inputs_embeds.dtype)
 
 
@@ -167,6 +172,7 @@ def qwen_native_video_embeds(
 ) -> torch.Tensor:
     """Encode current native Qwen video inputs into token embeddings."""
 
+    # pixel_values_videos 是 Qwen native video patch 输入；inputs_embeds: [B, T, D_qwen] 只用于 device/dtype 对齐。
     # video_grid_thw 是 Qwen video tower 需要的视频网格元数据。
     if video_grid_thw is None:
         raise ValueError("video_grid_thw is required when pixel_values_videos are provided")
@@ -177,7 +183,7 @@ def qwen_native_video_embeds(
     qwen_ensure_native_visual_device(qwen, pixel_values_videos.device)
     # video_outputs.pooler_output 是按视频分组的视觉 token embedding 列表。
     video_outputs = qwen.get_video_features(pixel_values_videos, video_grid_thw, return_dict=True, **kwargs)
-    # 拼接为 [N_video_tokens, hidden] 并对齐到输入 embedding 的 device/dtype。
+    # 拼接为 [N_video_tokens, D_qwen] 并对齐到输入 embedding 的 device/dtype。
     return torch.cat(video_outputs.pooler_output, dim=0).to(inputs_embeds.device, inputs_embeds.dtype)
 
 
@@ -191,6 +197,7 @@ def qwen_placeholder_mask(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return Qwen image/video placeholder masks for native visual embeddings."""
 
+    # input_ids: [B, T]，inputs_embeds: [B, T, D_qwen]；返回 mask 与 embedding 布局对齐。
     # qwen_model 必须提供 placeholder mask 计算。
     if qwen_model is None or not hasattr(qwen_model, "get_placeholder_mask"):
         raise NotImplementedError("native Qwen visual inputs require qwen.model.get_placeholder_mask")
@@ -216,6 +223,7 @@ def qwen_compute_3d_position_ids(
 ) -> torch.LongTensor:
     """Compute Qwen native visual 3D position ids through the runtime boundary."""
 
+    # input_ids: [B, T]，inputs_embeds: [B, T, D_qwen]；输出通常为 [4, B, T]。
     # Qwen native visual 位置编码依赖 compute_3d_position_ids。
     if qwen_model is None or not hasattr(qwen_model, "compute_3d_position_ids"):
         raise NotImplementedError("native Qwen visual inputs require qwen.model.compute_3d_position_ids")
@@ -286,6 +294,7 @@ def qwen_create_causal_mask(
 ) -> torch.Tensor | None:
     """Create the Qwen full-attention mask without importing Transformers masking helpers."""
 
+    # inputs_embeds: [B, Q, D]；attention_mask 若存在通常为 [B, KV]。
     # 当前生产训练不使用额外 mask factory；遇到复杂模式直接失败，避免样本间可见性错误。
     if or_mask_function is not None or and_mask_function is not None or block_sequence_ids is not None:
         raise NotImplementedError("custom Qwen mask functions are not supported by the local runtime helper")
@@ -333,7 +342,7 @@ def qwen_create_causal_mask(
             raise NotImplementedError("packed position_ids are not supported with FlashAttention local causal mask")
         if attention_mask is None:
             return None
-        # 右侧切到 kv 长度；若没有 padding，返回 None。
+        # 右侧切到 kv 长度，flash_mask: [B, KV]；若没有 padding，返回 None。
         flash_mask = attention_mask[:, -int(key_value_length):]
         return None if bool(flash_mask.all().item()) else flash_mask
 
@@ -363,6 +372,7 @@ def _qwen_additive_causal_mask(
         attention_mask: torch.Tensor | None,
         position_ids: torch.Tensor | None,
 ) -> torch.Tensor:
+    # query_length=Q，key_value_length=KV，输出 additive mask [B, 1, Q, KV]。
     # query/key 逻辑位置用于构造 causal 可见性：key_position <= query_position。
     query_positions = torch.arange(query_length, device=device) + query_offset
     key_positions = torch.arange(key_value_length, device=device) + key_value_offset

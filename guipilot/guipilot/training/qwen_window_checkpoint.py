@@ -61,7 +61,7 @@ def save_qwen_window_training_checkpoint(
   path: str | Path,
   *,
   parameter_store: CpuMasterParameterStore,
-  optimizer: CpuAdamWStateStore,
+  optimizer: CpuAdamWStateStore | None,
   resident_module_state: dict[str, object] | None = None,
   resident_optimizer_state: dict[str, object] | None = None,
   resident_parameter_names: tuple[str, ...] = (),
@@ -107,10 +107,10 @@ def save_qwen_window_training_checkpoint(
     "dtype": dtype,
     "batch_source": batch_source,
     "parameter_names": tuple(parameter_store.names),
-    "optimizer_names": tuple(optimizer.names),
+    "optimizer_names": () if optimizer is None else tuple(optimizer.names),
     "parameter_count": sum(parameter_store.tensor(name).numel() for name in parameter_store.names),
-    "optimizer_state_tensors": optimizer.state_tensor_count,
-    "optimizer_state_numel": optimizer.state_numel,
+    "optimizer_state_tensors": 0 if optimizer is None else optimizer.state_tensor_count,
+    "optimizer_state_numel": 0 if optimizer is None else optimizer.state_numel,
     "resident_parameter_names": tuple(str(name) for name in resident_parameter_names),
     "resident_parameter_count": int(resident_parameter_count),
     "resident_optimizer_state_tensors": _state_tensor_count(resident_optimizer_state) if resident_optimizer_state is not None else 0,
@@ -122,7 +122,7 @@ def save_qwen_window_training_checkpoint(
     "version": QWEN_WINDOW_TRAINING_CHECKPOINT_VERSION,
     "metadata": metadata,
     "parameter_store": parameter_store.state_dict(),
-    "optimizer": optimizer.state_dict(),
+    "optimizer": None if optimizer is None else optimizer.state_dict(),
   }
   # 有 resident 模块状态时，一并保存到 CPU。
   if resident_module_state is not None and resident_optimizer_state is not None:
@@ -305,7 +305,7 @@ def load_qwen_window_training_checkpoint(
   path: str | Path,
   *,
   parameter_store: CpuMasterParameterStore,
-  optimizer: CpuAdamWStateStore,
+  optimizer: CpuAdamWStateStore | None,
   resident_module: nn.Module | None = None,
   resident_optimizer: Optimizer | None = None,
   expected_train_window_index: int,
@@ -359,8 +359,13 @@ def load_qwen_window_training_checkpoint(
   if parameter_names != parameter_store.names:
     # 参数名不一致说明模型结构或窗口选择发生变化。
     raise ValueError(f"{resolved}: checkpoint parameter names do not match the active window")
-  # optimizer 名称必须与当前 active window 完全一致。
-  if optimizer_names != optimizer.names:
+  # 冻结主干训练没有主干 CPU Adam；checkpoint 也必须不带主干 optimizer 状态。
+  if optimizer is None:
+    if optimizer_names:
+      # 不允许把旧的主干 optimizer checkpoint 混入 LoRA resident 训练。
+      raise ValueError(f"{resolved}: checkpoint contains a backbone optimizer but current training freezes backbone")
+  # 旧窗口训练路径仍要求 optimizer 名称与当前 active window 完全一致。
+  elif optimizer_names != optimizer.names:
     # Adam 状态按名称加载，名称不一致会错误更新参数。
     raise ValueError(f"{resolved}: checkpoint optimizer names do not match the active window")
 
@@ -387,16 +392,17 @@ def load_qwen_window_training_checkpoint(
   # ------------------------------- 恢复 CPU 主参数和 Adam 状态 -------------------------------
   # parameter_state 是 CpuMasterParameterStore 的 state_dict。
   parameter_state = payload["parameter_store"]
-  # optimizer_state 是 CpuAdamWStateStore 的 state_dict。
+  # optimizer_state 是旧窗口层 CpuAdamWStateStore 的 state_dict；LoRA 生产策略允许为 None。
   optimizer_state = payload["optimizer"]
-  # 两个状态都必须是字典。
-  if not isinstance(parameter_state, dict) or not isinstance(optimizer_state, dict):
+  # parameter_state 必须是字典；optimizer_state 允许缺省为 None。
+  if not isinstance(parameter_state, dict) or (optimizer_state is not None and not isinstance(optimizer_state, dict)):
     # 非字典说明 checkpoint tensor 状态损坏。
     raise ValueError(f"{resolved}: checkpoint tensor state is malformed")
   # 将 CPU 主参数恢复到当前 parameter_store。
   parameter_store.load_state_dict(parameter_state)
   # 将 CPU Adam m/v 和 step 状态恢复到当前 optimizer store。
-  optimizer.load_state_dict(optimizer_state)
+  if optimizer_state is not None and optimizer is not None:
+    optimizer.load_state_dict(optimizer_state)
 
   # ------------------------------- 恢复 resident 模块和 optimizer 状态 -------------------------------
   # 当前启用 resident 模块时，从 checkpoint 恢复它们。
@@ -409,8 +415,8 @@ def load_qwen_window_training_checkpoint(
     if not isinstance(resident_module_state, dict) or not isinstance(resident_optimizer_state, dict):
       # 状态缺失或类型错误都会破坏 resume。
       raise ValueError(f"{resolved}: checkpoint resident tensor state is malformed")
-    # 恢复 resident 模块参数。
-    resident_module.load_state_dict(resident_module_state)
+    # 恢复 resident 模块参数；旧 checkpoint 可能没有新增 LoRA 键。
+    resident_module.load_state_dict(resident_module_state, strict=False)
     # 恢复 resident optimizer 状态。
     resident_optimizer.load_state_dict(resident_optimizer_state)
 

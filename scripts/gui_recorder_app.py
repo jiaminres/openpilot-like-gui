@@ -102,20 +102,6 @@ def training_step_time_lines_from_metrics(
     lines.append(f"step_time: total={step_seconds or '-'} train={train_step_seconds or '-'}")
   profile = metrics.get("profile", {})
   stage_seconds = profile.get("stage_seconds", {}) if isinstance(profile, Mapping) else {}
-  async_adam = profile.get("captured_gradient_async", {}) if isinstance(profile, Mapping) else {}
-  if isinstance(async_adam, Mapping):
-    adam_parts: list[str] = []
-    for label, key in (
-      ("buckets", "bucket_count"),
-      ("tasks", "adam_task_count"),
-      ("workers", "adam_worker_count_max"),
-      ("chunk", "adam_update_chunk_numel"),
-    ):
-      value = _format_int_field(async_adam.get(key))
-      if value:
-        adam_parts.append(f"{label}={value}")
-    if adam_parts:
-      lines.append(f"adam_async: {' '.join(adam_parts)}")
   if isinstance(stage_seconds, Mapping) and stage_seconds:
     ranked = sorted(
       ((str(name), float(value)) for name, value in stage_seconds.items()),
@@ -247,6 +233,7 @@ def build_production_training_command(
   supervision_policy: str,
   full_save_interval_steps: str,
   learning_rate: str,
+  lora_rank: str = "2816",
 ) -> tuple[list[str], Path]:
   if not session_dirs:
     raise ValueError("至少选择一个 session 目录")
@@ -272,6 +259,8 @@ def build_production_training_command(
     str(continuous_cache_block_size_tokens),
     "--micro-batch-size",
     str(micro_batch_size),
+    "--lora-rank",
+    str(lora_rank),
     "--supervision-policy",
     str(supervision_policy),
     "--full-save-interval-steps",
@@ -342,6 +331,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
   parser.add_argument("--training-max-resident-parameter-gb", type=float, default=0.0)
   parser.add_argument("--training-full-save-interval-steps", type=int, default=None)
   parser.add_argument("--training-micro-batch-size", type=int, default=None)
+  parser.add_argument("--training-lora-rank", type=int, default=None)
   parser.add_argument("--training-supervision-policy", choices=("all", "keyframes"), default="keyframes")
   parser.add_argument("--training-debug-profile", action="store_true")
   parser.add_argument("--training-layer-profile", action="store_true")
@@ -1022,6 +1012,7 @@ def run_desktop_app(args: argparse.Namespace) -> None:
       self.training_learning_rate = tk.StringVar(value="0.00001")
       self.training_continuous_cache_block_size = tk.StringVar(value="128")
       self.training_micro_batch_size = tk.StringVar(value=str(args.training_micro_batch_size or 4))
+      self.training_lora_rank = tk.StringVar(value=str(args.training_lora_rank or 2816))
       self.training_supervision_policy = tk.StringVar(value=str(args.training_supervision_policy or "keyframes"))
       self.training_debug_profile = tk.BooleanVar(value=bool(args.training_debug_profile))
       self.training_layer_profile = tk.BooleanVar(value=bool(args.training_layer_profile))
@@ -1570,6 +1561,8 @@ def run_desktop_app(args: argparse.Namespace) -> None:
       batch.pack(fill=tk.X, pady=(0, 8))
       self._record_small_entry(batch, "Micro batch", self.training_micro_batch_size, 0)
       self._record_small_entry(batch, "Full save", self.training_full_save_interval_steps, 1)
+      self._record_label(rail_inner, "LoRA rank")
+      self._record_entry(rail_inner, self.training_lora_rank).pack(fill=tk.X, pady=(0, 8))
 
       self._record_label(rail_inner, "Supervision")
       supervision_menu = tk.OptionMenu(rail_inner, self.training_supervision_policy, "keyframes", "all")
@@ -2027,6 +2020,7 @@ def run_desktop_app(args: argparse.Namespace) -> None:
         max_resident_parameter_gb=self.training_max_resident_parameter_gb.get(),
         continuous_cache_block_size_tokens=self.training_continuous_cache_block_size.get(),
         micro_batch_size=self.training_micro_batch_size.get(),
+        lora_rank=self.training_lora_rank.get(),
         supervision_policy=self.training_supervision_policy.get(),
         full_save_interval_steps=self.training_full_save_interval_steps.get(),
         learning_rate=self.training_learning_rate.get(),

@@ -21,7 +21,6 @@ def test_training_cli_defaults_match_confirmed_plan():
 
   assert config.schedule.train_layer_window_size == 1
   assert config.schedule.train_layer_window_steps == 100
-  assert config.schedule.gradient_bucket_layers == 4
   assert config.schedule.gpu_resident_chunk_layers == 1
   assert config.schedule.checkpoint_recompute_layers == 4
   assert config.schedule.h2d_prefetch_distance_layers == 1
@@ -143,15 +142,6 @@ def test_training_cli_configures_max_resident_parameter_budget():
   assert config.max_resident_parameter_gb == 12.5
 
 
-def test_training_cli_rejects_tiny_backends_from_production_entrypoint():
-  try:
-    build_arg_parser().parse_args(["--backend", "tiny-layerwise-window"])
-  except SystemExit as exc:
-    assert exc.code == 2
-  else:
-    raise AssertionError("production training CLI should reject tiny backends")
-
-
 def test_training_cli_rejects_cuda_when_torch_is_cpu_only(monkeypatch):
   monkeypatch.setattr(cli.torch.cuda, "is_available", lambda: False)
 
@@ -221,145 +211,6 @@ def test_production_session_train_checks_cuda_before_loading_weights(monkeypatch
     raise AssertionError("production training should fail before loading weights")
 
 
-def test_qwen_train_window_requires_jsonl():
-  args = build_arg_parser().parse_args(["--backend", "qwen", "--qwen-mode", "train-window", "--device", "cpu"])
-  config = config_from_args(args)
-
-  try:
-    cli._run_qwen_backend(args, config)
-  except ValueError as exc:
-    assert "train-window requires --text-pair-jsonl or --gui-action-jsonl" in str(exc)
-  else:
-    raise AssertionError("train-window should require a dataset JSONL")
-
-
-def test_qwen_train_window_uses_jsonl_and_default_metrics(monkeypatch, tmp_path, capsys):
-  dataset_path = tmp_path / "samples.jsonl"
-  dataset_path.write_text('{"context_ids":[1],"target_ids":[2]}\n', encoding="utf-8")
-  args = build_arg_parser().parse_args(
-    [
-      "--backend",
-      "qwen",
-      "--qwen-mode",
-      "train-window",
-      "--text-pair-jsonl",
-      str(dataset_path),
-      "--train-window-index",
-      "17",
-      "--max-steps",
-      "2",
-      "--output-dir",
-      str(tmp_path / "out"),
-      "--device",
-      "cpu",
-    ]
-  )
-  config = config_from_args(args)
-  fake_cycler = object()
-  captured = {}
-
-  monkeypatch.setattr(cli, "load_text_pair_samples_jsonl", lambda path, *, limit: ("sample", path, limit))
-  monkeypatch.setattr(cli.TextPairBatchCycler, "from_samples", staticmethod(lambda samples, config: fake_cycler))
-
-  def fake_train(*args, **kwargs):
-    captured.update(kwargs)
-    return FakeQwenTrainLoopResult(metrics_path=kwargs["metrics_jsonl_path"])
-
-  monkeypatch.setattr(cli, "train_qwen_window", fake_train)
-
-  result = cli._run_qwen_backend(args, config)
-
-  output = capsys.readouterr().out
-  assert result == 0
-  assert captured["train_window_index"] == 17
-  assert captured["window_size"] == config.schedule.train_layer_window_size
-  assert captured["gpu_resident_chunk_layers"] == config.schedule.gpu_resident_chunk_layers
-  assert captured["checkpoint_recompute_layers"] == config.schedule.checkpoint_recompute_layers
-  assert captured["steps"] == 2
-  assert captured["text_pair_cycler"] is fake_cycler
-  assert captured["metrics_jsonl_path"] == tmp_path / "out" / "qwen-train-window-17-metrics.jsonl"
-  assert captured["checkpoint_interval_steps"] == 0
-  assert captured["checkpoint_keep_last"] == 0
-  assert captured["qat_routed_experts"] is False
-  assert captured["resume_from_checkpoint"] is None
-  assert "qwen_backend_mode=train-window" in output
-  assert "qwen_train_window_metrics_jsonl=" in output
-  assert "qwen_train_window=ok" in output
-
-
-def test_qwen_train_schedule_requires_jsonl():
-  args = build_arg_parser().parse_args(["--backend", "qwen", "--qwen-mode", "train-schedule", "--device", "cpu"])
-  config = config_from_args(args)
-
-  try:
-    cli._run_qwen_backend(args, config)
-  except ValueError as exc:
-    assert "train-schedule requires --text-pair-jsonl or --gui-action-jsonl" in str(exc)
-  else:
-    raise AssertionError("train-schedule should require a dataset JSONL")
-
-
-def test_qwen_train_schedule_uses_schedule_windows(monkeypatch, tmp_path, capsys):
-  dataset_path = tmp_path / "samples.jsonl"
-  dataset_path.write_text('{"context_ids":[1],"target_ids":[2]}\n', encoding="utf-8")
-  args = build_arg_parser().parse_args(
-    [
-      "--backend",
-      "qwen",
-      "--qwen-mode",
-      "train-schedule",
-      "--text-pair-jsonl",
-      str(dataset_path),
-      "--train-window-index",
-      "4",
-      "--train-window-count",
-      "2",
-      "--output-dir",
-      str(tmp_path / "out"),
-      "--checkpoint-interval",
-      "1",
-      "--checkpoint-keep-last",
-      "2",
-      "--qat-routed-experts",
-      "--resume-from",
-      str(tmp_path / "out"),
-      "--device",
-      "cpu",
-    ]
-  )
-  config = config_from_args(args)
-  fake_cycler = object()
-  captured = {}
-
-  monkeypatch.setattr(cli, "load_text_pair_samples_jsonl", lambda path, *, limit: ("sample", path, limit))
-  monkeypatch.setattr(cli.TextPairBatchCycler, "from_samples", staticmethod(lambda samples, config: fake_cycler))
-
-  def fake_train(*args, **kwargs):
-    captured.update(kwargs)
-    return FakeQwenTrainScheduleResult(metrics_path=kwargs["metrics_jsonl_path"])
-
-  monkeypatch.setattr(cli, "train_qwen_schedule", fake_train)
-
-  result = cli._run_qwen_backend(args, config)
-
-  output = capsys.readouterr().out
-  assert result == 0
-  assert captured["schedule"].train_layer_window_size == config.schedule.train_layer_window_size
-  assert captured["start_window_index"] == 4
-  assert captured["window_count"] == 2
-  assert captured["steps_per_window"] == config.schedule.train_layer_window_steps
-  assert captured["text_pair_cycler"] is fake_cycler
-  assert captured["metrics_jsonl_path"] == tmp_path / "out" / "qwen-train-schedule-metrics.jsonl"
-  assert captured["checkpoint_interval_steps"] == 1
-  assert captured["checkpoint_keep_last"] == 2
-  assert captured["qat_routed_experts"] is True
-  assert captured["resume_checkpoint_dir"] == tmp_path / "out"
-  assert "qwen_backend_mode=train-schedule" in output
-  assert "qwen_train_schedule_window_indices=(4, 5)" in output
-  assert "qwen_train_schedule_skipped_window_indices=()" in output
-  assert "qwen_train_schedule=ok" in output
-
-
 def test_qwen_production_session_train_uses_shared_master_store(monkeypatch, tmp_path, capsys):
   session_dir = tmp_path / "session"
   output_dir = tmp_path / "out"
@@ -415,7 +266,7 @@ def test_qwen_production_session_train_uses_shared_master_store(monkeypatch, tmp
 
   def fake_train(*args, **kwargs):
     captured.update(kwargs)
-    return FakeQwenTrainScheduleResult(metrics_path=kwargs["metrics_jsonl_path"])
+    return FakeQwenRotatingScheduleResult(metrics_path=kwargs["metrics_jsonl_path"])
 
   monkeypatch.setattr(cli, "train_qwen_rotating_schedule", fake_train)
 
@@ -499,7 +350,7 @@ def test_qwen_production_session_train_passes_resident_parameter_limit(monkeypat
 
   def fake_train(*args, **kwargs):
     captured.update(kwargs)
-    return FakeQwenTrainScheduleResult(metrics_path=kwargs["metrics_jsonl_path"])
+    return FakeQwenRotatingScheduleResult(metrics_path=kwargs["metrics_jsonl_path"])
 
   monkeypatch.setattr(cli, "train_qwen_rotating_schedule", fake_train)
 
@@ -567,7 +418,7 @@ def test_qwen_production_session_train_resumes_from_current_epoch_step(monkeypat
 
   def fake_train(*args, **kwargs):
     captured.update(kwargs)
-    return FakeQwenTrainScheduleResult(metrics_path=kwargs["metrics_jsonl_path"])
+    return FakeQwenRotatingScheduleResult(metrics_path=kwargs["metrics_jsonl_path"])
 
   monkeypatch.setattr(cli, "train_qwen_rotating_schedule", fake_train)
 
@@ -686,7 +537,7 @@ def test_qwen_production_session_train_normalizes_resume_step_when_session_combo
 
   def fake_train(*args, **kwargs):
     captured.update(kwargs)
-    return FakeQwenTrainScheduleResult(metrics_path=kwargs["metrics_jsonl_path"])
+    return FakeQwenRotatingScheduleResult(metrics_path=kwargs["metrics_jsonl_path"])
 
   monkeypatch.setattr(cli, "train_qwen_rotating_schedule", fake_train)
 
@@ -792,7 +643,7 @@ def test_qwen_production_session_train_passes_micro_batch_size(monkeypatch, tmp_
 
   def fake_train(*args, **kwargs):
     captured["train_kwargs"] = kwargs
-    return FakeQwenTrainScheduleResult(metrics_path=kwargs["metrics_jsonl_path"])
+    return FakeQwenRotatingScheduleResult(metrics_path=kwargs["metrics_jsonl_path"])
 
   monkeypatch.setattr(cli, "build_session_training_cycler", fake_cycler)
   monkeypatch.setattr(cli, "train_qwen_rotating_schedule", fake_train)
@@ -859,7 +710,7 @@ def test_qwen_production_session_train_omits_static_resource_profile(monkeypatch
   monkeypatch.setattr(
     cli,
     "train_qwen_rotating_schedule",
-    lambda *args, **kwargs: FakeQwenTrainScheduleResult(metrics_path=kwargs["metrics_jsonl_path"]),
+    lambda *args, **kwargs: FakeQwenRotatingScheduleResult(metrics_path=kwargs["metrics_jsonl_path"]),
   )
 
   result = cli._run_qwen_production_session_train_backend(args, config)
@@ -1007,7 +858,7 @@ def test_qwen_production_session_train_epoch_callback_saves_final_artifact(monke
 
   def fake_train(*args, **kwargs):
     kwargs["on_epoch_complete"](1)
-    return FakeQwenTrainScheduleResult(metrics_path=kwargs["metrics_jsonl_path"])
+    return FakeQwenRotatingScheduleResult(metrics_path=kwargs["metrics_jsonl_path"])
 
   def fake_save(**kwargs):
     saved.append(kwargs)
@@ -1067,7 +918,7 @@ def test_qwen_production_session_train_fixed_step_callback_saves_step_artifact(m
 
   def fake_train(*args, **kwargs):
     kwargs["on_fixed_step_complete"](0, 10, 10, "cache-state")
-    return FakeQwenTrainScheduleResult(metrics_path=kwargs["metrics_jsonl_path"])
+    return FakeQwenRotatingScheduleResult(metrics_path=kwargs["metrics_jsonl_path"])
 
   def fake_save(**kwargs):
     saved.append(kwargs)
@@ -1254,7 +1105,7 @@ def test_save_production_session_artifact_requires_non_layer_qwen_weights(monkey
   assert metadata.verified is False
 
 
-def test_qwen_schedule_inspect_prints_resume_plan(monkeypatch, tmp_path, capsys):
+def test_qwen_schedule_inspect_prints_schedule_windows(capsys):
   args = build_arg_parser().parse_args(
     [
       "--backend",
@@ -1265,36 +1116,20 @@ def test_qwen_schedule_inspect_prints_resume_plan(monkeypatch, tmp_path, capsys)
       "4",
       "--train-window-count",
       "2",
-      "--resume-from",
-      str(tmp_path / "out"),
       "--device",
       "cpu",
     ]
   )
   config = config_from_args(args)
-  fake_plan = FakeQwenScheduleResumePlan()
-  captured = {}
-
-  def fake_build_plan(*args, **kwargs):
-    captured.update(kwargs)
-    return fake_plan
-
-  monkeypatch.setattr(cli, "build_qwen_schedule_resume_plan", fake_build_plan)
 
   result = cli._run_qwen_backend(args, config)
 
   output = capsys.readouterr().out
   assert result == 0
-  assert captured["schedule"].train_layer_window_size == config.schedule.train_layer_window_size
-  assert captured["start_window_index"] == 4
-  assert captured["window_count"] == 2
-  assert captured["steps_per_window"] == config.schedule.train_layer_window_steps
-  assert captured["resume_checkpoint_dir"] == tmp_path / "out"
   assert "qwen_backend_mode=schedule-inspect" in output
   assert "qwen_schedule_inspect_window_indices=(4, 5)" in output
-  assert "qwen_schedule_inspect_skipped_window_indices=(4,)" in output
-  assert "qwen_schedule_window_plan=index:4,layers:8-9,action:skip_completed" in output
-  assert "qwen_schedule_window_plan=index:5,layers:10-11,action:resume" in output
+  assert "qwen_schedule_window_plan=index:4,layers:4-4" in output
+  assert "qwen_schedule_window_plan=index:5,layers:5-5" in output
   assert "qwen_schedule_inspect=ok" in output
 
 
@@ -1533,15 +1368,6 @@ class FakeNonBackbone:
 
 
 @dataclass
-class FakeLayerwiseOutput:
-  logits: object = field(default_factory=lambda: FakeLogits())
-
-
-class FakeLogits:
-  shape = (1, 1, 8)
-
-
-@dataclass
 class FakeLoadStats:
   materialized_params: int = 10
 
@@ -1552,199 +1378,15 @@ class FakeResidentStats:
 
 
 @dataclass
-class FakeQwenTrainResidencyResult:
-  train_window_index: int = 1
-  transient_window_index: int = 2
-  active_windows_after_materialize: tuple[int, ...] = (1, 2)
-  active_windows_after_transient_evict: tuple[int, ...] = (1,)
-  trainable_parameter_tensors: int = 6
-  trainable_parameter_count: int = 123
-  estimated_gradient_gb: float = 0.1
-  estimated_adamw_state_gb: float = 0.2
-  non_backbone: FakeLoadStats = field(default_factory=FakeLoadStats)
-  train_window: FakeResidentStats = field(default_factory=FakeResidentStats)
-  transient_window: FakeResidentStats = field(default_factory=FakeResidentStats)
-  device: str = "cpu"
-  cuda_peak_allocated_gb: float = 0.0
-  cuda_allocated_after_close_gb: float = 0.0
-
-
-@dataclass
-class FakeGradientSlot:
-  tensor_count: int = 4
-
-
-@dataclass
-class FakeCpuUpdate:
-  updated_tensors: int = 4
-  updated_params: int = 16
-  step: int = 1
-
-
-@dataclass
-class FakeQwenSingleLayerBackwardResult:
-  layer_index: int = 3
-  layer_type: str = "full_attention"
-  seq_len: int = 2
-  loss: float = 0.5
-  materialized_parameter_count: int = 32
-  gradient_slot: FakeGradientSlot = field(default_factory=FakeGradientSlot)
-  gradient_parameter_count: int = 16
-  cpu_update: FakeCpuUpdate = field(default_factory=FakeCpuUpdate)
-  cpu_optimizer_state_tensors: int = 8
-  cpu_optimizer_state_gb: float = 0.1
-  device: str = "cpu"
-  cuda_peak_allocated_gb: float = 0.0
-  cuda_allocated_after_close_gb: float = 0.0
-
-
-@dataclass
-class FakeQwenWindowBackwardResult:
-  train_window_index: int = 1
-  window_size: int = 2
-  layer_indices: tuple[int, ...] = (2, 3)
-  layer_types: tuple[str, ...] = ("linear_attention", "full_attention")
-  seq_len: int = 2
-  loss: float = 0.5
-  materialized_parameter_count: int = 64
-  gradient_slots: tuple[FakeGradientSlot, ...] = field(default_factory=lambda: (FakeGradientSlot(2), FakeGradientSlot(3)))
-  gradient_parameter_count: int = 32
-  cpu_update: FakeCpuUpdate = field(default_factory=FakeCpuUpdate)
-  cpu_optimizer_state_tensors: int = 10
-  cpu_optimizer_state_gb: float = 0.2
-  resident_update_params: int = 0
-  resident_optimizer_state_tensors: int = 0
-  resident_optimizer_state_numel: int = 0
-  qat_materialized_tensors: int = 0
-  qat_materialized_params: int = 0
-  device: str = "cpu"
-  cuda_peak_allocated_gb: float = 0.0
-  cuda_allocated_after_close_gb: float = 0.0
-
-
-@dataclass
-class FakeQwenTrainStepResult:
-  train_window_index: int = 17
-  window_size: int = 2
-  layer_indices: tuple[int, ...] = (34, 35)
-  layer_types: tuple[str, ...] = ("linear_attention", "full_attention")
-  prefix_window_count: int = 17
-  suffix_window_count: int = 2
-  seq_len: int = 2
-  loss: float = 0.5
-  non_backbone: FakeLoadStats = field(default_factory=FakeLoadStats)
-  train_window: FakeResidentStats = field(default_factory=FakeResidentStats)
-  gradient_slots: tuple[FakeGradientSlot, ...] = field(default_factory=lambda: (FakeGradientSlot(2), FakeGradientSlot(3)))
-  gradient_parameter_count: int = 32
-  cpu_update: FakeCpuUpdate = field(default_factory=FakeCpuUpdate)
-  cpu_optimizer_state_tensors: int = 10
-  cpu_optimizer_state_gb: float = 0.2
-  resident_update_params: int = 0
-  resident_optimizer_state_tensors: int = 0
-  resident_optimizer_state_numel: int = 0
-  qat_materialized_tensors: int = 0
-  qat_materialized_params: int = 0
-  device: str = "cpu"
-  cuda_peak_allocated_gb: float = 0.0
-  cuda_allocated_after_close_gb: float = 0.0
-
-
-@dataclass
-class FakeQwenTrainLoopResult:
-  train_window_index: int = 17
-  window_size: int = 2
-  layer_indices: tuple[int, ...] = (34, 35)
-  layer_types: tuple[str, ...] = ("linear_attention", "full_attention")
-  prefix_window_count: int = 17
-  suffix_window_count: int = 2
-  start_step: int = 0
-  end_step: int = 2
-  seq_len: int = 2
-  steps: int = 2
-  losses: tuple[float, ...] = (0.5, 0.4)
-  checkpoint_paths: tuple[str, ...] = ()
-  metrics_path: str | None = None
-  cpu_updates: tuple[FakeCpuUpdate, ...] = field(default_factory=lambda: (FakeCpuUpdate(step=1), FakeCpuUpdate(step=2)))
-  non_backbone: FakeLoadStats = field(default_factory=FakeLoadStats)
-  train_window: FakeResidentStats = field(default_factory=FakeResidentStats)
-  gradient_slots_per_step: tuple[tuple[FakeGradientSlot, ...], ...] = field(
-    default_factory=lambda: ((FakeGradientSlot(2), FakeGradientSlot(3)), (FakeGradientSlot(2), FakeGradientSlot(3)))
-  )
-  gradient_parameter_count: int = 32
-  cpu_optimizer_state_tensors: int = 10
-  cpu_optimizer_state_gb: float = 0.2
-  resident_update_params: int = 0
-  resident_optimizer_state_tensors: int = 0
-  resident_optimizer_state_numel: int = 0
-  qat_materialized_tensors: int = 0
-  qat_materialized_params: int = 0
-  device: str = "cpu"
-  cuda_peak_allocated_gb: float = 0.0
-  cuda_allocated_after_close_gb: float = 0.0
-
-
-@dataclass
-class FakeQwenTrainScheduleResult:
+class FakeQwenRotatingScheduleResult:
   start_window_index: int = 4
   window_count: int = 2
   steps_per_window: int = 3
   window_indices: tuple[int, ...] = (4, 5)
-  skipped_window_indices: tuple[int, ...] = ()
-  resumed_checkpoint_paths: tuple[str, ...] = ()
   metrics_path: str | None = None
   checkpoint_paths: tuple[str, ...] = ()
   losses_by_window: tuple[tuple[float, ...], ...] = ((0.5, 0.4, 0.3), (0.6, 0.5, 0.4))
   cuda_peak_allocated_gb: float = 0.0
-
-
-@dataclass
-class FakeQwenSchedulePlanItem:
-  window_index: int
-  layer_indices: tuple[int, ...]
-  action: str
-  checkpoint_path: Path | None
-  checkpoint_step: int
-  remaining_steps: int
-  layer_types: tuple[str, ...] = ("linear_attention", "full_attention")
-
-
-@dataclass
-class FakeQwenScheduleResumePlan:
-  start_window_index: int = 4
-  window_count: int = 2
-  steps_per_window: int = 3
-  items: tuple[FakeQwenSchedulePlanItem, ...] = field(
-    default_factory=lambda: (
-      FakeQwenSchedulePlanItem(
-        window_index=4,
-        layer_indices=(8, 9),
-        action="skip_completed",
-        checkpoint_path=Path("completed.pt"),
-        checkpoint_step=3,
-        remaining_steps=0,
-      ),
-      FakeQwenSchedulePlanItem(
-        window_index=5,
-        layer_indices=(10, 11),
-        action="resume",
-        checkpoint_path=Path("partial.pt"),
-        checkpoint_step=1,
-        remaining_steps=2,
-      ),
-    )
-  )
-
-  @property
-  def window_indices(self) -> tuple[int, ...]:
-    return tuple(item.window_index for item in self.items)
-
-  @property
-  def skipped_window_indices(self) -> tuple[int, ...]:
-    return tuple(item.window_index for item in self.items if item.action == "skip_completed")
-
-  @property
-  def resumed_checkpoint_paths(self) -> tuple[Path, ...]:
-    return tuple(item.checkpoint_path for item in self.items if item.checkpoint_path is not None and item.action == "resume")
 
 
 class FakeFullQwenStoreRoot(torch.nn.Module):
@@ -1762,19 +1404,3 @@ class FakeFullQwenStoreRoot(torch.nn.Module):
 class FakeTokenizer:
   def __len__(self) -> int:
     return 252926
-
-
-@dataclass
-class FakeLayerwiseWindowState:
-  step: int = 3
-  losses: list[float] = field(default_factory=lambda: [3.0, 2.0, 1.0])
-  train_window_indices: list[int] = field(default_factory=lambda: [2, 2, 2])
-  trainable_parameter_names: tuple[str, ...] = ("layer.2.weight",)
-  gradient_parameter_names: tuple[str, ...] = ("layer.2.weight",)
-  cpu_optimizer_updates: list[tuple[int, int, int]] = field(default_factory=list)
-
-
-@dataclass
-class FakeLayerwiseWindowResult:
-  state: FakeLayerwiseWindowState = field(default_factory=FakeLayerwiseWindowState)
-  checkpoint_path: str = "fake.pt"

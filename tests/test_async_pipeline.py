@@ -3,7 +3,6 @@ import torch
 from torch import nn
 
 from guipilot.training import (
-  AsyncLayerGradientBucketPool,
   CpuMasterParameterStore,
   LayerParameterSlotPool,
   LayerParameterTransferPool,
@@ -38,55 +37,6 @@ class CountingReadyEvent:
     self.wait_count += 1
 
 
-def test_async_gradient_bucket_pool_copies_cpu_grads_and_recycles_slots():
-  model = FakeWrappedQwen()
-  parameter = model.model.language_model.layers[1].weight
-  parameter.grad = torch.full_like(parameter, 5.0)
-  pool = AsyncLayerGradientBucketPool(capacity_layers=1, device="cpu")
-
-  slot = pool.acquire_from_model(model, layer_index=1, layer_type="linear_attention", clear_model_grads=True)
-  gradients = pool.gradients(slot.slot_id)
-
-  assert parameter.grad is None
-  assert slot.slot_id == 0
-  assert slot.tensor_count == 1
-  assert torch.equal(gradients["model.language_model.layers.1.weight"], torch.full((2, 2), 5.0))
-  assert pool.used_slots == 1
-  assert pool.free_slots == 0
-
-  pool.release(slot.slot_id)
-  assert pool.used_slots == 0
-  assert pool.free_slots == 1
-
-
-def test_async_gradient_bucket_pool_enforces_empty_slot_capacity():
-  model = FakeWrappedQwen()
-  for layer in model.model.language_model.layers:
-    layer.weight.grad = torch.ones_like(layer.weight)
-  pool = AsyncLayerGradientBucketPool(capacity_layers=1, device="cpu")
-
-  pool.acquire_from_model(model, layer_index=0, layer_type="linear_attention")
-
-  with pytest.raises(RuntimeError, match="No empty gradient bucket slots"):
-    pool.acquire_from_model(model, layer_index=1, layer_type="linear_attention", block=False)
-
-
-def test_async_gradient_bucket_pool_can_use_preallocated_slot_storage():
-  model = FakeWrappedQwen()
-  parameter = model.model.language_model.layers[1].weight
-  parameter.grad = torch.full_like(parameter, 3.0)
-  pool = AsyncLayerGradientBucketPool(capacity_layers=1, device="cpu", max_slot_bytes=64)
-
-  slot = pool.acquire_from_model(model, layer_index=1, layer_type="linear_attention")
-  gradients = pool.gradients(slot.slot_id)
-  gradient = gradients["model.language_model.layers.1.weight"]
-  storage = pool.slot_storage(slot.slot_id)
-
-  assert torch.equal(gradient, torch.full((2, 2), 3.0))
-  assert storage.data_ptr() <= gradient.data_ptr() < storage.data_ptr() + storage.numel()
-  pool.release(slot.slot_id)
-
-
 def test_layer_parameter_slot_pool_enforces_lifecycle_and_recycles():
   pool = LayerParameterSlotPool(capacity_layers=1)
 
@@ -97,7 +47,6 @@ def test_layer_parameter_slot_pool_enforces_lifecycle_and_recycles():
   assert pool.mark_ready(slot.slot_id).status == LayerSlotStatus.READY
   assert pool.mark_in_forward(slot.slot_id).status == LayerSlotStatus.IN_FORWARD
   assert pool.mark_needed_for_backward(slot.slot_id).status == LayerSlotStatus.NEEDED_FOR_BACKWARD
-  assert pool.mark_grad_d2h_pending(slot.slot_id).status == LayerSlotStatus.GRAD_D2H_PENDING
   assert pool.mark_reusable(slot.slot_id).status == LayerSlotStatus.REUSABLE
 
   recycled = pool.acquire_for_h2d(layer_index=4)

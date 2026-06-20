@@ -1,13 +1,21 @@
 import torch
 from torch import nn
 
-from guipilot.training import TrainingScheduleConfig, parameter_layer_index, set_trainability_for_layer_window
+from guipilot.training import parameter_layer_index, set_trainability_for_lora_resident_training
+
+
+class FakeDecoderLayer(nn.Module):
+  def __init__(self):
+    super().__init__()
+    self.weight = nn.Parameter(torch.ones(2, 2))
+    self.lora_a = nn.Parameter(torch.ones(2, 1))
+    self.lora_b = nn.Parameter(torch.ones(1, 2))
 
 
 class FakeLanguageModel(nn.Module):
   def __init__(self):
     super().__init__()
-    self.layers = nn.ModuleList([nn.Linear(2, 2, bias=False) for _ in range(4)])
+    self.layers = nn.ModuleList([FakeDecoderLayer() for _ in range(4)])
 
 
 class FakeModelRoot(nn.Module):
@@ -36,30 +44,17 @@ def test_parameter_layer_index_matches_qwen_and_wrapped_names():
   assert parameter_layer_index("qwen.model.embed_tokens.weight") is None
 
 
-def test_set_trainability_for_layer_window_freezes_outside_window():
+def test_lora_resident_trainability_freezes_base_backbone_and_trains_lora():
   model = FakeGuiModel()
-  window = TrainingScheduleConfig(num_layers=4, train_layer_window_size=2, layer_types=("a", "b", "c", "d")).windows()[1]
 
-  summary = set_trainability_for_layer_window(model, window)
+  summary = set_trainability_for_lora_resident_training(model)
 
-  assert summary.trainable_layer_indices == (2, 3)
-  assert model.qwen.model.language_model.layers[0].weight.requires_grad is False
-  assert model.qwen.model.language_model.layers[1].weight.requires_grad is False
-  assert model.qwen.model.language_model.layers[2].weight.requires_grad is True
-  assert model.qwen.model.language_model.layers[3].weight.requires_grad is True
+  assert summary.trainable_layer_indices == (0, 1, 2, 3)
+  for layer in model.qwen.model.language_model.layers:
+    assert layer.weight.requires_grad is False
+    assert layer.lora_a.requires_grad is True
+    assert layer.lora_b.requires_grad is True
   assert model.qwen.embed_tokens.weight.requires_grad is True
   assert model.memory_bridge.weight.requires_grad is True
-  assert summary.trainable_params < summary.total_params
+  assert summary.trainable_backbone_params == summary.trainable_lora_params
   assert summary.trainable_non_backbone_params == model.qwen.embed_tokens.weight.numel() + model.memory_bridge.weight.numel()
-
-
-def test_set_trainability_always_trains_non_backbone():
-  model = FakeGuiModel()
-  window = TrainingScheduleConfig(num_layers=4, train_layer_window_size=2, layer_types=("a", "b", "c", "d")).windows()[0]
-
-  set_trainability_for_layer_window(model, window)
-
-  assert model.qwen.embed_tokens.weight.requires_grad is True
-  assert model.memory_bridge.weight.requires_grad is True
-  assert model.qwen.model.language_model.layers[0].weight.requires_grad is True
-  assert model.qwen.model.language_model.layers[2].weight.requires_grad is False

@@ -31,8 +31,6 @@ class LayerSlotStatus(str, Enum):
   IN_FORWARD = "in_forward"
   # NEEDED_FOR_BACKWARD 表示前向结束后该 slot 仍需保留到反向。
   NEEDED_FOR_BACKWARD = "needed_for_backward"
-  # GRAD_D2H_PENDING 表示该层梯度正在从 GPU 拷回 CPU bucket。
-  GRAD_D2H_PENDING = "grad_d2h_pending"
   # REUSABLE 表示该 slot 可重新用于下一层 H2D。
   REUSABLE = "reusable"
 
@@ -83,32 +81,6 @@ class LayerParameterTransferResult:
   bucket_index: int | None = None
 
 
-@dataclass(frozen=True, slots=True)
-class AsyncGradientBucketSlot:
-  # slot_id 是梯度桶 ring 中的槽位编号。
-  slot_id: int
-  # layer_index 是该桶捕获的模型层。
-  layer_index: int
-  # layer_type 记录层类型，供 GUI/日志解释梯度来源。
-  layer_type: str
-  # tensor_count 是该桶内梯度张量数量。
-  tensor_count: int
-  # numel 是该桶内梯度总元素数。
-  numel: int
-  # bucket_index 是 Megatron-style 参数 bucket 编号；旧 layer 路径为 None。
-  bucket_index: int | None = None
-
-
-@dataclass(slots=True)
-class _SlotState:
-  # slot 是公开给训练循环的梯度桶摘要。
-  slot: AsyncGradientBucketSlot
-  # gradients 保存 CPU 侧梯度张量，形状与对应参数相同。
-  gradients: dict[str, torch.Tensor]
-  # ready_event 表示 D2H 是否完成。
-  ready_event: ReadyEvent
-
-
 class CpuReadyEvent:
   def __init__(self) -> None:
     # CPU 路径使用 threading.Event 统一 ReadyEvent 接口。
@@ -131,330 +103,6 @@ class CudaReadyEvent:
     self._event.synchronize()
 
 
-class AsyncLayerGradientBucketPool:
-  """有界梯度桶池；GPU D2H 生产者和 CPU optimizer 消费者通过 slot 背压。"""
-
-  def __init__(
-    self,
-    capacity_layers: int,
-    *,
-    device: torch.device | str = "cuda",
-    require_pinned_for_cuda: bool = True,
-    d2h_stream: torch.cuda.Stream | None = None,
-    max_slot_bytes: int | None = None,
-  ) -> None:
-    # capacity_layers 是梯度桶 ring 容量，单位为层。
-    if capacity_layers < 1:
-      # 至少需要一个梯度桶。
-      raise ValueError("capacity_layers must be positive")
-    # max_slot_bytes 指定预分配桶大小时必须为正。
-    if max_slot_bytes is not None and max_slot_bytes <= 0:
-      # 非正大小无法创建 uint8 storage。
-      raise ValueError("max_slot_bytes must be positive when provided")
-    # 保存梯度桶容量。
-    self.capacity_layers = capacity_layers
-    # device 表示梯度来源设备。
-    self.device = torch.device(device)
-    # require_pinned_for_cuda 控制 CUDA D2H 目的地是否必须 pinned。
-    self.require_pinned_for_cuda = require_pinned_for_cuda
-    # d2h_stream 是梯度 D2H 复制使用的 CUDA stream。
-    self.d2h_stream = d2h_stream
-    # max_slot_bytes 是每个预分配梯度桶的最大字节容量。
-    self.max_slot_bytes = None if max_slot_bytes is None else int(max_slot_bytes)
-    # _empty_slots 是可用梯度桶队列。
-    self._empty_slots: Queue[int] = Queue(maxsize=capacity_layers)
-    # 初始化时所有 slot 都为空。
-    for slot_id in range(capacity_layers):
-      # 将 slot_id 放入空闲队列。
-      self._empty_slots.put(slot_id)
-    # _ready 保存已经捕获但尚未 release 的梯度桶状态。
-    self._ready: dict[int, _SlotState] = {}
-    # _slot_storage 是可选的预分配 CPU uint8 storage，形状为 [capacity_layers, max_slot_bytes] 的 tuple。
-    self._slot_storage = _allocate_gradient_slot_storage(
-      capacity_layers=capacity_layers,
-      max_slot_bytes=self.max_slot_bytes,
-      require_pinned_for_cuda=require_pinned_for_cuda and self.device.type == "cuda",
-    )
-    # _lock 保护 _ready 的跨线程访问。
-    self._lock = threading.Lock()
-
-  @property
-  def used_slots(self) -> int:
-    # 读取 _ready 时持锁，避免 CPU optimizer 线程同时 release。
-    with self._lock:
-      # 已用 slot 数等于 ready 状态数量。
-      return len(self._ready)
-
-  @property
-  def free_slots(self) -> int:
-    # free = 总容量 - 已 ready 且未 release 的 slot。
-    return self.capacity_layers - self.used_slots
-
-  def acquire_from_model(
-    self,
-    model: nn.Module,
-    *,
-    layer_index: int,
-    layer_type: str,
-    clear_model_grads: bool = False,
-    block: bool = True,
-  ) -> AsyncGradientBucketSlot:
-    # 先从空闲队列拿一个梯度桶；队列为空时根据 block 决定等待或报错。
-    try:
-      # slot_id 是本次捕获梯度的桶编号。
-      slot_id = self._empty_slots.get(block=block)
-    # 非阻塞且无空桶时 Queue 抛 Empty。
-    except Empty as exc:
-      # 转成 RuntimeError，向训练循环说明 D2H 背压已耗尽。
-      raise RuntimeError("No empty gradient bucket slots available") from exc
-    # gradients 保存 CPU 目的地张量，形状与各参数 grad 相同。
-    gradients: dict[str, torch.Tensor] = {}
-    # cuda_sources 保存需要异步 D2H 的 (dst_cpu, src_cuda) 对。
-    cuda_sources: list[tuple[torch.Tensor, torch.Tensor]] = []
-    # numel 累计该桶内梯度元素数。
-    numel = 0
-    # 出错时必须归还空桶，避免训练死锁。
-    try:
-      # grad_sources 先收集本层所有已有梯度。
-      grad_sources: dict[str, torch.Tensor] = {}
-      # 遍历模型参数，筛选目标 layer_index。
-      for name, parameter in model.named_parameters():
-        # 只捕获当前层参数梯度。
-        if parameter_layer_index(name) != layer_index:
-          # 跳过其他层。
-          continue
-        # parameter.grad 存在时才进入 D2H 捕获。
-        if parameter.grad is not None:
-          # detach 后作为只读梯度来源。
-          grad_sources[name] = parameter.grad.detach()
-
-      # 有预分配 slot storage 时，从该 storage 切 view 作为目的地。
-      if self._slot_storage is not None:
-        # gradients 的每个张量都是 self._slot_storage[slot_id] 的 view。
-        gradients = _allocate_slot_gradient_destinations(
-          grad_sources,
-          self._slot_storage[slot_id],
-          max_slot_bytes=self.max_slot_bytes or 0,
-        )
-      # 没有预分配 storage 时，逐梯度分配 CPU 目的地。
-      else:
-        # gradients 字典的每个张量形状与源 grad 相同。
-        gradients = {
-          name: _allocate_cpu_gradient_destination(
-            grad,
-            require_pinned_for_cuda=self.require_pinned_for_cuda,
-          )
-          for name, grad in grad_sources.items()
-        }
-      # 再次遍历参数，执行 copy 并按需清空模型 grad。
-      for name, parameter in model.named_parameters():
-        # 只处理此前收集到的梯度。
-        if name not in grad_sources:
-          # 无梯度或非目标层参数跳过。
-          continue
-        # grad 是源梯度张量，可能在 CUDA 或 CPU。
-        grad = grad_sources[name]
-        # dst 是 CPU 目的地张量，形状与 grad 相同。
-        dst = gradients[name]
-        # CUDA grad 进入异步 D2H 队列。
-        if grad.device.type == "cuda":
-          # 后续统一在 d2h_stream 上 non_blocking copy。
-          cuda_sources.append((dst, grad))
-        # CPU grad 直接同步 copy。
-        else:
-          # CPU->CPU copy 立即完成。
-          dst.copy_(grad)
-        # 累计梯度元素数。
-        numel += dst.numel()
-        # clear_model_grads 为 True 时释放模型参数 grad 引用。
-        if clear_model_grads:
-          # 释放模型侧 grad，降低 GPU/CPU 内存驻留。
-          parameter.grad = None
-
-      # 发起 CUDA D2H copy，并得到完成事件；无 CUDA copy 时返回 CPU ready event。
-      ready_event = self._enqueue_cuda_copies(cuda_sources)
-      # slot 记录该桶的层号、类型和梯度规模。
-      slot = AsyncGradientBucketSlot(
-        slot_id=slot_id,
-        layer_index=layer_index,
-        layer_type=layer_type,
-        tensor_count=len(gradients),
-        numel=numel,
-      )
-      # 将 slot 状态登记到 ready 表，供 CPU optimizer 消费。
-      with self._lock:
-        # _SlotState 保存梯度目的地和 ready_event。
-        self._ready[slot_id] = _SlotState(slot=slot, gradients=gradients, ready_event=ready_event)
-      # 返回公开 slot 摘要。
-      return slot
-    # 任意异常都要归还 slot_id。
-    except Exception:
-      # 将 slot_id 放回空闲队列，避免后续 acquire 永久阻塞。
-      self._empty_slots.put(slot_id)
-      # 保留原异常。
-      raise
-
-  def gradients(self, slot_id: int, *, wait: bool = True) -> dict[str, torch.Tensor]:
-    # 取出指定 slot 的状态。
-    with self._lock:
-      # KeyError 表示调用方请求了未知 slot。
-      state = self._ready[slot_id]
-    # 默认等待 D2H 完成。
-    if wait:
-      # 等待 CUDA event 或 CPU event。
-      state.ready_event.wait()
-    # 返回浅拷贝字典，避免外部替换内部映射。
-    return dict(state.gradients)
-
-  def wait_ready(self, slot_id: int) -> None:
-    # 取出 slot 状态。
-    with self._lock:
-      # KeyError 表示 slot 不在 ready 表中。
-      state = self._ready[slot_id]
-    # 等待 D2H 完成。
-    state.ready_event.wait()
-
-  def release(self, slot_id: int) -> None:
-    # 释放 ready slot 前先持锁删除状态。
-    with self._lock:
-      # slot 必须存在。
-      if slot_id not in self._ready:
-        # 未知 slot 可能意味着重复 release。
-        raise KeyError(f"Unknown gradient bucket slot {slot_id}")
-      # 删除 ready 状态，梯度 dict 生命周期交给调用方持有的引用。
-      del self._ready[slot_id]
-    # 将 slot_id 放回空闲队列，允许 GPU 继续 D2H。
-    self._empty_slots.put(slot_id)
-
-  def slot_storage(self, slot_id: int) -> torch.Tensor:
-    # 只有预分配模式才有 slot storage。
-    if self._slot_storage is None:
-      # 动态分配模式无法暴露整桶 storage。
-      raise RuntimeError("Gradient bucket pool was not created with preallocated slot storage")
-    # 返回该 slot 的 CPU uint8 storage，形状 [max_slot_bytes]。
-    return self._slot_storage[slot_id]
-
-  def _enqueue_cuda_copies(self, copies: list[tuple[torch.Tensor, torch.Tensor]]) -> ReadyEvent:
-    # 没有 CUDA copy 时直接返回已 ready 的 CPU event。
-    if not copies:
-      # CPUReadyEvent.wait 会立即返回。
-      return CpuReadyEvent()
-    # 源梯度在 CUDA 上时，当前 torch 必须支持 CUDA。
-    if not torch.cuda.is_available():
-      # 不 fallback 到同步 CPU 路径。
-      raise RuntimeError("CUDA gradients were provided, but torch reports CUDA unavailable")
-    # stream 是 D2H 专用 CUDA stream。
-    stream = self.d2h_stream
-    # 未提供 stream 时按第一个源梯度设备创建。
-    if stream is None:
-      # copies[0][1] 是 src_cuda。
-      stream = torch.cuda.Stream(device=copies[0][1].device)
-      # 缓存 stream，后续 bucket 复用。
-      self.d2h_stream = stream
-    # 在 D2H stream 上发起所有异步 copy。
-    with torch.cuda.stream(stream):
-      # 逐个复制 dst_cpu <- src_cuda。
-      for dst, src in copies:
-        # 生产 CUDA D2H 要求 pinned CPU 目的地。
-        if self.require_pinned_for_cuda and not dst.is_pinned():
-          # pageable 目的地会导致异步语义和性能不符合要求。
-          raise RuntimeError("CUDA D2H gradient destination is not pinned")
-        # non_blocking=True 允许 D2H 与后续计算重叠。
-        dst.copy_(src, non_blocking=True)
-      # event 记录在全部 copy 之后。
-      event = torch.cuda.Event()
-      # 训练循环或 CPU optimizer 等待该 event 即可确认 D2H 完成。
-      event.record(stream)
-    # 返回 CUDA ready event 封装。
-    return CudaReadyEvent(event)
-
-
-def _allocate_cpu_gradient_destination(
-  grad: torch.Tensor,
-  *,
-  require_pinned_for_cuda: bool,
-) -> torch.Tensor:
-  # CPU grad 不需要 pinned D2H 目的地，直接分配 CPU 同形张量。
-  if grad.device.type != "cuda":
-    # empty_like 保持 shape/dtype/layout。
-    return torch.empty_like(grad, device="cpu")
-  # CUDA grad 且要求 pinned 时，必须有 CUDA-enabled torch 才能分配 pinned memory。
-  if require_pinned_for_cuda and not torch.cuda.is_available():
-    # 防止生产路径误以为已启用异步 D2H。
-    raise RuntimeError("Pinned CUDA D2H path requires CUDA-enabled torch")
-  # dst 是 CPU 目的地，形状与 grad 相同。
-  dst = torch.empty(
-    tuple(grad.shape),
-    dtype=grad.dtype,
-    layout=grad.layout,
-    device="cpu",
-    pin_memory=require_pinned_for_cuda,
-  )
-  # 要求 pinned 时必须验证分配结果。
-  if require_pinned_for_cuda and not dst.is_pinned():
-    # Windows/PyTorch pinned 分配失败时立即报错。
-    raise RuntimeError("CUDA D2H gradient destination allocation is not pinned")
-  # 返回 CPU 梯度目的地。
-  return dst
-
-
-def _allocate_gradient_slot_storage(
-  *,
-  capacity_layers: int,
-  max_slot_bytes: int | None,
-  require_pinned_for_cuda: bool,
-) -> tuple[torch.Tensor, ...] | None:
-  # max_slot_bytes=None 表示不启用预分配梯度桶 storage。
-  if max_slot_bytes is None:
-    # 调用方会按梯度动态分配 CPU 目的地。
-    return None
-  # pinned CUDA bucket 要求 CUDA 可用。
-  if require_pinned_for_cuda and not torch.cuda.is_available():
-    # 不 fallback 到 pageable bucket。
-    raise RuntimeError("Pinned CUDA D2H gradient buckets require CUDA-enabled torch")
-  # storage 是 capacity_layers 个独立 CPU uint8 bucket，每个形状 [max_slot_bytes]。
-  storage = tuple(
-    torch.empty(
-      max_slot_bytes,
-      dtype=torch.uint8,
-      device="cpu",
-      pin_memory=require_pinned_for_cuda,
-    )
-    for _ in range(capacity_layers)
-  )
-  # 要求 pinned 时逐个验证 bucket。
-  if require_pinned_for_cuda:
-    # 遍历每个 slot storage。
-    for slot_id, tensor in enumerate(storage):
-      # tensor 必须是 pinned CPU memory。
-      if not tensor.is_pinned():
-        # 任一 bucket 不是 pinned 都不符合生产异步 D2H 要求。
-        raise RuntimeError(f"Gradient bucket slot {slot_id} allocation is not pinned")
-  # 返回预分配 storage tuple。
-  return storage
-
-
-def _allocate_slot_gradient_destinations(
-  gradients: Mapping[str, torch.Tensor],
-  storage: torch.Tensor,
-  *,
-  max_slot_bytes: int,
-) -> dict[str, torch.Tensor]:
-  # specs 描述每个梯度在预分配 uint8 storage 中的位置和形状。
-  specs = _build_staged_specs_from_tensors(gradients, require_cpu=False)
-  # bytes_used 是最后一个 spec 结束位置，也就是该层梯度需要的总字节。
-  bytes_used = max((spec.offset_bytes + spec.num_bytes for spec in specs), default=0)
-  # 总字节不能超过该 bucket 容量。
-  if bytes_used > max_slot_bytes:
-    # 超出说明 gradient_bucket_layers 或 max_slot_bytes 配置不足。
-    raise RuntimeError(
-      "Gradient bucket slot capacity exceeded: "
-      f"needed={bytes_used} capacity={max_slot_bytes}"
-    )
-  # 返回每个梯度名对应的 storage view，形状与源梯度相同。
-  return {spec.name: _storage_view(storage, spec) for spec in specs}
-
-
 class LayerParameterSlotPool:
   """参数 H2D/计算/D2H 生命周期的有界 slot 状态机。"""
 
@@ -468,11 +116,10 @@ class LayerParameterSlotPool:
     LayerSlotStatus.READY: (LayerSlotStatus.IN_FORWARD,),
     # 前向结束后若反向仍需要参数，进入 NEEDED_FOR_BACKWARD。
     LayerSlotStatus.IN_FORWARD: (LayerSlotStatus.NEEDED_FOR_BACKWARD,),
-    # 反向产生梯度后进入 GRAD_D2H_PENDING。
-    LayerSlotStatus.NEEDED_FOR_BACKWARD: (LayerSlotStatus.GRAD_D2H_PENDING,),
     # 梯度 D2H 完成后进入 REUSABLE。
-    LayerSlotStatus.GRAD_D2H_PENDING: (LayerSlotStatus.REUSABLE,),
     # REUSABLE 可以重新 H2D，测试或清理路径也允许回 EMPTY。
+    # Frozen backbone slots become reusable once backward no longer needs them.
+    LayerSlotStatus.NEEDED_FOR_BACKWARD: (LayerSlotStatus.REUSABLE,),
     LayerSlotStatus.REUSABLE: (LayerSlotStatus.H2D_PENDING, LayerSlotStatus.EMPTY),
   }
 
@@ -539,11 +186,6 @@ class LayerParameterSlotPool:
   def mark_needed_for_backward(self, slot_id: int) -> LayerParameterSlot:
     # 前向结束后标记反向仍需要该层参数。
     return self._transition(slot_id, LayerSlotStatus.NEEDED_FOR_BACKWARD)
-
-  def mark_grad_d2h_pending(self, slot_id: int) -> LayerParameterSlot:
-    # 梯度开始 D2H 时转 GRAD_D2H_PENDING。
-    return self._transition(slot_id, LayerSlotStatus.GRAD_D2H_PENDING)
-
   def mark_reusable(self, slot_id: int) -> LayerParameterSlot:
     # D2H 完成后转 REUSABLE。
     slot = self._transition(slot_id, LayerSlotStatus.REUSABLE)
@@ -983,10 +625,6 @@ class LayerParameterTransferPool:
   def mark_needed_for_backward(self, slot_id: int) -> LayerParameterSlot:
     # 前向完成后保留 slot 给反向使用。
     return self.slot_pool.mark_needed_for_backward(slot_id)
-
-  def mark_grad_d2h_pending(self, slot_id: int) -> LayerParameterSlot:
-    # 该层梯度开始 D2H 后标记 slot。
-    return self.slot_pool.mark_grad_d2h_pending(slot_id)
 
   def mark_reusable(self, slot_id: int) -> LayerParameterSlot:
     # 该层反向/D2H 完成后将 slot 标记可复用。

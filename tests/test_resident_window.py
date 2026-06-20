@@ -64,7 +64,6 @@ def make_schedule() -> TrainingScheduleConfig:
     num_layers=3,
     train_layer_window_size=1,
     train_layer_window_steps=1,
-    gradient_bucket_layers=4,
     gpu_resident_chunk_layers=4,
     checkpoint_recompute_layers=4,
     gradient_accumulation_steps=1,
@@ -98,7 +97,6 @@ def make_one_layer_schedule() -> TrainingScheduleConfig:
     num_layers=1,
     train_layer_window_size=1,
     train_layer_window_steps=1,
-    gradient_bucket_layers=4,
     gpu_resident_chunk_layers=4,
     checkpoint_recompute_layers=4,
     gradient_accumulation_steps=1,
@@ -491,82 +489,6 @@ def test_multi_resident_manager_lazy_bucket_window_rolls_forward_chain_to_slot_l
     assert params["model.language_model.layers.0.first.weight"].is_meta
     assert params["model.language_model.layers.0.second.weight"].is_meta is False
 
-  params = dict(target.named_parameters())
-  assert params["model.language_model.layers.0.first.weight"].is_meta
-  assert params["model.language_model.layers.0.second.weight"].is_meta
-
-
-def test_lazy_bucket_window_reloads_saved_bucket_for_backward_then_releases():
-  class CallbackGradientCapture:
-    def __init__(self) -> None:
-      self.callbacks: dict[int, object] = {}
-      self.handles = []
-      self.registered: set[int] = set()
-      self.completed: list[int] = []
-
-    def register_bucket_complete_callback(self, bucket_index: int, callback) -> None:
-      self.callbacks[int(bucket_index)] = callback
-
-    def register_active_window(self, model: nn.Module, active) -> None:
-      params = dict(model.named_parameters())
-      for name in active.names:
-        parameter = params[name]
-        if parameter.is_meta or id(parameter) in self.registered:
-          continue
-        self.registered.add(id(parameter))
-        bucket_index = active.store.bucket_layout.specs_by_name[name].bucket_index
-
-        def hook(grad, bucket_index=bucket_index):
-          self.completed.append(int(bucket_index))
-          callback = self.callbacks.get(int(bucket_index))
-          if callback is not None:
-            callback()
-          return grad
-
-        self.handles.append(parameter.register_hook(hook))
-
-  source = FakeTwoModuleWrappedQwen()
-  target = FakeTwoModuleWrappedQwen(device="meta")
-  with torch.no_grad():
-    source.model.language_model.layers[0].first.weight.copy_(torch.eye(2) * 2.0)
-    source.model.language_model.layers[0].second.weight.copy_(torch.eye(2) * 3.0)
-  transfer_pool = LayerParameterTransferPool(
-    target,
-    capacity_layers=1,
-    max_layer_bytes=16,
-    device="cpu",
-  )
-  schedule = make_one_layer_schedule()
-  manager = MultiLayerWindowResidentManager(
-    target,
-    schedule,
-    make_bucket_store_factory(source),
-    device="cpu",
-    dtype=torch.float32,
-    use_parameter_transfer_slots=True,
-    parameter_transfer_pool=transfer_pool,
-  )
-  capture = CallbackGradientCapture()
-  runtime = manager.lazy_parameter_window(schedule.windows()[0], gradient_capture=capture)
-  runtime.__enter__()
-
-  value = torch.eye(2, requires_grad=True)
-  with runtime.saved_tensors_context():
-    hidden = target.model.language_model.layers[0].first(value)
-    assert dict(target.named_parameters())["model.language_model.layers.0.first.weight"].is_meta is False
-    output = target.model.language_model.layers[0].second(hidden)
-    params = dict(target.named_parameters())
-    assert params["model.language_model.layers.0.first.weight"].is_meta
-    assert params["model.language_model.layers.0.second.weight"].is_meta is False
-
-  runtime.close()
-  assert manager.active_windows == (0,)
-  assert dict(target.named_parameters())["model.language_model.layers.0.second.weight"].is_meta
-
-  output.sum().backward()
-
-  assert manager.active_windows == ()
-  assert set(capture.completed) == set(capture.callbacks)
   params = dict(target.named_parameters())
   assert params["model.language_model.layers.0.first.weight"].is_meta
   assert params["model.language_model.layers.0.second.weight"].is_meta

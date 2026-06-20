@@ -13084,3 +13084,94 @@ Verification:
     .\.venv\Scripts\python.exe -m pytest tests\test_qwen_local_model.py -q
     .\.venv\Scripts\python.exe -m pytest tests\test_qwen_local_model.py tests\test_qwen_runtime.py tests\test_layerwise_forward.py tests\test_qwen_window_training.py -q
 ```
+## 2026-06-20 LoRA resident training strategy update
+
+The Windows layer-rotation training strategy is no longer the production
+training target. Rotating and prefetching the full Qwen backbone remains useful
+for forward/backward compute, but the backbone base parameters must be frozen
+and must not be updated through layer-window gradient buckets.
+
+Confirmed production strategy:
+
+- Qwen main-backbone base parameters are frozen.
+- Main-backbone parameters are still stored on host as bf16 and are still
+  materialized/evicted through the resident parameter prefetch path for compute.
+- The main-backbone gradient bucket design is canceled for production training.
+- Trainable adaptation is provided by resident LoRA parameters.
+- LoRA is attached only to non-MoE qkv projection paths:
+  - full attention: q_proj, k_proj, v_proj;
+  - linear attention: in_proj_qkv.
+- LoRA is not attached to MoE experts, shared experts, routers, MLP projections,
+  output projections, embeddings, lm_head, or visual modules.
+- CLI and GUI must expose the LoRA rank. The production default rank targets
+  roughly the same parameter scale as the Qwen non-MoE attention qkv projection
+  weights, about 1.28B LoRA parameters on the 35B-A3B Qwen3.6 config.
+- LoRA parameters, resident non-backbone parameters, and their gradients stay
+  resident on GPU.
+- CPU memory remains responsible for optimizer state and trainable master
+  parameters.
+- Frozen backbone host parameters are bf16.
+- Trainable resident parameters, optimizer m/v, and CPU gradient staging are
+  fp32.
+- Pinned host memory priority:
+  1. trainable resident parameter gradients;
+  2. frozen backbone bf16 host parameters as much as the OS pinned-memory budget
+     allows.
+
+Implementation direction:
+
+- Production training should set requires_grad only for resident LoRA and
+  resident non-backbone parameters.
+- The Qwen layer execution path should run all layers as frozen base compute,
+  while LoRA branches receive gradients through the normal autograd graph.
+- Metrics may keep legacy compatibility fields, but production gradient slots
+  for main-backbone layer buckets should be empty/zero.
+
+## 2026-06-20 Legacy training code cleanup
+
+After switching the production trainer to frozen Qwen backbone + resident LoRA
+and resident non-backbone training, the old layer-window gradient-update code
+must not remain as an alternative production path.
+
+Cleanup completed:
+
+- Removed old standalone trainer modules:
+  - `training/gradient_bucket.py`
+  - `training/windowed_trainer.py`
+  - `training/layerwise_window_trainer.py`
+  - `training/optimizer.py`
+- Removed the old tests for those paths:
+  - `tests/test_gradient_bucket.py`
+  - `tests/test_windowed_trainer.py`
+  - `tests/test_layerwise_window_trainer.py`
+  - `tests/test_window_optimizer.py`
+- Removed public exports for:
+  - `train_qwen_window`
+  - `train_qwen_schedule`
+  - `build_qwen_schedule_resume_plan`
+  - `set_trainability_for_layer_window`
+  - old windowed/tiny trainer helpers
+  - old main-backbone gradient bucket classes
+- Removed old CLI modes `train-window` and `train-schedule`.
+- Removed `gradient_bucket_layers` from production schedule config and tests.
+- Removed runtime wiring for `gradient_capture`, `gradient_slots`,
+  `captured_gradient_async`, and old CPU/GPU main-backbone gradient buckets.
+- Removed the old lightweight/tiny training fallback path:
+  - deleted `training/trainer.py`;
+  - removed tiny supervised trainer exports from `training.__init__`;
+  - removed the lightweight fallback branch from `GuiVLAModel.forward`;
+  - removed `tests/tiny_vla.py` and tests that depended on that substitute
+    model instead of the production Qwen runtime.
+- `LayerParameterTransferPool` remains because frozen Qwen backbone compute still
+  needs host-to-device resident parameter transfer.
+- The current production CLI remains:
+  - `production-session-inspect`
+  - `production-session-train`
+  - `schedule-inspect`
+  - `dataset-inspect`
+
+Verification after cleanup:
+
+- Old-code keyword scan over `guipilot`, `tests`, and `scripts` returned no
+  matches for the removed trainer/bucket entry points.
+- Full pytest passed after the cleanup.

@@ -30,11 +30,6 @@ def test_qwen36_layer_type_pattern():
   assert len(linear_attention) == 30
 
 
-def test_schedule_rejects_non_multiple_gradient_bucket():
-  with pytest.raises(ValueError):
-    TrainingScheduleConfig(gradient_bucket_layers=6).validate()
-
-
 def test_schedule_splits_residency_and_checkpoint_recompute_layers():
   config = TrainingScheduleConfig(gpu_resident_chunk_layers=1, checkpoint_recompute_layers=4)
 

@@ -1,4 +1,4 @@
-import json
+﻿import json
 
 import pytest
 
@@ -43,14 +43,14 @@ def test_run_gui_agent_live_requires_complete_region_args():
     live.main(["--source", "synthetic", "--left", "0", "--top", "0"])
 
 
-def test_run_gui_agent_live_qwen_layerwise_synthetic_option(monkeypatch, capsys):
+def test_run_gui_agent_live_gui_vla_synthetic_option(monkeypatch, capsys):
   captured = {}
 
   def fake_build_runtime_model(*args, **kwargs):
     captured["name"] = args[0]
     captured.update(kwargs)
     return RuntimeModelHandle(
-      name="qwen-layerwise",
+      name="gui-vla",
       model=ScriptedRuntimeModel([4399, 19, 21, 28, 12]),
       device="cpu",
       expected_rgb_width=1344,
@@ -60,14 +60,14 @@ def test_run_gui_agent_live_qwen_layerwise_synthetic_option(monkeypatch, capsys)
   monkeypatch.setattr(live, "build_runtime_model", fake_build_runtime_model)
 
   result = live.main(
-    ["--source", "synthetic", "--json", "--model", "qwen-layerwise", "--steps", "1", "--width", "1344", "--height", "768"]
+    ["--source", "synthetic", "--json", "--model", "gui-vla", "--steps", "1", "--width", "1344", "--height", "768"]
   )
 
   payload = json.loads(capsys.readouterr().out)
   assert result == 0
-  assert captured["name"] == "qwen-layerwise"
+  assert captured["name"] == "gui-vla"
   assert captured["qwen_window_size"] == 6
-  assert payload["model"] == "qwen-layerwise"
+  assert payload["model"] == "gui-vla"
   assert payload["steps"][0]["history_clips_shape"] == [1, 2, 12, 384, 672]
 
 

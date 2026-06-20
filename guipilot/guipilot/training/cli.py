@@ -31,6 +31,7 @@ from guipilot.data import (
 )
 from guipilot.models.gui_tokens import FINAL_VOCAB_SIZE
 from guipilot.models.qwen_gui_vla import DEFAULT_QWEN36_LOCAL_PATH, GuiVLAModel
+from guipilot.models.qwen_lora import DEFAULT_QWEN36_QKV_LORA_RANK
 from guipilot.models.qwen_weight_mapping import DEFAULT_QWEN_WEIGHT_NAME_MAPPING
 from guipilot.training.config import TrainingRuntimeConfig
 from guipilot.training.non_backbone import load_qwen_non_backbone_resident
@@ -55,12 +56,9 @@ from guipilot.training.production_checkpoint import (
 from guipilot.training.parameter_store import CpuMasterParameterStore
 from guipilot.training.continuous_batch import QwenLinearAttentionCacheSpec
 from guipilot.training.qwen_window_training import (
-  build_qwen_schedule_resume_plan,
   restore_qwen_reusable_prefix_state,
   snapshot_qwen_reusable_prefix_state,
   train_qwen_rotating_schedule,
-  train_qwen_schedule,
-  train_qwen_window,
 )
 from guipilot.training.safetensors_manifest import build_safetensors_manifest, load_cpu_master_store_from_safetensors
 from guipilot.training.schedule import (
@@ -81,8 +79,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
   parser.add_argument(
     "--qwen-mode",
     choices=(
-      "train-window",
-      "train-schedule",
       "production-session-inspect",
       "production-session-train",
       "schedule-inspect",
@@ -105,6 +101,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
   parser.add_argument("--dataset-limit", type=int, default=0)
   parser.add_argument("--max-steps", type=int, default=10)
   parser.add_argument("--learning-rate", type=float, default=1e-3)
+  parser.add_argument("--lora-rank", type=int, default=DEFAULT_QWEN36_QKV_LORA_RANK)
   parser.add_argument("--checkpoint-interval", type=int, default=0)
   parser.add_argument("--checkpoint-keep-last", type=int, default=0)
   parser.add_argument("--full-save-interval-steps", type=int, default=100)
@@ -147,6 +144,8 @@ def config_from_args(args: argparse.Namespace) -> TrainingRuntimeConfig:
     raise ValueError("profile-steps cannot be negative")
   if args.max_resident_parameter_gb < 0:
     raise ValueError("max-resident-parameter-gb cannot be negative")
+  if args.lora_rank <= 0:
+    raise ValueError("lora-rank must be positive")
   schedule = TrainingScheduleConfig()
   sequence = SequencePackingConfig(
     max_context_tokens=args.max_context_tokens,
@@ -190,6 +189,7 @@ def main(argv: list[str] | None = None) -> int:
   print(f"dataset_limit={args.dataset_limit}")
   print(f"max_steps={args.max_steps}")
   print(f"learning_rate={args.learning_rate}")
+  print(f"lora_rank={args.lora_rank}")
   print(f"checkpoint_interval={args.checkpoint_interval}")
   print(f"checkpoint_keep_last={args.checkpoint_keep_last}")
   print(f"full_save_interval_steps={args.full_save_interval_steps}")
@@ -202,10 +202,12 @@ def main(argv: list[str] | None = None) -> int:
   print(f"layer_profile={args.layer_profile}")
   print(f"profile_steps={args.profile_steps}")
   print(f"device={args.device}")
-  effective_cpu_optimizer = args.use_cpu_optimizer or args.qwen_mode == "production-session-train"
-  print(f"use_cpu_optimizer={effective_cpu_optimizer}")
   if args.qwen_mode == "production-session-train":
-    print("optimizer_state_location=cpu")
+    print("backbone_cpu_optimizer=false")
+    print("resident_optimizer_state_location=cpu")
+    print("resident_trainable_params=lora_qkv_plus_non_backbone")
+  else:
+    print(f"use_cpu_optimizer={args.use_cpu_optimizer}")
   print(f"resume_from={args.resume_from}")
   print("layer_windows=" + ",".join(f"{w.start}-{w.end_exclusive - 1}" for w in config.schedule.windows()))
 
@@ -220,10 +222,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _run_qwen_backend(args: argparse.Namespace, config: TrainingRuntimeConfig) -> int:
-  if args.qwen_mode == "train-window":
-    return _run_qwen_train_window_backend(args, config)
-  if args.qwen_mode == "train-schedule":
-    return _run_qwen_train_schedule_backend(args, config)
   if args.qwen_mode == "production-session-inspect":
     return _run_qwen_production_session_inspect_backend(args, config)
   if args.qwen_mode == "production-session-train":
@@ -233,109 +231,6 @@ def _run_qwen_backend(args: argparse.Namespace, config: TrainingRuntimeConfig) -
   if args.qwen_mode == "dataset-inspect":
     return _run_qwen_dataset_inspect_backend(args, config)
   raise SystemExit(f"Unsupported qwen mode: {args.qwen_mode}")
-
-
-def _run_qwen_train_window_backend(args: argparse.Namespace, config: TrainingRuntimeConfig) -> int:
-  if _dataset_path_from_args(args) is None:
-    raise ValueError("train-window requires --text-pair-jsonl or --gui-action-jsonl")
-  text_pair_cycler = _build_text_pair_cycler_from_args(args, config)
-  if text_pair_cycler is None:
-    raise RuntimeError("train-window failed to build a dataset cycler")
-  metrics_path = args.metrics_jsonl or config.output_dir / f"qwen-train-window-{args.train_window_index:02d}-metrics.jsonl"
-  result = train_qwen_window(
-    model_path=config.model_path,
-    train_window_index=args.train_window_index,
-    window_size=config.schedule.train_layer_window_size,
-    gpu_resident_chunk_layers=config.schedule.gpu_resident_chunk_layers,
-    checkpoint_recompute_layers=config.schedule.checkpoint_recompute_layers,
-    steps=args.max_steps,
-    text_pair_cycler=text_pair_cycler,
-    metrics_jsonl_path=metrics_path,
-    device=args.device,
-    dtype=torch.bfloat16,
-    learning_rate=args.learning_rate,
-    max_materialized_bytes=_max_resident_parameter_bytes(config),
-    cuda_safety_margin_bytes=0,
-    qat_routed_experts=args.qat_routed_experts,
-    checkpoint_dir=config.output_dir if args.checkpoint_interval > 0 else None,
-    checkpoint_interval_steps=args.checkpoint_interval,
-    checkpoint_keep_last=args.checkpoint_keep_last,
-    resume_from_checkpoint=args.resume_from,
-  )
-  print("qwen_backend_mode=train-window")
-  print(f"qwen_train_window_dataset={_dataset_path_from_args(args)}")
-  print(f"qwen_train_window_dataset_source={_text_pair_batch_source(args)}")
-  print(f"qwen_train_window_steps={result.steps}")
-  print(f"qwen_train_window_start_step={result.start_step}")
-  print(f"qwen_train_window_end_step={result.end_step}")
-  print(f"qwen_train_window_index={result.train_window_index}")
-  print(f"qwen_train_window_size={result.window_size}")
-  print(f"qwen_train_window_layer_indices={result.layer_indices}")
-  print(f"qwen_train_window_layer_types={result.layer_types}")
-  print(f"qwen_train_window_prefix_windows={result.prefix_window_count}")
-  print(f"qwen_train_window_suffix_windows={result.suffix_window_count}")
-  print(f"qwen_train_window_seq_len={result.seq_len}")
-  print(f"qwen_train_window_losses={list(result.losses)}")
-  print(f"qwen_train_window_checkpoints={[str(path) for path in result.checkpoint_paths]}")
-  print(f"qwen_train_window_metrics_jsonl={result.metrics_path}")
-  print(f"qwen_train_window_cpu_update_steps={[update.step for update in result.cpu_updates]}")
-  print(f"qwen_train_window_non_backbone_params={result.non_backbone.materialized_params}")
-  print(f"qwen_train_window_params={result.train_window.total_params}")
-  print(f"qwen_train_window_gradient_slots_per_step={[len(slots) for slots in result.gradient_slots_per_step]}")
-  print(f"qwen_train_window_gradient_params={result.gradient_parameter_count}")
-  print(f"qwen_cpu_optimizer_state_tensors={result.cpu_optimizer_state_tensors}")
-  print(f"qwen_cpu_optimizer_state_gb={result.cpu_optimizer_state_gb:.4f}")
-  print(f"qwen_resident_update_params={result.resident_update_params}")
-  print(f"qwen_resident_optimizer_state_tensors={result.resident_optimizer_state_tensors}")
-  print(f"qwen_resident_optimizer_state_numel={result.resident_optimizer_state_numel}")
-  if result.device.startswith("cuda"):
-    print(f"qwen_cuda_peak_allocated_gb={result.cuda_peak_allocated_gb:.4f}")
-    print(f"qwen_cuda_allocated_after_close_gb={result.cuda_allocated_after_close_gb:.4f}")
-  print("qwen_train_window=ok")
-  return 0
-
-
-def _run_qwen_train_schedule_backend(args: argparse.Namespace, config: TrainingRuntimeConfig) -> int:
-  if _dataset_path_from_args(args) is None:
-    raise ValueError("train-schedule requires --text-pair-jsonl or --gui-action-jsonl")
-  text_pair_cycler = _build_text_pair_cycler_from_args(args, config)
-  if text_pair_cycler is None:
-    raise RuntimeError("train-schedule failed to build a dataset cycler")
-  metrics_path = args.metrics_jsonl or config.output_dir / "qwen-train-schedule-metrics.jsonl"
-  result = train_qwen_schedule(
-    model_path=config.model_path,
-    schedule=config.schedule,
-    start_window_index=args.train_window_index,
-    window_count=args.train_window_count,
-    steps_per_window=config.schedule.train_layer_window_steps,
-    text_pair_cycler=text_pair_cycler,
-    metrics_jsonl_path=metrics_path,
-    device=args.device,
-    dtype=torch.bfloat16,
-    learning_rate=args.learning_rate,
-    max_materialized_bytes=_max_resident_parameter_bytes(config),
-    cuda_safety_margin_bytes=0,
-    qat_routed_experts=args.qat_routed_experts,
-    checkpoint_dir=config.output_dir if args.checkpoint_interval > 0 else None,
-    checkpoint_interval_steps=args.checkpoint_interval,
-    checkpoint_keep_last=args.checkpoint_keep_last,
-    resume_checkpoint_dir=args.resume_from,
-  )
-  print("qwen_backend_mode=train-schedule")
-  print(f"qwen_train_schedule_dataset={_dataset_path_from_args(args)}")
-  print(f"qwen_train_schedule_dataset_source={_text_pair_batch_source(args)}")
-  print(f"qwen_train_schedule_start_window_index={result.start_window_index}")
-  print(f"qwen_train_schedule_window_count={result.window_count}")
-  print(f"qwen_train_schedule_window_indices={result.window_indices}")
-  print(f"qwen_train_schedule_skipped_window_indices={result.skipped_window_indices}")
-  print(f"qwen_train_schedule_resumed_checkpoints={[str(path) for path in result.resumed_checkpoint_paths]}")
-  print(f"qwen_train_schedule_steps_per_window={result.steps_per_window}")
-  print(f"qwen_train_schedule_metrics_jsonl={result.metrics_path}")
-  print(f"qwen_train_schedule_checkpoints={[str(path) for path in result.checkpoint_paths]}")
-  print(f"qwen_train_schedule_losses_by_window={[list(losses) for losses in result.losses_by_window]}")
-  print(f"qwen_train_schedule_cuda_peak_allocated_gb={result.cuda_peak_allocated_gb:.4f}")
-  print("qwen_train_schedule=ok")
-  return 0
 
 
 def _run_qwen_production_session_inspect_backend(args: argparse.Namespace, config: TrainingRuntimeConfig) -> int:
@@ -553,6 +448,7 @@ def _run_qwen_production_session_train_backend_locked(args: argparse.Namespace, 
       tokenizer=tokenizer,
       config=config,
       reusable_prefix_state=None,
+      lora_rank=args.lora_rank,
     )
     saved_artifacts.append(metadata)
     print(
@@ -585,6 +481,7 @@ def _run_qwen_production_session_train_backend_locked(args: argparse.Namespace, 
       tokenizer=tokenizer,
       config=config,
       reusable_prefix_state=reusable_prefix_state,
+      lora_rank=args.lora_rank,
     )
     saved_artifacts.append(metadata)
     print(
@@ -608,6 +505,7 @@ def _run_qwen_production_session_train_backend_locked(args: argparse.Namespace, 
     print(f"qwen_production_sample_count={len(cycler.samples)}")
     print(f"qwen_production_epoch_steps={epoch_steps}")
     print(f"qwen_production_full_save_interval_steps={args.full_save_interval_steps}")
+    print(f"qwen_production_lora_rank={args.lora_rank}")
     print("qwen_production_continuous_cache_adapter=True")
     print(f"qwen_production_continuous_cache_block_size_tokens={args.continuous_cache_block_size_tokens}")
     print("qwen_production_requested_steps=0")
@@ -651,6 +549,7 @@ def _run_qwen_production_session_train_backend_locked(args: argparse.Namespace, 
     use_parameter_transfer_slots=True,
     use_continuous_cache_adapter=True,
     continuous_cache_block_size_tokens=args.continuous_cache_block_size_tokens,
+    lora_rank=args.lora_rank,
   )
   _print_train_profile_stage("train_loop.total", stage_start, enabled=profile_enabled)
   _print_train_profile_stage("startup_and_train.total", profile_start, enabled=profile_enabled)
@@ -665,6 +564,7 @@ def _run_qwen_production_session_train_backend_locked(args: argparse.Namespace, 
   print(f"qwen_production_sample_count={len(cycler.samples)}")
   print(f"qwen_production_epoch_steps={epoch_steps}")
   print(f"qwen_production_full_save_interval_steps={args.full_save_interval_steps}")
+  print(f"qwen_production_lora_rank={args.lora_rank}")
   print("qwen_production_continuous_cache_adapter=True")
   print(f"qwen_production_continuous_cache_block_size_tokens={args.continuous_cache_block_size_tokens}")
   print(f"qwen_production_requested_steps={total_steps}")
@@ -701,8 +601,7 @@ def _config_with_derived_schedule_for_store(
     f"resident_bucket_slots:{resident_slots},"
     f"current_bucket_slots:{schedule.gpu_resident_chunk_layers},"
     f"prefetch_bucket_slots:{schedule.h2d_prefetch_distance_layers},"
-    f"checkpoint_recompute_layers:{schedule.checkpoint_recompute_layers},"
-    f"gradient_bucket_layers:{schedule.gradient_bucket_layers}",
+    f"checkpoint_recompute_layers:{schedule.checkpoint_recompute_layers}",
     flush=True,
   )
   # TrainingRuntimeConfig 是 frozen dataclass，replace 返回新配置。
@@ -795,13 +694,10 @@ def _derive_schedule_from_resident_parameter_budget(
   prefetch_distance = max(0, resident_slots - chunk_layers)
   # checkpoint 重算块跟随当前 resident chunk，避免重算跨越不可驻留范围。
   checkpoint_layers = 1
-  # 梯度 bucket 保持内部固定值，避免把 CPU/GPU 梯度容量暴露给客户端。
-  gradient_bucket_layers = 4
   return TrainingScheduleConfig(
     num_layers=base_schedule.num_layers,
     train_layer_window_size=base_schedule.train_layer_window_size,
     train_layer_window_steps=base_schedule.train_layer_window_steps,
-    gradient_bucket_layers=gradient_bucket_layers,
     gpu_resident_chunk_layers=chunk_layers,
     checkpoint_recompute_layers=checkpoint_layers,
     h2d_prefetch_distance_layers=prefetch_distance,
@@ -819,7 +715,11 @@ def _resolve_pinned_host_parameter_budget_if_possible(
     return None
   if args.device != "cuda":
     return None
-  transfer_buffers = _estimate_pinned_transfer_buffer_bytes(master_store, config.schedule)
+  transfer_buffers = _estimate_pinned_transfer_buffer_bytes(
+    master_store,
+    config.schedule,
+    lora_rank=args.lora_rank,
+  )
   loaded_host_param_bytes = sum(
     master_store.tensor(name).numel() * master_store.tensor(name).element_size()
     for name in master_store.names
@@ -873,17 +773,9 @@ def _resolve_pinned_host_parameter_budget_if_possible(
 def _estimate_pinned_transfer_buffer_bytes(
   master_store: CpuMasterParameterStore,
   schedule: TrainingScheduleConfig,
+  *,
+  lora_rank: int,
 ) -> int:
-  bytes_by_layer: dict[int, int] = {}
-  for name in master_store.names:
-    spec = master_store.spec(name)
-    if spec.layer_index is None:
-      continue
-    tensor = master_store.tensor(name)
-    bytes_by_layer[spec.layer_index] = bytes_by_layer.get(spec.layer_index, 0) + tensor.numel() * tensor.element_size()
-  layer_sizes = sorted(bytes_by_layer.values(), reverse=True)
-  if not layer_sizes:
-    return 512 * 1024**2
   bucket_sizes = sorted(
     (
       master_store.bucket_storage(bucket.index).numel()
@@ -896,9 +788,36 @@ def _estimate_pinned_transfer_buffer_bytes(
     return 512 * 1024**2
   h2d_stage_slots = estimate_h2d_staging_bucket_slots(schedule)
   h2d_stage_bytes = sum(bucket_sizes[: max(1, min(h2d_stage_slots, len(bucket_sizes)))])
-  d2h_gradient_bucket_bytes = sum(layer_sizes[: max(1, min(schedule.gradient_bucket_layers, len(layer_sizes)))])
+  # 主干冻结后不再需要主干 D2H 梯度桶；pinned 优先级改为 trainable LoRA fp32 gradient staging。
+  lora_gradient_bytes = _estimate_qwen_qkv_lora_parameter_bytes(master_store, lora_rank=lora_rank, element_size=4)
   metadata_bytes = 512 * 1024**2
-  return int(h2d_stage_bytes + d2h_gradient_bucket_bytes + metadata_bytes)
+  return int(h2d_stage_bytes + lora_gradient_bytes + metadata_bytes)
+
+
+def _estimate_qwen_qkv_lora_parameter_bytes(
+  master_store: CpuMasterParameterStore,
+  *,
+  lora_rank: int,
+  element_size: int,
+) -> int:
+  if lora_rank <= 0:
+    raise ValueError("lora_rank must be positive")
+  total_elements = 0
+  suffixes = (
+    ".self_attn.q_proj.weight",
+    ".self_attn.k_proj.weight",
+    ".self_attn.v_proj.weight",
+    ".linear_attn.in_proj_qkv.weight",
+  )
+  for name in master_store.names:
+    if not str(name).endswith(suffixes):
+      continue
+    tensor = master_store.tensor(name)
+    if tensor.ndim != 2:
+      continue
+    out_features, in_features = int(tensor.shape[0]), int(tensor.shape[1])
+    total_elements += int(lora_rank) * (in_features + out_features)
+  return int(total_elements) * int(element_size)
 
 
 def _current_available_cpu_ram_bytes() -> int:
@@ -1035,6 +954,7 @@ def _save_production_session_artifact(
   global_step: int = 0,
   epoch_steps: int | None = None,
   reusable_prefix_state: object | None = None,
+  lora_rank: int = DEFAULT_QWEN36_QKV_LORA_RANK,
 ) -> ProductionCheckpointMetadata:
   _overlay_resident_qwen_visual_state(master_store, resident_training_state)
   artifact_dir = production_checkpoint_dir(
@@ -1086,7 +1006,7 @@ def _save_production_session_artifact(
       "steps_in_current_window": 0,
       "train_layer_window_size": config.schedule.train_layer_window_size,
       "train_layer_window_steps": config.schedule.train_layer_window_steps,
-      "gradient_bucket_layers": config.schedule.gradient_bucket_layers,
+      "lora_rank": int(lora_rank),
       "gpu_resident_chunk_layers": config.schedule.gpu_resident_chunk_layers,
       "checkpoint_recompute_layers": config.schedule.checkpoint_recompute_layers,
       "optimizer_state_location": "cpu",
@@ -1273,30 +1193,21 @@ def _resolve_production_resume_artifact(path: str | Path | None) -> ProductionCh
 
 
 def _run_qwen_schedule_inspect_backend(args: argparse.Namespace, config: TrainingRuntimeConfig) -> int:
-  plan = build_qwen_schedule_resume_plan(
-    schedule=config.schedule,
-    start_window_index=args.train_window_index,
-    window_count=args.train_window_count,
-    steps_per_window=config.schedule.train_layer_window_steps,
-    resume_checkpoint_dir=args.resume_from,
-  )
+  windows = config.schedule.windows()
+  selected_windows = windows[args.train_window_index: args.train_window_index + args.train_window_count]
+  if len(selected_windows) != args.train_window_count:
+    raise ValueError("train-window-count exceeds available schedule windows")
   print("qwen_backend_mode=schedule-inspect")
-  print(f"qwen_schedule_inspect_start_window_index={plan.start_window_index}")
-  print(f"qwen_schedule_inspect_window_count={plan.window_count}")
-  print(f"qwen_schedule_inspect_steps_per_window={plan.steps_per_window}")
-  print(f"qwen_schedule_inspect_resume_from={args.resume_from}")
-  print(f"qwen_schedule_inspect_window_indices={plan.window_indices}")
-  print(f"qwen_schedule_inspect_skipped_window_indices={plan.skipped_window_indices}")
-  print(f"qwen_schedule_inspect_resumed_checkpoints={[str(path) for path in plan.resumed_checkpoint_paths]}")
-  for item in plan.items:
+  print(f"qwen_schedule_inspect_start_window_index={args.train_window_index}")
+  print(f"qwen_schedule_inspect_window_count={args.train_window_count}")
+  print(f"qwen_schedule_inspect_steps_per_window={config.schedule.train_layer_window_steps}")
+  print(f"qwen_schedule_inspect_window_indices={tuple(window.index for window in selected_windows)}")
+  for window in selected_windows:
     print(
       "qwen_schedule_window_plan="
-      f"index:{item.window_index},"
-      f"layers:{item.layer_indices[0]}-{item.layer_indices[-1]},"
-      f"action:{item.action},"
-      f"checkpoint_step:{item.checkpoint_step},"
-      f"remaining_steps:{item.remaining_steps},"
-      f"checkpoint:{item.checkpoint_path}"
+      f"index:{window.index},"
+      f"layers:{window.layer_indices[0]}-{window.layer_indices[-1]},"
+      f"types:{window.layer_types}"
     )
   print("qwen_schedule_inspect=ok")
   return 0

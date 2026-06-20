@@ -1,4 +1,4 @@
-from guipilot.inference.qwen_action import (
+﻿from guipilot.inference.qwen_action import (
   QwenActionLogitsProvider,
   generate_gui_action_from_prompt,
   generate_gui_action_from_model,
@@ -25,7 +25,7 @@ __all__ = [
   "GuiVisualMemorySlot",
   "GuiVisualMemoryBuffer",
   "QwenActionLogitsProvider",
-  "QwenLayerwiseRuntimeModel",
+  "GuiVLARuntimeModel",
   "RuntimeModelHandle",
   "build_gui_prompt",
   "build_runtime_model",
@@ -37,11 +37,11 @@ __all__ = [
 
 
 def __getattr__(name: str):
-  if name in {"QwenLayerwiseRuntimeModel", "RuntimeModelHandle", "build_runtime_model"}:
-    from guipilot.inference.runtime_models import QwenLayerwiseRuntimeModel, RuntimeModelHandle, build_runtime_model
+  if name in {"GuiVLARuntimeModel", "RuntimeModelHandle", "build_runtime_model"}:
+    from guipilot.inference.runtime_models import GuiVLARuntimeModel, RuntimeModelHandle, build_runtime_model
 
     values = {
-      "QwenLayerwiseRuntimeModel": QwenLayerwiseRuntimeModel,
+      "GuiVLARuntimeModel": GuiVLARuntimeModel,
       "RuntimeModelHandle": RuntimeModelHandle,
       "build_runtime_model": build_runtime_model,
     }

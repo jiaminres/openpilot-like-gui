@@ -40,8 +40,6 @@ class TrainingScheduleConfig:
     train_layer_window_size: int = 1
     # train_layer_window_steps 表示一个训练窗口保持多少 step 后轮转到下一窗口。
     train_layer_window_steps: int = 100
-    # gradient_bucket_layers 表示 CPU/GPU 梯度桶一次容纳多少层的梯度 D2H。
-    gradient_bucket_layers: int = 4
     # gpu_resident_chunk_layers 表示 GPU 参数 ring 一次驻留或预取多少层。
     gpu_resident_chunk_layers: int = 1
     # checkpoint_recompute_layers 表示 checkpoint 重算时按多少层作为一个重算块。
@@ -74,10 +72,6 @@ class TrainingScheduleConfig:
         if self.train_layer_window_steps <= 0:
             # 非正 step 数会让训练窗口立即循环或无法记录进度。
             raise ValueError("train_layer_window_steps must be positive")
-        # 梯度桶以 4 层为最小调度单元，匹配当前 D2H bucket ring 设计。
-        if self.gradient_bucket_layers < 4 or self.gradient_bucket_layers % 4 != 0:
-            # 非 4 的倍数会破坏梯度桶容量与 layer 分组的稳定关系。
-            raise ValueError("gradient_bucket_layers must be a multiple of 4 and >= 4")
         # GPU 驻留块必须至少容纳一层参数，H2D ring 才有可写 slot。
         if self.gpu_resident_chunk_layers < 1:
             # 零驻留块会让参数 materialize 没有目标显存位置。

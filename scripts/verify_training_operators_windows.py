@@ -15,7 +15,6 @@ if str(GUI_PACKAGE_ROOT) not in sys.path:
 import torch
 
 from guipilot.training.cpu_adamw import CpuAdamWConfig, CpuAdamWStateStore
-from guipilot.training.gradient_bucket import LayerGradientBucket
 from guipilot.training.operators import require_training_operator_stack
 from guipilot.training.parameter_store import CpuMasterParameterStore
 
@@ -77,7 +76,6 @@ def main(argv: list[str] | None = None) -> int:
   run("qwen_linear_attention_chunk_bwd", _verify_qwen_linear_attention_chunk_bwd)
   run("qwen_fla_fused_rms_norm_gated", _verify_qwen_fla_fused_rms_norm_gated)
   run("cpu_adamw", _verify_cpu_adamw)
-  run("gradient_bucket", _verify_gradient_bucket)
 
   failed = [name for name, ok, _, _ in results if not ok]
   print(f"operator_verification_passed={len(results) - len(failed)}")
@@ -278,18 +276,6 @@ def _verify_cpu_adamw() -> tuple[int, int, int]:
   gradient = {"weight": torch.ones_like(store.tensor("weight"), dtype=torch.bfloat16)}
   summary = optimizer.apply_gradients(gradient)
   return summary.updated_tensors, summary.updated_params, optimizer.state_tensor_count
-
-
-def _verify_gradient_bucket() -> tuple[int, int, int]:
-  model = TinyLayeredModel()
-  layer = model.qwen.model.language_model.layers[0]
-  output = layer(torch.ones(2, 4)).sum()
-  output.backward()
-  bucket = LayerGradientBucket(capacity_layers=4)
-  slot = bucket.acquire_from_model(model, layer_index=0, layer_type="full_attention", clear_model_grads=True)
-  grads = bucket.gradients(slot.slot_id)
-  bucket.release(slot.slot_id)
-  return slot.tensor_count, slot.numel, len(grads)
 
 
 if __name__ == "__main__":

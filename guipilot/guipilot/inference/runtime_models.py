@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,7 +12,6 @@ from guipilot.models.gui_tokens import FINAL_VOCAB_SIZE, gui_token_id
 from guipilot.training import (
   TrainingScheduleConfig,
   build_qwen_safetensors_resident_manager,
-  gui_vla_layerwise_forward,
   load_qwen_non_backbone_resident,
 )
 
@@ -65,8 +64,8 @@ def build_runtime_model(
   if name == "scripted":
     model = ScriptedRuntimeModel(list(SCRIPTED_ACTION_OFFSETS) * max(1, steps))
     return RuntimeModelHandle(name=name, model=model, device="cpu")
-  if name == "qwen-layerwise":
-    model = QwenLayerwiseRuntimeModel(
+  if name == "gui-vla":
+    model = GuiVLARuntimeModel(
       model_path=model_path,
       device=device,
       qwen_window_size=qwen_window_size,
@@ -109,7 +108,7 @@ class ScriptedRuntimeModel:
     return SimpleNamespace(logits=logits)
 
 
-class QwenLayerwiseRuntimeModel:
+class GuiVLARuntimeModel:
   def __init__(
     self,
     *,
@@ -133,8 +132,6 @@ class QwenLayerwiseRuntimeModel:
     safety_margin_bytes = int(cuda_safety_margin_gb * 1024**3)
     self.model = GuiVLAModel.from_config_on_meta(
       model_path=self.model_path,
-      materialize_gui_modules=True,
-      gui_modules_dtype=dtype,
     )
     self.non_backbone = load_qwen_non_backbone_resident(
       self.model,
@@ -156,7 +153,7 @@ class QwenLayerwiseRuntimeModel:
 
   def __call__(self, **kwargs):
     if self._closed:
-      raise RuntimeError("QwenLayerwiseRuntimeModel is closed")
+      raise RuntimeError("GuiVLARuntimeModel is closed")
     self.call_count += 1
     history_clips = kwargs.get("history_clips")
     frame_indices = kwargs.get("frame_indices")
@@ -164,8 +161,7 @@ class QwenLayerwiseRuntimeModel:
     self.last_history_shape = list(history_clips.shape) if history_clips is not None else None
     self.last_frame_indices = frame_indices.detach().cpu().tolist() if frame_indices is not None else None
     self.last_dt_buckets = dt_buckets.detach().cpu().tolist() if dt_buckets is not None else None
-    return gui_vla_layerwise_forward(
-      self.model,
+    return self.model(
       resident_controller=self.resident_manager,
       **kwargs,
     )

@@ -400,16 +400,10 @@ def test_training_step_time_lines_include_profile_top_stages():
       "step_seconds": 12.345,
       "train_step_seconds": 10.0,
       "profile": {
-        "captured_gradient_async": {
-          "bucket_count": 6,
-          "adam_task_count": 144,
-          "adam_worker_count_max": 16,
-          "adam_update_chunk_numel": 16777216,
-        },
         "stage_seconds": {
           "train_step.backward": 5.5,
           "batch_for_step": 0.2,
-          "captured_gradient_async.cpu_adam": 3.0,
+          "resident_non_backbone_optimizer": 3.0,
           "train_step.layers.train.grad.compute": 2.0,
         }
       },
@@ -418,9 +412,8 @@ def test_training_step_time_lines_include_profile_top_stages():
   )
 
   assert lines[0] == "step_time: total=12.35s train=10.00s"
-  assert lines[1] == "adam_async: buckets=6 tasks=144 workers=16 chunk=16777216"
-  assert lines[2] == "profile_top: train_step.backward=5.50s, captured_gradient_async.cpu_adam=3.00s"
-  assert lines[3] == "layer_top: layers.train.grad.compute=2.00s"
+  assert lines[1] == "profile_top: train_step.backward=5.50s, resident_non_backbone_optimizer=3.00s"
+  assert lines[2] == "layer_top: layers.train.grad.compute=2.00s"
 
 
 def test_training_step_time_lines_warn_when_profile_stage_data_missing():

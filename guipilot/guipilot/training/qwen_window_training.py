@@ -33,7 +33,17 @@ from guipilot.models.qwen3_5_moe_runtime import (
     qwen_update_linear_attention_mask,
     require_qwen3_5_moe_runtime,
 )
-from guipilot.models.qwen_gui_vla import DEFAULT_QWEN36_LOCAL_PATH, GuiVLAModel
+from guipilot.models.qwen_gui_vla import (
+    DEFAULT_QWEN36_LOCAL_PATH,
+    GuiVLAModel,
+    prepare_gui_vla_inputs_embeds,
+    split_qwen_text_and_rope_position_ids,
+)
+from guipilot.models.qwen_lora import (
+    DEFAULT_QWEN36_QKV_LORA_RANK,
+    attach_qwen_text_qkv_lora,
+    iter_lora_module_names,
+)
 from guipilot.quant import W4A16QATConfig, fake_quantize_routed_expert_parameters_inplace_
 from guipilot.training.cpu_adamw import CpuAdamWConfig, CpuAdamWStateStore, CpuAdamWUpdateSummary
 from guipilot.training.async_pipeline import LayerParameterTransferPool
@@ -49,10 +59,10 @@ from guipilot.training.continuous_batch import (
     commit_qwen_cache_adapter_sample_working_state,
     commit_qwen_cache_adapter_working_state,
 )
-from guipilot.training.gradient_bucket import GradientBucketSlot
-from guipilot.training.layers import parameter_layer_index, set_trainability_for_layer_window
-from guipilot.training.layerwise_forward import prepare_qwen_layerwise_inputs_embeds, \
-    split_qwen_text_and_rope_position_ids
+from guipilot.training.layers import (
+    parameter_layer_index,
+    set_trainability_for_lora_resident_training,
+)
 from guipilot.training.losses import qwen_causal_lm_loss
 from guipilot.training.metrics import TrainingMetricsJsonlWriter, TrainingMetricsRecord
 from guipilot.training.non_backbone import NonBackboneLoadStats, load_qwen_non_backbone_resident
@@ -150,14 +160,6 @@ class QwenWindowTrainingLoopResult:
     prefix_window_count: int
     # suffix_window_count 是后缀只读窗口数量。
     suffix_window_count: int
-    # gradient_slots_per_step 是每个 step 的梯度桶 slot 统计。
-    gradient_slots_per_step: tuple[tuple[GradientBucketSlot, ...], ...]
-    # cpu_updates 是每个 step 的 CPU AdamW 更新摘要。
-    cpu_updates: tuple[CpuAdamWUpdateSummary, ...]
-    # cpu_optimizer_state_tensors 是 CPU optimizer 状态张量数。
-    cpu_optimizer_state_tensors: int
-    # cpu_optimizer_state_numel 是 CPU optimizer 状态总元素数。
-    cpu_optimizer_state_numel: int
     # resident_update_params 是 resident 非主干更新参数元素数。
     resident_update_params: int
     # resident_optimizer_state_tensors 是 resident optimizer 状态张量数。
@@ -168,8 +170,6 @@ class QwenWindowTrainingLoopResult:
     qat_materialized_tensors: int
     # qat_materialized_params 是 QAT materialize 参数元素数。
     qat_materialized_params: int
-    # gradient_parameter_count 是窗口中参与更新的参数元素数。
-    gradient_parameter_count: int
     # cuda_peak_allocated_bytes 是 PyTorch allocator 峰值分配。
     cuda_peak_allocated_bytes: int
     # cuda_allocated_after_close_bytes 是清理后的 PyTorch allocator 分配。
@@ -186,57 +186,6 @@ class QwenWindowTrainingLoopResult:
     def cuda_allocated_after_close_gb(self) -> float:
         # 将清理后分配量换算成 GB。
         return self.cuda_allocated_after_close_bytes / 1_000_000_000
-
-    @property
-    def cpu_optimizer_state_gb(self) -> float:
-        # CPU AdamW 状态按 fp32 估算。
-        return self.cpu_optimizer_state_numel * 4 / 1_000_000_000
-
-
-@dataclass(frozen=True, slots=True)
-class QwenTrainScheduleResult:
-    # model_path 是 Qwen 模型目录。
-    model_path: Path
-    # device 是 schedule 使用的设备。
-    device: str
-    # dtype 是模型权重/激活 dtype。
-    dtype: str
-    # start_window_index 是 schedule 起始窗口编号。
-    start_window_index: int
-    # window_count 是本次覆盖的窗口数量。
-    window_count: int
-    # steps_per_window 是每个窗口训练 step 数。
-    steps_per_window: int
-    # window_indices 是实际尝试的窗口编号。
-    window_indices: tuple[int, ...]
-    # skipped_window_indices 是 resume 时已完成而跳过的窗口。
-    skipped_window_indices: tuple[int, ...]
-    # resumed_checkpoint_paths 是被加载的旧 checkpoint。
-    resumed_checkpoint_paths: tuple[Path, ...]
-    # window_results 是每个窗口的训练 loop 结果。
-    window_results: tuple[QwenWindowTrainingLoopResult, ...]
-    # metrics_path 是全局 metrics JSONL 路径。
-    metrics_path: Path
-
-    @property
-    def checkpoint_paths(self) -> tuple[Path, ...]:
-        # 汇总所有窗口保存的 checkpoint 路径。
-        return tuple(path for result in self.window_results for path in result.checkpoint_paths)
-
-    @property
-    def losses_by_window(self) -> tuple[tuple[float, ...], ...]:
-        # 按窗口返回 loss 序列。
-        return tuple(result.losses for result in self.window_results)
-
-    @property
-    def cuda_peak_allocated_gb(self) -> float:
-        # 没有窗口结果时峰值为 0。
-        if not self.window_results:
-            # 空 schedule 没有训练显存占用。
-            return 0.0
-        # 返回所有窗口中的最大 PyTorch allocator 峰值。
-        return max(result.cuda_peak_allocated_gb for result in self.window_results)
-
 
 @dataclass(frozen=True, slots=True)
 class QwenRotatingScheduleResult:
@@ -277,52 +226,6 @@ class QwenRotatingScheduleResult:
         return max(result.cuda_peak_allocated_gb for result in self.window_results)
 
 
-@dataclass(frozen=True, slots=True)
-class QwenScheduleResumePlanItem:
-    # window_index 是该计划项对应的窗口编号。
-    window_index: int
-    # layer_indices 是该窗口覆盖的层号。
-    layer_indices: tuple[int, ...]
-    # layer_types 是该窗口覆盖的层类型。
-    layer_types: tuple[str, ...]
-    # action 是 resume 行为：train、resume 或 skip_completed。
-    action: str
-    # checkpoint_path 是可用于恢复的 checkpoint 路径。
-    checkpoint_path: Path | None
-    # checkpoint_step 是 checkpoint 已完成 step。
-    checkpoint_step: int
-    # remaining_steps 是该窗口还需要训练的 step 数。
-    remaining_steps: int
-
-
-@dataclass(frozen=True, slots=True)
-class QwenScheduleResumePlan:
-    # start_window_index 是计划起始窗口编号。
-    start_window_index: int
-    # window_count 是计划覆盖窗口数量。
-    window_count: int
-    # steps_per_window 是每个窗口目标 step 数。
-    steps_per_window: int
-    # items 是每个窗口的 resume 计划项。
-    items: tuple[QwenScheduleResumePlanItem, ...]
-
-    @property
-    def window_indices(self) -> tuple[int, ...]:
-        # 返回所有计划窗口编号。
-        return tuple(item.window_index for item in self.items)
-
-    @property
-    def skipped_window_indices(self) -> tuple[int, ...]:
-        # 返回已经完成并跳过的窗口编号。
-        return tuple(item.window_index for item in self.items if item.action == "skip_completed")
-
-    @property
-    def resumed_checkpoint_paths(self) -> tuple[Path, ...]:
-        # 返回实际用于 resume 的 checkpoint 路径。
-        return tuple(
-            item.checkpoint_path for item in self.items if item.checkpoint_path is not None and item.action == "resume")
-
-
 def run_qwen_window_training_loop(
         *,
         model_path: str | Path = DEFAULT_QWEN36_LOCAL_PATH,
@@ -354,6 +257,7 @@ def run_qwen_window_training_loop(
         use_continuous_cache_adapter: bool = False,
         continuous_cache_block_size_tokens: int = 128,
         initial_reusable_prefix_state: _QwenReusableContinuousPrefixState | None = None,
+        lora_rank: int = DEFAULT_QWEN36_QKV_LORA_RANK,
 ) -> QwenWindowTrainingLoopResult:
     # ------------------ 参数校验与入口配置 ------------------
     # steps 是 loop 总目标 step 数，必须为正。
@@ -392,6 +296,10 @@ def run_qwen_window_training_loop(
     if metrics_target_steps is not None and metrics_target_steps <= 0:
         # 目标步数不能为 0 或负数。
         raise ValueError("metrics_target_steps must be positive when provided")
+    # lora_rank 控制 Qwen 文本 qkv adapter 宽度，生产训练必须为正。
+    if lora_rank <= 0:
+        # rank<=0 会使 LoRA 训练路径静默失效。
+        raise ValueError("lora_rank must be positive")
 
     # ------------------ Resident 与设备运行参数解析 ------------------
     # 解析内部 resident 与 checkpoint 参数。
@@ -440,20 +348,21 @@ def run_qwen_window_training_loop(
     # batch 是否真的携带历史视觉/当前帧视觉，只影响 forward 是否使用对应模块。
 
     # ------------------ 模型骨架与非主干常驻模块 ------------------
-    # 构造 meta 模型；openpilot_like 视觉模块默认 materialize 并纳入 resident non-backbone 训练。
+    # 构造统一 meta 模型；Qwen、openpilot_like 视觉模块和 bridge 后续由加载/驻留流程整体 materialize。
     model = GuiVLAModel.from_config_on_meta(
         model_path=model_path,
-        materialize_gui_modules=True,
-        gui_modules_dtype=dtype,
     )
+
+    # 给 Qwen 文本主干的非 MoE qkv 投影挂载 resident LoRA adapter。
+    lora_summary = attach_qwen_text_qkv_lora(model, rank=lora_rank)
 
     # CUDA 路径校验模型依赖的算子路径。
     if resolved_device.type == "cuda":
         # 缺少模型自定义算子时直接失败。
         require_qwen_model_operator_paths(model)
 
-    # 设置训练窗口 requires_grad；非主干参数在生产规范中始终保持可训练。
-    set_trainability_for_layer_window(model, train_window)
+    # 生产策略冻结 Qwen base 主干，只训练 LoRA 和非主干常驻参数。
+    trainability = set_trainability_for_lora_resident_training(model)
 
     # 加载非主干常驻参数到训练设备。
     non_backbone = load_qwen_non_backbone_resident(
@@ -474,7 +383,7 @@ def run_qwen_window_training_loop(
 
     # 如果外部传入 resident_training_state，则恢复 resident 非主干模块和 optimizer。
     if resident_training_state is not None:
-        # 该状态用于 train_qwen_schedule 在窗口之间传递非主干训练进度。
+        # 该状态用于 rotating/session 训练在窗口片段之间传递非主干训练进度。
         _load_resident_training_state(
             resident_non_backbone_modules,
             resident_non_backbone_optimizer,
@@ -482,7 +391,7 @@ def run_qwen_window_training_loop(
         )
 
     # ------------------ 主干参数 store 与 resident manager ------------------
-    # train_store 是训练窗口的 CPU 主参数来源；可来自全局 master store。
+    # train_store 是当前窗口的只读 CPU 主参数来源；生产 LoRA 策略不再用它创建 Adam 状态。
     train_store, train_window_stats = _load_train_window_store_from_source(
         model_path=model_path,
         train_window=train_window,
@@ -524,7 +433,7 @@ def run_qwen_window_training_loop(
     )
 
     # ------------------ Loop 生命周期资源 ------------------
-    # cpu_optimizer 延迟初始化，finally 中需要判空关闭。
+    # cpu_optimizer 是旧窗口层训练的 CPU Adam；LoRA 生产路径保持 None，避免主干 m/v 分配。
     cpu_optimizer: CpuAdamWStateStore | None = None
     # batch_prefetcher 延迟初始化，finally 中需要判空关闭。
     batch_prefetcher: _SessionTrainingBatchPrefetcher | None = None
@@ -533,12 +442,8 @@ def run_qwen_window_training_loop(
         # ------------------ Optimizer、resume 与统计容器初始化 ------------------
         # text_model 是 Qwen language_model 主干。
         text_model = model.qwen.model.language_model
-        # cpu_optimizer 在 CPU 上维护训练窗口 AdamW m/v 状态。
-        cpu_optimizer = CpuAdamWStateStore(
-            train_store,
-            train_store.names,
-            CpuAdamWConfig(learning_rate=learning_rate, weight_decay=0.0),
-        )
+        # 生产路径冻结主干 base，不为 train_store 创建窗口层 CPU AdamW。
+        cpu_optimizer = None
         # all_layer_types 是所有 Qwen 层类型。
         all_layer_types = qwen_layer_types(text_model)
         # layer_types 是训练窗口内层类型。
@@ -574,10 +479,7 @@ def run_qwen_window_training_loop(
         seq_lens: list[int] = []
         # batch_sizes 收集每步真实 batch 行数 B。
         batch_sizes: list[int] = []
-        # updates 收集每步 CPU AdamW 更新摘要。
-        updates: list[CpuAdamWUpdateSummary] = []
-        # gradient_slots_per_step 收集每步梯度桶统计。
-        gradient_slots_per_step: list[tuple[GradientBucketSlot, ...]] = []
+        # 主干冻结后没有主干 CPU optimizer 更新或梯度桶统计。
         # checkpoint_paths 收集本 loop 保存的 checkpoint。
         checkpoint_paths: list[Path] = []
         # reusable_prefix_state 是跨 step 复用的 committed prefix KV/cache 状态。
@@ -892,13 +794,6 @@ def run_qwen_window_training_loop(
                         "stage_cuda_peak_allocated_bytes": combined_stage_peak,
                         "profiled_stage_seconds_total": sum(combined_stage_seconds.values()),
                     }
-                    # captured_gradient_async 记录异步梯度 D2H/CPU Adam 细节。
-                    captured_gradient_async = train_step_profile.get(
-                        "captured_gradient_async") if train_step_profile else None
-                    # 只有 dict 才写入 metrics。
-                    if isinstance(captured_gradient_async, dict):
-                        # 拷贝一份，避免外部修改原 profile。
-                        profile_metrics["captured_gradient_async"] = dict(captured_gradient_async)
                 else:
                     # 未启用 profile 时不写 profile 字段。
                     profile_metrics = {}
@@ -908,10 +803,6 @@ def run_qwen_window_training_loop(
                 seq_lens.append(step.seq_len)
                 # 记录本 step 真实 batch 行数。
                 batch_sizes.append(step.batch_size)
-                # 记录 CPU AdamW 更新摘要。
-                updates.append(step.update)
-                # 记录梯度桶统计。
-                gradient_slots_per_step.append(step.gradient_slots)
                 # completed_step 是 1-based 训练进度。
                 completed_step = step_index + 1
                 # checkpoint_path 仅在本 step 保存 checkpoint 时非空。
@@ -934,7 +825,7 @@ def run_qwen_window_training_loop(
                     save_qwen_window_training_checkpoint(
                         checkpoint_path,
                         parameter_store=train_store,
-                        optimizer=cpu_optimizer,
+                        optimizer=None,
                         resident_module_state=resident_non_backbone_modules.state_dict(),
                         resident_optimizer_state=resident_non_backbone_optimizer.state_dict(),
                         resident_parameter_names=tuple(name for name, _ in
@@ -986,18 +877,16 @@ def run_qwen_window_training_loop(
                         "batch_size": step.batch_size,
                         "step_seconds": step_seconds,
                         "train_step_seconds": train_step_seconds,
-                        "cpu_optimizer_step": step.update.step,
-                        "cpu_update_tensors": step.update.updated_tensors,
-                        "cpu_update_params": step.update.updated_params,
                         "resident_update_params": step.resident_update_params,
                         "resident_optimizer_state_tensors": step.resident_optimizer_state_tensors,
                         "resident_optimizer_state_numel": step.resident_optimizer_state_numel,
+                        "lora_rank": lora_summary.rank,
+                        "lora_parameter_count": lora_summary.parameter_count,
+                        "trainable_parameter_count": trainability.trainable_params,
+                        "trainable_lora_parameter_count": trainability.trainable_lora_params,
                         "qat_routed_experts": qat_routed_experts,
                         "qat_materialized_tensors": 0 if qat_hook is None else qat_hook.quantized_tensors,
                         "qat_materialized_params": 0 if qat_hook is None else qat_hook.quantized_params,
-                        "gradient_slots": len(step.gradient_slots),
-                        "gradient_tensors": sum(slot.tensor_count for slot in step.gradient_slots),
-                        "gradient_params": sum(slot.numel for slot in step.gradient_slots),
                         "checkpoint_path": checkpoint_path,
                         "cuda_allocated_bytes": _cuda_allocated_bytes(resolved_device),
                         "cuda_peak_allocated_bytes": _cuda_peak_allocated_bytes(resolved_device),
@@ -1092,17 +981,11 @@ def run_qwen_window_training_loop(
             suffix_window_count=len(
                 _layer_span_chunks(start=train_window.end_exclusive, end_exclusive=schedule.num_layers,
                                    chunk_size=gpu_resident_chunk_layers, layer_types=all_layer_types)),
-            gradient_slots_per_step=tuple(gradient_slots_per_step),
-            cpu_updates=tuple(updates),
-            cpu_optimizer_state_tensors=cpu_optimizer.state_tensor_count,
-            cpu_optimizer_state_numel=cpu_optimizer.state_numel,
-            resident_update_params=_resident_parameter_count(resident_non_backbone_modules) if updates else 0,
+            resident_update_params=int(resident_non_backbone_optimizer.last_update.updated_params),
             resident_optimizer_state_tensors=_optimizer_state_tensor_count(resident_non_backbone_optimizer),
             resident_optimizer_state_numel=_optimizer_state_numel(resident_non_backbone_optimizer),
             qat_materialized_tensors=0 if qat_hook is None else qat_hook.quantized_tensors,
             qat_materialized_params=0 if qat_hook is None else qat_hook.quantized_params,
-            gradient_parameter_count=sum(
-                slot.numel for slot in gradient_slots_per_step[-1]) if gradient_slots_per_step else 0,
             cuda_peak_allocated_bytes=_cuda_peak_allocated_bytes(resolved_device),
             cuda_allocated_after_close_bytes=_cuda_allocated_bytes(resolved_device),
             final_reusable_prefix_state=reusable_prefix_state,
@@ -1119,176 +1002,6 @@ def run_qwen_window_training_loop(
             cpu_optimizer.close()
         # 再次关闭 manager；close 应该幂等，保证异常路径也释放资源。
         manager.close()
-
-
-def train_qwen_window(
-        *,
-        model_path: str | Path = DEFAULT_QWEN36_LOCAL_PATH,
-        train_window_index: int,
-        window_size: int,
-        steps: int,
-        text_pair_cycler: BatchCycler,
-        metrics_jsonl_path: str | Path,
-        gpu_resident_chunk_layers: int | None = None,
-        checkpoint_recompute_layers: int | None = None,
-        device: torch.device | str = "cuda",
-        dtype: torch.dtype = torch.bfloat16,
-        learning_rate: float = 1e-4,
-        cuda_safety_margin_bytes: int = 5 * 1024 ** 3,
-        max_materialized_bytes: int | None = None,
-        qat_routed_experts: bool = False,
-        checkpoint_dir: str | Path | None = None,
-        checkpoint_interval_steps: int = 0,
-        checkpoint_keep_last: int = 0,
-        resume_from_checkpoint: str | Path | None = None,
-        master_parameter_store: CpuMasterParameterStore | None = None,
-        resident_training_state: dict[str, Any] | None = None,
-        use_parameter_transfer_slots: bool = False,
-) -> QwenWindowTrainingLoopResult:
-    # 生产训练窗口必须由真实 cycler 提供数据。
-    if text_pair_cycler is None:
-        # 不允许在该包装函数里退回 synthetic 数据。
-        raise ValueError("train_qwen_window requires a text_pair_cycler")
-    # 生产训练必须写 metrics，供 GUI 查看进度和 loss。
-    if metrics_jsonl_path is None:
-        # 没有 metrics 文件 GUI 无法跟踪训练。
-        raise ValueError("train_qwen_window requires metrics_jsonl_path")
-    # 直接复用训练 loop 实现，固定 run name 为 qwen_train_window。
-    return run_qwen_window_training_loop(
-        model_path=model_path,
-        train_window_index=train_window_index,
-        window_size=window_size,
-        gpu_resident_chunk_layers=gpu_resident_chunk_layers,
-        checkpoint_recompute_layers=checkpoint_recompute_layers,
-        steps=steps,
-        device=device,
-        dtype=dtype,
-        learning_rate=learning_rate,
-        cuda_safety_margin_bytes=cuda_safety_margin_bytes,
-        max_materialized_bytes=max_materialized_bytes,
-        text_pair_cycler=text_pair_cycler,
-        qat_routed_experts=qat_routed_experts,
-        checkpoint_dir=checkpoint_dir,
-        checkpoint_interval_steps=checkpoint_interval_steps,
-        checkpoint_keep_last=checkpoint_keep_last,
-        resume_from_checkpoint=resume_from_checkpoint,
-        metrics_jsonl_path=metrics_jsonl_path,
-        metrics_run_name="qwen_train_window",
-        master_parameter_store=master_parameter_store,
-        resident_training_state=resident_training_state,
-        use_parameter_transfer_slots=use_parameter_transfer_slots,
-    )
-
-
-def train_qwen_schedule(
-        *,
-        model_path: str | Path = DEFAULT_QWEN36_LOCAL_PATH,
-        schedule: TrainingScheduleConfig,
-        start_window_index: int,
-        window_count: int,
-        steps_per_window: int,
-        text_pair_cycler: BatchCycler,
-        metrics_jsonl_path: str | Path,
-        device: torch.device | str = "cuda",
-        dtype: torch.dtype = torch.bfloat16,
-        learning_rate: float = 1e-4,
-        cuda_safety_margin_bytes: int = 5 * 1024 ** 3,
-        max_materialized_bytes: int | None = None,
-        qat_routed_experts: bool = False,
-        checkpoint_dir: str | Path | None = None,
-        checkpoint_interval_steps: int = 0,
-        checkpoint_keep_last: int = 0,
-        resume_checkpoint_dir: str | Path | None = None,
-        master_parameter_store: CpuMasterParameterStore | None = None,
-        resident_training_state: dict[str, Any] | None = None,
-        use_parameter_transfer_slots: bool = False,
-) -> QwenTrainScheduleResult:
-    # schedule 训练必须由真实 cycler 提供数据。
-    if text_pair_cycler is None:
-        # 不允许无数据运行。
-        raise ValueError("train_qwen_schedule requires a text_pair_cycler")
-    # schedule 训练必须写 metrics。
-    if metrics_jsonl_path is None:
-        # GUI 依赖 metrics 文件显示进度。
-        raise ValueError("train_qwen_schedule requires metrics_jsonl_path")
-
-    # model_path 标准化为 Path。
-    model_path = Path(model_path)
-    # metrics_path 标准化为 Path。
-    metrics_path = Path(metrics_jsonl_path)
-    # plan 决定每个窗口是从头训练、resume，还是跳过已完成。
-    plan = build_qwen_schedule_resume_plan(
-        schedule=schedule,
-        start_window_index=start_window_index,
-        window_count=window_count,
-        steps_per_window=steps_per_window,
-        resume_checkpoint_dir=resume_checkpoint_dir,
-    )
-    # results 收集实际训练过的窗口结果。
-    results: list[QwenWindowTrainingLoopResult] = []
-    # skipped_window_indices 收集已完成而跳过的窗口编号。
-    skipped_window_indices: list[int] = []
-    # resumed_checkpoint_paths 收集实际加载的 checkpoint。
-    resumed_checkpoint_paths: list[Path] = []
-    # 逐窗口执行 schedule plan。
-    for item in plan.items:
-        # 已完成窗口直接跳过。
-        if item.action == "skip_completed":
-            # 记录跳过窗口编号。
-            skipped_window_indices.append(item.window_index)
-            # 继续下一个窗口。
-            continue
-        # resume 项使用 checkpoint；train 项从头开始。
-        resume_from_checkpoint = item.checkpoint_path if item.action == "resume" else None
-        # 记录实际 resume 的 checkpoint。
-        if resume_from_checkpoint is not None:
-            # 用于返回给调用方和 GUI。
-            resumed_checkpoint_paths.append(resume_from_checkpoint)
-        # 执行该窗口的 loop 训练。
-        results.append(
-            run_qwen_window_training_loop(
-                model_path=model_path,
-                train_window_index=item.window_index,
-                window_size=schedule.train_layer_window_size,
-                gpu_resident_chunk_layers=schedule.gpu_resident_chunk_layers,
-                checkpoint_recompute_layers=schedule.checkpoint_recompute_layers,
-                steps=steps_per_window,
-                device=device,
-                dtype=dtype,
-                learning_rate=learning_rate,
-                cuda_safety_margin_bytes=cuda_safety_margin_bytes,
-                max_materialized_bytes=max_materialized_bytes,
-                text_pair_cycler=text_pair_cycler,
-                qat_routed_experts=qat_routed_experts,
-                checkpoint_dir=checkpoint_dir,
-                checkpoint_interval_steps=checkpoint_interval_steps,
-                checkpoint_keep_last=checkpoint_keep_last,
-                resume_from_checkpoint=resume_from_checkpoint,
-                metrics_jsonl_path=metrics_path,
-                metrics_run_name="qwen_train_schedule",
-                metrics_append=bool(results) or bool(skipped_window_indices) or resume_checkpoint_dir is not None,
-                master_parameter_store=master_parameter_store,
-                resident_training_state=resident_training_state,
-                use_parameter_transfer_slots=use_parameter_transfer_slots,
-            )
-        )
-
-    # device_name 优先取实际训练结果；全跳过时按输入 device 解析。
-    device_name = results[-1].device if results else str(_resolve_device(device))
-    # 返回 schedule 汇总结果。
-    return QwenTrainScheduleResult(
-        model_path=model_path,
-        device=device_name,
-        dtype=str(dtype),
-        start_window_index=start_window_index,
-        window_count=window_count,
-        steps_per_window=steps_per_window,
-        window_indices=plan.window_indices,
-        skipped_window_indices=tuple(skipped_window_indices),
-        resumed_checkpoint_paths=tuple(resumed_checkpoint_paths),
-        window_results=tuple(results),
-        metrics_path=metrics_path,
-    )
 
 
 def train_qwen_rotating_schedule(
@@ -1322,6 +1035,7 @@ def train_qwen_rotating_schedule(
         use_parameter_transfer_slots: bool = False,
         use_continuous_cache_adapter: bool = False,
         continuous_cache_block_size_tokens: int = 128,
+        lora_rank: int = DEFAULT_QWEN36_QKV_LORA_RANK,
 ) -> QwenRotatingScheduleResult:
     # rotating schedule 必须由真实 cycler 提供数据。
     if text_pair_cycler is None:
@@ -1363,6 +1077,9 @@ def train_qwen_rotating_schedule(
     if continuous_cache_block_size_tokens <= 0:
         # 0 token block 无法分配 KV cache。
         raise ValueError("continuous_cache_block_size_tokens must be positive")
+    # LoRA rank 必须为正，否则 resident adapter 路径没有可训练参数。
+    if lora_rank <= 0:
+        raise ValueError("lora_rank must be positive")
     # 校验 schedule。
     schedule.validate()
 
@@ -1485,6 +1202,7 @@ def train_qwen_rotating_schedule(
             use_continuous_cache_adapter=use_continuous_cache_adapter,
             continuous_cache_block_size_tokens=continuous_cache_block_size_tokens,
             initial_reusable_prefix_state=reusable_prefix_state if use_continuous_cache_adapter else None,
+            lora_rank=lora_rank,
         )
 
         # continuous cache 开启时，从 segment_result 取最新 reusable prefix state。
@@ -1577,113 +1295,6 @@ def train_qwen_rotating_schedule(
         window_indices=tuple(result.train_window_index for result in results),
         window_results=tuple(results),
         metrics_path=metrics_path,
-    )
-
-
-def build_qwen_schedule_resume_plan(
-        *,
-        schedule: TrainingScheduleConfig,
-        start_window_index: int,
-        window_count: int,
-        steps_per_window: int,
-        resume_checkpoint_dir: str | Path | None = None,
-) -> QwenScheduleResumePlan:
-    # 校验 schedule 配置。
-    schedule.validate()
-    # 起始窗口不能为负。
-    if start_window_index < 0:
-        # 负窗口下标无意义。
-        raise ValueError("start_window_index cannot be negative")
-    # window_count 必须为正。
-    if window_count <= 0:
-        # 至少要计划一个窗口。
-        raise ValueError("window_count must be positive")
-    # steps_per_window 必须为正。
-    if steps_per_window <= 0:
-        # 每窗口目标步数必须大于 0。
-        raise ValueError("steps_per_window must be positive")
-
-    # windows 是 schedule 生成的完整窗口列表。
-    windows = schedule.windows()
-    # start_window_index 必须落在窗口范围内。
-    if start_window_index >= len(windows):
-        # 起点越界无法生成计划。
-        raise ValueError(f"start_window_index must be in [0, {len(windows) - 1}]")
-    # selected_windows 是本次计划覆盖的连续窗口。
-    selected_windows = windows[start_window_index: start_window_index + window_count]
-    # 必须能取到完整 window_count 个窗口。
-    if len(selected_windows) != window_count:
-        # 请求窗口数量超过模型层数。
-        raise ValueError(f"window_count exceeds available windows from start_window_index={start_window_index}")
-
-    # items 收集每个窗口的 train/resume/skip 计划。
-    items: list[QwenScheduleResumePlanItem] = []
-    # 逐窗口查找最新 checkpoint。
-    for window in selected_windows:
-        # latest_checkpoint 是该窗口可 resume 的最新 checkpoint。
-        latest_checkpoint = (
-            find_latest_qwen_window_training_checkpoint(
-                resume_checkpoint_dir,
-                train_window_index=window.index,
-                window_size=schedule.train_layer_window_size,
-                layer_indices=window.layer_indices,
-            )
-            if resume_checkpoint_dir is not None
-            else None
-        )
-        # 没有 checkpoint 时，从头训练该窗口。
-        if latest_checkpoint is None:
-            # 添加 train 计划项。
-            items.append(
-                QwenScheduleResumePlanItem(
-                    window_index=window.index,
-                    layer_indices=window.layer_indices,
-                    layer_types=window.layer_types,
-                    action="train",
-                    checkpoint_path=None,
-                    checkpoint_step=0,
-                    remaining_steps=steps_per_window,
-                )
-            )
-            # 继续下一个窗口。
-            continue
-
-        # checkpoint 已达到目标 step 时，跳过该窗口。
-        if latest_checkpoint.global_step >= steps_per_window:
-            # 添加 skip_completed 计划项。
-            items.append(
-                QwenScheduleResumePlanItem(
-                    window_index=window.index,
-                    layer_indices=window.layer_indices,
-                    layer_types=window.layer_types,
-                    action="skip_completed",
-                    checkpoint_path=latest_checkpoint.checkpoint_path,
-                    checkpoint_step=latest_checkpoint.global_step,
-                    remaining_steps=0,
-                )
-            )
-            # 继续下一个窗口。
-            continue
-
-        # checkpoint 未完成目标 step 时，从 checkpoint resume。
-        items.append(
-            QwenScheduleResumePlanItem(
-                window_index=window.index,
-                layer_indices=window.layer_indices,
-                layer_types=window.layer_types,
-                action="resume",
-                checkpoint_path=latest_checkpoint.checkpoint_path,
-                checkpoint_step=latest_checkpoint.global_step,
-                remaining_steps=steps_per_window - latest_checkpoint.global_step,
-            )
-        )
-
-    # 返回完整 resume plan。
-    return QwenScheduleResumePlan(
-        start_window_index=start_window_index,
-        window_count=window_count,
-        steps_per_window=steps_per_window,
-        items=tuple(items),
     )
 
 
@@ -2395,7 +2006,6 @@ def _run_qwen_checkpointed_chunks(
         resident_chunk_layers: int,
         keep_resident_on_grad: bool,
         cache_params: Any | None = None,
-        gradient_capture: _EvictedParameterGradientCapture | None = None,
         profiler: _TrainStepProfiler | None = None,
         profile_scope: str = "checkpoint",
         use_checkpoint: bool = True,
@@ -2424,7 +2034,6 @@ def _run_qwen_checkpointed_chunks(
                 resident_chunk_layers=resident_chunk_layers,
                 keep_resident_on_grad=keep_resident_on_grad,
                 cache_params=cache_params,
-                gradient_capture=gradient_capture,
                 profiler=profiler,
                 profile_scope=profile_scope,
             )
@@ -2441,7 +2050,6 @@ def _run_qwen_checkpointed_chunks(
                     resident_chunk_layers=resident_chunk_layers,
                     keep_resident_on_grad=keep_resident_on_grad,
                     cache_params=cache_params,
-                    gradient_capture=gradient_capture,
                     profiler=profiler,
                     profile_scope=profile_scope,
                 ),
@@ -2464,7 +2072,6 @@ def _run_qwen_grad_window_without_checkpoint(
         resident_chunk_layers: int,
         keep_resident_on_grad: bool,
         cache_params: Any | None,
-        gradient_capture: _EvictedParameterGradientCapture | None = None,
         profiler: _TrainStepProfiler | None = None,
         profile_scope: str = "grad_window",
 ) -> torch.Tensor:
@@ -2485,7 +2092,7 @@ def _run_qwen_grad_window_without_checkpoint(
         # materialize 当前 resident chunk；lazy 路径只建立 runtime，按模块需求搬 bucket。
         with _profile_stage(profiler, f"layers.{profile_scope}.{mode}.materialize"):
             if use_lazy_window:
-                lazy_context = manager.lazy_parameter_window(chunk, gradient_capture=gradient_capture)
+                lazy_context = manager.lazy_parameter_window(chunk)
                 # active 保存当前 chunk 的窗口资源。
                 active = lazy_context.__enter__()
                 lazy_window = lazy_context
@@ -2498,10 +2105,6 @@ def _run_qwen_grad_window_without_checkpoint(
                 # 预取距离由 manager/transfer pool 控制。
                 _prefetch_future_chunks(manager, resident_chunks, current_index=chunk_index, profiler=profiler,
                                         profile_scope=profile_scope)
-        # 注册当前窗口的梯度捕获 hook。lazy 路径在每个 bucket ready 后注册。
-        if gradient_capture is not None and lazy_window is None:
-            # 参数被 evict 前，hook 会把梯度转入 CPU bucket。
-            gradient_capture.register_active_window(manager.model, active)
         # CUDA grad 且不保持 resident 时禁止进入 save_on_cpu 慢路径。
         if torch.is_grad_enabled() and not keep_resident_on_grad and output.device.type == "cuda":
             # 生产训练要求通过 checkpoint-safe cache 或保持 resident 避免慢速路径。
@@ -2650,7 +2253,6 @@ def _resident_schedule_for_chunk_layers(schedule: TrainingScheduleConfig, chunk_
         num_layers=schedule.num_layers,
         train_layer_window_size=chunk_layers,
         train_layer_window_steps=schedule.train_layer_window_steps,
-        gradient_bucket_layers=schedule.gradient_bucket_layers,
         gpu_resident_chunk_layers=chunk_layers,
         checkpoint_recompute_layers=schedule.checkpoint_recompute_layers,
         h2d_prefetch_distance_layers=schedule.h2d_prefetch_distance_layers,
@@ -2798,7 +2400,6 @@ class _CheckpointedQwenWindow:
             resident_chunk_layers: int,
             keep_resident_on_grad: bool = False,
             cache_params: Any | None = None,
-            gradient_capture: _EvictedParameterGradientCapture | None = None,
             profiler: _TrainStepProfiler | None = None,
             profile_scope: str = "checkpoint",
     ) -> None:
@@ -2820,8 +2421,6 @@ class _CheckpointedQwenWindow:
         self.keep_resident_on_grad = keep_resident_on_grad
         # cache_params 是 Qwen cache adapter。
         self.cache_params = cache_params
-        # gradient_capture 负责在参数 evict 前捕获梯度。
-        self.gradient_capture = gradient_capture
         # profiler 记录阶段耗时。
         self.profiler = profiler
         # profile_scope 是 profile 名称前缀。
@@ -2847,7 +2446,7 @@ class _CheckpointedQwenWindow:
             # materialize 当前 chunk；lazy 路径只建立 runtime。
             with _profile_stage(self.profiler, f"layers.{self.profile_scope}.{mode}.materialize"):
                 if use_lazy_window:
-                    lazy_context = self.manager.lazy_parameter_window(chunk, gradient_capture=self.gradient_capture)
+                    lazy_context = self.manager.lazy_parameter_window(chunk)
                     # active 是当前 resident 窗口句柄。
                     active = lazy_context.__enter__()
                     lazy_window = lazy_context
@@ -2865,10 +2464,6 @@ class _CheckpointedQwenWindow:
                         profiler=self.profiler,
                         profile_scope=self.profile_scope,
                     )
-            # 有梯度捕获器时，注册当前窗口参数。lazy 路径在 bucket ready 后注册。
-            if self.gradient_capture is not None and lazy_window is None:
-                # hook 会在参数梯度产生后转存到 CPU bucket。
-                self.gradient_capture.register_active_window(self.manager.model, active)
             # checkpoint 重算可能再次写 cache，因此先 snapshot。
             with _profile_stage(self.profiler, f"layers.{self.profile_scope}.{mode}.cache_snapshot"):
                 # snapshot 只覆盖当前 chunk 涉及层。
@@ -3292,10 +2887,6 @@ def _prefetch_future_chunks(
 class _QwenTrainStepInternalResult:
     # loss 是单个训练 step 的标量 loss。
     loss: float
-    # update 是 CPU AdamW 更新摘要。
-    update: CpuAdamWUpdateSummary
-    # gradient_slots 是本 step 使用的梯度桶 slot。
-    gradient_slots: tuple[GradientBucketSlot, ...]
     # resident_update_params 是 resident 视觉模块更新参数数。
     resident_update_params: int
     # resident_optimizer_state_tensors 是 resident optimizer 状态张量数。
@@ -3774,798 +3365,6 @@ def _profile_stage(profiler: _TrainStepProfiler | None, name: str):
         return nullcontext()
     # 返回实际 profile stage 上下文。
     return profiler.stage(name)
-
-
-class _EvictedParameterGradientCapture:
-    """捕获即将被驱逐的窗口参数梯度，并异步搬运到 CPU 交给 Adam 更新。"""
-
-    def __init__(
-            self,
-            *,
-            cpu_optimizer: CpuAdamWStateStore | None = None,
-            layer_indices: Sequence[int] = (),
-            layer_types: Sequence[str] = (),
-            capacity_layers: int = 1,
-            device: torch.device | None = None,
-    ) -> None:
-        # capacity_layers 是最多同时占用的梯度 slot 层数。
-        if capacity_layers <= 0:
-            # 0 slot 无法承接梯度。
-            raise ValueError("capacity_layers must be positive")
-        # _gradients 是同步路径收集的 CPU 梯度字典。
-        self._gradients: dict[str, torch.Tensor] = {}
-        # _layer_types 记录层号到层类型。
-        self._layer_types: dict[int, str] = {}
-        # _tensor_counts_by_layer 统计同步路径每层张量数。
-        self._tensor_counts_by_layer: dict[int, int] = {}
-        # _numel_by_layer 统计同步路径每层元素数。
-        self._numel_by_layer: dict[int, int] = {}
-        # _registered_parameter_ids 避免重复给同一个 Parameter 注册 hook。
-        self._registered_parameter_ids: set[int] = set()
-        # _handles 保存 hook handle，close 时移除。
-        self._handles: list[Any] = []
-        # _cpu_optimizer 非空时启用异步 D2H + CPU Adam 消费线程。
-        self._cpu_optimizer = cpu_optimizer
-        # _optimizer_layer_indices 是当前训练窗口层号。
-        self._optimizer_layer_indices = tuple(int(index) for index in layer_indices)
-        # _optimizer_layer_types 是当前训练窗口层类型。
-        self._optimizer_layer_types = tuple(str(layer_type) for layer_type in layer_types)
-        # _device 是梯度来源设备。
-        self._device = device
-        # 以下 async 字段统计异步捕获路径。
-        self._async_tensor_counts_by_layer: dict[int, int] = {}
-        self._async_numel_by_layer: dict[int, int] = {}
-        self._async_layer_types_by_layer: dict[int, str] = {}
-        self._async_tensor_counts_by_bucket: dict[int, int] = {}
-        self._async_numel_by_bucket: dict[int, int] = {}
-        self._async_bucket_layer_index: dict[int, int] = {}
-        self._async_bucket_layer_type: dict[int, str] = {}
-        self._async_name_to_bucket_index: dict[str, int] = {}
-        # _async_expected_names_by_layer 记录每层必须收到的参数梯度名。
-        self._async_expected_names_by_layer: dict[int, tuple[str, ...]] = {}
-        self._async_expected_names_by_bucket: dict[int, tuple[str, ...]] = {}
-        self._bucket_complete_callbacks: dict[int, list[Callable[[], None]]] = {}
-        # _async_active_states_by_layer 保存正在收集梯度的层状态。
-        self._async_active_states_by_layer: dict[int, _CapturedLayerState] = {}
-        self._async_active_states_by_bucket: dict[int, _CapturedLayerState] = {}
-        # _async_closed_layers 记录已经送入 CPU Adam 队列的层。
-        self._async_closed_layers: set[int] = set()
-        self._async_closed_buckets: set[int] = set()
-        # _async_last_layer_index 用于发现反向梯度跨层切换。
-        self._async_last_layer_index: int | None = None
-        self._async_last_bucket_index: int | None = None
-        # _async_lock 保护 active/closed/queue 状态。
-        self._async_lock = threading.Lock()
-        # _empty_layer_slots 是可用梯度 slot ring 队列。
-        self._empty_layer_slots: Queue[int] | None = Queue(
-            maxsize=capacity_layers) if cpu_optimizer is not None else None
-        # 初始化空 slot 队列。
-        if self._empty_layer_slots is not None:
-            # 逐个 slot 放入队列。
-            for slot_id in range(capacity_layers):
-                # slot_id 对应一块预分配 CPU buffer。
-                self._empty_layer_slots.put(slot_id)
-        # _ready_layers 是 D2H 完成后等待 CPU Adam 消费的层队列。
-        self._ready_layers: Queue[_CapturedLayerState | None] | None = Queue() if cpu_optimizer is not None else None
-        # _consumer_thread 是 CPU Adam 消费线程。
-        self._consumer_thread: threading.Thread | None = None
-        # _consumer_error 保存消费线程异常。
-        self._consumer_error: BaseException | None = None
-        # 以下字段累计异步 CPU Adam 更新指标。
-        self._async_update_tensors = 0
-        self._async_update_params = 0
-        self._async_update_step = cpu_optimizer.step if cpu_optimizer is not None else 0
-        self._async_bucket_count = 0
-        self._async_adam_task_count = 0
-        self._async_adam_worker_count_max = 0
-        self._async_adam_update_chunk_numel = 0
-        self._async_d2h_event_wait_seconds = 0.0
-        self._async_cpu_adam_seconds = 0.0
-        self._async_closed = False
-        # _captured_slot_bytes 是每个梯度 slot 的字节容量。
-        self._captured_slot_bytes = 0
-        # _captured_slot_storage 是预分配 CPU/pinned 梯度 buffer。
-        self._captured_slot_storage: tuple[torch.Tensor, ...] = ()
-        # _d2h_streams_by_slot 是每个 slot 的 D2H CUDA stream。
-        self._d2h_streams_by_slot: tuple[torch.cuda.Stream | None, ...] = ()
-        # _d2h_events_by_slot 是每个 slot 的 D2H 完成 event。
-        self._d2h_events_by_slot: tuple[torch.cuda.Event | None, ...] = ()
-        # 有 CPU optimizer 时启用异步捕获路径。
-        if cpu_optimizer is not None:
-            # layer_indices/layer_types 必须一一对应。
-            if len(self._optimizer_layer_indices) != len(self._optimizer_layer_types):
-                # 不对应会导致 slot summary 层类型错误。
-                raise ValueError("layer_indices and layer_types must have the same length")
-            # 生产异步路径必须按 CPU master parameter bucket 分组。
-            self._configure_async_parameter_buckets(cpu_optimizer)
-            # 计算单 bucket 最大梯度字节数，用于预分配 slot。
-            self._captured_slot_bytes = _max_optimizer_bucket_gradient_slot_bytes(
-                cpu_optimizer,
-                self._async_expected_names_by_bucket.values(),
-            )
-            # 预分配 capacity_layers 个 CPU/pinned 梯度 slot。
-            self._captured_slot_storage = _allocate_captured_gradient_slot_storage(
-                capacity_layers=capacity_layers,
-                slot_bytes=self._captured_slot_bytes,
-                pin_memory=(device is not None and device.type == "cuda"),
-            )
-            # CUDA 路径为每个 slot 准备独立 D2H stream。
-            self._d2h_streams_by_slot = (
-                tuple(torch.cuda.Stream(device=device) for _index in range(capacity_layers))
-                if device is not None and device.type == "cuda"
-                else tuple(None for _index in range(capacity_layers))
-            )
-            # CUDA 路径为每个 slot 准备 D2H 完成 event。
-            self._d2h_events_by_slot = (
-                tuple(torch.cuda.Event() for _index in range(capacity_layers))
-                if device is not None and device.type == "cuda"
-                else tuple(None for _index in range(capacity_layers))
-            )
-            # 创建 CPU Adam 消费线程。
-            self._consumer_thread = threading.Thread(
-                target=self._consume_ready_layers,
-                name="gui-captured-gradient-adam",
-                daemon=True,
-            )
-            # 启动消费线程，等待 ready layer。
-            self._consumer_thread.start()
-
-    def _configure_async_parameter_buckets(self, cpu_optimizer: CpuAdamWStateStore) -> None:
-        selected_layers = set(self._optimizer_layer_indices)
-        managed_names = set(str(name) for name in cpu_optimizer.names)
-        bucket_layout = cpu_optimizer.parameter_store.bucket_layout
-        if not bucket_layout.buckets:
-            raise RuntimeError("Captured-gradient async path requires a parameter bucket layout")
-        layer_type_by_index = {
-            int(layer_index): str(layer_type)
-            for layer_index, layer_type in zip(self._optimizer_layer_indices, self._optimizer_layer_types, strict=False)
-        }
-        names_by_layer: dict[int, list[str]] = {int(index): [] for index in self._optimizer_layer_indices}
-        for bucket in bucket_layout.buckets:
-            bucket_layers = tuple(int(index) for index in bucket.layer_indices)
-            if not bucket_layers or not any(index in selected_layers for index in bucket_layers):
-                continue
-            names = tuple(str(spec.name) for spec in bucket.tensor_specs if str(spec.name) in managed_names)
-            if not names:
-                continue
-            layer_index = bucket_layers[0]
-            layer_type = layer_type_by_index.get(layer_index, "unknown")
-            self._async_expected_names_by_bucket[int(bucket.index)] = names
-            self._async_bucket_layer_index[int(bucket.index)] = layer_index
-            self._async_bucket_layer_type[int(bucket.index)] = layer_type
-            for name in names:
-                self._async_name_to_bucket_index[name] = int(bucket.index)
-                parameter_layer = parameter_layer_index(name)
-                if parameter_layer is not None and int(parameter_layer) in selected_layers:
-                    names_by_layer.setdefault(int(parameter_layer), []).append(name)
-        self._async_expected_names_by_layer = {
-            int(layer_index): tuple(names)
-            for layer_index, names in names_by_layer.items()
-            if names
-        }
-        if not self._async_expected_names_by_bucket:
-            raise RuntimeError("Captured-gradient async path found no parameter buckets for the train window")
-
-    @property
-    def has_gradients(self) -> bool:
-        # 异步路径看是否有层统计。
-        if self._cpu_optimizer is not None:
-            # 只要捕获过任意层梯度就为 True。
-            return bool(self._async_tensor_counts_by_bucket)
-        # 同步路径看梯度字典。
-        return bool(self._gradients)
-
-    @property
-    def is_async(self) -> bool:
-        # cpu_optimizer 非空即代表异步 D2H + CPU Adam 路径。
-        return self._cpu_optimizer is not None
-
-    def register_bucket_complete_callback(self, bucket_index: int, callback: Callable[[], None]) -> None:
-        # bucket 完成回调用于 resident runtime 在反向安全点释放参数 slot。
-        if self._cpu_optimizer is None:
-            # 同步路径没有按 bucket 的异步完成事件。
-            return
-        # bucket_index 统一转 int，匹配 _async_expected_names_by_bucket。
-        index = int(bucket_index)
-        # 该 bucket 必须属于当前训练窗口。
-        if index not in self._async_expected_names_by_bucket:
-            # 避免 resident runtime 误注册非本窗口 bucket。
-            raise RuntimeError(f"Cannot register callback for unmanaged gradient bucket {index}")
-        # 保存 callback；同一 bucket 可能有多个 consumer。
-        self._bucket_complete_callbacks.setdefault(index, []).append(callback)
-
-    def register_active_window(self, model: torch.nn.Module, active: Any) -> None:
-        # 只有 grad enabled 时才需要 hook。
-        if not torch.is_grad_enabled():
-            # no_grad 前向不产生梯度。
-            return
-        # names 是 active window 当前 materialize 的参数名。
-        names = tuple(getattr(active, "names", ()))
-        # 没有参数名则跳过。
-        if not names:
-            # 可能是空窗口。
-            return
-        # params 是当前模型参数名到 Parameter 的映射。
-        params = dict(model.named_parameters())
-        # layer_types 是 active window 的层类型。
-        layer_types = tuple(getattr(active.window, "layer_types", ()))
-        # layer_indices 是 active window 的层号。
-        layer_indices = tuple(getattr(active.window, "layer_indices", ()))
-        # layer_type_by_index 建立层号到类型映射。
-        layer_type_by_index = {
-            int(layer_index): str(layer_type)
-            for layer_index, layer_type in zip(layer_indices, layer_types, strict=False)
-        }
-        # 给 active window 内每个可训练参数注册 hook。
-        for name in names:
-            # 找到当前模型中的 Parameter。
-            parameter = params.get(name)
-            # 跳过不存在、meta 或不需要梯度的参数。
-            if parameter is None or parameter.is_meta or not parameter.requires_grad:
-                # 这些参数不会产生可捕获梯度。
-                continue
-            # parameter_id 用于去重。
-            parameter_id = id(parameter)
-            # 同一个 Parameter 不重复注册。
-            if parameter_id in self._registered_parameter_ids:
-                # 避免 hook 多次触发。
-                continue
-            # 标记已注册。
-            self._registered_parameter_ids.add(parameter_id)
-            # 从参数名解析层号。
-            layer_index = parameter_layer_index(name)
-            # 记录层类型。
-            if layer_index is not None:
-                # setdefault 避免覆盖已有类型。
-                self._layer_types.setdefault(layer_index, layer_type_by_index.get(layer_index, "unknown"))
-            # 注册普通梯度 hook，拷贝/转存梯度。
-            self._handles.append(parameter.register_hook(self._make_gradient_hook(name, layer_index)))
-            # post accumulate hook 用于清空 parameter.grad，避免显存残留。
-            register_post_hook = getattr(parameter, "register_post_accumulate_grad_hook", None)
-            # 异步路径要求 PyTorch 支持 post accumulate hook。
-            if self._cpu_optimizer is not None and register_post_hook is None:
-                # 否则 parameter.grad 会在模型上保留到 step 后。
-                raise RuntimeError("Captured-gradient async path requires register_post_accumulate_grad_hook")
-            # 支持 post hook 时立即注册清 grad。
-            if register_post_hook is not None:
-                # lambda 在梯度累积后把 grad 置 None。
-                self._handles.append(register_post_hook(lambda parameter: setattr(parameter, "grad", None)))
-
-    def gradients(self) -> dict[str, torch.Tensor]:
-        # 返回同步路径捕获的梯度副本。
-        return dict(self._gradients)
-
-    def gradient_slots(self, *, layer_indices: Sequence[int], layer_types: Sequence[str]) -> tuple[
-        GradientBucketSlot, ...]:
-        # slots 收集每层捕获统计。
-        slots: list[GradientBucketSlot] = []
-        # 按传入层顺序生成 slot summary。
-        for slot_id, (layer_index, layer_type) in enumerate(zip(layer_indices, layer_types, strict=True)):
-            # captured_type 优先用捕获时记录的层类型。
-            captured_type = self._layer_types.get(int(layer_index), str(layer_type))
-            # 添加该层同步捕获统计。
-            slots.append(
-                GradientBucketSlot(
-                    slot_id=slot_id,
-                    layer_index=int(layer_index),
-                    layer_type=captured_type,
-                    tensor_count=int(self._tensor_counts_by_layer.get(int(layer_index), 0)),
-                    numel=int(self._numel_by_layer.get(int(layer_index), 0)),
-                )
-            )
-        # 返回不可变 slot summary。
-        return tuple(slots)
-
-    def close(self) -> None:
-        # 移除所有 hook handle。
-        for handle in self._handles:
-            # remove 防止后续 backward 再触发。
-            handle.remove()
-        # 清空 handle 列表。
-        self._handles.clear()
-        # 清空已注册 Parameter id。
-        self._registered_parameter_ids.clear()
-
-    def finish_async(self) -> tuple[CpuAdamWUpdateSummary, tuple[GradientBucketSlot, ...]]:
-        # finish_async 只适用于异步路径。
-        if self._cpu_optimizer is None:
-            # 同步路径没有消费线程。
-            raise RuntimeError("finish_async requires cpu_optimizer")
-        # 如果已经关闭，直接返回已累计结果。
-        if self._async_closed:
-            # 避免重复 join/put sentinel。
-            return CpuAdamWUpdateSummary(
-                updated_tensors=self._async_update_tensors,
-                updated_params=self._async_update_params,
-                step=self._async_update_step,
-            ), self._async_gradient_slot_summaries()
-        # ready queue 和消费线程必须存在。
-        if self._ready_layers is None or self._consumer_thread is None:
-            # 初始化不完整是内部错误。
-            raise RuntimeError("async captured-gradient consumer is not configured")
-        # 把仍在 active 的参数 bucket 全部入队。
-        with self._async_lock:
-            # 复制 key 列表，避免遍历时修改 dict。
-            for bucket_index in tuple(self._async_active_states_by_bucket):
-                # 入队当前 active bucket。
-                self._enqueue_active_bucket_locked(bucket_index)
-        # None 是消费线程终止 sentinel。
-        self._ready_layers.put(None)
-        # 等待 CPU Adam 消费线程结束。
-        self._consumer_thread.join()
-        # 标记异步路径已关闭。
-        self._async_closed = True
-        # 消费线程异常时抛出。
-        if self._consumer_error is not None:
-            # 保留原异常作为 cause。
-            raise RuntimeError("Captured-gradient CPU Adam consumer failed") from self._consumer_error
-        # 返回累计 CPU Adam 更新摘要和梯度 slot summary。
-        return CpuAdamWUpdateSummary(
-            updated_tensors=self._async_update_tensors,
-            updated_params=self._async_update_params,
-            step=self._async_update_step,
-        ), self._async_gradient_slot_summaries()
-
-    def _async_gradient_slot_summaries(self) -> tuple[GradientBucketSlot, ...]:
-        # slots 收集异步路径每个参数 bucket 的梯度统计。
-        slots: list[GradientBucketSlot] = []
-        bucket_order = tuple(self._async_expected_names_by_bucket) or tuple(sorted(self._async_tensor_counts_by_bucket))
-        for slot_id, bucket_index in enumerate(bucket_order):
-            tensor_count = int(self._async_tensor_counts_by_bucket.get(int(bucket_index), 0))
-            numel = int(self._async_numel_by_bucket.get(int(bucket_index), 0))
-            if tensor_count <= 0 and numel <= 0:
-                continue
-            layer_index = self._async_bucket_layer_index.get(int(bucket_index), -1)
-            slots.append(
-                GradientBucketSlot(
-                    slot_id=slot_id,
-                    layer_index=int(layer_index),
-                    layer_type=self._async_bucket_layer_type.get(int(bucket_index), "unknown"),
-                    tensor_count=tensor_count,
-                    numel=numel,
-                    bucket_index=int(bucket_index),
-                )
-            )
-        # 返回不可变 summary。
-        return tuple(slots)
-
-    def async_profile_metrics(self) -> dict[str, Any]:
-        # 同步路径没有异步 profile。
-        if self._cpu_optimizer is None:
-            # 返回空 dict。
-            return {}
-        # 返回异步梯度 D2H 和 CPU Adam 指标。
-        return {
-            "bucket_count": int(self._async_bucket_count),
-            "adam_task_count": int(self._async_adam_task_count),
-            "adam_worker_count_max": int(self._async_adam_worker_count_max),
-            "adam_update_chunk_numel": int(self._async_adam_update_chunk_numel),
-            "d2h_event_wait_seconds": float(self._async_d2h_event_wait_seconds),
-            "cpu_adam_seconds": float(self._async_cpu_adam_seconds),
-        }
-
-    def _make_gradient_hook(self, name: str, layer_index: int | None):
-        # hook 在 autograd 生成某个参数梯度时触发。
-        def hook(gradient: torch.Tensor) -> torch.Tensor:
-            # 异步路径把梯度写入预分配 slot。
-            if self._cpu_optimizer is not None:
-                # 返回值仍是原 gradient，用于 autograd 链路。
-                return self._async_gradient_hook(name, layer_index, gradient)
-            # 同步路径 detach 梯度。
-            detached = gradient.detach()
-            # 在 CPU 上分配同形状梯度张量。
-            cpu_gradient = torch.empty(tuple(detached.shape), dtype=detached.dtype, device="cpu")
-            # 同步复制 GPU/CPU 梯度到 CPU。
-            cpu_gradient.copy_(detached, non_blocking=False)
-            # 如果同名梯度已存在则累加。
-            if name in self._gradients:
-                # 支持梯度多次累积。
-                self._gradients[name].add_(cpu_gradient)
-            else:
-                # 首次捕获该参数梯度。
-                self._gradients[name] = cpu_gradient
-            # 统计该层梯度张量数和元素数。
-            if layer_index is not None:
-                # index 是 int 层号。
-                index = int(layer_index)
-                # 张量数加 1。
-                self._tensor_counts_by_layer[index] = self._tensor_counts_by_layer.get(index, 0) + 1
-                # 元素数累加。
-                self._numel_by_layer[index] = self._numel_by_layer.get(index, 0) + int(cpu_gradient.numel())
-            # 清零原梯度，减少 GPU 上梯度残留。
-            gradient.zero_()
-            # 返回被清零的 gradient。
-            return gradient
-
-        # 返回闭包 hook。
-        return hook
-
-    def _async_gradient_hook(self, name: str, layer_index: int | None, gradient: torch.Tensor) -> torch.Tensor:
-        bucket_index = self._async_name_to_bucket_index.get(name)
-        if bucket_index is None:
-            raise RuntimeError(f"Captured gradient parameter is not assigned to a parameter bucket: {name}")
-        ready_state: _CapturedLayerState | None = None
-        index = int(bucket_index)
-        layer_index_value = self._async_bucket_layer_index.get(index)
-        if layer_index_value is None:
-            if layer_index is None:
-                raise RuntimeError(f"Captured gradient bucket is missing layer metadata: bucket={index} name={name}")
-            layer_index_value = int(layer_index)
-        with self._async_lock:
-            if self._async_last_bucket_index is not None and self._async_last_bucket_index != index:
-                for active_index in tuple(self._async_active_states_by_bucket):
-                    if active_index != index:
-                        self._enqueue_active_bucket_locked(active_index)
-            if index in self._async_closed_buckets:
-                raise RuntimeError(
-                    f"Captured gradient arrived after parameter bucket was closed: bucket={index} name={name}")
-            state = self._async_active_states_by_bucket.get(index)
-            if state is None:
-                while self._empty_layer_slots is not None and self._empty_layer_slots.empty() and self._async_active_states_by_bucket:
-                    oldest_bucket = next(iter(self._async_active_states_by_bucket))
-                    self._enqueue_active_bucket_locked(oldest_bucket)
-                state = self._new_state_for_gradient(index)
-                self._async_active_states_by_bucket[index] = state
-            self._async_last_bucket_index = index
-            self._async_last_layer_index = int(layer_index_value)
-            # 同一参数名不能重复捕获。
-            if name in state.gradients:
-                # 重复意味着 hook 触发或累积语义异常。
-                raise RuntimeError(f"Duplicate captured gradient for {name}")
-            # detached 是当前梯度视图。
-            detached = gradient.detach()
-            # required_bytes 是该梯度所需 slot 字节数。
-            required_bytes = int(detached.numel()) * int(detached.element_size())
-            # dst 是预分配 slot storage 中与该梯度同形状/dtype 的视图。
-            dst = _captured_gradient_slot_view(
-                self._captured_slot_storage[state.slot_id],
-                detached,
-                name=name,
-                offset_bytes=state.byte_offset,
-            )
-            # 推进当前 slot 内字节偏移。
-            state.byte_offset += required_bytes
-            # CUDA 梯度走异步 D2H stream。
-            if detached.device.type == "cuda":
-                # CUDA 路径必须有预分配 D2H stream。
-                if state.d2h_stream is None:
-                    # 初始化缺失是内部错误。
-                    raise RuntimeError("CUDA captured-gradient path requires a preallocated D2H stream")
-                # CUDA 路径必须有完成 event。
-                if state.ready_event is None:
-                    # 初始化缺失是内部错误。
-                    raise RuntimeError("CUDA captured-gradient path requires a preallocated ready event")
-                # source_stream 是 autograd 当前 stream。
-                source_stream = torch.cuda.current_stream(detached.device)
-                # 在该 slot 的 D2H stream 上执行复制。
-                with torch.cuda.stream(state.d2h_stream):
-                    # 等待 autograd stream 上梯度写完。
-                    state.d2h_stream.wait_stream(source_stream)
-                    # 异步复制到 pinned CPU dst。
-                    dst.copy_(detached, non_blocking=True)
-                    # 记录 D2H 完成 event。
-                    state.ready_event.record(state.d2h_stream)
-                # 防止 detached storage 在 D2H stream 使用前被释放。
-                detached.record_stream(state.d2h_stream)
-            else:
-                # CPU 梯度直接复制。
-                dst.copy_(detached)
-            # 保存该参数梯度视图。
-            state.gradients[name] = dst
-            # 统计张量数。
-            state.tensor_count += 1
-            # 统计元素数。
-            state.numel += int(dst.numel())
-            # expected_names 是该 bucket 应收到的参数名列表。
-            expected_names = self._async_expected_names_by_bucket.get(index)
-            # 该 bucket 必须属于当前 optimizer 窗口。
-            if expected_names is None:
-                # 否则说明捕获到了错误层。
-                raise RuntimeError(f"Captured gradient bucket is not managed by this optimizer window: {name}")
-            # 捕获张量数不能超过期望数量。
-            if state.tensor_count > len(expected_names):
-                # 说明重复或多余梯度进入 bucket。
-                raise RuntimeError(
-                    "Captured-gradient parameter bucket received too many tensors: "
-                    f"bucket={index} count={state.tensor_count} expected={len(expected_names)}"
-                )
-            # 收齐该 bucket 所有参数梯度时，关闭该 bucket active state。
-            if state.tensor_count == len(expected_names):
-                # 检查是否仍有缺失参数名。
-                missing = set(expected_names) - set(state.gradients)
-                # 如果缺失则报错。
-                if missing:
-                    # 防止 CPU Adam 用不完整梯度更新。
-                    raise RuntimeError(
-                        f"Captured-gradient parameter bucket missing tensors before ready: {sorted(missing)}")
-                # 弹出 active bucket，准备入队。
-                ready_state = self._pop_active_bucket_locked(index)
-        # 锁外入队，避免消费者和 hook 互相阻塞太久。
-        if ready_state is not None:
-            # ready queue 必须存在。
-            if self._ready_layers is None:
-                # 初始化缺失是内部错误。
-                raise RuntimeError("captured-gradient ready queue is not configured")
-            # 把完成 D2H 的层交给 CPU Adam 线程。
-            self._ready_layers.put(ready_state)
-            # 通知 resident runtime：该参数 bucket 的梯度已经完整捕获，可以释放参数 slot。
-            self._notify_bucket_complete(index)
-        # CPU 梯度路径手动清零。
-        if gradient.device.type != "cuda":
-            # CUDA 路径由 post accumulate hook 清 grad。
-            gradient.zero_()
-        # 返回原梯度对象给 autograd。
-        return gradient
-
-    def _pop_active_bucket_locked(self, bucket_index: int) -> "_CapturedLayerState":
-        # 从 active dict 移除指定参数 bucket。
-        state = self._async_active_states_by_bucket.pop(int(bucket_index))
-        # 标记该 bucket 已关闭，后续不应再来梯度。
-        self._async_closed_buckets.add(int(bucket_index))
-        # 兼容旧 layer 统计集合。
-        if state.layer_index >= 0:
-            self._async_closed_layers.add(int(state.layer_index))
-        # 返回 bucket state。
-        return state
-
-    def _enqueue_active_bucket_locked(self, bucket_index: int) -> None:
-        # 弹出 active bucket。
-        state = self._pop_active_bucket_locked(int(bucket_index))
-        # 空 bucket 不能入队。
-        if state.tensor_count <= 0:
-            # 空层说明 hook/调度异常。
-            raise RuntimeError(f"Captured-gradient parameter bucket is empty: bucket={bucket_index}")
-        expected_names = self._async_expected_names_by_bucket.get(int(bucket_index), ())
-        if state.tensor_count != len(expected_names):
-            raise RuntimeError(
-                "Captured-gradient parameter bucket closed before all tensors arrived: "
-                f"bucket={bucket_index} count={state.tensor_count} expected={len(expected_names)}"
-            )
-        # ready queue 必须存在。
-        if self._ready_layers is None:
-            # 初始化缺失是内部错误。
-            raise RuntimeError("captured-gradient ready queue is not configured")
-        # 入队等待 CPU Adam 消费。
-        self._ready_layers.put(state)
-        # 完整 bucket 已交给 CPU Adam，可以通知 resident runtime 释放参数 slot。
-        self._notify_bucket_complete(int(bucket_index))
-
-    def _notify_bucket_complete(self, bucket_index: int) -> None:
-        # pop 保证同一 bucket 的 release callback 只触发一次。
-        callbacks = self._bucket_complete_callbacks.pop(int(bucket_index), ())
-        # 逐个执行 callback；异常会向 autograd/finish_async 暴露。
-        for callback in callbacks:
-            callback()
-
-    def _new_state_for_gradient(self, bucket_index: int) -> "_CapturedLayerState":
-        # empty slot queue 必须存在。
-        if self._empty_layer_slots is None:
-            # 初始化缺失是内部错误。
-            raise RuntimeError("captured-gradient slot queue is not configured")
-        # 获取一个空 slot；没有空 slot 时会阻塞等待消费者释放。
-        slot_id = self._empty_layer_slots.get(block=True)
-        # 取该 slot 对应 D2H stream。
-        d2h_stream = self._d2h_streams_by_slot[slot_id] if self._d2h_streams_by_slot else None
-        # 取该 slot 对应 ready event。
-        ready_event = self._d2h_events_by_slot[slot_id] if self._d2h_events_by_slot else None
-        layer_index = self._async_bucket_layer_index.get(int(bucket_index), -1)
-        layer_type = self._async_bucket_layer_type.get(int(bucket_index), "unknown")
-        # 返回新的 bucket capture state。
-        return _CapturedLayerState(
-            slot_id=slot_id,
-            layer_index=layer_index,
-            layer_type=layer_type,
-            bucket_index=int(bucket_index),
-            d2h_stream=d2h_stream,
-            ready_event=ready_event,
-        )
-
-    def _consume_ready_layers(self) -> None:
-        # 组件缺失时直接返回。
-        if self._ready_layers is None or self._empty_layer_slots is None or self._cpu_optimizer is None:
-            # 同步路径不会启动 consumer。
-            return
-        # advance_step 只在第一批 apply_gradients_parallel 时推进 optimizer step。
-        advance_step = True
-        # 消费线程捕获异常并保存。
-        try:
-            # 持续消费 ready layer。
-            while True:
-                # 从队列中取一个 ready state；None 表示结束。
-                state = self._ready_layers.get()
-                # sentinel 表示 finish_async 已结束提交。
-                if state is None:
-                    # 退出消费线程。
-                    return
-                # CUDA D2H 需要等待 ready event。
-                if state.ready_event is not None:
-                    # 记录等待开始时间。
-                    wait_started = perf_counter()
-                    # 等待 D2H stream 复制完成。
-                    state.ready_event.synchronize()
-                    # 累计 D2H event 等待时间。
-                    self._async_d2h_event_wait_seconds += perf_counter() - wait_started
-                # 记录 CPU Adam 开始时间。
-                adam_started = perf_counter()
-                # 在 CPU 上并行更新该层参数。
-                update = self._cpu_optimizer.apply_gradients_parallel(state.gradients, advance_step=advance_step)
-                # 累计 CPU Adam 耗时。
-                self._async_cpu_adam_seconds += perf_counter() - adam_started
-                # 后续层更新不再推进 step。
-                advance_step = False
-                # 梯度 bucket 数加 1。
-                self._async_bucket_count += 1
-                # 累加更新张量数。
-                self._async_update_tensors += update.updated_tensors
-                # 累加更新参数数。
-                self._async_update_params += update.updated_params
-                # 记录 optimizer step。
-                self._async_update_step = update.step
-                # 累加 CPU Adam task 数。
-                self._async_adam_task_count += int(update.task_count)
-                # 记录最大 worker 数。
-                self._async_adam_worker_count_max = max(self._async_adam_worker_count_max, int(update.worker_count))
-                # 记录 Adam chunk 大小。
-                if update.update_chunk_numel:
-                    # update_chunk_numel 由 CPU Adam 内部策略决定。
-                    self._async_adam_update_chunk_numel = int(update.update_chunk_numel)
-                # 累加该参数 bucket 张量数。
-                if state.bucket_index is not None:
-                    self._async_tensor_counts_by_bucket[state.bucket_index] = self._async_tensor_counts_by_bucket.get(
-                        state.bucket_index, 0) + state.tensor_count
-                    # 累加该参数 bucket 元素数。
-                    self._async_numel_by_bucket[state.bucket_index] = self._async_numel_by_bucket.get(
-                        state.bucket_index, 0) + state.numel
-                # 累加该层张量数。
-                self._async_tensor_counts_by_layer[state.layer_index] = self._async_tensor_counts_by_layer.get(
-                    state.layer_index, 0) + state.tensor_count
-                # 累加该层元素数。
-                self._async_numel_by_layer[state.layer_index] = self._async_numel_by_layer.get(state.layer_index,
-                                                                                               0) + state.numel
-                # 记录该层类型。
-                self._async_layer_types_by_layer[state.layer_index] = state.layer_type
-                # 清空梯度 dict，释放 view 引用。
-                state.gradients.clear()
-                # 把 slot 归还 empty queue。
-                self._empty_layer_slots.put(state.slot_id)
-        except BaseException as exc:
-            # 保存消费线程异常，finish_async 会抛出。
-            self._consumer_error = exc
-
-
-@dataclass(slots=True)
-class _CapturedLayerState:
-    # slot_id 指向预分配梯度 slot。
-    slot_id: int
-    # layer_index 是当前收集的层号。
-    layer_index: int
-    # layer_type 是当前层类型。
-    layer_type: str
-    # bucket_index 是当前收集的参数 bucket 编号。
-    bucket_index: int | None = None
-    # gradients 保存参数名到 CPU slot view 的映射。
-    gradients: dict[str, torch.Tensor] = field(default_factory=dict)
-    # tensor_count 是已捕获张量数。
-    tensor_count: int = 0
-    # numel 是已捕获元素数。
-    numel: int = 0
-    # byte_offset 是 slot storage 中下一个可写字节偏移。
-    byte_offset: int = 0
-    # d2h_stream 是该 slot 的 CUDA D2H stream。
-    d2h_stream: torch.cuda.Stream | None = None
-    # ready_event 是该 slot 的 D2H 完成 event。
-    ready_event: torch.cuda.Event | None = None
-
-
-def _max_optimizer_layer_gradient_slot_bytes(
-        cpu_optimizer: CpuAdamWStateStore,
-        layer_indices: Sequence[int],
-) -> int:
-    # selected 是需要统计的层集合。
-    selected = set(int(index) for index in layer_indices)
-    # bytes_by_layer 按层累计梯度 slot 字节容量。
-    bytes_by_layer: dict[int, int] = {}
-    # 遍历 CPU optimizer 管理的参数名。
-    for name in cpu_optimizer.names:
-        # 从参数名解析层号。
-        layer_index = parameter_layer_index(name)
-        # 跳过非当前窗口层参数。
-        if layer_index is None or int(layer_index) not in selected:
-            # 非主干/其他窗口不占本 slot。
-            continue
-        # tensor 是 CPU 主参数，用它的 shape/dtype 估算梯度占用。
-        tensor = cpu_optimizer.parameter_store.tensor(name)
-        # 按层累加 tensor.numel * element_size。
-        bytes_by_layer[int(layer_index)] = bytes_by_layer.get(int(layer_index), 0) + int(tensor.numel()) * int(
-            tensor.element_size())
-    # max_bytes 是单层最大梯度字节数。
-    max_bytes = max(bytes_by_layer.values(), default=0)
-    # 必须能得到正容量。
-    if max_bytes <= 0:
-        # 否则说明 optimizer 参数名和 layer_indices 不匹配。
-        raise RuntimeError("Captured-gradient bucket cannot determine max layer bytes")
-    # 返回每个 slot 至少需要的字节数。
-    return max_bytes
-
-
-def _max_optimizer_bucket_gradient_slot_bytes(
-        cpu_optimizer: CpuAdamWStateStore,
-        bucket_name_groups: Iterable[Iterable[str]],
-) -> int:
-    max_bytes = 0
-    for names in bucket_name_groups:
-        bucket_bytes = 0
-        for name in names:
-            tensor = cpu_optimizer.parameter_store.tensor(str(name))
-            bucket_bytes += int(tensor.numel()) * int(tensor.element_size())
-        max_bytes = max(max_bytes, bucket_bytes)
-    if max_bytes <= 0:
-        raise RuntimeError("Captured-gradient bucket cannot determine max parameter bucket bytes")
-    return max_bytes
-
-
-def _allocate_captured_gradient_slot_storage(
-        *,
-        capacity_layers: int,
-        slot_bytes: int,
-        pin_memory: bool,
-) -> tuple[torch.Tensor, ...]:
-    # capacity_layers 必须为正。
-    if capacity_layers <= 0:
-        # 0 个 slot 无法捕获梯度。
-        raise ValueError("capacity_layers must be positive")
-    # slot_bytes 必须为正。
-    if slot_bytes <= 0:
-        # 0 字节 slot 无法存梯度。
-        raise ValueError("slot_bytes must be positive")
-    # pinned 内存需要 CUDA 版 torch。
-    if pin_memory and not torch.cuda.is_available():
-        # CPU-only torch 无法分配 pinned CUDA staging。
-        raise RuntimeError("Pinned captured-gradient slots require CUDA-enabled torch")
-    # storage 是 capacity_layers 个 uint8 CPU buffer，每个形状 [slot_bytes]。
-    storage = tuple(
-        torch.empty(
-            int(slot_bytes),
-            dtype=torch.uint8,
-            device="cpu",
-            pin_memory=pin_memory,
-        )
-        for _index in range(capacity_layers)
-    )
-    # 如果要求 pinned，逐个确认真的分配为 pinned。
-    if pin_memory:
-        # 遍历每个 slot。
-        for slot_id, tensor in enumerate(storage):
-            # is_pinned 必须为 True。
-            if not tensor.is_pinned():
-                # 分配失败直接报错，不 fallback。
-                raise RuntimeError(f"Captured-gradient slot {slot_id} allocation is not pinned")
-    # 返回预分配 slot storage。
-    return storage
-
-
-def _captured_gradient_slot_view(
-        storage: torch.Tensor,
-        gradient: torch.Tensor,
-        *,
-        name: str,
-        offset_bytes: int = 0,
-) -> torch.Tensor:
-    # required_bytes 是当前梯度需要的字节数。
-    required_bytes = int(gradient.numel()) * int(gradient.element_size())
-    # offset_bytes 不能为负。
-    if offset_bytes < 0:
-        # 负偏移无效。
-        raise ValueError("offset_bytes cannot be negative")
-    # 检查当前梯度是否会越过 slot capacity。
-    if offset_bytes + required_bytes > int(storage.numel()):
-        # 越界说明单层 slot 估算不足或同层梯度过多。
-        raise RuntimeError(
-            "Captured-gradient bucket slot capacity exceeded: "
-            f"name={name} offset={offset_bytes} needed={required_bytes} capacity={int(storage.numel())}"
-        )
-    # 从 uint8 storage 切出 [required_bytes]，按 gradient.dtype/shape 解释为张量视图。
-    return storage[offset_bytes: offset_bytes + required_bytes].view(gradient.dtype).view(tuple(gradient.shape))
 
 
 @dataclass(frozen=True, slots=True)
@@ -5961,7 +4760,7 @@ def _run_qwen_detached_replay_to_cache(
 
 
 class CpuResidentNonBackboneOptimizer:
-    """为常驻非主干模块提供 CPU AdamW 更新路径。"""
+    """为常驻训练模块提供 CPU AdamW 更新路径。"""
 
     def __init__(
             self,
@@ -5970,14 +4769,14 @@ class CpuResidentNonBackboneOptimizer:
             learning_rate: float,
             master_dtype: torch.dtype,
     ) -> None:
-        # module 是常驻 GPU 的非主干模块集合。
+        # module 是常驻 GPU 的 LoRA/非主干训练模块集合。
         self.module = module
         # names 只包含需要训练的参数名，避免冻结参数进入 CPU AdamW。
         self.names = tuple(name for name, parameter in module.named_parameters() if parameter.requires_grad)
         # 没有可训练参数时，该 optimizer 没有实际意义。
         if not self.names:
             raise ValueError("CpuResidentNonBackboneOptimizer requires trainable parameters")
-        # parameter_store 在 CPU 保存主参数，形状与 module 中对应参数一致。
+        # parameter_store 在 CPU 保存 fp32 主参数，形状与 module 中对应参数一致。
         self.parameter_store = CpuMasterParameterStore.from_model(module, dtype=master_dtype, names=self.names)
         # cpu_optimizer 维护每个参数的 AdamW m/v 状态。
         self.cpu_optimizer = CpuAdamWStateStore(
@@ -6022,7 +4821,7 @@ class CpuResidentNonBackboneOptimizer:
         with (profiler.stage("resident_non_backbone_optimizer.grad_d2h") if profiler is not None else nullcontext()):
             # gradients 中每个张量形状与对应参数相同。
             gradients = {
-                name: parameter.grad.detach().to(device="cpu", non_blocking=True)
+                name: parameter.grad.detach().to(device="cpu", dtype=torch.float32, non_blocking=True)
                 for name, parameter in params.items()
                 if parameter.grad is not None
             }
@@ -6108,31 +4907,11 @@ class CpuResidentNonBackboneOptimizer:
 CpuResidentVisualOptimizer = CpuResidentNonBackboneOptimizer
 
 
-def _apply_captured_layer_gradients(
-        *,
-        capture: _EvictedParameterGradientCapture,
-        layer_indices: Sequence[int],
-        layer_types: Sequence[str],
-        cpu_optimizer: CpuAdamWStateStore,
-        profiler: _TrainStepProfiler | None = None,
-) -> tuple[CpuAdamWUpdateSummary, tuple[GradientBucketSlot, ...]]:
-    # gradients 是 hook 已捕获并搬到 CPU 的参数梯度。
-    gradients = capture.gradients()
-    # 没捕获到梯度时返回空更新。
-    if not gradients:
-        return CpuAdamWUpdateSummary(updated_tensors=0, updated_params=0, step=cpu_optimizer.step), ()
-    # 捕获梯度路径直接交给 CPU AdamW 更新。
-    with (profiler.stage("captured_gradient_cpu_adam_update") if profiler is not None else nullcontext()):
-        update = cpu_optimizer.apply_gradients_parallel(gradients, advance_step=True)
-    # 返回 optimizer 更新摘要和捕获槽位元数据。
-    return update, capture.gradient_slots(layer_indices=layer_indices, layer_types=layer_types)
-
-
 def _qwen_train_step_once(
         *,
         model: GuiVLAModel,
         manager: MultiLayerWindowResidentManager,
-        cpu_optimizer: CpuAdamWStateStore,
+        cpu_optimizer: CpuAdamWStateStore | None,
         schedule: TrainingScheduleConfig,
         train_window,
         layer_types: tuple[str, ...],
@@ -6197,47 +4976,25 @@ def _qwen_train_step_once(
 
     # all_layer_types 描述每层 attention 类型，影响 chunk 切分和 cache adapter。
     all_layer_types = qwen_layer_types(text_model)
-    # gradient_capture 在参数被 evict 前捕获 train window 的梯度。
-    gradient_capture = _EvictedParameterGradientCapture(
-        cpu_optimizer=cpu_optimizer,
-        layer_indices=train_window.layer_indices,
-        layer_types=layer_types,
-        capacity_layers=schedule.gradient_bucket_layers,
-        device=device,
-    )
     # checkpoint_segment_layers 控制 checkpoint/recompute 分段，不超过 resident chunk。
     checkpoint_segment_layers = min(checkpoint_recompute_layers, gpu_resident_chunk_layers)
-    # prefix_segments 是可 checkpoint 的 prefix 分段。
-    prefix_segments = _layer_span_chunks(
+    # backbone_segments 覆盖完整 Qwen 文本主干；base 参数冻结，LoRA 参数通过 autograd 训练。
+    backbone_segments = _layer_span_chunks(
         start=0,
-        end_exclusive=train_window.start,
-        chunk_size=checkpoint_segment_layers,
-        layer_types=all_layer_types,
-    )
-    # train_segments 是当前训练窗口内的可训练层分段。
-    train_segments = _layer_span_chunks(
-        start=train_window.start,
-        end_exclusive=train_window.end_exclusive,
-        chunk_size=checkpoint_segment_layers,
-        layer_types=all_layer_types,
-    )
-    # suffix_segments 是训练窗口之后的层分段。
-    suffix_segments = _layer_span_chunks(
-        start=train_window.end_exclusive,
         end_exclusive=schedule.num_layers,
         chunk_size=checkpoint_segment_layers,
         layer_types=all_layer_types,
     )
     # training_cache_params 是只读 committed prefix cache 包装器。
     training_cache_params = _read_only_qwen_training_cache(cache_params)
-    # prefix_forward 阶段运行训练窗口之前的层。
-    with profiler.stage("prefix_forward"):
-        # prefix 必须保留 autograd 图，让梯度能回传到 embedding、Qwen 原生视觉和 openpilot_like 视觉模块。
+    # backbone_forward 阶段运行完整冻结主干，并让 LoRA/非主干保留梯度路径。
+    with profiler.stage("backbone_forward"):
+        # hidden_states 形状保持 [B, T, hidden]，主干 base 不更新但参与反向传播。
         hidden_states = _run_qwen_checkpointed_chunks(
             manager=manager,
             text_model=text_model,
             hidden_states=hidden_states,
-            segments=prefix_segments,
+            segments=backbone_segments,
             attention_mask=attention_mask,
             text_position_ids=text_position_ids,
             position_embeddings=position_embeddings,
@@ -6245,42 +5002,7 @@ def _qwen_train_step_once(
             keep_resident_on_grad=False,
             cache_params=training_cache_params,
             profiler=profiler,
-            profile_scope="prefix",
-        )
-    # train_window_forward 阶段运行当前可训练层窗口。
-    with profiler.stage("train_window_forward"):
-        # hidden_states 形状保持 [B, T, hidden]，gradient_capture 捕获窗口参数梯度。
-        hidden_states = _run_qwen_checkpointed_chunks(
-            manager=manager,
-            text_model=text_model,
-            hidden_states=hidden_states,
-            segments=train_segments,
-            attention_mask=attention_mask,
-            text_position_ids=text_position_ids,
-            position_embeddings=position_embeddings,
-            resident_chunk_layers=gpu_resident_chunk_layers,
-            keep_resident_on_grad=False,
-            cache_params=training_cache_params,
-            gradient_capture=gradient_capture,
-            profiler=profiler,
-            profile_scope="train",
-        )
-    # suffix_forward 阶段运行训练窗口之后的层。
-    with profiler.stage("suffix_forward"):
-        # suffix 层本身不更新，但为了 loss backward 到 train window 需要保留图。
-        hidden_states = _run_qwen_checkpointed_chunks(
-            manager=manager,
-            text_model=text_model,
-            hidden_states=hidden_states,
-            segments=suffix_segments,
-            attention_mask=attention_mask,
-            text_position_ids=text_position_ids,
-            position_embeddings=position_embeddings,
-            resident_chunk_layers=gpu_resident_chunk_layers,
-            keep_resident_on_grad=False,
-            cache_params=training_cache_params,
-            profiler=profiler,
-            profile_scope="suffix",
+            profile_scope="backbone",
         )
 
     # has_supervised_labels 表示 causal shift 后至少有一个 token 参与 loss。
@@ -6316,21 +5038,6 @@ def _qwen_train_step_once(
         with profiler.stage("loss_to_cpu"):
             loss_value = float(loss.detach().cpu())
 
-        # 异步捕获模式下，等待后台 D2H/CPU AdamW 完成。
-        if gradient_capture.is_async:
-            with profiler.stage("captured_gradient_async_finish"):
-                update, gradient_slots = gradient_capture.finish_async()
-        # 同步捕获模式下，直接使用 hook 捕获的梯度更新。
-        elif gradient_capture.has_gradients:
-            update, gradient_slots = _apply_captured_layer_gradients(
-                capture=gradient_capture,
-                layer_indices=train_window.layer_indices,
-                layer_types=layer_types,
-                cpu_optimizer=cpu_optimizer,
-                profiler=profiler if profiler.enabled else None,
-            )
-        else:
-            raise RuntimeError("No gradients were captured for the supervised train step")
     else:
         # 无监督 token 也要关闭 anomaly 状态。
         if anomaly_enabled:
@@ -6338,19 +5045,6 @@ def _qwen_train_step_once(
         # loss 值固定为 0。
         with profiler.stage("loss_to_cpu"):
             loss_value = 0.0
-        # 如果异步捕获已启动，仍需 finish 释放资源。
-        if gradient_capture.is_async:
-            with profiler.stage("captured_gradient_async_finish"):
-                update, gradient_slots = gradient_capture.finish_async()
-        else:
-            # 没有 backward 时 CPU optimizer 不更新。
-            update = CpuAdamWUpdateSummary(updated_tensors=0, updated_params=0, step=cpu_optimizer.step)
-            # 没有梯度槽位。
-            gradient_slots = ()
-    # captured_gradient_async_profile 记录异步捕获内部耗时。
-    captured_gradient_async_profile = gradient_capture.async_profile_metrics()
-    # 关闭捕获器，释放 hooks 和未消费 slot。
-    gradient_capture.close()
     # resident_update_params 统计视觉/非主干模块更新参数数。
     resident_update_params = 0
     # resident non-backbone optimizer 仅在有监督 loss 时更新。
@@ -6386,29 +5080,9 @@ def _qwen_train_step_once(
         manager.close()
     # profile_metrics 是可写入 metrics.jsonl 的阶段耗时字典。
     profile_metrics = profiler.to_metrics()
-    # 如果捕获器提供异步内部 profile，则合并进统一 metrics。
-    if profile_metrics and captured_gradient_async_profile:
-        # 顶层保留完整异步捕获 profile。
-        profile_metrics["captured_gradient_async"] = captured_gradient_async_profile
-        # stage_seconds 是扁平化阶段耗时表。
-        stage_seconds = dict(profile_metrics.get("stage_seconds", {}))
-        # 记录等待 D2H event 的耗时。
-        stage_seconds["captured_gradient_async.d2h_event_wait"] = float(
-            captured_gradient_async_profile.get("d2h_event_wait_seconds", 0.0)
-        )
-        # 记录异步 CPU AdamW 耗时。
-        stage_seconds["captured_gradient_async.cpu_adam"] = float(
-            captured_gradient_async_profile.get("cpu_adam_seconds", 0.0)
-        )
-        # 写回扩展后的阶段耗时。
-        profile_metrics["stage_seconds"] = stage_seconds
-        # 重算阶段耗时总和。
-        profile_metrics["profiled_stage_seconds_total"] = sum(stage_seconds.values())
     # 返回本 step 的 loss、更新统计、batch 形状和 profile。
     return _QwenTrainStepInternalResult(
         loss=loss_value,
-        update=update,
-        gradient_slots=tuple(gradient_slots),
         resident_update_params=resident_update_params,
         resident_optimizer_state_tensors=_optimizer_state_tensor_count(resident_non_backbone_optimizer),
         resident_optimizer_state_numel=_optimizer_state_numel(resident_non_backbone_optimizer),
@@ -6449,10 +5123,10 @@ def _prepare_qwen_training_inputs(
         frame_indices = None
         dt_buckets = None
     else:
-        # 历史视觉压缩需要 memory_encoder 和 memory_bridge 已经 materialize。
+        # 历史视觉压缩需要 memory_encoder 和 memory_bridge 已经由加载/驻留流程 materialize。
         if _module_has_meta_parameters(model.memory_encoder) or _module_has_meta_parameters(model.memory_bridge):
             raise RuntimeError(
-                "GUI visual modules are still on meta device; build GuiVLAModel with materialize_gui_modules=True")
+                "GUI visual modules are still on meta device; load resident non-backbone parameters before visual history forward")
         # history_clips 形状通常为 [B, M, C, H, W] 或已打包的视觉 clip 张量。
         history_clips = batch.history_clips.to(device=device)
         # frame_indices 记录每个历史视觉 token 对应的源帧序号。
@@ -6464,7 +5138,7 @@ def _prepare_qwen_training_inputs(
             _module_has_meta_parameters(model.memory_encoder) or _module_has_meta_parameters(model.memory_bridge)
     ):
         raise RuntimeError(
-            "GUI visual modules are still on meta device; build GuiVLAModel with materialize_gui_modules=True")
+            "GUI visual modules are still on meta device; load resident non-backbone parameters before visual history forward")
     # embedding_weight 用来确定 Qwen 输入 embedding 的目标浮点 dtype。
     embedding_weight = model.qwen.get_input_embeddings().weight
     # target_dtype 通常是 bf16/fp16，非浮点权重退回 fp32。
@@ -6478,7 +5152,7 @@ def _prepare_qwen_training_inputs(
         if _module_needs_device_dtype_transfer(model.memory_bridge, device=device, dtype=target_dtype):
             model.memory_bridge.to(device=device, dtype=target_dtype)
     # 调用统一输入构造器，输出 hidden_states [B, T, hidden] 和 position_ids。
-    return prepare_qwen_layerwise_inputs_embeds(
+    return prepare_gui_vla_inputs_embeds(
         model,
         # input_ids 形状为 [B, T]。
         input_ids=input_ids,
@@ -6776,10 +5450,19 @@ def _resident_qwen_text_modules(model: GuiVLAModel) -> tuple[tuple[str, torch.nn
 def _build_resident_non_backbone_modules(
         model: GuiVLAModel,
 ) -> torch.nn.ModuleDict:
-    # modules 收集需要常驻设备的非主干模块。
+    # modules 收集需要常驻设备的非主干模块和 LoRA adapter。
     modules: dict[str, torch.nn.Module] = {}
     # Qwen token embedding/final norm/lm_head 是输出 token 正确收敛所需的非主干参数。
     modules.update(dict(_resident_qwen_text_modules(model)))
+    # Qwen 文本 LoRA adapter 虽然挂在主干层路径下，但属于 resident 训练参数。
+    lora_modules: dict[str, torch.nn.Module] = {}
+    named_modules = dict(model.named_modules())
+    for module_name in iter_lora_module_names(model):
+        # ModuleDict key 不能包含点号，使用稳定替换保持 checkpoint 命名可恢复。
+        lora_modules[module_name.replace(".", "__")] = named_modules[module_name]
+    if lora_modules:
+        # qwen_text_lora 下保存全部 LoRA 参数，不进入主干 safetensors store。
+        modules["qwen_text_lora"] = torch.nn.ModuleDict(lora_modules)
     # openpilot_like 历史视觉编码器和 bridge 默认参与生产训练。
     modules["memory_encoder"] = model.memory_encoder
     modules["memory_bridge"] = model.memory_bridge
@@ -6820,6 +5503,11 @@ def _prepare_resident_non_backbone_training(
     # Qwen 原生视觉 tower 若存在，也属于必训非主干集合，必须已经 materialize。
     if isinstance(qwen_visual, torch.nn.Module) and _module_has_meta_parameters(qwen_visual):
         raise RuntimeError("Qwen native visual module must be materialized before resident non-backbone training")
+    # LoRA adapter 参数必须是已 materialize 的 resident 参数，不能留在 meta。
+    for module_name in iter_lora_module_names(model):
+        module = dict(model.named_modules())[module_name]
+        if _module_has_meta_parameters(module):
+            raise RuntimeError(f"Qwen LoRA module must be materialized before resident training: {module_name}")
     # 构造需要 resident 训练的模块集合。
     resident_non_backbone_modules = _build_resident_non_backbone_modules(model)
     # 常驻非主干模块迁移到训练设备，dtype 与 Qwen embedding 保持一致。
@@ -6831,7 +5519,7 @@ def _prepare_resident_non_backbone_training(
     optimizer = CpuResidentNonBackboneOptimizer(
         resident_non_backbone_modules,
         learning_rate=learning_rate,
-        master_dtype=dtype,
+        master_dtype=torch.float32,
     )
     # 初始化后清空梯度。
     optimizer.zero_grad(set_to_none=True)
@@ -6890,8 +5578,8 @@ def _load_resident_module_state(
     # checkpoint 格式必须是 dict。
     if not isinstance(module_state, dict):
         raise ValueError("resident_training_state must contain a module_state dictionary")
-    # 加载 resident 模块权重。
-    module.load_state_dict(module_state)
+    # 加载 resident 模块权重；旧 checkpoint 可能没有新增 LoRA 键，缺失时保留初始化。
+    module.load_state_dict(module_state, strict=False)
 
 
 def _load_resident_training_state(

@@ -10,30 +10,45 @@ from torch.utils.checkpoint import checkpoint
 
 @dataclass(frozen=True, slots=True)
 class OpenpilotLikeVisionConfig:
+  # input_channels=12 表示历史视觉压缩输入按 12 通道 clip 组织，而不是 RGB 3 通道单帧。
   input_channels: int = 12
+  # image_height/image_width 是 openpilot_like 历史视觉编码器固定训练分辨率。
   image_height: int = 384
   image_width: int = 672
+  # stem_channels 是第一层 stride=4 卷积后的通道宽度 C0。
   stem_channels: int = 192
+  # stage0_blocks 是 stem 分辨率上的 ConvMixer block 数。
   stage0_blocks: int = 4
+  # stage1_channels/stage1_blocks 是 H/8,W/8 分辨率上的卷积混合阶段。
   stage1_channels: int = 384
   stage1_blocks: int = 12
+  # stage2_channels/stage2_blocks/stage2_heads 是 H/16,W/16 分辨率上的 attention 阶段。
   stage2_channels: int = 768
   stage2_blocks: int = 12
   stage2_heads: int = 24
+  # stage3_channels/stage3_blocks/stage3_heads 是 H/32,W/32 分辨率上的最终 attention 阶段。
   stage3_channels: int = 1024
   stage3_blocks: int = 8
   stage3_heads: int = 32
+  # output_hidden_dim 是每个历史 clip 编码后的 memory 向量宽度 D_mem。
   output_hidden_dim: int = 4096
+  # encoder_mlp_dim 是最终池化向量进入输出 MLP 的中间维度。
   encoder_mlp_dim: int = 8192
+  # training_clip_chunk_size 控制训练时把 B*M 个历史 clip 分块编码，降低激活峰值。
   training_clip_chunk_size: int = 1
 
 
 @dataclass(frozen=True, slots=True)
 class VisualMemoryBridgeConfig:
+  # memory_hidden_dim 必须等于 OpenpilotLikeVisionConfig.output_hidden_dim。
   memory_hidden_dim: int = 4096
+  # qwen_hidden_dim 是 bridge 输出宽度，必须与目标 Qwen 文本 embedding hidden 对齐。
   qwen_hidden_dim: int = 2048
+  # bridge_hidden_dim 是 memory -> Qwen hidden 两层投影之间的中间维度。
   bridge_hidden_dim: int = 4096
+  # max_memory_slots 是 frame_index_embedding 可表达的最大历史 memory slot 数。
   max_memory_slots: int = 4096
+  # dt_bucket_count 是历史帧间隔离散 bucket 的数量。
   dt_bucket_count: int = 11
 
 
@@ -45,8 +60,11 @@ class LayerNorm2d(nn.Module):
     self.eps = eps
 
   def forward(self, x: torch.Tensor) -> torch.Tensor:
+    # x: [B, C, H, W]，LayerNorm 只能直接规范化最后一维，所以先换成 [B, H, W, C]。
     x = x.permute(0, 2, 3, 1)
+    # 在通道维 C 上做 LayerNorm，形状保持 [B, H, W, C]。
     x = F.layer_norm(x, (x.shape[-1],), self.weight, self.bias, self.eps)
+    # 还原卷积路径布局，输出 [B, C, H, W]。
     return x.permute(0, 3, 1, 2)
 
 
@@ -57,7 +75,9 @@ class RMSNorm(nn.Module):
     self.eps = eps
 
   def forward(self, x: torch.Tensor) -> torch.Tensor:
+    # x: [..., D]，最后一维做 RMSNorm，前面的 batch/token 维保持不变。
     variance = x.pow(2).mean(dim=-1, keepdim=True)
+    # 输出形状仍为 [..., D]。
     return x * torch.rsqrt(variance + self.eps) * self.weight
 
 
@@ -81,7 +101,9 @@ class ConvMixerBlock(nn.Module):
     )
 
   def forward(self, x: torch.Tensor) -> torch.Tensor:
+    # x: [B, C, H, W]；token_mixer 是 1x1 -> depthwise 7x7 -> 1x1，输出仍为 [B, C, H, W]。
     y = x + self.token_mixer(self.token_norm(x))
+    # channel_mlp 只混合通道维 C，空间 H/W 不变，最终输出 [B, C, H, W]。
     return y + self.channel_mlp(self.channel_norm(y))
 
 
@@ -104,13 +126,21 @@ class AttentionBlock(nn.Module):
     )
 
   def forward(self, x: torch.Tensor) -> torch.Tensor:
+    # x: [B, N, C]，N 是展平后的空间 token 数，C 是当前 stage 通道宽度。
     batch, tokens, channels = x.shape
+    # attention 前 LayerNorm 保持 [B, N, C]。
     a = self.attn_norm(x)
+    # qkv: [B, N, C] -> [B, N, 3, H, Dh]。
     qkv = self.qkv(a).view(batch, tokens, 3, self.heads, self.head_dim)
+    # q/k/v: [B, H, N, Dh]，适配 scaled_dot_product_attention。
     q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)
+    # attention 输出 [B, H, N, Dh]。
     a = F.scaled_dot_product_attention(q, k, v, dropout_p=0.0, is_causal=False)
+    # 合并 head，恢复为 [B, N, C]。
     a = a.transpose(1, 2).contiguous().view(batch, tokens, channels)
+    # attention 残差后仍为 [B, N, C]。
     y = x + self.proj(a)
+    # MLP 按 token 逐位置执行 [B, N, C] -> [B, N, 4C] -> [B, N, C]。
     return y + self.mlp(self.mlp_norm(y))
 
 
@@ -154,9 +184,12 @@ class OpenpilotLikeVisionEncoder(nn.Module):
 
   def forward(self, history_clips: torch.Tensor) -> torch.Tensor:
     if history_clips.ndim == 5:
+      # history_clips: [B, M, C, H, W]，先把历史槽位 M 合并到 batch 维做视觉编码。
       batch, memory, channels, height, width = history_clips.shape
+      # x: [B*M, C, H, W]。
       x = history_clips.reshape(batch * memory, channels, height, width)
     elif history_clips.ndim == 4:
+      # 已经是扁平输入 [B*M, C, H, W] 时，按 M=1 处理。
       batch, memory = history_clips.shape[0], 1
       x = history_clips
     else:
@@ -170,12 +203,15 @@ class OpenpilotLikeVisionEncoder(nn.Module):
     if chunk_size <= 0:
       raise ValueError("training_clip_chunk_size must be positive")
     if int(x.shape[0]) > chunk_size:
+      # 每个 chunk 输入 [chunk, C, H, W]，输出 [chunk, D_mem]，最后拼回 [B*M, D_mem]。
       encoded = [self._forward_flat_checkpointed(chunk, compute_dtype=compute_dtype) for chunk in x.split(chunk_size, dim=0)]
       x = torch.cat(encoded, dim=0)
     else:
+      # x: [B*M, C, H, W] -> [B*M, D_mem]。
       x = self._forward_flat_checkpointed(x, compute_dtype=compute_dtype)
     if memory == 1 and history_clips.ndim == 4:
       return x
+    # 恢复历史槽位维度，输出 [B, M, D_mem]。
     return x.reshape(batch, memory, self.config.output_hidden_dim)
 
   def _forward_flat_checkpointed(self, x: torch.Tensor, *, compute_dtype: torch.dtype) -> torch.Tensor:
@@ -187,32 +223,46 @@ class OpenpilotLikeVisionEncoder(nn.Module):
     return self._forward_flat(x, compute_dtype=compute_dtype)
 
   def _forward_flat(self, x: torch.Tensor, *, compute_dtype: torch.dtype) -> torch.Tensor:
+    # x: [N, C_in, H, W]，N=B*M。
     if not torch.is_floating_point(x):
+      # uint8/整数帧归一化到 [-1, 1]，形状不变。
       x = x.to(dtype=compute_dtype).div(127.5).sub(1.0)
     else:
       x = x.to(dtype=compute_dtype)
+    # stem stride=4: [N, C_in, H, W] -> [N, C0, H/4, W/4]；stage0 保持该形状。
     x = self._run_blocks(self.stage0, self.stem(x))
+    # down1 stride=2: [N, C0, H/4, W/4] -> [N, C1, H/8, W/8]；stage1 保持该形状。
     x = self._run_blocks(self.stage1, self.down1(x))
+    # down2 stride=2: [N, C1, H/8, W/8] -> [N, C2, H/16, W/16]。
     x = self.down2(x)
 
     bmix, channels, height, width = x.shape
+    # flatten 空间网格: [N, C2, H2, W2] -> [N, H2*W2, C2]，进入 transformer-style attention。
     x = x.flatten(2).transpose(1, 2)
     if x.shape[1] != self.stage2_pos.shape[1]:
       raise ValueError(f"Stage2 token count {x.shape[1]} != positional table {self.stage2_pos.shape[1]}")
     x = x + self.stage2_pos.to(device=x.device, dtype=x.dtype)
+    # stage2 attention blocks 保持 [N, H2*W2, C2]。
     x = self._run_blocks(self.stage2, x)
 
+    # 还原卷积布局: [N, H2*W2, C2] -> [N, C2, H2, W2]。
     x = x.transpose(1, 2).reshape(bmix, channels, height, width)
+    # down3 stride=2: [N, C2, H2, W2] -> [N, C3, H3, W3]。
     x = self.down3(x)
     bmix, channels, height, width = x.shape
+    # 再次展平为 token 序列: [N, C3, H3, W3] -> [N, H3*W3, C3]。
     x = x.flatten(2).transpose(1, 2)
     if x.shape[1] != self.stage3_pos.shape[1]:
       raise ValueError(f"Stage3 token count {x.shape[1]} != positional table {self.stage3_pos.shape[1]}")
     x = x + self.stage3_pos.to(device=x.device, dtype=x.dtype)
+    # stage3 attention blocks 保持 [N, H3*W3, C3]。
     x = self._run_blocks(self.stage3, x)
 
+    # 对空间 token 做平均池化: [N, H3*W3, C3] -> [N, C3]。
     x = x.mean(dim=1)
+    # 输出 MLP: [N, C3] -> [N, encoder_mlp_dim] -> [N, D_mem]。
     x = self.out_mlp(self.out_norm(x))
+    # L2 normalize 不改变形状，输出 [N, D_mem]。
     x = F.normalize(x, p=2, dim=-1)
     return x
 
@@ -240,6 +290,7 @@ class VisualMemoryBridge(nn.Module):
     frame_indices: torch.Tensor | None = None,
     dt_buckets: torch.Tensor | None = None,
   ) -> torch.Tensor:
+    # visual_memory_raw: [B, M, D_mem]，M 是历史视觉槽位数。
     if visual_memory_raw.ndim != 3:
       raise ValueError("visual_memory_raw must be B x M x D")
     batch, memory, _ = visual_memory_raw.shape
@@ -255,11 +306,17 @@ class VisualMemoryBridge(nn.Module):
     if dt_buckets.shape != (batch, memory):
       raise ValueError(f"dt_buckets shape {tuple(dt_buckets.shape)} != {(batch, memory)}")
 
+    # norm 保持 [B, M, D_mem]。
     v = self.norm(visual_memory_raw)
+    # proj1: [B, M, D_mem] -> [B, M, D_bridge]。
     v = F.silu(self.proj1(v))
+    # proj2: [B, M, D_bridge] -> [B, M, D_qwen]。
     v = self.proj2(v)
+    # out_norm 保持 [B, M, D_qwen]。
     v = self.out_norm(v)
+    # type/frame/dt embedding 都 broadcast 到 [B, M, D_qwen] 后相加。
     v = v + self.type_embedding.to(device=device, dtype=v.dtype)
     v = v + self.frame_index_embedding(frame_indices.clamp(0, self.config.max_memory_slots - 1)).to(dtype=v.dtype)
     v = v + self.frame_dt_embedding(dt_buckets.clamp(0, self.config.dt_bucket_count - 1)).to(dtype=v.dtype)
+    # 输出 [B, M, D_qwen]，可直接写入 GUI memory pad token 的 embedding 位置。
     return v

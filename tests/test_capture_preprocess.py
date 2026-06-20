@@ -78,7 +78,7 @@ def test_rgb_frame_to_qwen_native_image_features_builds_patch_tensor():
   assert features.pixel_values.max() <= 1.0
 
 
-def test_qwen_native_image_features_upscales_tiny_test_frames():
+def test_qwen_native_image_features_upscales_small_test_frames():
   frame = np.full((4, 8, 3), 128, dtype=np.uint8)
 
   features = rgb_frame_to_qwen_native_image_features(frame)

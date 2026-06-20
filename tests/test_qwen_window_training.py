@@ -1,14 +1,12 @@
 import pytest
 import torch
-import inspect
 from torch.nn import functional as F
-from types import MethodType, SimpleNamespace
+from types import SimpleNamespace
 
 import guipilot.training.qwen_window_training as training_mod
 from guipilot.data import GuiTextPairBatch
 from guipilot.data.text_pair import IGNORE_INDEX
 from guipilot.models.gui_tokens import GUI_FRAME_MEMORY_PAD_ID, gui_token_id
-from guipilot.training.cpu_adamw import CpuAdamWUpdateSummary
 from guipilot.training.metrics import load_training_metrics_jsonl
 from guipilot.training.parameter_store import CpuMasterParameterStore
 from guipilot.training.async_pipeline import LayerParameterTransferPool
@@ -16,14 +14,11 @@ from guipilot.training.resident_window import MultiLayerWindowResidentManager
 from guipilot.training.safetensors_manifest import LayerWindowLoadPlan
 from guipilot.training.schedule import TrainingScheduleConfig
 from guipilot.training.qwen_window_training import (
-  build_qwen_schedule_resume_plan,
   _QwenTrainStepInternalResult,
   _layer_span_chunks,
   _local_layer_span_chunks,
   _masked_causal_lm_loss,
   _masked_causal_lm_loss_from_hidden,
-  _EvictedParameterGradientCapture,
-  _apply_captured_layer_gradients,
   _prefetch_future_chunks,
   _prepare_qwen_training_inputs_embeds,
   _prepare_resident_non_backbone_training,
@@ -33,10 +28,8 @@ from guipilot.training.qwen_window_training import (
   _run_qwen_no_grad_chunks,
   _run_qwen_window_layers,
   run_qwen_window_training_loop,
-  train_qwen_schedule,
   train_qwen_rotating_schedule,
 )
-from tests.tiny_vla import build_tiny_gui_vla_model
 
 
 class StaticBatchCycler:
@@ -53,6 +46,14 @@ class StaticBatchCycler:
   def batch_for_step(self, step: int) -> GuiTextPairBatch:
     del step
     return self.batch
+
+
+def patch_fake_lora_attachment(monkeypatch) -> None:
+  monkeypatch.setattr(
+    training_mod,
+    "attach_qwen_text_qkv_lora",
+    lambda model, rank: SimpleNamespace(rank=rank, module_names=(), parameter_count=0),
+  )
 
 
 def test_masked_causal_lm_loss_uses_shifted_target_tokens_only():
@@ -139,40 +140,6 @@ def test_masked_causal_lm_loss_from_hidden_requires_cuda_when_fused_is_forced():
 
   with pytest.raises(RuntimeError, match="requires CUDA"):
     _masked_causal_lm_loss_from_hidden(hidden_states, lm_head, labels, require_fused=True)
-
-
-def test_prepare_qwen_training_inputs_skips_redundant_visual_module_to():
-  model = build_tiny_gui_vla_model()
-  encoder_to = model.memory_encoder.to
-  bridge_to = model.memory_bridge.to
-  model.memory_encoder.to_calls = 0
-  model.memory_bridge.to_calls = 0
-
-  def counting_encoder_to(self, *args, **kwargs):
-    self.to_calls += 1
-    return encoder_to(*args, **kwargs)
-
-  def counting_bridge_to(self, *args, **kwargs):
-    self.to_calls += 1
-    return bridge_to(*args, **kwargs)
-
-  model.memory_encoder.to = MethodType(counting_encoder_to, model.memory_encoder)
-  model.memory_bridge.to = MethodType(counting_bridge_to, model.memory_bridge)
-  input_ids = torch.tensor([[GUI_FRAME_MEMORY_PAD_ID, 10]], dtype=torch.long)
-  batch = GuiTextPairBatch(
-    input_ids=input_ids,
-    labels=torch.full_like(input_ids, IGNORE_INDEX),
-    attention_mask=torch.ones_like(input_ids),
-    context_lengths=(1,),
-    target_lengths=(1,),
-    target_chunk_starts=(0,),
-    history_clips=torch.randint(0, 255, (1, 1, 12, 32, 64), dtype=torch.uint8),
-  )
-
-  _prepare_qwen_training_inputs_embeds(model, batch, input_ids=input_ids, device=torch.device("cpu"))
-
-  assert model.memory_encoder.to_calls == 0
-  assert model.memory_bridge.to_calls == 0
 
 
 def test_local_layer_span_chunks_use_parent_local_layer_types():
@@ -359,152 +326,6 @@ def test_grad_chunks_can_disable_checkpoint_recompute_for_suffix_like_path():
   assert [event[2] for event in evicted] == [0, 1, 2]
 
 
-def test_checkpointed_train_chunks_capture_gradients_while_evicting_backward_layers():
-  text_model = FakeTrainableQwenTextModel(layer_count=2)
-  root = FakeTrainableQwenRoot(text_model)
-  manager = FakeGradientCaptureResidentManager(root)
-  hidden_states = torch.ones((1, 2, 3), requires_grad=True)
-  attention_mask = torch.ones((1, 2), dtype=torch.long)
-  text_position_ids = torch.arange(2, dtype=torch.long).view(1, -1)
-  position_embeddings = (torch.zeros_like(hidden_states), torch.zeros_like(hidden_states))
-  segments = _layer_span_chunks(
-    start=0,
-    end_exclusive=2,
-    chunk_size=2,
-    layer_types=("linear_attention", "linear_attention"),
-  )
-  capture = _EvictedParameterGradientCapture()
-
-  output = _run_qwen_checkpointed_chunks(
-    manager=manager,
-    text_model=text_model,
-    hidden_states=hidden_states,
-    segments=segments,
-    attention_mask=attention_mask,
-    text_position_ids=text_position_ids,
-    position_embeddings=position_embeddings,
-    resident_chunk_layers=1,
-    keep_resident_on_grad=False,
-    gradient_capture=capture,
-  )
-  output.sum().backward()
-
-  forward_evictions = [event for event in manager.events if event == ("evict", False, 0) or event == ("evict", False, 1)]
-  backward_evictions = [event for event in manager.events if event == ("evict", True, 0) or event == ("evict", True, 1)]
-  assert forward_evictions == [("evict", False, 0), ("evict", False, 1)]
-  assert backward_evictions == [("evict", True, 0), ("evict", True, 1)]
-  gradients = capture.gradients()
-  assert set(gradients) == {
-    "qwen.model.language_model.layers.0.weight",
-    "qwen.model.language_model.layers.1.weight",
-  }
-  assert all(gradient.device.type == "cpu" for gradient in gradients.values())
-
-  store = CpuMasterParameterStore.from_model(root, dtype=torch.float32)
-  before = store.tensor("qwen.model.language_model.layers.0.weight").clone()
-  optimizer = training_mod.CpuAdamWStateStore(
-    store,
-    store.names,
-    training_mod.CpuAdamWConfig(learning_rate=0.01, weight_decay=0.0),
-  )
-  update, slots = _apply_captured_layer_gradients(
-    capture=capture,
-    layer_indices=(0, 1),
-    layer_types=("linear_attention", "linear_attention"),
-    cpu_optimizer=optimizer,
-  )
-
-  assert update.updated_tensors == 2
-  assert update.step == 1
-  assert [slot.tensor_count for slot in slots] == [1, 1]
-  assert not torch.equal(store.tensor("qwen.model.language_model.layers.0.weight"), before)
-  capture.close()
-
-
-def test_async_captured_gradient_consumer_updates_cpu_store_with_bounded_bucket():
-  text_model = FakeTrainableQwenTextModel(layer_count=2)
-  root = FakeTrainableQwenRoot(text_model)
-  store = CpuMasterParameterStore.from_model(root, dtype=torch.float32)
-  optimizer = training_mod.CpuAdamWStateStore(
-    store,
-    store.names,
-    training_mod.CpuAdamWConfig(learning_rate=0.01, weight_decay=0.0),
-  )
-  manager = FakeGradientCaptureResidentManager(root)
-  capture = _EvictedParameterGradientCapture(
-    cpu_optimizer=optimizer,
-    layer_indices=(0, 1),
-    layer_types=("linear_attention", "linear_attention"),
-    capacity_layers=1,
-    device=torch.device("cpu"),
-  )
-  expected_slot_bytes = max(
-    store.bucket_storage(bucket.index).numel()
-    for bucket in store.bucket_layout.buckets
-    if bucket.layer_indices
-  )
-  assert capture._captured_slot_bytes == expected_slot_bytes
-  assert len(capture._captured_slot_storage) == 1
-  assert capture._captured_slot_storage[0].numel() == expected_slot_bytes
-  before = store.tensor("qwen.model.language_model.layers.0.weight").clone()
-  hidden_states = torch.ones((1, 2, 3), requires_grad=True)
-  attention_mask = torch.ones((1, 2), dtype=torch.long)
-  text_position_ids = torch.arange(2, dtype=torch.long).view(1, -1)
-  position_embeddings = (torch.zeros_like(hidden_states), torch.zeros_like(hidden_states))
-  segments = _layer_span_chunks(
-    start=0,
-    end_exclusive=2,
-    chunk_size=2,
-    layer_types=("linear_attention", "linear_attention"),
-  )
-
-  output = _run_qwen_checkpointed_chunks(
-    manager=manager,
-    text_model=text_model,
-    hidden_states=hidden_states,
-    segments=segments,
-    attention_mask=attention_mask,
-    text_position_ids=text_position_ids,
-    position_embeddings=position_embeddings,
-    resident_chunk_layers=1,
-    keep_resident_on_grad=False,
-    gradient_capture=capture,
-  )
-  output.sum().backward()
-  update, slots = capture.finish_async()
-  async_profile = capture.async_profile_metrics()
-  capture.close()
-
-  assert update.step == 1
-  assert update.updated_tensors == 2
-  expected_bucket_indices = store.bucket_indices_for_layers([0, 1])
-  assert [slot.bucket_index for slot in slots] == list(expected_bucket_indices)
-  assert [slot.layer_index for slot in slots] == [
-    store.bucket_layout.buckets[bucket_index].layer_indices[0]
-    for bucket_index in expected_bucket_indices
-  ]
-  assert [slot.tensor_count for slot in slots] == [
-    len(store.bucket_names(bucket_index))
-    for bucket_index in expected_bucket_indices
-  ]
-  assert async_profile["bucket_count"] == len(expected_bucket_indices)
-  assert async_profile["adam_task_count"] == update.updated_tensors
-  assert async_profile["adam_worker_count_max"] >= 1
-  assert async_profile["adam_update_chunk_numel"] > 0
-  assert async_profile["cpu_adam_seconds"] >= 0.0
-  assert async_profile["d2h_event_wait_seconds"] >= 0.0
-  assert not torch.equal(store.tensor("qwen.model.language_model.layers.0.weight"), before)
-
-
-def test_cuda_captured_gradient_hook_enqueues_d2h_without_waiting_on_backward_stream():
-  source = inspect.getsource(_EvictedParameterGradientCapture._async_gradient_hook)
-
-  assert "detached.record_stream(state.d2h_stream)" in source
-  assert "source_stream.wait_event(copy_event)" not in source
-  assert "torch.cuda.Stream" not in source
-  assert "torch.cuda.Event" not in source
-
-
 def test_qwen_train_step_cleanup_default_avoids_aggressive_global_cleanup(monkeypatch):
   events = []
   monkeypatch.setattr(training_mod.gc, "collect", lambda: events.append("gc"))
@@ -546,204 +367,6 @@ def test_train_profile_step_limit_allows_unbounded_when_unset(monkeypatch):
   monkeypatch.delenv("GUIPILOT_TRAIN_PROFILE_STEPS", raising=False)
 
   assert training_mod._train_profile_enabled_for_loop_step(1000) is True
-
-
-def test_async_captured_gradient_bucket_groups_multiple_tensors_per_layer():
-  class TwoTensorLayer(torch.nn.Module):
-    def __init__(self) -> None:
-      super().__init__()
-      self.layer_type = "linear_attention"
-      self.weight = torch.nn.Parameter(torch.eye(3))
-      self.bias = torch.nn.Parameter(torch.ones(3))
-
-    def forward(self, hidden_states, **kwargs):
-      del kwargs
-      return hidden_states + torch.matmul(hidden_states, self.weight) * 0.01 + self.bias.view(1, 1, 3) * 0.01
-
-  class TwoTensorTextModel(torch.nn.Module):
-    def __init__(self) -> None:
-      super().__init__()
-      self.layers = torch.nn.ModuleList([TwoTensorLayer()])
-
-    def _update_linear_attn_mask(self, attention_mask, past_key_values=None):
-      del attention_mask, past_key_values
-      return None
-
-  class TwoTensorManager(FakeGradientCaptureResidentManager):
-    def materialize_layer_window(self, window):
-      self.events.append(("materialize", torch.is_grad_enabled(), window.layer_indices))
-      return SimpleNamespace(
-        window=window,
-        names=(
-          "qwen.model.language_model.layers.0.weight",
-          "qwen.model.language_model.layers.0.bias",
-        ),
-      )
-
-  text_model = TwoTensorTextModel()
-  root = FakeTrainableQwenRoot(text_model)
-  store = CpuMasterParameterStore.from_model(root, dtype=torch.float32)
-  optimizer = training_mod.CpuAdamWStateStore(
-    store,
-    store.names,
-    training_mod.CpuAdamWConfig(learning_rate=0.01, weight_decay=0.0),
-  )
-  capture = _EvictedParameterGradientCapture(
-    cpu_optimizer=optimizer,
-    layer_indices=(0,),
-    layer_types=("linear_attention",),
-    capacity_layers=1,
-    device=torch.device("cpu"),
-  )
-  hidden_states = torch.ones((1, 2, 3), requires_grad=True)
-  attention_mask = torch.ones((1, 2), dtype=torch.long)
-  text_position_ids = torch.arange(2, dtype=torch.long).view(1, -1)
-  position_embeddings = (torch.zeros_like(hidden_states), torch.zeros_like(hidden_states))
-
-  output = _run_qwen_checkpointed_chunks(
-    manager=TwoTensorManager(root),
-    text_model=text_model,
-    hidden_states=hidden_states,
-    segments=_layer_span_chunks(
-      start=0,
-      end_exclusive=1,
-      chunk_size=1,
-      layer_types=("linear_attention",),
-    ),
-    attention_mask=attention_mask,
-    text_position_ids=text_position_ids,
-    position_embeddings=position_embeddings,
-    resident_chunk_layers=1,
-    keep_resident_on_grad=False,
-    gradient_capture=capture,
-  )
-  output.sum().backward()
-  update, slots = capture.finish_async()
-  capture.close()
-
-  assert update.updated_tensors == 2
-  assert len(slots) == 1
-  assert slots[0].layer_index == 0
-  assert slots[0].bucket_index == 0
-  assert slots[0].tensor_count == 2
-  assert slots[0].numel == 12
-
-
-def test_checkpointed_lazy_bucket_runtime_rolls_slots_through_backward_recompute():
-  class TwoBucketLayer(torch.nn.Module):
-    def __init__(self, *, device: str | torch.device | None = None) -> None:
-      super().__init__()
-      self.layer_type = "linear_attention"
-      self.first = torch.nn.Linear(2, 2, bias=False, device=device)
-      self.second = torch.nn.Linear(2, 2, bias=False, device=device)
-
-    def forward(self, hidden_states, **kwargs):
-      del kwargs
-      return self.second(self.first(hidden_states))
-
-  class TwoBucketTextModel(torch.nn.Module):
-    def __init__(self, *, device: str | torch.device | None = None) -> None:
-      super().__init__()
-      self.layers = torch.nn.ModuleList([TwoBucketLayer(device=device)])
-
-    def _update_linear_attn_mask(self, attention_mask, past_key_values=None):
-      del attention_mask, past_key_values
-      return None
-
-  source_text_model = TwoBucketTextModel()
-  target_text_model = TwoBucketTextModel(device="meta")
-  with torch.no_grad():
-    source_text_model.layers[0].first.weight.copy_(torch.eye(2) * 2.0)
-    source_text_model.layers[0].second.weight.copy_(torch.eye(2) * 3.0)
-  source_root = FakeTrainableQwenRoot(source_text_model)
-  target_root = FakeTrainableQwenRoot(target_text_model)
-  full_store = CpuMasterParameterStore.from_model(
-    source_root,
-    dtype=torch.float32,
-    bucket_max_bytes=16,
-  )
-
-  def store_factory(window):
-    names = full_store.names_for_layers(window.layer_indices)
-    store = full_store.subset(names)
-    return store, LayerWindowLoadPlan(
-      layer_indices=window.layer_indices,
-      tensor_count=len(names),
-      shard_files=("fake.safetensors",),
-      total_params=sum(store.spec(name).numel for name in names),
-      total_bytes=sum(store.spec(name).numel * 4 for name in names),
-      qat_target_tensors=0,
-      qat_target_params=0,
-    )
-
-  schedule = TrainingScheduleConfig(
-    num_layers=1,
-    train_layer_window_size=1,
-    train_layer_window_steps=1,
-    gpu_resident_chunk_layers=1,
-    checkpoint_recompute_layers=1,
-    layer_types=("linear_attention",),
-  )
-  transfer_pool = LayerParameterTransferPool(
-    target_root,
-    capacity_layers=1,
-    max_layer_bytes=16,
-    device="cpu",
-  )
-  manager = MultiLayerWindowResidentManager(
-    target_root,
-    schedule,
-    store_factory,
-    device="cpu",
-    dtype=torch.float32,
-    use_parameter_transfer_slots=True,
-    parameter_transfer_pool=transfer_pool,
-  )
-  optimizer = training_mod.CpuAdamWStateStore(
-    full_store,
-    full_store.names_for_layers([0]),
-    training_mod.CpuAdamWConfig(learning_rate=0.01, weight_decay=0.0),
-  )
-  capture = _EvictedParameterGradientCapture(
-    cpu_optimizer=optimizer,
-    layer_indices=(0,),
-    layer_types=("linear_attention",),
-    capacity_layers=1,
-    device=torch.device("cpu"),
-  )
-  hidden_states = torch.ones((1, 2, 2), requires_grad=True)
-  attention_mask = torch.ones((1, 2), dtype=torch.long)
-  text_position_ids = torch.arange(2, dtype=torch.long).view(1, -1)
-  position_embeddings = (torch.zeros_like(hidden_states), torch.zeros_like(hidden_states))
-
-  output = _run_qwen_checkpointed_chunks(
-    manager=manager,
-    text_model=target_text_model,
-    hidden_states=hidden_states,
-    segments=_layer_span_chunks(
-      start=0,
-      end_exclusive=1,
-      chunk_size=1,
-      layer_types=("linear_attention",),
-    ),
-    attention_mask=attention_mask,
-    text_position_ids=text_position_ids,
-    position_embeddings=position_embeddings,
-    resident_chunk_layers=1,
-    keep_resident_on_grad=False,
-    gradient_capture=capture,
-  )
-  output.sum().backward()
-  update, slots = capture.finish_async()
-  capture.close()
-
-  assert update.updated_tensors == 2
-  assert [slot.bucket_index for slot in slots] == list(full_store.bucket_indices_for_layers([0]))
-  assert manager.active_windows == ()
-  assert transfer_pool.free_parameter_slots == 1
-  params = dict(target_root.named_parameters())
-  assert params["qwen.model.language_model.layers.0.first.weight"].is_meta
-  assert params["qwen.model.language_model.layers.0.second.weight"].is_meta
 
 
 def test_qwen_window_layer_runner_passes_cache_to_mask_and_layers():
@@ -972,8 +595,8 @@ def test_no_grad_chunks_use_lazy_parameter_bucket_runtime_when_available():
 
   assert not any(event[0] == "materialize" for event in manager.events)
   assert not any(event[0] == "evict" for event in manager.events)
-  assert ("lazy_create", True, (0,), None) in manager.events
-  assert ("lazy_enter", True, (0,), None) in manager.events
+  assert ("lazy_create", True, (0,)) in manager.events
+  assert ("lazy_enter", True, (0,)) in manager.events
   assert ("lazy_close", True, 0) in manager.events
   assert ("lazy_ensure_module", "FakeQwenLayer") in manager.events
 
@@ -1722,74 +1345,6 @@ def test_session_batch_prefetcher_rejects_history_mismatch(monkeypatch):
   assert cycler._last_sample_indices == ()
 
 
-def test_prepare_qwen_training_inputs_embeds_injects_gui_visual_memory():
-  batch = GuiTextPairBatch(
-    input_ids=torch.tensor([[GUI_FRAME_MEMORY_PAD_ID, GUI_FRAME_MEMORY_PAD_ID, gui_token_id(11)]], dtype=torch.long),
-    labels=torch.tensor([[-100, -100, gui_token_id(11)]], dtype=torch.long),
-    attention_mask=torch.ones((1, 3), dtype=torch.long),
-    context_lengths=(2,),
-    target_lengths=(1,),
-    target_chunk_starts=(0,),
-    history_clips=torch.randint(0, 255, (1, 2, 12, 32, 64), dtype=torch.uint8),
-    frame_indices=torch.tensor([[0, 1]], dtype=torch.long),
-    dt_buckets=torch.tensor([[4, 4]], dtype=torch.long),
-  )
-  model = build_tiny_gui_vla_model()
-
-  embeds = _prepare_qwen_training_inputs_embeds(model, batch, batch.input_ids, torch.device("cpu"))
-
-  assert batch.history_clips is not None
-  assert embeds.shape == (1, batch.input_ids.shape[1], 32)
-  assert torch.isfinite(embeds).all()
-
-
-def test_qwen_window_training_requires_qwen_native_visual_methods_for_pixels():
-  model = build_tiny_gui_vla_model()
-  batch = GuiTextPairBatch(
-    input_ids=torch.tensor([[GUI_FRAME_MEMORY_PAD_ID, gui_token_id(11)]], dtype=torch.long),
-    labels=torch.tensor([[-100, gui_token_id(11)]], dtype=torch.long),
-    attention_mask=torch.ones((1, 2), dtype=torch.long),
-    context_lengths=(1,),
-    target_lengths=(1,),
-    target_chunk_starts=(0,),
-    history_clips=torch.randint(0, 255, (1, 1, 12, 32, 64), dtype=torch.uint8),
-    pixel_values=torch.ones((1, 3, 4, 4), dtype=torch.float32),
-    image_grid_thw=torch.tensor([[1, 2, 2]], dtype=torch.long),
-  )
-
-  with pytest.raises(NotImplementedError, match="native Qwen visual inputs"):
-    _prepare_qwen_training_inputs_embeds(model, batch, batch.input_ids, torch.device("cpu"))
-
-
-def test_resident_non_backbone_modules_update_with_cpu_optimizer():
-  model = build_tiny_gui_vla_model()
-  for parameter in model.qwen.parameters():
-    parameter.requires_grad = False
-  resident_modules, optimizer = _prepare_resident_non_backbone_training(
-    model,
-    device=torch.device("cpu"),
-    dtype=torch.float32,
-    learning_rate=1e-3,
-  )
-  before = model.memory_bridge.proj2.weight.detach().clone()
-  input_ids = torch.tensor([[GUI_FRAME_MEMORY_PAD_ID, gui_token_id(11)]], dtype=torch.long)
-  labels = torch.tensor([[-100, gui_token_id(11)]], dtype=torch.long)
-  history_clips = torch.randint(0, 255, (1, 1, 12, 32, 64), dtype=torch.uint8)
-
-  output = model(input_ids=input_ids, labels=labels, history_clips=history_clips)
-  assert output.loss is not None
-  output.loss.backward()
-
-  resident_grad_params = [parameter for parameter in resident_modules.parameters() if parameter.grad is not None]
-  assert resident_grad_params
-  assert all(parameter.grad.device.type == "cpu" for parameter in resident_grad_params)
-  optimizer.step()
-  optimizer.zero_grad(set_to_none=True)
-
-  assert not torch.allclose(model.memory_bridge.proj2.weight, before)
-  assert all(parameter.grad is None for parameter in resident_modules.parameters())
-
-
 def test_resident_non_backbone_training_includes_native_visual_when_available():
   model = FakeGuiVLAWithNativeVisual()
   resident_modules, optimizer = _prepare_resident_non_backbone_training(
@@ -1809,117 +1364,6 @@ def test_resident_non_backbone_training_includes_native_visual_when_available():
 
   assert not torch.allclose(model.qwen.model.visual.weight, before)
   assert model.qwen.model.visual.weight.grad is None
-
-
-def test_resident_non_backbone_training_includes_qwen_text_modules_by_default():
-  model = build_tiny_gui_vla_model()
-  for parameter in model.qwen.parameters():
-    parameter.requires_grad = False
-
-  resident_modules, optimizer = _prepare_resident_non_backbone_training(
-    model,
-    device=torch.device("cpu"),
-    dtype=torch.float32,
-    learning_rate=1e-3,
-  )
-
-  assert "qwen_input_embeddings" in resident_modules
-  assert "qwen_lm_head" in resident_modules
-  assert "memory_encoder" in resident_modules
-  assert "memory_bridge" in resident_modules
-  assert all(parameter.requires_grad for parameter in resident_modules.parameters())
-  assert any(name.startswith("qwen_input_embeddings.") for name in optimizer.names)
-  assert any(name.startswith("qwen_lm_head.") for name in optimizer.names)
-
-
-def test_train_qwen_schedule_skips_completed_and_resumes_partial_windows(monkeypatch, tmp_path):
-  schedule = TrainingScheduleConfig(
-    num_layers=6,
-    train_layer_window_size=2,
-    train_layer_window_steps=3,
-    gpu_resident_chunk_layers=4,
-    checkpoint_recompute_layers=4,
-    layer_types=("linear_attention",) * 6,
-  )
-  completed = SimpleNamespace(checkpoint_path=tmp_path / "done.pt", global_step=3)
-  partial = SimpleNamespace(checkpoint_path=tmp_path / "partial.pt", global_step=1)
-  latest_by_window = {0: completed, 1: partial}
-  calls = []
-
-  def fake_find(checkpoint_dir, *, train_window_index, window_size, layer_indices):
-    return latest_by_window.get(train_window_index)
-
-  def fake_run(*args, **kwargs):
-    calls.append(kwargs)
-    return SimpleNamespace(
-      checkpoint_paths=(),
-      losses=(float(kwargs["train_window_index"]),),
-      cuda_peak_allocated_gb=0.0,
-      device="cpu",
-    )
-
-  monkeypatch.setattr(training_mod, "find_latest_qwen_window_training_checkpoint", fake_find)
-  monkeypatch.setattr(training_mod, "run_qwen_window_training_loop", fake_run)
-
-  result = train_qwen_schedule(
-    model_path="model",
-    schedule=schedule,
-    start_window_index=0,
-    window_count=3,
-    steps_per_window=3,
-    text_pair_cycler=object(),
-    metrics_jsonl_path=tmp_path / "metrics.jsonl",
-    device="cpu",
-    resume_checkpoint_dir=tmp_path,
-  )
-
-  assert result.skipped_window_indices == (0,)
-  assert result.resumed_checkpoint_paths == (tmp_path / "partial.pt",)
-  assert result.window_indices == (0, 1, 2)
-  assert [call["train_window_index"] for call in calls] == [1, 2]
-  assert calls[0]["resume_from_checkpoint"] == tmp_path / "partial.pt"
-  assert calls[1]["resume_from_checkpoint"] is None
-  assert calls[0]["metrics_append"] is True
-  assert calls[1]["metrics_append"] is True
-
-
-def test_train_qwen_schedule_passes_shared_master_store_to_windows(monkeypatch, tmp_path):
-  schedule = TrainingScheduleConfig(
-    num_layers=4,
-    train_layer_window_size=2,
-    train_layer_window_steps=1,
-    gpu_resident_chunk_layers=4,
-    checkpoint_recompute_layers=4,
-    layer_types=("linear_attention",) * 4,
-  )
-  master_store = CpuMasterParameterStore.from_model(FakeBackboneParameterRoot(), dtype=torch.float32)
-  calls = []
-
-  def fake_run(*args, **kwargs):
-    calls.append(kwargs)
-    return SimpleNamespace(
-      checkpoint_paths=(),
-      losses=(float(kwargs["train_window_index"]),),
-      cuda_peak_allocated_gb=0.0,
-      device="cpu",
-    )
-
-  monkeypatch.setattr(training_mod, "run_qwen_window_training_loop", fake_run)
-
-  train_qwen_schedule(
-    model_path="model",
-    schedule=schedule,
-    start_window_index=0,
-    window_count=2,
-    steps_per_window=1,
-    text_pair_cycler=object(),
-    metrics_jsonl_path=tmp_path / "metrics.jsonl",
-    device="cpu",
-    master_parameter_store=master_store,
-  )
-
-  assert [call["train_window_index"] for call in calls] == [0, 1]
-  assert [call["master_parameter_store"] for call in calls] == [master_store, master_store]
 
 
 def test_qwen_rotating_schedule_consumes_total_steps_and_wraps_windows(monkeypatch, tmp_path):
@@ -2213,13 +1657,9 @@ def test_qwen_train_loop_uses_shared_master_store_for_manager_and_optimizer(monk
     return FakeClosableManager()
 
   def fake_train_step(*, cpu_optimizer, **kwargs):
-    captured["optimizer_names"] = cpu_optimizer.names
-    gradients = {name: torch.ones_like(cpu_optimizer.parameter_store.tensor(name)) for name in cpu_optimizer.names}
-    update = cpu_optimizer.apply_gradients(gradients)
+    captured["backbone_optimizer"] = cpu_optimizer
     return _QwenTrainStepInternalResult(
       loss=1.0,
-      update=update,
-      gradient_slots=(),
       resident_update_params=0,
       resident_optimizer_state_tensors=0,
       resident_optimizer_state_numel=0,
@@ -2228,7 +1668,7 @@ def test_qwen_train_loop_uses_shared_master_store_for_manager_and_optimizer(monk
     )
 
   monkeypatch.setattr(training_mod.GuiVLAModel, "from_config_on_meta", staticmethod(fake_from_config_on_meta))
-  monkeypatch.setattr(training_mod, "set_trainability_for_layer_window", lambda *args, **kwargs: None)
+  patch_fake_lora_attachment(monkeypatch)
   monkeypatch.setattr(training_mod, "load_qwen_non_backbone_resident", fake_load_non_backbone)
   monkeypatch.setattr(training_mod, "build_qwen_safetensors_multi_resident_manager", fake_build_manager)
   monkeypatch.setattr(training_mod, "_qwen_train_step_once", fake_train_step)
@@ -2249,8 +1689,8 @@ def test_qwen_train_loop_uses_shared_master_store_for_manager_and_optimizer(monk
   assert captured["override_store"] is master_store
   assert captured["use_parameter_transfer_slots"] is True
   assert captured["parameter_transfer_pool"] is not None
-  assert captured["optimizer_names"] == (layer0_name,)
-  assert not torch.allclose(master_store.tensor(layer0_name), before)
+  assert captured["backbone_optimizer"] is None
+  assert torch.allclose(master_store.tensor(layer0_name), before)
 
 
 def test_qwen_train_loop_can_pass_continuous_cache_adapter_to_train_step(monkeypatch, tmp_path):
@@ -2281,8 +1721,6 @@ def test_qwen_train_loop_can_pass_continuous_cache_adapter_to_train_step(monkeyp
     captured["cache_params"] = cache_params
     return _QwenTrainStepInternalResult(
       loss=1.0,
-      update=CpuAdamWUpdateSummary(updated_tensors=0, updated_params=0, step=1),
-      gradient_slots=(),
       resident_update_params=0,
       resident_optimizer_state_tensors=0,
       resident_optimizer_state_numel=0,
@@ -2291,7 +1729,7 @@ def test_qwen_train_loop_can_pass_continuous_cache_adapter_to_train_step(monkeyp
     )
 
   monkeypatch.setattr(training_mod.GuiVLAModel, "from_config_on_meta", staticmethod(fake_from_config_on_meta))
-  monkeypatch.setattr(training_mod, "set_trainability_for_layer_window", lambda *args, **kwargs: None)
+  patch_fake_lora_attachment(monkeypatch)
   monkeypatch.setattr(training_mod, "load_qwen_non_backbone_resident", fake_load_non_backbone)
   monkeypatch.setattr(training_mod, "build_qwen_safetensors_multi_resident_manager", fake_build_manager)
   monkeypatch.setattr(training_mod, "build_qwen_continuous_cache_adapter", fake_build_cache)
@@ -2324,7 +1762,7 @@ def test_qwen_train_loop_always_trains_resident_non_backbone_without_history(mon
   resident_state: dict[str, object] = {}
 
   def fake_from_config_on_meta(**kwargs):
-    captured["materialize_gui_modules"] = kwargs.get("materialize_gui_modules")
+    captured["from_config_kwargs"] = dict(kwargs)
     return FakeGuiVLAForResidentCheckpoint()
 
   def fake_load_non_backbone(*args, **kwargs):
@@ -2338,8 +1776,6 @@ def test_qwen_train_loop_always_trains_resident_non_backbone_without_history(mon
     captured["resident_non_backbone_optimizer_present"] = resident_non_backbone_optimizer is not None
     return _QwenTrainStepInternalResult(
       loss=1.0,
-      update=CpuAdamWUpdateSummary(updated_tensors=0, updated_params=0, step=1),
-      gradient_slots=(),
       resident_update_params=0,
       resident_optimizer_state_tensors=0,
       resident_optimizer_state_numel=0,
@@ -2348,7 +1784,7 @@ def test_qwen_train_loop_always_trains_resident_non_backbone_without_history(mon
     )
 
   monkeypatch.setattr(training_mod.GuiVLAModel, "from_config_on_meta", staticmethod(fake_from_config_on_meta))
-  monkeypatch.setattr(training_mod, "set_trainability_for_layer_window", lambda *args, **kwargs: None)
+  patch_fake_lora_attachment(monkeypatch)
   monkeypatch.setattr(training_mod, "load_qwen_non_backbone_resident", fake_load_non_backbone)
   monkeypatch.setattr(training_mod, "build_qwen_safetensors_multi_resident_manager", lambda *args, **kwargs: FakeClosableManager())
   monkeypatch.setattr(training_mod, "_qwen_train_step_once", fake_train_step)
@@ -2366,7 +1802,7 @@ def test_qwen_train_loop_always_trains_resident_non_backbone_without_history(mon
     resident_training_state=resident_state,
   )
 
-  assert captured["materialize_gui_modules"] is True
+  assert "materialize_gui_modules" not in captured["from_config_kwargs"]
   assert captured["resident_non_backbone_optimizer_present"] is True
   assert "module_state" in resident_state
   assert any(str(name).startswith("memory_encoder.") for name in resident_state["module_state"])
@@ -2439,8 +1875,6 @@ def test_qwen_train_loop_prepares_nonzero_session_prefix_before_cache_train_step
     captured["cache_params"] = cache_params
     return _QwenTrainStepInternalResult(
       loss=1.0,
-      update=CpuAdamWUpdateSummary(updated_tensors=0, updated_params=0, step=1),
-      gradient_slots=(),
       resident_update_params=0,
       resident_optimizer_state_tensors=0,
       resident_optimizer_state_numel=0,
@@ -2449,7 +1883,7 @@ def test_qwen_train_loop_prepares_nonzero_session_prefix_before_cache_train_step
     )
 
   monkeypatch.setattr(training_mod.GuiVLAModel, "from_config_on_meta", staticmethod(fake_from_config_on_meta))
-  monkeypatch.setattr(training_mod, "set_trainability_for_layer_window", lambda *args, **kwargs: None)
+  patch_fake_lora_attachment(monkeypatch)
   monkeypatch.setattr(training_mod, "load_qwen_non_backbone_resident", fake_load_non_backbone)
   monkeypatch.setattr(training_mod, "build_qwen_safetensors_multi_resident_manager", lambda *args, **kwargs: FakeClosableManager())
   monkeypatch.setattr(training_mod, "_prepare_qwen_session_continuous_cache_training_batch", fake_prepare_cache_batch)
@@ -2497,39 +1931,6 @@ def test_qwen_train_loop_prepares_nonzero_session_prefix_before_cache_train_step
   assert metrics["loss_skipped"] is False
 
 
-def test_qwen_schedule_resume_plan_reports_actions(monkeypatch, tmp_path):
-  schedule = TrainingScheduleConfig(
-    num_layers=6,
-    train_layer_window_size=2,
-    train_layer_window_steps=3,
-    gpu_resident_chunk_layers=4,
-    checkpoint_recompute_layers=4,
-    layer_types=("linear_attention",) * 6,
-  )
-  completed = SimpleNamespace(checkpoint_path=tmp_path / "done.pt", global_step=3)
-  partial = SimpleNamespace(checkpoint_path=tmp_path / "partial.pt", global_step=1)
-  latest_by_window = {0: completed, 1: partial}
-
-  def fake_find(checkpoint_dir, *, train_window_index, window_size, layer_indices):
-    return latest_by_window.get(train_window_index)
-
-  monkeypatch.setattr(training_mod, "find_latest_qwen_window_training_checkpoint", fake_find)
-
-  plan = build_qwen_schedule_resume_plan(
-    schedule=schedule,
-    start_window_index=0,
-    window_count=3,
-    steps_per_window=3,
-    resume_checkpoint_dir=tmp_path,
-  )
-
-  assert plan.window_indices == (0, 1, 2)
-  assert [item.action for item in plan.items] == ["skip_completed", "resume", "train"]
-  assert [item.remaining_steps for item in plan.items] == [0, 2, 3]
-  assert plan.skipped_window_indices == (0,)
-  assert plan.resumed_checkpoint_paths == (tmp_path / "partial.pt",)
-
-
 def test_qwen_train_loop_checkpoint_restores_resident_visual_state(monkeypatch, tmp_path):
   checkpoint_dir = tmp_path / "checkpoints"
   checkpoint_state_seen_by_resume = []
@@ -2552,6 +1953,7 @@ def test_qwen_train_loop_checkpoint_restores_resident_visual_state(monkeypatch, 
     return store, stats
 
   def fake_train_step(*, model, cpu_optimizer, resident_non_backbone_optimizer, batch, **kwargs):
+    assert cpu_optimizer is None
     if resident_non_backbone_optimizer is not None:
       checkpoint_state_seen_by_resume.append(bool(resident_non_backbone_optimizer.state_dict()["state"]))
       resident_non_backbone_optimizer.zero_grad(set_to_none=True)
@@ -2559,12 +1961,8 @@ def test_qwen_train_loop_checkpoint_restores_resident_visual_state(monkeypatch, 
       visual_loss.backward()
       resident_non_backbone_optimizer.step()
       resident_non_backbone_optimizer.zero_grad(set_to_none=True)
-    gradients = {"weight": torch.ones_like(cpu_optimizer.parameter_store.tensor("weight"))}
-    update = cpu_optimizer.apply_gradients(gradients)
     return _QwenTrainStepInternalResult(
       loss=1.0,
-      update=update,
-      gradient_slots=(),
       resident_update_params=sum(parameter.numel() for parameter in model.memory_bridge.parameters()),
       resident_optimizer_state_tensors=2,
       resident_optimizer_state_numel=8,
@@ -2573,7 +1971,7 @@ def test_qwen_train_loop_checkpoint_restores_resident_visual_state(monkeypatch, 
     )
 
   monkeypatch.setattr(training_mod.GuiVLAModel, "from_config_on_meta", staticmethod(fake_from_config_on_meta))
-  monkeypatch.setattr(training_mod, "set_trainability_for_layer_window", lambda *args, **kwargs: None)
+  patch_fake_lora_attachment(monkeypatch)
   monkeypatch.setattr(training_mod, "load_qwen_non_backbone_resident", fake_load_non_backbone)
   monkeypatch.setattr(training_mod, "_load_train_window_store", fake_load_train_window_store)
   monkeypatch.setattr(training_mod, "build_qwen_safetensors_multi_resident_manager", lambda *args, **kwargs: FakeClosableManager())
@@ -2646,12 +2044,9 @@ def test_qwen_train_loop_passes_qat_post_materialize_hook(monkeypatch, tmp_path)
     return FakeClosableManager()
 
   def fake_train_step(*, cpu_optimizer, **kwargs):
-    gradients = {"weight": torch.ones_like(cpu_optimizer.parameter_store.tensor("weight"))}
-    update = cpu_optimizer.apply_gradients(gradients)
+    assert cpu_optimizer is None
     return _QwenTrainStepInternalResult(
       loss=1.0,
-      update=update,
-      gradient_slots=(),
       resident_update_params=0,
       resident_optimizer_state_tensors=0,
       resident_optimizer_state_numel=0,
@@ -2660,7 +2055,7 @@ def test_qwen_train_loop_passes_qat_post_materialize_hook(monkeypatch, tmp_path)
     )
 
   monkeypatch.setattr(training_mod.GuiVLAModel, "from_config_on_meta", staticmethod(fake_from_config_on_meta))
-  monkeypatch.setattr(training_mod, "set_trainability_for_layer_window", lambda *args, **kwargs: None)
+  patch_fake_lora_attachment(monkeypatch)
   monkeypatch.setattr(training_mod, "load_qwen_non_backbone_resident", fake_load_non_backbone)
   monkeypatch.setattr(training_mod, "_load_train_window_store", fake_load_train_window_store)
   monkeypatch.setattr(training_mod, "build_qwen_safetensors_multi_resident_manager", fake_build_manager)
@@ -2702,10 +2097,9 @@ def test_qwen_train_loop_writes_profile_metrics_when_enabled(monkeypatch, tmp_pa
     return store, stats
 
   def fake_train_step(*, cpu_optimizer, **kwargs):
+    assert cpu_optimizer is None
     profile_enabled = bool(kwargs.get("profile_enabled"))
     profile_enabled_values.append(profile_enabled)
-    gradients = {"weight": torch.ones_like(cpu_optimizer.parameter_store.tensor("weight"))}
-    update = cpu_optimizer.apply_gradients(gradients)
     profile = (
       {
         "enabled": True,
@@ -2718,8 +2112,6 @@ def test_qwen_train_loop_writes_profile_metrics_when_enabled(monkeypatch, tmp_pa
     )
     return _QwenTrainStepInternalResult(
       loss=1.0,
-      update=update,
-      gradient_slots=(),
       resident_update_params=0,
       resident_optimizer_state_tensors=0,
       resident_optimizer_state_numel=0,
@@ -2729,7 +2121,7 @@ def test_qwen_train_loop_writes_profile_metrics_when_enabled(monkeypatch, tmp_pa
     )
 
   monkeypatch.setattr(training_mod.GuiVLAModel, "from_config_on_meta", staticmethod(fake_from_config_on_meta))
-  monkeypatch.setattr(training_mod, "set_trainability_for_layer_window", lambda *args, **kwargs: None)
+  patch_fake_lora_attachment(monkeypatch)
   monkeypatch.setattr(training_mod, "load_qwen_non_backbone_resident", fake_load_non_backbone)
   monkeypatch.setattr(training_mod, "_load_train_window_store", fake_load_train_window_store)
   monkeypatch.setattr(training_mod, "build_qwen_safetensors_multi_resident_manager", lambda *args, **kwargs: FakeClosableManager())
@@ -2851,13 +2243,12 @@ class FakeMultiResidentManager:
 
 
 class FakeLazyParameterRuntime:
-  def __init__(self, manager, window, gradient_capture=None) -> None:
+  def __init__(self, manager, window) -> None:
     self.manager = manager
     self.window = window
-    self.gradient_capture = gradient_capture
 
   def __enter__(self):
-    self.manager.events.append(("lazy_enter", torch.is_grad_enabled(), self.window.layer_indices, self.gradient_capture))
+    self.manager.events.append(("lazy_enter", torch.is_grad_enabled(), self.window.layer_indices))
     return SimpleNamespace(window=self.window)
 
   def close(self) -> None:
@@ -2872,25 +2263,9 @@ class FakeLazyMultiResidentManager(FakeMultiResidentManager):
   def supports_lazy_parameter_buckets(self) -> bool:
     return True
 
-  def lazy_parameter_window(self, window, *, gradient_capture=None):
-    self.events.append(("lazy_create", torch.is_grad_enabled(), window.layer_indices, gradient_capture))
-    return FakeLazyParameterRuntime(self, window, gradient_capture=gradient_capture)
-
-
-class FakeGradientCaptureResidentManager:
-  def __init__(self, model: torch.nn.Module) -> None:
-    self.model = model
-    self.events = []
-    self.prefetch_enabled = False
-
-  def materialize_layer_window(self, window):
-    self.events.append(("materialize", torch.is_grad_enabled(), window.layer_indices))
-    names = tuple(f"qwen.model.language_model.layers.{index}.weight" for index in window.layer_indices)
-    return SimpleNamespace(window=window, names=names)
-
-  def evict_window(self, window_index):
-    self.events.append(("evict", torch.is_grad_enabled(), window_index))
-    return None
+  def lazy_parameter_window(self, window):
+    self.events.append(("lazy_create", torch.is_grad_enabled(), window.layer_indices))
+    return FakeLazyParameterRuntime(self, window)
 
 
 class FakeReplaySafeCache:

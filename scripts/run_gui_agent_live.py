@@ -32,7 +32,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
   parser.add_argument("--capture-height", type=int)
   parser.add_argument("--memory-slots", type=int, default=2)
   parser.add_argument("--max-mouse-delta", type=int, default=4)
-  parser.add_argument("--model", choices=("scripted", "qwen-layerwise"), default="scripted")
+  parser.add_argument("--model", choices=("scripted", "gui-vla"), default="scripted")
   parser.add_argument("--model-path", type=Path, default=DEFAULT_QWEN36_LOCAL_PATH)
   parser.add_argument("--qwen-window-size", type=int, default=6)
   parser.add_argument("--cuda-safety-margin-gb", type=float, default=5.0)

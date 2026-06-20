@@ -1,4 +1,4 @@
-import json
+﻿import json
 
 import pytest
 
@@ -22,7 +22,7 @@ def test_eval_report_gate_passes_matching_report(tmp_path):
     config=EvalReportGateConfig(
       min_samples=1,
       min_control_exact_accuracy=1.0,
-      expected_model="qwen-layerwise",
+      expected_model="gui-vla",
       expected_checkpoint=checkpoint,
     ),
   )
@@ -43,7 +43,7 @@ def test_eval_report_gate_rejects_low_accuracy_and_wrong_checkpoint(tmp_path):
     config=EvalReportGateConfig(
       min_samples=2,
       min_control_exact_accuracy=1.0,
-      expected_model="qwen-layerwise",
+      expected_model="gui-vla",
       expected_checkpoint=expected,
     ),
   )
@@ -75,7 +75,7 @@ def test_build_eval_report_payload_adds_schema_and_gate():
       }
 
   payload = build_eval_report_payload(
-    model="qwen-layerwise",
+    model="gui-vla",
     checkpoint="checkpoint.pt",
     gui_action_jsonl="actions.jsonl",
     model_call_count=3,
@@ -100,7 +100,7 @@ def _payload(*, checkpoint="checkpoint.pt", sample_count=1, control_exact_accura
     "schema": EVAL_REPORT_SCHEMA,
     "version": 1,
     "ok": True,
-    "model": "qwen-layerwise",
+    "model": "gui-vla",
     "checkpoint": str(checkpoint),
     "sample_count": sample_count,
     "token_exact_accuracy": 1.0,

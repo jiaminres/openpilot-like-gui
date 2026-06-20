@@ -1620,7 +1620,7 @@ def run_desktop_app(args: argparse.Namespace) -> None:
       self.training_loss_canvas.pack(fill=tk.X, padx=22, pady=(0, 8))
       self.training_loss_table = tk.Text(loss_panel, height=7, background="#FFFFFF", foreground="#0F172A", relief=tk.FLAT, font=("Consolas", 9))
       self.training_loss_table.pack(fill=tk.X, padx=22, pady=(0, 18))
-      self.training_loss_table.insert("1.0", "Step    Epoch   位置             Window   Loss     Session\n")
+      self.training_loss_table.insert("1.0", "Step    Epoch   位置             Loss     Session\n")
       self.training_loss_table.configure(state=tk.DISABLED)
       self.training_loss_canvas.bind("<Configure>", self.render_training_loss_canvas)
 
@@ -1640,7 +1640,7 @@ def run_desktop_app(args: argparse.Namespace) -> None:
       tk.Label(right_inner, text="状态与产物", background="#FFFFFF", foreground="#0F172A", font=("Microsoft YaHei UI", 13)).pack(anchor=tk.W, pady=(0, 12))
       self.training_status_box = tk.Text(right_inner, height=10, background="#F8FAFC", foreground="#0F172A", relief=tk.FLAT, font=("Consolas", 9))
       self.training_status_box.pack(fill=tk.X, pady=(0, 14))
-      self.training_status_box.insert("1.0", "current_window: -\nwindow_step: -\ncurrent_session: -\nepoch_position: -\ncache: -\ncache_tokens: -\nkv_blocks: -\nlast_checkpoint: -\n")
+      self.training_status_box.insert("1.0", "train_policy: -\nstep: -\ncurrent_session: -\nepoch_position: -\ncache: -\ncache_tokens: -\nkv_blocks: -\nlast_checkpoint: -\n")
       self.training_status_box.configure(state=tk.DISABLED)
       tk.Label(right_inner, text="最近输出", background="#FFFFFF", foreground="#0F172A", font=("Microsoft YaHei UI", 10, "bold")).pack(anchor=tk.W, pady=(0, 8))
       self.training_output_box = tk.Text(right_inner, height=6, background="#F8FAFC", foreground="#0F172A", relief=tk.FLAT, font=("Consolas", 8))
@@ -2274,8 +2274,8 @@ def run_desktop_app(args: argparse.Namespace) -> None:
         return
       if latest is None:
         lines = [
-          "current_window: -",
-          "window_step: -",
+          "train_policy: -",
+          "step: -",
           "current_session: -",
           "epoch_position: -",
           "cache: -",
@@ -2305,8 +2305,8 @@ def run_desktop_app(args: argparse.Namespace) -> None:
         cache_block_tokens = metrics.get("continuous_cache_block_size_tokens", "-")
         batch_size = metrics.get("batch_size", "-")
         lines = [
-          f"current_window: {metrics.get('train_window_index', '-')}",
-          f"window_step: {metrics.get('cpu_optimizer_step', step)}",
+          f"train_policy: {metrics.get('trainable_parameter_policy', 'lora_qkv_plus_resident_non_backbone')}",
+          f"step: {metrics.get('cpu_optimizer_step', step)}",
           f"batch_size: {batch_size}",
           f"current_session: {metrics.get('session_id', '-')}",
           f"epoch_position: {epoch_position} / {epoch_steps}",
@@ -2415,15 +2415,14 @@ def run_desktop_app(args: argparse.Namespace) -> None:
       table = getattr(self, "training_loss_table", None)
       if table is None:
         return
-      lines = ["Step    Epoch   位置             Window   Loss     Session"]
+      lines = ["Step    Epoch   位置             Loss     Session"]
       for step, loss, metrics in rows:
         epoch = metrics.get("epoch", "-")
         position = metrics.get("sequence_position", metrics.get("sequence_position_ms", "-"))
         if isinstance(position, int):
           position = format_ms(position)
-        window = metrics.get("train_window_index", metrics.get("window", "-"))
         session = metrics.get("session_id", metrics.get("session_index", metrics.get("session", "-")))
-        lines.append(f"{step:<7} {epoch:<7} {str(position):<16} {str(window):<8} {loss:<8.4f} {session}")
+        lines.append(f"{step:<7} {epoch:<7} {str(position):<16} {loss:<8.4f} {session}")
       table.configure(state=self.tk.NORMAL)
       table.delete("1.0", self.tk.END)
       table.insert("1.0", "\n".join(lines))

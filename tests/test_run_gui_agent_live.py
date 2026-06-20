@@ -66,7 +66,7 @@ def test_run_gui_agent_live_gui_vla_synthetic_option(monkeypatch, capsys):
   payload = json.loads(capsys.readouterr().out)
   assert result == 0
   assert captured["name"] == "gui-vla"
-  assert captured["qwen_window_size"] == 6
+  assert captured["qwen_resident_chunk_layers"] == 6
   assert payload["model"] == "gui-vla"
   assert payload["steps"][0]["history_clips_shape"] == [1, 2, 12, 384, 672]
 

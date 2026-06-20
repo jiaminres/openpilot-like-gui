@@ -8,12 +8,11 @@ from guipilot.training import (
 )
 
 
-def test_default_training_windows_match_confirmed_plan():
+def test_default_schedule_builds_single_layer_resident_chunks():
   config = TrainingScheduleConfig()
-  windows = config.windows()
+  chunks = config.windows()
 
-  assert [window.layer_indices for window in windows] == [(index,) for index in range(40)]
-  assert all(window.steps == 100 for window in windows)
+  assert [chunk.layer_indices for chunk in chunks] == [(index,) for index in range(40)]
   assert config.gpu_resident_chunk_layers == 1
   assert config.checkpoint_recompute_layers == 4
   assert config.h2d_prefetch_distance_layers == 1
@@ -30,19 +29,19 @@ def test_qwen36_layer_type_pattern():
   assert len(linear_attention) == 30
 
 
-def test_schedule_splits_residency_and_checkpoint_recompute_layers():
-  config = TrainingScheduleConfig(gpu_resident_chunk_layers=1, checkpoint_recompute_layers=4)
+def test_schedule_splits_resident_chunks_and_checkpoint_recompute_layers():
+  config = TrainingScheduleConfig(gpu_resident_chunk_layers=3, checkpoint_recompute_layers=4)
 
   config.validate()
 
-  assert config.gpu_resident_chunk_layers == 1
+  assert [chunk.layer_indices for chunk in config.windows()][:3] == [(0, 1, 2), (3, 4, 5), (6, 7, 8)]
+  assert config.gpu_resident_chunk_layers == 3
   assert config.checkpoint_recompute_layers == 4
   assert estimate_resident_parameter_slot_layers(config) == 2
 
 
 def test_schedule_resident_and_h2d_stage_capacity_include_prefetch_distance():
   config = TrainingScheduleConfig(
-    train_layer_window_size=6,
     gpu_resident_chunk_layers=3,
     checkpoint_recompute_layers=4,
     h2d_prefetch_distance_layers=5,
@@ -50,11 +49,11 @@ def test_schedule_resident_and_h2d_stage_capacity_include_prefetch_distance():
 
   config.validate()
 
-  assert estimate_resident_parameter_slot_layers(config) == 8
-  assert estimate_h2d_staging_slot_layers(config) == 8
+  assert estimate_resident_parameter_slot_layers(config) == 6
+  assert estimate_h2d_staging_slot_layers(config) == 6
 
 
-def test_schedule_rejects_nonpositive_chunk_sizes():
+def test_schedule_rejects_invalid_runtime_chunks():
   with pytest.raises(ValueError, match="gpu_resident_chunk_layers"):
     TrainingScheduleConfig(gpu_resident_chunk_layers=0).validate()
   with pytest.raises(ValueError, match="checkpoint_recompute_layers"):

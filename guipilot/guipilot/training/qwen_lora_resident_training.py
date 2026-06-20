@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import ctypes
 import gc
@@ -68,12 +68,6 @@ from guipilot.training.metrics import TrainingMetricsJsonlWriter, TrainingMetric
 from guipilot.training.non_backbone import NonBackboneLoadStats, load_qwen_non_backbone_resident
 from guipilot.training.operators import require_qwen_model_operator_paths, require_training_operator_stack
 from guipilot.training.parameter_store import CpuMasterParameterStore
-from guipilot.training.qwen_window_checkpoint import (
-    find_latest_qwen_window_training_checkpoint,
-    load_qwen_window_training_checkpoint,
-    prune_qwen_window_training_checkpoints,
-    save_qwen_window_training_checkpoint,
-)
 from guipilot.training.resident_window import (
     MultiLayerWindowResidentManager,
     ResidentWindowStats,
@@ -121,21 +115,13 @@ def _ensure_runtime_module(runtime: _ParameterBucketRuntime | None, module: torc
 
 
 @dataclass(frozen=True, slots=True)
-class QwenWindowTrainingLoopResult:
+class QwenLoraResidentTrainingLoopResult:
     # model_path 是 Qwen 模型目录。
     model_path: Path
     # device 是训练 loop 使用的设备。
     device: str
     # dtype 是模型权重/激活 dtype。
     dtype: str
-    # train_window_index 是该 loop 固定训练的窗口编号。
-    train_window_index: int
-    # window_size 是窗口层数。
-    window_size: int
-    # layer_indices 是窗口层号。
-    layer_indices: tuple[int, ...]
-    # layer_types 是窗口层类型。
-    layer_types: tuple[str, ...]
     # start_step 是该 loop 起始 step。
     start_step: int
     # end_step 是该 loop 结束后的 step。
@@ -154,12 +140,11 @@ class QwenWindowTrainingLoopResult:
     metrics_path: Path | None
     # non_backbone 是常驻非主干加载统计。
     non_backbone: NonBackboneLoadStats
-    # train_window 是该 loop 的训练窗口 resident 统计。
-    train_window: ResidentWindowStats
+    # backbone_resident 是冻结主干 CPU master/resident 统计。
+    backbone_resident: ResidentWindowStats
     # prefix_window_count 是前缀只读窗口数量。
-    prefix_window_count: int
+    resident_chunk_count: int
     # suffix_window_count 是后缀只读窗口数量。
-    suffix_window_count: int
     # resident_update_params 是 resident 非主干更新参数元素数。
     resident_update_params: int
     # resident_optimizer_state_tensors 是 resident optimizer 状态张量数。
@@ -188,49 +173,43 @@ class QwenWindowTrainingLoopResult:
         return self.cuda_allocated_after_close_bytes / 1_000_000_000
 
 @dataclass(frozen=True, slots=True)
-class QwenRotatingScheduleResult:
+class QwenLoraResidentScheduleResult:
     # model_path 是 Qwen 模型目录。
     model_path: Path
-    # device 是 rotating schedule 使用的设备。
+    # device 是 LoRA resident schedule 使用的设备。
     device: str
     # dtype 是模型权重/激活 dtype。
     dtype: str
     # total_steps 是整体训练 step 数。
     total_steps: int
-    # train_layer_window_steps 是每个窗口连续训练多少 step 后轮替。
-    train_layer_window_steps: int
-    # window_indices 是轮替过程中训练过的窗口编号。
-    window_indices: tuple[int, ...]
-    # window_results 是每个窗口片段的训练 loop 结果。
-    window_results: tuple[QwenWindowTrainingLoopResult, ...]
+    # step_results 是按 epoch/save 边界切分出的训练片段结果。
+    step_results: tuple[QwenLoraResidentTrainingLoopResult, ...]
     # metrics_path 是全局 metrics JSONL 路径。
     metrics_path: Path
 
     @property
     def checkpoint_paths(self) -> tuple[Path, ...]:
         # 汇总所有窗口片段保存的 checkpoint。
-        return tuple(path for result in self.window_results for path in result.checkpoint_paths)
+        return tuple(path for result in self.step_results for path in result.checkpoint_paths)
 
     @property
-    def losses_by_window(self) -> tuple[tuple[float, ...], ...]:
+    def losses_by_step_segment(self) -> tuple[tuple[float, ...], ...]:
         # 按窗口片段返回 loss 序列。
-        return tuple(result.losses for result in self.window_results)
+        return tuple(result.losses for result in self.step_results)
 
     @property
     def cuda_peak_allocated_gb(self) -> float:
         # 没有窗口结果时峰值为 0。
-        if not self.window_results:
+        if not self.step_results:
             # 空 schedule 没有训练显存占用。
             return 0.0
         # 返回所有窗口片段中的最大 PyTorch allocator 峰值。
-        return max(result.cuda_peak_allocated_gb for result in self.window_results)
+        return max(result.cuda_peak_allocated_gb for result in self.step_results)
 
 
-def run_qwen_window_training_loop(
+def run_qwen_lora_resident_training_loop(
         *,
         model_path: str | Path = DEFAULT_QWEN36_LOCAL_PATH,
-        train_window_index: int = 17,
-        window_size: int = 2,
         gpu_resident_chunk_layers: int | None = None,
         checkpoint_recompute_layers: int | None = None,
         steps: int = 2,
@@ -241,12 +220,8 @@ def run_qwen_window_training_loop(
         max_materialized_bytes: int | None = None,
         text_pair_cycler: BatchCycler | None = None,
         qat_routed_experts: bool = False,
-        checkpoint_dir: str | Path | None = None,
-        checkpoint_interval_steps: int = 0,
-        checkpoint_keep_last: int = 0,
-        resume_from_checkpoint: str | Path | None = None,
         metrics_jsonl_path: str | Path | None = None,
-        metrics_run_name: str = "qwen_window_training_loop",
+        metrics_run_name: str = "qwen_lora_resident_training_loop",
         metrics_append: bool = False,
         metrics_step_offset: int = 0,
         metrics_epoch_steps: int | None = None,
@@ -258,7 +233,7 @@ def run_qwen_window_training_loop(
         continuous_cache_block_size_tokens: int = 128,
         initial_reusable_prefix_state: _QwenReusableContinuousPrefixState | None = None,
         lora_rank: int = DEFAULT_QWEN36_QKV_LORA_RANK,
-) -> QwenWindowTrainingLoopResult:
+) -> QwenLoraResidentTrainingLoopResult:
     # ------------------ 参数校验与入口配置 ------------------
     # steps 是 loop 总目标 step 数，必须为正。
     if steps <= 0:
@@ -268,22 +243,10 @@ def run_qwen_window_training_loop(
     if continuous_cache_block_size_tokens <= 0:
         # 0 token block 无法分配 KV cache。
         raise ValueError("continuous_cache_block_size_tokens must be positive")
-    # window_size 必须为正。
-    if window_size <= 0:
-        # 空窗口无法训练。
-        raise ValueError("window_size must be positive")
     # 生产训练必须由真实训练数据 cycler 提供 batch。
     if text_pair_cycler is None:
         # 不允许退回 synthetic batch。
-        raise ValueError("run_qwen_window_training_loop requires a text_pair_cycler")
-    # checkpoint_interval_steps 不能为负。
-    if checkpoint_interval_steps < 0:
-        # 负间隔无法解释。
-        raise ValueError("checkpoint_interval_steps cannot be negative")
-    # checkpoint_keep_last 不能为负。
-    if checkpoint_keep_last < 0:
-        # 负保留数量无法解释。
-        raise ValueError("checkpoint_keep_last cannot be negative")
+        raise ValueError("run_qwen_lora_resident_training_loop requires a text_pair_cycler")
     # metrics_step_offset 不能为负。
     if metrics_step_offset < 0:
         # metrics step 需要单调非负。
@@ -328,21 +291,9 @@ def run_qwen_window_training_loop(
     # ------------------ 训练窗口与数据能力识别 ------------------
     # schedule 描述主干窗口、GPU resident chunk 和 checkpoint 重算配置。
     schedule = TrainingScheduleConfig(
-        train_layer_window_size=window_size,
         gpu_resident_chunk_layers=gpu_resident_chunk_layers,
         checkpoint_recompute_layers=checkpoint_recompute_layers,
     )
-
-    # train_windows 是完整 Qwen 主干按窗口切分后的列表。
-    train_windows = schedule.windows()
-
-    # train_window_index 必须落在窗口范围内。
-    if train_window_index < 0 or train_window_index >= len(train_windows):
-        # 越界窗口不能训练。
-        raise ValueError(f"train_window_index must be in [0, {len(train_windows) - 1}]")
-
-    # train_window 是本 loop 固定训练的窗口。
-    train_window = train_windows[train_window_index]
 
     # 非主干参数是生产训练的必训集合，不再由 batch 形态或开关决定。
     # batch 是否真的携带历史视觉/当前帧视觉，只影响 forward 是否使用对应模块。
@@ -383,7 +334,7 @@ def run_qwen_window_training_loop(
 
     # 如果外部传入 resident_training_state，则恢复 resident 非主干模块和 optimizer。
     if resident_training_state is not None:
-        # 该状态用于 rotating/session 训练在窗口片段之间传递非主干训练进度。
+        # 该状态用于 session 训练在 step segment 之间传递非主干训练进度。
         _load_resident_training_state(
             resident_non_backbone_modules,
             resident_non_backbone_optimizer,
@@ -391,10 +342,9 @@ def run_qwen_window_training_loop(
         )
 
     # ------------------ 主干参数 store 与 resident manager ------------------
-    # train_store 是当前窗口的只读 CPU 主参数来源；生产 LoRA 策略不再用它创建 Adam 状态。
-    train_store, train_window_stats = _load_train_window_store_from_source(
+    # backbone_store 是完整冻结主干的 CPU 主参数来源；生产 LoRA 策略不再为主干创建 Adam 状态。
+    backbone_store, backbone_resident_stats = _load_frozen_backbone_store_from_source(
         model_path=model_path,
-        train_window=train_window,
         dtype=dtype,
         master_parameter_store=master_parameter_store,
     )
@@ -406,7 +356,7 @@ def run_qwen_window_training_loop(
     qat_hook = _build_routed_expert_qat_post_materialize_hook() if qat_routed_experts else None
 
     # transfer_pool_source_store 是 H2D 参数 slot 的 CPU 参数来源。
-    transfer_pool_source_store = master_parameter_store if master_parameter_store is not None else train_store
+    transfer_pool_source_store = master_parameter_store if master_parameter_store is not None else backbone_store
 
     # parameter_transfer_pool 是可选共享 H2D 参数 staging/prefetch slot。
     parameter_transfer_pool = _build_shared_parameter_transfer_pool(
@@ -424,7 +374,7 @@ def run_qwen_window_training_loop(
         schedule=resident_schedule,
         device=resolved_device,
         dtype=dtype,
-        override_store=master_parameter_store if master_parameter_store is not None else train_store,
+        override_store=master_parameter_store if master_parameter_store is not None else backbone_store,
         max_materialized_bytes=max_materialized_bytes,
         cuda_safety_margin_bytes=cuda_safety_margin_bytes,
         post_materialize=qat_hook,
@@ -446,30 +396,10 @@ def run_qwen_window_training_loop(
         cpu_optimizer = None
         # all_layer_types 是所有 Qwen 层类型。
         all_layer_types = qwen_layer_types(text_model)
-        # layer_types 是训练窗口内层类型。
-        layer_types = tuple(all_layer_types[layer_index] for layer_index in train_window.layer_indices)
-
         # start_step 是本 loop 实际开始的全局 step。
         start_step = 0
-        # losses 收集已有 checkpoint loss 和本次新增 loss。
+        # losses 收集本次训练片段内新增 loss。
         losses: list[float] = []
-        # resume_from_checkpoint 存在时恢复窗口主参数、CPU Adam 和 resident 状态。
-        if resume_from_checkpoint is not None:
-            # loaded 描述 checkpoint 中的 step/loss/窗口信息。
-            loaded = load_qwen_window_training_checkpoint(
-                resume_from_checkpoint,
-                parameter_store=train_store,
-                optimizer=cpu_optimizer,
-                resident_module=resident_non_backbone_modules,
-                resident_optimizer=resident_non_backbone_optimizer,
-                expected_train_window_index=train_window.index,
-                expected_window_size=train_window.size,
-                expected_layer_indices=train_window.layer_indices,
-            )
-            # 从 checkpoint 保存的 global_step 继续。
-            start_step = loaded.global_step
-            # 继承 checkpoint 中已有 loss 序列。
-            losses = list(loaded.losses)
         # 目标 steps 必须大于已恢复 step。
         if start_step >= steps:
             # 否则没有剩余训练步可跑。
@@ -486,9 +416,9 @@ def run_qwen_window_training_loop(
         reusable_prefix_state: _QwenReusableContinuousPrefixState | None = initial_reusable_prefix_state
         # batch_prefetcher 负责在 CPU 侧异步准备下一批 session batch。
         batch_prefetcher = _SessionTrainingBatchPrefetcher()
-        # metrics_writer 写 JSONL；resume 时追加而不是覆盖。
+        # metrics_writer 写 JSONL。
         metrics_writer = TrainingMetricsJsonlWriter(metrics_jsonl_path,
-                                                    append=metrics_append or resume_from_checkpoint is not None) if metrics_jsonl_path is not None else None
+                                                    append=metrics_append) if metrics_jsonl_path is not None else None
         # writer 为 None 时使用空上下文，统一 with 结构。
         with (metrics_writer if metrics_writer is not None else _NullContext()) as writer:
             # ------------------ 主 step 循环 ------------------
@@ -677,8 +607,6 @@ def run_qwen_window_training_loop(
                         manager=manager,
                         cpu_optimizer=cpu_optimizer,
                         schedule=schedule,
-                        train_window=train_window,
-                        layer_types=layer_types,
                         gpu_resident_chunk_layers=gpu_resident_chunk_layers,
                         checkpoint_recompute_layers=checkpoint_recompute_layers,
                         device=resolved_device,
@@ -808,59 +736,6 @@ def run_qwen_window_training_loop(
                 # checkpoint_path 仅在本 step 保存 checkpoint 时非空。
                 checkpoint_path: Path | None = None
 
-                # ------------------ 窗口 checkpoint 保存 ------------------
-                # 到达 checkpoint 间隔时保存窗口 checkpoint。
-                if checkpoint_interval_steps and completed_step % checkpoint_interval_steps == 0:
-                    # 开启 checkpoint 必须指定目录。
-                    if checkpoint_dir is None:
-                        # 没目录无法落盘。
-                        raise ValueError("checkpoint_dir is required when checkpoint_interval_steps is positive")
-                    # checkpoint_path 是本窗口本 step 的保存路径。
-                    checkpoint_path = _qwen_window_training_checkpoint_path(
-                        checkpoint_dir,
-                        train_window_index=train_window.index,
-                        global_step=completed_step,
-                    )
-                    # 保存 CPU 主参数、CPU Adam、resident 模块和 resident optimizer。
-                    save_qwen_window_training_checkpoint(
-                        checkpoint_path,
-                        parameter_store=train_store,
-                        optimizer=None,
-                        resident_module_state=resident_non_backbone_modules.state_dict(),
-                        resident_optimizer_state=resident_non_backbone_optimizer.state_dict(),
-                        resident_parameter_names=tuple(name for name, _ in
-                                                       resident_non_backbone_modules.named_parameters()),
-                        resident_parameter_count=_resident_parameter_count(resident_non_backbone_modules),
-                        model_path=model_path,
-                        train_window_index=train_window.index,
-                        window_size=train_window.size,
-                        layer_indices=train_window.layer_indices,
-                        layer_types=layer_types,
-                        global_step=completed_step,
-                        losses=tuple(losses),
-                        dtype=str(dtype),
-                        batch_source="training_cycler",
-                    )
-                    # 记录本次保存的 checkpoint。
-                    checkpoint_paths.append(checkpoint_path)
-                    # checkpoint_keep_last>0 时清理旧 checkpoint。
-                    if checkpoint_keep_last > 0:
-                        # prune 返回被删除 checkpoint 路径集合。
-                        removed_checkpoint_paths = set(
-                            prune_qwen_window_training_checkpoints(
-                                checkpoint_dir,
-                                train_window_index=train_window.index,
-                                window_size=train_window.size,
-                                layer_indices=train_window.layer_indices,
-                                keep_last=checkpoint_keep_last,
-                            )
-                        )
-                        # 从本 loop 返回列表中移除已删除路径。
-                        if removed_checkpoint_paths:
-                            # 保持 checkpoint_paths 只包含仍存在的文件。
-                            checkpoint_paths = [path for path in checkpoint_paths if
-                                                path not in removed_checkpoint_paths]
-
                 # ------------------ Metrics JSONL 写出 ------------------
                 # 有 metrics writer 时写一条 JSONL。
                 if writer is not None:
@@ -869,10 +744,10 @@ def run_qwen_window_training_loop(
                     # metric_payload 是 GUI/日志消费的指标字典。
                     metric_payload: dict[str, Any] = {
                         "batch_source": "training_cycler",
-                        "train_window_index": train_window.index,
-                        "window_size": train_window.size,
-                        "layer_indices": train_window.layer_indices,
-                        "layer_types": layer_types,
+                        "trainable_parameter_policy": "lora_qkv_plus_resident_non_backbone",
+                        "frozen_backbone_layers": schedule.num_layers,
+                        "resident_chunk_layers": schedule.gpu_resident_chunk_layers,
+                        "resident_chunk_count": len(schedule.windows()),
                         "seq_len": step.seq_len,
                         "batch_size": step.batch_size,
                         "step_seconds": step_seconds,
@@ -957,14 +832,10 @@ def run_qwen_window_training_loop(
 
         # ------------------ 返回 loop 汇总结果 ------------------
         # 返回训练 loop 汇总结果。
-        return QwenWindowTrainingLoopResult(
+        return QwenLoraResidentTrainingLoopResult(
             model_path=model_path,
             device=str(resolved_device),
             dtype=str(dtype),
-            train_window_index=train_window_index,
-            window_size=window_size,
-            layer_indices=train_window.layer_indices,
-            layer_types=layer_types,
             start_step=start_step,
             end_step=steps,
             seq_len=max(seq_lens) if seq_lens else 0,
@@ -974,13 +845,15 @@ def run_qwen_window_training_loop(
             checkpoint_paths=tuple(checkpoint_paths),
             metrics_path=Path(metrics_jsonl_path) if metrics_jsonl_path is not None else None,
             non_backbone=non_backbone.stats,
-            train_window=train_window_stats,
-            prefix_window_count=len(
-                _layer_span_chunks(start=0, end_exclusive=train_window.start, chunk_size=gpu_resident_chunk_layers,
-                                   layer_types=all_layer_types)),
-            suffix_window_count=len(
-                _layer_span_chunks(start=train_window.end_exclusive, end_exclusive=schedule.num_layers,
-                                   chunk_size=gpu_resident_chunk_layers, layer_types=all_layer_types)),
+            backbone_resident=backbone_resident_stats,
+            resident_chunk_count=len(
+                _layer_span_chunks(
+                    start=0,
+                    end_exclusive=schedule.num_layers,
+                    chunk_size=gpu_resident_chunk_layers,
+                    layer_types=all_layer_types,
+                )
+            ),
             resident_update_params=int(resident_non_backbone_optimizer.last_update.updated_params),
             resident_optimizer_state_tensors=_optimizer_state_tensor_count(resident_non_backbone_optimizer),
             resident_optimizer_state_numel=_optimizer_state_numel(resident_non_backbone_optimizer),
@@ -1004,23 +877,19 @@ def run_qwen_window_training_loop(
         manager.close()
 
 
-def train_qwen_rotating_schedule(
+def train_qwen_lora_resident_schedule(
         *,
         model_path: str | Path = DEFAULT_QWEN36_LOCAL_PATH,
         schedule: TrainingScheduleConfig,
         total_steps: int,
         text_pair_cycler: BatchCycler,
         metrics_jsonl_path: str | Path,
-        start_window_index: int = 0,
         device: torch.device | str = "cuda",
         dtype: torch.dtype = torch.bfloat16,
         learning_rate: float = 1e-4,
         cuda_safety_margin_bytes: int = 5 * 1024 ** 3,
         max_materialized_bytes: int | None = None,
         qat_routed_experts: bool = False,
-        checkpoint_dir: str | Path | None = None,
-        checkpoint_interval_steps: int = 0,
-        checkpoint_keep_last: int = 0,
         master_parameter_store: CpuMasterParameterStore | None = None,
         resident_training_state: dict[str, Any] | None = None,
         epoch_steps: int | None = None,
@@ -1036,15 +905,15 @@ def train_qwen_rotating_schedule(
         use_continuous_cache_adapter: bool = False,
         continuous_cache_block_size_tokens: int = 128,
         lora_rank: int = DEFAULT_QWEN36_QKV_LORA_RANK,
-) -> QwenRotatingScheduleResult:
-    # rotating schedule 必须由真实 cycler 提供数据。
+) -> QwenLoraResidentScheduleResult:
+    # LoRA resident schedule 必须由真实 cycler 提供数据。
     if text_pair_cycler is None:
         # 不允许回退 synthetic 数据。
-        raise ValueError("train_qwen_rotating_schedule requires a text_pair_cycler")
-    # rotating schedule 必须写 metrics。
+        raise ValueError("train_qwen_lora_resident_schedule requires a text_pair_cycler")
+    # LoRA resident schedule 必须写 metrics。
     if metrics_jsonl_path is None:
         # GUI 依赖 metrics JSONL 渲染训练状态。
-        raise ValueError("train_qwen_rotating_schedule requires metrics_jsonl_path")
+        raise ValueError("train_qwen_lora_resident_schedule requires metrics_jsonl_path")
     # total_steps 必须为正。
     if total_steps <= 0:
         # 0 step 没有训练意义。
@@ -1089,14 +958,6 @@ def train_qwen_rotating_schedule(
     # metrics_path 标准化为 Path。
     metrics_path = Path(metrics_jsonl_path)
 
-    # windows 是 schedule 切出的完整窗口列表。
-    windows = schedule.windows()
-
-    # start_window_index 必须合法。
-    if start_window_index < 0 or start_window_index >= len(windows):
-        # 越界窗口无法作为起点。
-        raise ValueError(f"start_window_index must be in [0, {len(windows) - 1}]")
-
     # remaining 是剩余待训练 step 数。
     remaining = int(total_steps)
 
@@ -1117,17 +978,11 @@ def train_qwen_rotating_schedule(
     # metrics_target_steps 是 GUI 总目标步数。
     metrics_target_steps = metrics_total_target_steps or metrics_absolute_step_offset + int(total_steps)
 
-    # window_index 是当前训练窗口编号。
-    window_index = int(start_window_index)
-
-    # window_step_remaining 是当前窗口轮替前还要训练的 step 数。
-    window_step_remaining = schedule.train_layer_window_steps
-
     # segment_index 记录已执行的 loop segment 数。
     segment_index = 0
 
     # results 收集每个 segment 的训练结果。
-    results: list[QwenWindowTrainingLoopResult] = []
+    results: list[QwenLoraResidentTrainingLoopResult] = []
 
     # reusable_prefix_state 在 continuous cache 开启时跨 segment 传递。
     reusable_prefix_state: _QwenReusableContinuousPrefixState | None = (
@@ -1142,9 +997,6 @@ def train_qwen_rotating_schedule(
 
     # 持续切 segment，直到 total_steps 完成。
     while remaining > 0:
-        # window 是当前 segment 对应的训练窗口。
-        window = windows[window_index]
-
         # 默认本 segment 最多受 remaining 限制。
         epoch_step_remaining = remaining
 
@@ -1168,14 +1020,12 @@ def train_qwen_rotating_schedule(
                 else fixed_step_save_interval_steps
             )
 
-        # segment_steps 取窗口轮替、剩余总步数、epoch 边界、固定保存边界的最小值。
-        segment_steps = min(window_step_remaining, remaining, epoch_step_remaining, fixed_step_remaining)
+        # segment_steps 取剩余总步数、epoch 边界、固定保存边界的最小值。
+        segment_steps = min(remaining, epoch_step_remaining, fixed_step_remaining)
 
         # 执行一个不跨边界的训练 segment。
-        segment_result = run_qwen_window_training_loop(
+        segment_result = run_qwen_lora_resident_training_loop(
             model_path=model_path,
-            train_window_index=window.index,
-            window_size=schedule.train_layer_window_size,
             gpu_resident_chunk_layers=schedule.gpu_resident_chunk_layers,
             checkpoint_recompute_layers=schedule.checkpoint_recompute_layers,
             steps=segment_steps,
@@ -1186,12 +1036,8 @@ def train_qwen_rotating_schedule(
             max_materialized_bytes=max_materialized_bytes,
             text_pair_cycler=text_pair_cycler,
             qat_routed_experts=qat_routed_experts,
-            checkpoint_dir=checkpoint_dir,
-            checkpoint_interval_steps=checkpoint_interval_steps,
-            checkpoint_keep_last=checkpoint_keep_last,
-            resume_from_checkpoint=None,
             metrics_jsonl_path=metrics_path,
-            metrics_run_name="qwen_train_rotating_schedule",
+            metrics_run_name="qwen_lora_resident_schedule",
             metrics_append=segment_index > 0 or metrics_absolute_step_offset > 0,
             metrics_step_offset=metrics_absolute_step_offset + completed_steps,
             metrics_epoch_steps=epoch_steps,
@@ -1213,7 +1059,7 @@ def train_qwen_rotating_schedule(
         )
 
         # 返回结果中不保留大型 prefix state，避免 results 持有 KV/cache 引用。
-        if isinstance(segment_result, QwenWindowTrainingLoopResult):
+        if isinstance(segment_result, QwenLoraResidentTrainingLoopResult):
             # replace 只清空 final_reusable_prefix_state 字段。
             results.append(replace(segment_result, final_reusable_prefix_state=None))
         else:
@@ -1225,9 +1071,6 @@ def train_qwen_rotating_schedule(
 
         # 累加本次调用内完成 step。
         completed_steps += segment_steps
-
-        # 扣减当前窗口剩余轮替 step。
-        window_step_remaining -= segment_steps
 
         # absolute_completed_step 是包含 resume 初始偏移的绝对进度。
         absolute_completed_step = metrics_absolute_step_offset + completed_steps
@@ -1271,29 +1114,19 @@ def train_qwen_rotating_schedule(
             # 回调负责记录 epoch 级状态。
             on_epoch_complete(current_completed_epochs)
 
-        # 当前窗口训练满 train_layer_window_steps 后切换到下一个窗口。
-        if window_step_remaining == 0:
-            # 窗口编号循环递增。
-            window_index = (window_index + 1) % len(windows)
-
-            # 重置新窗口剩余 step。
-            window_step_remaining = schedule.train_layer_window_steps
-
         # segment_index 递增，用于 metrics_append 判断。
         segment_index += 1
 
     # device_name 优先取最后一个 segment 的实际设备。
     device_name = results[-1].device if results else str(_resolve_device(device))
 
-    # 返回 rotating schedule 汇总结果。
-    return QwenRotatingScheduleResult(
+    # 返回 LoRA resident schedule 汇总结果。
+    return QwenLoraResidentScheduleResult(
         model_path=model_path,
         device=device_name,
         dtype=str(dtype),
         total_steps=total_steps,
-        train_layer_window_steps=schedule.train_layer_window_steps,
-        window_indices=tuple(result.train_window_index for result in results),
-        window_results=tuple(results),
+        step_results=tuple(results),
         metrics_path=metrics_path,
     )
 
@@ -2158,7 +1991,6 @@ def _layer_span_chunks(
         end_exclusive: int,
         chunk_size: int,
         layer_types: tuple[str, ...],
-        steps: int = 1,
 ) -> tuple[LayerWindow, ...]:
     # chunk_size 必须为正。
     if chunk_size <= 0:
@@ -2180,7 +2012,6 @@ def _layer_span_chunks(
                 index=chunk_start,
                 start=chunk_start,
                 end_exclusive=chunk_end,
-                steps=steps,
                 layer_types=layer_types[chunk_start:chunk_end],
             )
         )
@@ -2209,7 +2040,6 @@ def _local_layer_span_chunks(*, parent: LayerWindow, chunk_size: int) -> tuple[L
                 index=chunk_start,
                 start=chunk_start,
                 end_exclusive=chunk_end,
-                steps=parent.steps,
                 layer_types=parent.layer_types[local_start:local_end],
             )
         )
@@ -2248,11 +2078,9 @@ def _resolve_resident_and_recompute_layers(
 
 
 def _resident_schedule_for_chunk_layers(schedule: TrainingScheduleConfig, chunk_layers: int) -> TrainingScheduleConfig:
-    # 构造运行时 resident schedule：训练窗口大小改成 chunk_layers。
+    # 构造运行时 resident schedule：只调整冻结主干 resident chunk 粒度。
     return TrainingScheduleConfig(
         num_layers=schedule.num_layers,
-        train_layer_window_size=chunk_layers,
-        train_layer_window_steps=schedule.train_layer_window_steps,
         gpu_resident_chunk_layers=chunk_layers,
         checkpoint_recompute_layers=schedule.checkpoint_recompute_layers,
         h2d_prefetch_distance_layers=schedule.h2d_prefetch_distance_layers,
@@ -2261,72 +2089,39 @@ def _resident_schedule_for_chunk_layers(schedule: TrainingScheduleConfig, chunk_
     )
 
 
-def _load_train_window_store(
+def _load_frozen_backbone_store_from_source(
         *,
         model_path: Path,
-        train_window: LayerWindow,
-        dtype: torch.dtype,
-) -> tuple[CpuMasterParameterStore, ResidentWindowStats]:
-    # manifest 描述模型 safetensors 文件和 tensor 索引。
-    manifest = build_safetensors_manifest(model_path)
-    # 记录 CPU 加载开始时间。
-    load_started = perf_counter()
-    # 从 safetensors 中只加载 train_window 对应层的 CPU 主参数。
-    store = load_cpu_master_store_from_safetensors(
-        manifest,
-        layer_indices=train_window.layer_indices,
-        dtype=dtype,
-        model_name_prefix="qwen.",
-    )
-    # load_seconds 是 CPU 主参数加载耗时。
-    load_seconds = perf_counter() - load_started
-    # summary 汇总 tensor 数量和参数元素数。
-    summary = store.summary()
-    # 返回 CPU store 和窗口统计。
-    return store, ResidentWindowStats(
-        window_index=train_window.index,
-        layer_indices=train_window.layer_indices,
-        names=store.names,
-        tensor_count=summary.tensor_count,
-        total_params=summary.total_params,
-        load_seconds=load_seconds,
-        materialize_seconds=0.0,
-    )
-
-
-def _load_train_window_store_from_source(
-        *,
-        model_path: Path,
-        train_window: LayerWindow,
         dtype: torch.dtype,
         master_parameter_store: CpuMasterParameterStore | None,
 ) -> tuple[CpuMasterParameterStore, ResidentWindowStats]:
-    # 没有全局 master store 时，从原始 safetensors 加载当前窗口。
     if master_parameter_store is None:
-        # 返回独立窗口 store。
-        return _load_train_window_store(
-            model_path=model_path,
-            train_window=train_window,
+        manifest = build_safetensors_manifest(model_path)
+        load_started = perf_counter()
+        store = load_cpu_master_store_from_safetensors(
+            manifest,
+            layer_indices=range(TrainingScheduleConfig().num_layers),
             dtype=dtype,
+            model_name_prefix="qwen.",
         )
-    # 从全局 master store 里按 layer_indices 找当前窗口参数名。
-    names = master_parameter_store.names_for_layers(train_window.layer_indices)
-    # 当前窗口必须有对应参数。
-    if not names:
-        # 否则说明 master store 与模型/窗口不匹配。
-        raise ValueError(f"master_parameter_store has no tensors for train window {train_window.layer_indices}")
-    # subset 创建共享/派生的窗口 store。
-    store = master_parameter_store.subset(names)
-    # summary 汇总窗口参数规模。
-    summary = store.summary()
-    # 从 master store 取子集时 load_seconds 为 0。
+        load_seconds = perf_counter() - load_started
+    else:
+        store = master_parameter_store
+        load_seconds = 0.0
+
+    backbone_names = tuple(name for name in store.names if store.spec(name).layer_index is not None)
+    if not backbone_names:
+        raise ValueError("backbone parameter store has no Qwen layer tensors")
+
+    layer_indices = tuple(sorted({int(store.spec(name).layer_index) for name in backbone_names}))
+    total_params = sum(int(store.spec(name).numel) for name in backbone_names)
     return store, ResidentWindowStats(
-        window_index=train_window.index,
-        layer_indices=train_window.layer_indices,
-        names=store.names,
-        tensor_count=summary.tensor_count,
-        total_params=summary.total_params,
-        load_seconds=0.0,
+        window_index=0,
+        layer_indices=layer_indices,
+        names=backbone_names,
+        tensor_count=len(backbone_names),
+        total_params=total_params,
+        load_seconds=load_seconds,
         materialize_seconds=0.0,
     )
 
@@ -4913,8 +4708,6 @@ def _qwen_train_step_once(
         manager: MultiLayerWindowResidentManager,
         cpu_optimizer: CpuAdamWStateStore | None,
         schedule: TrainingScheduleConfig,
-        train_window,
-        layer_types: tuple[str, ...],
         gpu_resident_chunk_layers: int,
         checkpoint_recompute_layers: int,
         device: torch.device,
@@ -5790,16 +5583,6 @@ def _liger_fused_linear_cross_entropy(
     loss_fn = LigerFusedLinearCrossEntropyLoss(ignore_index=ignore_index, reduction="mean", accum_dtype=torch.float32)
     # 输入 weight [vocab, hidden]、hidden_states [N, hidden]、labels [N]。
     return loss_fn(weight, hidden_states, labels)
-
-
-def _qwen_window_training_checkpoint_path(
-        checkpoint_dir: str | Path,
-        *,
-        train_window_index: int,
-        global_step: int,
-) -> Path:
-    # checkpoint 文件名包含窗口序号和全局 step。
-    return Path(checkpoint_dir) / f"qwen-window-{train_window_index:02d}-step-{global_step:08d}.pt"
 
 
 class _NullContext:

@@ -1,4 +1,4 @@
-import pytest
+﻿import pytest
 
 from guipilot.training.metrics import (
   TrainingMetricsJsonlWriter,
@@ -16,12 +16,12 @@ def test_training_metrics_jsonl_writer_roundtrip(tmp_path):
   with TrainingMetricsJsonlWriter(path, append=False) as writer:
     writer.write(
       TrainingMetricsRecord(
-        run="qwen_window_training_loop",
+        run="qwen_lora_resident_training_loop",
         step=1,
         loss=2.5,
         metrics={
-          "train_window_index": 17,
-          "layer_indices": (34, 35),
+          "trainable_parameter_policy": "lora_qkv_plus_resident_non_backbone",
+          "resident_chunk_layers": 1,
           "checkpoint_path": tmp_path / "checkpoint.pt",
         },
       )
@@ -32,10 +32,10 @@ def test_training_metrics_jsonl_writer_roundtrip(tmp_path):
   assert len(records) == 1
   assert records[0]["schema"] == "guipilot.training_metrics"
   assert records[0]["version"] == 1
-  assert records[0]["run"] == "qwen_window_training_loop"
+  assert records[0]["run"] == "qwen_lora_resident_training_loop"
   assert records[0]["step"] == 1
   assert records[0]["loss"] == 2.5
-  assert records[0]["metrics"]["layer_indices"] == [34, 35]
+  assert records[0]["metrics"]["resident_chunk_layers"] == 1
   assert records[0]["metrics"]["checkpoint_path"].endswith("checkpoint.pt")
 
 

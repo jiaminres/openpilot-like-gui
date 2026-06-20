@@ -34,7 +34,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
   parser.add_argument("--max-mouse-delta", type=int, default=4)
   parser.add_argument("--model", choices=("scripted", "gui-vla"), default="scripted")
   parser.add_argument("--model-path", type=Path, default=DEFAULT_QWEN36_LOCAL_PATH)
-  parser.add_argument("--qwen-window-size", type=int, default=6)
+  parser.add_argument("--qwen-resident-chunk-layers", type=int, default=6)
   parser.add_argument("--cuda-safety-margin-gb", type=float, default=5.0)
   parser.add_argument("--checkpoint", type=Path)
   parser.add_argument("--device", default="cpu")
@@ -60,7 +60,7 @@ def main(argv: list[str] | None = None) -> int:
     device=args.device,
     checkpoint_path=args.checkpoint,
     model_path=args.model_path,
-    qwen_window_size=args.qwen_window_size,
+    qwen_resident_chunk_layers=args.qwen_resident_chunk_layers,
     cuda_safety_margin_gb=args.cuda_safety_margin_gb,
   )
   _validate_runtime_dimensions(args, handle)

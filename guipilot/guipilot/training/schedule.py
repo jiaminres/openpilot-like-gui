@@ -3,156 +3,110 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 DEFAULT_QWEN36_LAYER_TYPES: tuple[str, ...] = tuple(
-    # Qwen3.6 的第 3、7、11... 层走 full attention，其余层走 linear attention。
     "full_attention" if index % 4 == 3 else "linear_attention" for index in range(40)
 )
 
 
 @dataclass(frozen=True, slots=True)
 class LayerWindow:
-    # index 是窗口在完整轮转计划里的序号，用于 resume 和日志定位。
+    """Contiguous Qwen layer range used only as a resident/prefetch chunk."""
+
     index: int
-    # start 是当前窗口包含的第一个 Qwen layer 下标。
     start: int
-    # end_exclusive 是当前窗口右开边界，便于直接切片 layer_types[start:end]。
     end_exclusive: int
-    # steps 表示当前窗口连续训练多少 step 后切到下一个窗口。
-    steps: int
-    # layer_types 保存窗口内每层的 attention 类型，供前向选择算子路径。
     layer_types: tuple[str, ...]
 
     @property
     def layer_indices(self) -> tuple[int, ...]:
-        # 返回右开区间内所有 layer 下标，供训练循环逐层 materialize 和回写梯度。
         return tuple(range(self.start, self.end_exclusive))
 
     @property
     def size(self) -> int:
-        # 窗口大小由右开边界相减得到，保证与 layer_indices 的长度一致。
         return self.end_exclusive - self.start
 
 
 @dataclass(frozen=True, slots=True)
 class TrainingScheduleConfig:
-    # num_layers 是主干 Qwen layer 总数，当前 Qwen3.6 生产配置为 40 层。
+    """Runtime resident schedule for frozen Qwen backbone parameters.
+
+    The old train-layer-window policy has been removed. Qwen backbone weights are
+    frozen; trainable state lives in resident LoRA adapters and non-backbone
+    modules. This config only controls how frozen backbone parameters are
+    materialized, prefetched, and recomputed.
+    """
+
     num_layers: int = 40
-    # train_layer_window_size 表示同一 step 内参与梯度更新的连续 layer 数。
-    train_layer_window_size: int = 1
-    # train_layer_window_steps 表示一个训练窗口保持多少 step 后轮转到下一窗口。
-    train_layer_window_steps: int = 100
-    # gpu_resident_chunk_layers 表示 GPU 参数 ring 一次驻留或预取多少层。
     gpu_resident_chunk_layers: int = 1
-    # checkpoint_recompute_layers 表示 checkpoint 重算时按多少层作为一个重算块。
     checkpoint_recompute_layers: int = 4
-    # h2d_prefetch_distance_layers 表示训练循环最多提前多少层发起 H2D 预取请求；0 表示预算不足时关闭预取。
     h2d_prefetch_distance_layers: int = 1
-    # gradient_accumulation_steps 预留给多步累积，当前生产路径默认每 step 更新一次。
     gradient_accumulation_steps: int = 1
-    # layer_types 决定每层使用 full attention 还是 linear attention 训练路径。
     layer_types: tuple[str, ...] = DEFAULT_QWEN36_LAYER_TYPES
 
     def validate(self) -> None:
-        # 主干层数必须为正，否则无法生成任何 layer window。
         if self.num_layers <= 0:
-            # layer 调度没有合法层数时直接阻止训练入口继续运行。
             raise ValueError("num_layers must be positive")
-        # layer_types 必须逐层对齐主干层数，保证每层都能选择正确 attention 路径。
         if len(self.layer_types) != self.num_layers:
-            # 类型表长度不一致会导致窗口切片和实际 layer 下标错位。
             raise ValueError(f"layer_types length {len(self.layer_types)} != num_layers {self.num_layers}")
-        # 窗口大小必须至少覆盖一层，避免训练 step 没有任何可更新参数。
-        if self.train_layer_window_size <= 0:
-            # 零窗口会让轮转逻辑无法推进。
-            raise ValueError("train_layer_window_size must be positive")
-        # 单个窗口不能超过模型总层数，否则最后一个窗口边界没有实际意义。
-        if self.train_layer_window_size > self.num_layers:
-            # 超大窗口会破坏 build_layer_windows 的层覆盖假设。
-            raise ValueError("train_layer_window_size cannot exceed num_layers")
-        # 每个窗口至少训练一个 step，保证窗口切换和 resume 进度可定义。
-        if self.train_layer_window_steps <= 0:
-            # 非正 step 数会让训练窗口立即循环或无法记录进度。
-            raise ValueError("train_layer_window_steps must be positive")
-        # GPU 驻留块必须至少容纳一层参数，H2D ring 才有可写 slot。
         if self.gpu_resident_chunk_layers < 1:
-            # 零驻留块会让参数 materialize 没有目标显存位置。
             raise ValueError("gpu_resident_chunk_layers must be positive")
-        # checkpoint 重算粒度必须为正，避免 suffix recompute 分块无法推进。
+        if self.gpu_resident_chunk_layers > self.num_layers:
+            raise ValueError("gpu_resident_chunk_layers cannot exceed num_layers")
         if self.checkpoint_recompute_layers < 1:
-            # 非正重算粒度会让 checkpoint 分组生成非法区间。
             raise ValueError("checkpoint_recompute_layers must be positive")
-        # H2D 预取距离不能为负；0 表示由驻留预算决定关闭 future bucket overlap。
         if self.h2d_prefetch_distance_layers < 0:
-            # 负预取距离没有调度语义。
             raise ValueError("h2d_prefetch_distance_layers cannot be negative")
-        # 梯度累积步数必须为正，保证 loss 缩放和 optimizer step 有明确周期。
         if self.gradient_accumulation_steps <= 0:
-            # 非正累积步数无法定义何时提交梯度。
             raise ValueError("gradient_accumulation_steps must be positive")
 
     def windows(self) -> tuple[LayerWindow, ...]:
-        # 统一走 build_layer_windows，避免调用方重复实现窗口切分规则。
+        """Return resident chunks.
+
+        The method name stays for the resident manager API. It no longer means
+        "training windows".
+        """
+
+        self.validate()
         return build_layer_windows(self)
 
 
 def build_layer_windows(config: TrainingScheduleConfig = TrainingScheduleConfig()) -> tuple[LayerWindow, ...]:
-    # 先校验配置，保证后续 while 循环可以按合法右开区间推进。
+    """Build frozen-backbone resident chunks from gpu_resident_chunk_layers."""
+
     config.validate()
-
-    # windows 累积完整轮转计划，每个元素覆盖一段连续 Qwen layer。
     windows: list[LayerWindow] = []
-
-    # start 指向下一个尚未纳入窗口的 layer 下标。
-    start = 0
-
-    # window_index 为窗口提供稳定序号，供日志、GUI 和 resume 使用。
-    window_index = 0
-
-    # 持续切分直到所有主干 layer 都被窗口覆盖一次。
-    while start < config.num_layers:
-        # end 是当前窗口右开边界，最后一个窗口允许小于窗口大小。
-        end = min(start + config.train_layer_window_size, config.num_layers)
-
-        # 把当前连续 layer 区间封装成 LayerWindow，保留窗口内 attention 类型切片。
+    for start in range(0, config.num_layers, config.gpu_resident_chunk_layers):
+        end = min(start + config.gpu_resident_chunk_layers, config.num_layers)
         windows.append(
             LayerWindow(
-                index=window_index,
+                index=len(windows),
                 start=start,
                 end_exclusive=end,
-                steps=config.train_layer_window_steps,
                 layer_types=config.layer_types[start:end],
             )
         )
-
-        # 下一个窗口从当前右开边界继续，保证窗口之间不重叠且不遗漏。
-        start = end
-
-        # 窗口序号随切分推进递增，用于后续定位当前训练窗口。
-        window_index += 1
-
-    # 返回不可变 tuple，避免运行期训练循环意外修改调度计划。
     return tuple(windows)
 
 
 def estimate_resident_parameter_bucket_slots(config: TrainingScheduleConfig) -> int:
-    """返回 GPU 参数 bucket ring 需要同时容纳的 bucket slot 数。"""
+    """Return how many GPU parameter bucket slots the runtime should keep."""
+
     config.validate()
-    # Megatron 的 overlap param gather 语义要求 current bucket 与 future bucket
-    # 能同时存在；否则预取没有额外 slot，会退化成同步 materialize。
-    return config.gpu_resident_chunk_layers + config.h2d_prefetch_distance_layers
+    return 1 + config.h2d_prefetch_distance_layers
 
 
 def estimate_resident_parameter_slot_layers(config: TrainingScheduleConfig) -> int:
-    """兼容旧调用；生产语义已经是 parameter bucket slot 数。"""
+    """Compatibility name for resident bucket slot count."""
+
     return estimate_resident_parameter_bucket_slots(config)
 
 
 def estimate_h2d_staging_bucket_slots(config: TrainingScheduleConfig) -> int:
-    """返回 pinned H2D staging ring 需要同时容纳的 bucket slot 数。"""
-    # staging ring 与 GPU 参数 slot ring 保持同等容量，避免 pinned staging
-    # 先成为 future bucket H2D 的瓶颈。
+    """Return how many pinned H2D staging bucket slots the runtime should keep."""
+
     return estimate_resident_parameter_bucket_slots(config)
 
 
 def estimate_h2d_staging_slot_layers(config: TrainingScheduleConfig) -> int:
-    """兼容旧调用；生产语义已经是 H2D bucket staging slot 数。"""
+    """Compatibility name for H2D staging bucket slot count."""
+
     return estimate_h2d_staging_bucket_slots(config)

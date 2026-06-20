@@ -13124,8 +13124,9 @@ Implementation direction:
   resident non-backbone parameters.
 - The Qwen layer execution path should run all layers as frozen base compute,
   while LoRA branches receive gradients through the normal autograd graph.
-- Metrics may keep legacy compatibility fields, but production gradient slots
-  for main-backbone layer buckets should be empty/zero.
+- Metrics must not keep layer-window compatibility fields. Production metrics
+  should describe LoRA/resident training segments and frozen-backbone resident
+  chunks directly.
 
 ## 2026-06-20 Legacy training code cleanup
 
@@ -13167,7 +13168,6 @@ Cleanup completed:
 - The current production CLI remains:
   - `production-session-inspect`
   - `production-session-train`
-  - `schedule-inspect`
   - `dataset-inspect`
 
 Verification after cleanup:
@@ -13241,3 +13241,83 @@ Verification:
 - `pytest tests/test_qwen_runtime.py tests/test_training_operators.py
   tests/test_qwen_window_training.py tests/test_continuous_batch.py -q`
   passed.
+
+## 2026-06-21 Hard-code local Qwen production operator backends
+
+The local Qwen3.5/3.6 MoE builder no longer exposes attention or expert backend
+strings as caller-facing configuration.
+
+Confirmed rule:
+
+- `build_local_qwen3_5_moe_from_model_path` and
+  `load_qwen3_5_moe_config_from_local_json` do not accept
+  `attn_implementation` or `experts_implementation`.
+- `GuiVLAModel.from_pretrained` and `GuiVLAModel.from_config_on_meta` do not
+  accept an attention backend argument.
+- Local Qwen config objects still export `_attn_implementation` and
+  `_experts_implementation`, but those fields are internal hard constraints:
+  `flash_attention_2` and `grouped_mm`.
+- The runtime mask path only accepts `flash_attention_2`; future or placeholder
+  backend names are not treated as valid until the project explicitly validates
+  them.
+- Tests should not express `eager` as a valid construction-time option for the
+  production local Qwen model.
+
+## 2026-06-21 Remove legacy train-window schedule semantics
+
+The production trainer now follows the frozen-backbone + resident LoRA +
+resident non-backbone strategy only. The previous layer train-window schedule is
+not a supported compatibility path.
+
+Confirmed cleanup:
+
+- `TrainingScheduleConfig` no longer exposes `train_layer_window_size` or
+  `train_layer_window_steps`.
+- The schedule config keeps only resident/prefetch controls needed for frozen
+  backbone compute:
+  - `gpu_resident_chunk_layers`;
+  - `checkpoint_recompute_layers`;
+  - `h2d_prefetch_distance_layers`.
+- The Qwen production schedule no longer rotates train windows. It splits work
+  only on remaining steps, epoch boundaries, and fixed-step full-save
+  boundaries.
+- Old per-window checkpoint/resume code was deleted:
+  - `training/qwen_window_checkpoint.py`;
+  - `tests/test_qwen_window_checkpoint.py`.
+- CLI no longer accepts or validates:
+  - `--train-window-index`;
+  - `--train-window-count`;
+  - `--checkpoint-interval`;
+  - `--checkpoint-keep-last`;
+  - Qwen `schedule-inspect` mode.
+- Live runtime no longer exposes `qwen_window_size`; the parameter is now named
+  `qwen_resident_chunk_layers` / `--qwen-resident-chunk-layers`.
+- Metrics now report LoRA/resident training segments and frozen-backbone
+  resident chunks, not train-window indices or window-local losses.
+- Fixed-step full checkpoints remain the production resume boundary. Resume
+  uses completed epoch count plus current epoch step, not global step arithmetic
+  and not old train-window state.
+
+Verification:
+
+- `python -m py_compile` passed for:
+  - `training/schedule.py`;
+  - `training/qwen_lora_resident_training.py`;
+  - `training/cli.py`;
+  - `training/__init__.py`;
+  - `inference/runtime_models.py`;
+  - `scripts/gui_recorder_app.py`.
+- `pytest tests/test_training_schedule.py tests/test_training_metrics.py
+  tests/test_resident_window.py tests/test_qwen_lora_resident_training.py
+  tests/test_training_cli.py tests/test_production_checkpoint.py -q` passed.
+- `pytest tests/test_run_gui_agent_live.py tests/test_training_schedule.py
+  tests/test_training_metrics.py tests/test_resident_window.py
+  tests/test_qwen_lora_resident_training.py tests/test_training_cli.py
+  tests/test_production_checkpoint.py -q` passed after the runtime argument
+  rename.
+- Old public API keyword scan over `guipilot`, `scripts`, and `tests` now only
+  finds negative assertions and resident-manager internal naming; no production
+  train-window CLI or checkpoint path remains.
+- The production trainer module itself was renamed from
+  `training/qwen_window_training.py` to
+  `training/qwen_lora_resident_training.py`.

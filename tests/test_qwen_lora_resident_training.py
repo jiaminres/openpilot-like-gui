@@ -3,7 +3,7 @@ import torch
 from torch.nn import functional as F
 from types import SimpleNamespace
 
-import guipilot.training.qwen_window_training as training_mod
+import guipilot.training.qwen_lora_resident_training as training_mod
 from guipilot.data import GuiTextPairBatch
 from guipilot.data.text_pair import IGNORE_INDEX
 from guipilot.models.gui_tokens import GUI_FRAME_MEMORY_PAD_ID, gui_token_id
@@ -13,7 +13,7 @@ from guipilot.training.async_pipeline import LayerParameterTransferPool
 from guipilot.training.resident_window import MultiLayerWindowResidentManager
 from guipilot.training.safetensors_manifest import LayerWindowLoadPlan
 from guipilot.training.schedule import TrainingScheduleConfig
-from guipilot.training.qwen_window_training import (
+from guipilot.training.qwen_lora_resident_training import (
   _QwenTrainStepInternalResult,
   _layer_span_chunks,
   _local_layer_span_chunks,
@@ -27,8 +27,8 @@ from guipilot.training.qwen_window_training import (
   _run_qwen_detached_replay_to_cache,
   _run_qwen_no_grad_chunks,
   _run_qwen_window_layers,
-  run_qwen_window_training_loop,
-  train_qwen_rotating_schedule,
+  run_qwen_lora_resident_training_loop,
+  train_qwen_lora_resident_schedule,
 )
 
 
@@ -169,7 +169,7 @@ def test_prefetch_future_chunks_respects_layer_distance_budget():
     free_parameter_transfer_slots=2,
     schedule=TrainingScheduleConfig(
       num_layers=4,
-      train_layer_window_size=1,
+      gpu_resident_chunk_layers=1,
       h2d_prefetch_distance_layers=2,
       layer_types=("linear_attention",) * 4,
     ),
@@ -194,7 +194,7 @@ def test_prefetch_future_chunks_skips_chunk_over_layer_distance_budget():
     free_parameter_transfer_slots=1,
     schedule=TrainingScheduleConfig(
       num_layers=6,
-      train_layer_window_size=3,
+      gpu_resident_chunk_layers=3,
       h2d_prefetch_distance_layers=1,
       layer_types=("linear_attention",) * 6,
     ),
@@ -219,7 +219,7 @@ def test_prefetch_future_chunks_skips_when_parameter_ring_has_no_free_slot():
     free_parameter_transfer_slots=0,
     schedule=TrainingScheduleConfig(
       num_layers=3,
-      train_layer_window_size=1,
+      gpu_resident_chunk_layers=1,
       h2d_prefetch_distance_layers=2,
       layer_types=("linear_attention",) * 3,
     ),
@@ -244,7 +244,7 @@ def test_prefetch_future_chunks_skips_when_parameter_ring_lacks_full_chunk_slots
     free_parameter_transfer_slots=2,
     schedule=TrainingScheduleConfig(
       num_layers=6,
-      train_layer_window_size=3,
+      gpu_resident_chunk_layers=3,
       h2d_prefetch_distance_layers=3,
       layer_types=("linear_attention",) * 6,
     ),
@@ -645,7 +645,7 @@ def test_detached_replay_to_cache_commits_adapter_working_state(monkeypatch):
     manager=FakeClosableManager(),
     schedule=TrainingScheduleConfig(
       num_layers=2,
-      train_layer_window_size=1,
+      gpu_resident_chunk_layers=1,
       layer_types=("full_attention", "linear_attention"),
     ),
     batch=batch,
@@ -729,7 +729,7 @@ def test_prepare_session_continuous_cache_training_batch_replays_prefix_then_bui
     manager=FakeClosableManager(),
     schedule=TrainingScheduleConfig(
       num_layers=2,
-      train_layer_window_size=1,
+      gpu_resident_chunk_layers=1,
       layer_types=("full_attention", "linear_attention"),
     ),
     batch=batch,
@@ -834,7 +834,7 @@ def test_prepare_session_continuous_cache_training_batch_reports_safe_commit_bou
     manager=FakeClosableManager(),
     schedule=TrainingScheduleConfig(
       num_layers=2,
-      train_layer_window_size=1,
+      gpu_resident_chunk_layers=1,
       layer_types=("full_attention", "linear_attention"),
     ),
     batch=batch,
@@ -925,7 +925,7 @@ def test_prepare_session_continuous_cache_training_batch_reuses_base_and_merges_
     manager=FakeClosableManager(),
     schedule=TrainingScheduleConfig(
       num_layers=2,
-      train_layer_window_size=1,
+      gpu_resident_chunk_layers=1,
       layer_types=("full_attention", "linear_attention"),
     ),
     batch=batch,
@@ -1366,11 +1366,9 @@ def test_resident_non_backbone_training_includes_native_visual_when_available():
   assert model.qwen.model.visual.weight.grad is None
 
 
-def test_qwen_rotating_schedule_consumes_total_steps_and_wraps_windows(monkeypatch, tmp_path):
+def test_qwen_schedule_runs_one_segment_without_train_windows(monkeypatch, tmp_path):
   schedule = TrainingScheduleConfig(
     num_layers=4,
-    train_layer_window_size=2,
-    train_layer_window_steps=3,
     gpu_resident_chunk_layers=4,
     checkpoint_recompute_layers=4,
     layer_types=("linear_attention",) * 4,
@@ -1379,18 +1377,18 @@ def test_qwen_rotating_schedule_consumes_total_steps_and_wraps_windows(monkeypat
   calls = []
 
   def fake_run(*args, **kwargs):
+    del args
     calls.append(kwargs)
     return SimpleNamespace(
-      train_window_index=kwargs["train_window_index"],
       checkpoint_paths=(),
       losses=(float(kwargs["steps"]),),
       cuda_peak_allocated_gb=0.0,
       device="cpu",
     )
 
-  monkeypatch.setattr(training_mod, "run_qwen_window_training_loop", fake_run)
+  monkeypatch.setattr(training_mod, "run_qwen_lora_resident_training_loop", fake_run)
 
-  result = train_qwen_rotating_schedule(
+  result = train_qwen_lora_resident_schedule(
     model_path="model",
     schedule=schedule,
     total_steps=8,
@@ -1400,195 +1398,20 @@ def test_qwen_rotating_schedule_consumes_total_steps_and_wraps_windows(monkeypat
     master_parameter_store=master_store,
   )
 
-  assert [call["train_window_index"] for call in calls] == [0, 1, 0]
-  assert [call["steps"] for call in calls] == [3, 3, 2]
-  assert [call["metrics_append"] for call in calls] == [False, True, True]
-  assert [call["metrics_step_offset"] for call in calls] == [0, 3, 6]
-  assert [call["metrics_epoch_steps"] for call in calls] == [None, None, None]
-  assert [call["metrics_target_steps"] for call in calls] == [8, 8, 8]
-  assert [call["master_parameter_store"] for call in calls] == [master_store, master_store, master_store]
+  assert len(calls) == 1
+  assert calls[0]["steps"] == 8
+  assert "train_window_index" not in calls[0]
+  assert calls[0]["metrics_append"] is False
+  assert calls[0]["metrics_step_offset"] == 0
+  assert calls[0]["metrics_target_steps"] == 8
+  assert calls[0]["master_parameter_store"] is master_store
   assert result.total_steps == 8
-  assert result.window_indices == (0, 1, 0)
+  assert len(result.step_results) == 1
 
 
-def test_qwen_rotating_schedule_honors_start_window_index(monkeypatch, tmp_path):
+def test_qwen_schedule_splits_only_at_epoch_and_fixed_save_boundaries(monkeypatch, tmp_path):
   schedule = TrainingScheduleConfig(
     num_layers=4,
-    train_layer_window_size=2,
-    train_layer_window_steps=2,
-    gpu_resident_chunk_layers=4,
-    checkpoint_recompute_layers=4,
-    layer_types=("linear_attention",) * 4,
-  )
-  calls = []
-
-  def fake_run(*args, **kwargs):
-    del args
-    calls.append(kwargs)
-    return SimpleNamespace(
-      train_window_index=kwargs["train_window_index"],
-      checkpoint_paths=(),
-      losses=(float(kwargs["steps"]),),
-      cuda_peak_allocated_gb=0.0,
-      device="cpu",
-    )
-
-  monkeypatch.setattr(training_mod, "run_qwen_window_training_loop", fake_run)
-
-  result = train_qwen_rotating_schedule(
-    model_path="model",
-    schedule=schedule,
-    total_steps=5,
-    text_pair_cycler=object(),
-    metrics_jsonl_path=tmp_path / "metrics.jsonl",
-    start_window_index=1,
-    device="cpu",
-  )
-
-  assert [call["train_window_index"] for call in calls] == [1, 0, 1]
-  assert [call["steps"] for call in calls] == [2, 2, 1]
-  assert result.window_indices == (1, 0, 1)
-
-
-def test_qwen_rotating_schedule_omits_non_backbone_training_switches(monkeypatch, tmp_path):
-  schedule = TrainingScheduleConfig(
-    num_layers=4,
-    train_layer_window_size=2,
-    train_layer_window_steps=2,
-    gpu_resident_chunk_layers=4,
-    checkpoint_recompute_layers=4,
-    layer_types=("linear_attention",) * 4,
-  )
-  calls = []
-
-  def fake_run(*args, **kwargs):
-    del args
-    calls.append(kwargs)
-    return SimpleNamespace(
-      train_window_index=kwargs["train_window_index"],
-      checkpoint_paths=(),
-      losses=(float(kwargs["steps"]),),
-      cuda_peak_allocated_gb=0.0,
-      device="cpu",
-    )
-
-  monkeypatch.setattr(training_mod, "run_qwen_window_training_loop", fake_run)
-
-  train_qwen_rotating_schedule(
-    model_path="model",
-    schedule=schedule,
-    total_steps=5,
-    text_pair_cycler=object(),
-    metrics_jsonl_path=tmp_path / "metrics.jsonl",
-    device="cpu",
-  )
-
-  assert [call["train_window_index"] for call in calls] == [0, 1, 0]
-  assert all(call["use_parameter_transfer_slots"] is False for call in calls)
-
-
-def test_qwen_rotating_schedule_carries_reusable_prefix_state_across_segments(monkeypatch, tmp_path):
-  schedule = TrainingScheduleConfig(
-    num_layers=4,
-    train_layer_window_size=2,
-    train_layer_window_steps=2,
-    gpu_resident_chunk_layers=4,
-    checkpoint_recompute_layers=4,
-    layer_types=("linear_attention",) * 4,
-  )
-  calls = []
-  states = [SimpleNamespace(name=f"state-{index}") for index in range(3)]
-
-  def fake_run(*args, **kwargs):
-    del args
-    segment_index = len(calls)
-    calls.append(kwargs)
-    return SimpleNamespace(
-      train_window_index=kwargs["train_window_index"],
-      checkpoint_paths=(),
-      losses=(float(kwargs["steps"]),),
-      cuda_peak_allocated_gb=0.0,
-      device="cpu",
-      final_reusable_prefix_state=states[segment_index],
-    )
-
-  monkeypatch.setattr(training_mod, "run_qwen_window_training_loop", fake_run)
-
-  train_qwen_rotating_schedule(
-    model_path="model",
-    schedule=schedule,
-    total_steps=5,
-    text_pair_cycler=object(),
-    metrics_jsonl_path=tmp_path / "metrics.jsonl",
-    device="cpu",
-    use_continuous_cache_adapter=True,
-  )
-
-  assert [call["train_window_index"] for call in calls] == [0, 1, 0]
-  assert [call["steps"] for call in calls] == [2, 2, 1]
-  assert [call["initial_reusable_prefix_state"] for call in calls] == [None, states[0], states[1]]
-
-
-def test_qwen_rotating_schedule_splits_at_epoch_boundaries_without_resetting_window(monkeypatch, tmp_path):
-  schedule = TrainingScheduleConfig(
-    num_layers=4,
-    train_layer_window_size=2,
-    train_layer_window_steps=5,
-    gpu_resident_chunk_layers=4,
-    checkpoint_recompute_layers=4,
-    layer_types=("linear_attention",) * 4,
-  )
-  resident_state = {}
-  calls = []
-  completed_epochs = []
-
-  def fake_run(*args, **kwargs):
-    calls.append(kwargs)
-    kwargs["resident_training_state"]["module_state"] = {"memory_encoder.weight": torch.ones(1)}
-    return SimpleNamespace(
-      train_window_index=kwargs["train_window_index"],
-      checkpoint_paths=(),
-      losses=(float(kwargs["steps"]),),
-      cuda_peak_allocated_gb=0.0,
-      device="cpu",
-    )
-
-  monkeypatch.setattr(training_mod, "run_qwen_window_training_loop", fake_run)
-
-  result = train_qwen_rotating_schedule(
-    model_path="model",
-    schedule=schedule,
-    total_steps=6,
-    text_pair_cycler=object(),
-    metrics_jsonl_path=tmp_path / "metrics.jsonl",
-    device="cpu",
-    resident_training_state=resident_state,
-    epoch_steps=3,
-    initial_completed_epochs=2,
-    on_epoch_complete=completed_epochs.append,
-    use_parameter_transfer_slots=True,
-    use_continuous_cache_adapter=True,
-    continuous_cache_block_size_tokens=32,
-  )
-
-  assert [call["train_window_index"] for call in calls] == [0, 0, 1]
-  assert [call["steps"] for call in calls] == [3, 2, 1]
-  assert [call["metrics_step_offset"] for call in calls] == [6, 9, 11]
-  assert [call["metrics_epoch_steps"] for call in calls] == [3, 3, 3]
-  assert [call["metrics_target_steps"] for call in calls] == [12, 12, 12]
-  assert [call["resident_training_state"] for call in calls] == [resident_state, resident_state, resident_state]
-  assert [call["use_parameter_transfer_slots"] for call in calls] == [True, True, True]
-  assert [call["use_continuous_cache_adapter"] for call in calls] == [True, True, True]
-  assert [call["continuous_cache_block_size_tokens"] for call in calls] == [32, 32, 32]
-  assert completed_epochs == [3, 4]
-  assert result.window_indices == (0, 0, 1)
-
-
-def test_qwen_rotating_schedule_fixed_step_callback_uses_epoch_position(monkeypatch, tmp_path):
-  schedule = TrainingScheduleConfig(
-    num_layers=4,
-    train_layer_window_size=2,
-    train_layer_window_steps=10,
     gpu_resident_chunk_layers=4,
     checkpoint_recompute_layers=4,
     layer_types=("linear_attention",) * 4,
@@ -1596,20 +1419,23 @@ def test_qwen_rotating_schedule_fixed_step_callback_uses_epoch_position(monkeypa
   calls = []
   fixed_saves = []
   completed_epochs = []
+  states = [SimpleNamespace(name=f"state-{index}") for index in range(3)]
 
   def fake_run(*args, **kwargs):
+    del args
+    segment_index = len(calls)
     calls.append(kwargs)
     return SimpleNamespace(
-      train_window_index=kwargs["train_window_index"],
       checkpoint_paths=(),
       losses=(float(kwargs["steps"]),),
       cuda_peak_allocated_gb=0.0,
       device="cpu",
+      final_reusable_prefix_state=states[segment_index],
     )
 
-  monkeypatch.setattr(training_mod, "run_qwen_window_training_loop", fake_run)
+  monkeypatch.setattr(training_mod, "run_qwen_lora_resident_training_loop", fake_run)
 
-  result = train_qwen_rotating_schedule(
+  result = train_qwen_lora_resident_schedule(
     model_path="model",
     schedule=schedule,
     total_steps=4,
@@ -1624,14 +1450,17 @@ def test_qwen_rotating_schedule_fixed_step_callback_uses_epoch_position(monkeypa
     on_fixed_step_complete=lambda epoch, epoch_step, global_step, cache_state: fixed_saves.append(
       (epoch, epoch_step, global_step, cache_state)
     ),
+    use_continuous_cache_adapter=True,
   )
 
   assert [call["steps"] for call in calls] == [2, 1, 1]
   assert [call["metrics_step_offset"] for call in calls] == [7, 9, 10]
   assert [call["metrics_append"] for call in calls] == [True, True, True]
-  assert fixed_saves == [(1, 4, 9, None)]
+  assert [call["initial_reusable_prefix_state"] for call in calls] == [None, states[0], states[1]]
+  assert all("train_window_index" not in call for call in calls)
+  assert fixed_saves == [(1, 4, 9, states[0])]
   assert completed_epochs == [2]
-  assert result.window_indices == (0, 0, 0)
+  assert len(result.step_results) == 3
 
 
 def test_qwen_train_loop_uses_shared_master_store_for_manager_and_optimizer(monkeypatch, tmp_path):
@@ -1673,10 +1502,8 @@ def test_qwen_train_loop_uses_shared_master_store_for_manager_and_optimizer(monk
   monkeypatch.setattr(training_mod, "build_qwen_safetensors_multi_resident_manager", fake_build_manager)
   monkeypatch.setattr(training_mod, "_qwen_train_step_once", fake_train_step)
 
-  run_qwen_window_training_loop(
+  run_qwen_lora_resident_training_loop(
     model_path="fake-model",
-    train_window_index=0,
-    window_size=1,
     steps=1,
     text_pair_cycler=StaticBatchCycler(),
     metrics_jsonl_path=tmp_path / "metrics.jsonl",
@@ -1735,10 +1562,8 @@ def test_qwen_train_loop_can_pass_continuous_cache_adapter_to_train_step(monkeyp
   monkeypatch.setattr(training_mod, "build_qwen_continuous_cache_adapter", fake_build_cache)
   monkeypatch.setattr(training_mod, "_qwen_train_step_once", fake_train_step)
 
-  run_qwen_window_training_loop(
+  run_qwen_lora_resident_training_loop(
     model_path="fake-model",
-    train_window_index=0,
-    window_size=1,
     steps=1,
     text_pair_cycler=StaticBatchCycler(),
     metrics_jsonl_path=tmp_path / "metrics.jsonl",
@@ -1789,10 +1614,8 @@ def test_qwen_train_loop_always_trains_resident_non_backbone_without_history(mon
   monkeypatch.setattr(training_mod, "build_qwen_safetensors_multi_resident_manager", lambda *args, **kwargs: FakeClosableManager())
   monkeypatch.setattr(training_mod, "_qwen_train_step_once", fake_train_step)
 
-  run_qwen_window_training_loop(
+  run_qwen_lora_resident_training_loop(
     model_path="fake-model",
-    train_window_index=0,
-    window_size=1,
     steps=1,
     text_pair_cycler=StaticBatchCycler(),
     metrics_jsonl_path=tmp_path / "metrics.jsonl",
@@ -1890,10 +1713,8 @@ def test_qwen_train_loop_prepares_nonzero_session_prefix_before_cache_train_step
   monkeypatch.setattr(training_mod, "_qwen_train_step_once", fake_train_step)
   monkeypatch.setenv("GUIPILOT_TRAIN_PROFILE", "1")
 
-  result = run_qwen_window_training_loop(
+  result = run_qwen_lora_resident_training_loop(
     model_path="fake-model",
-    train_window_index=0,
-    window_size=1,
     steps=1,
     metrics_jsonl_path=tmp_path / "metrics.jsonl",
     device="cpu",
@@ -1931,94 +1752,6 @@ def test_qwen_train_loop_prepares_nonzero_session_prefix_before_cache_train_step
   assert metrics["loss_skipped"] is False
 
 
-def test_qwen_train_loop_checkpoint_restores_resident_visual_state(monkeypatch, tmp_path):
-  checkpoint_dir = tmp_path / "checkpoints"
-  checkpoint_state_seen_by_resume = []
-
-  def fake_from_config_on_meta(**kwargs):
-    return FakeGuiVLAForResidentCheckpoint()
-
-  def fake_load_non_backbone(*args, **kwargs):
-    return SimpleNamespace(
-      stats=SimpleNamespace(materialized_params=0, tensor_count=0),
-      store=SimpleNamespace(evict_from_model=lambda *args, **kwargs: None),
-      names=(),
-    )
-
-  def fake_load_train_window_store(*args, **kwargs):
-    source = torch.nn.Module()
-    source.weight = torch.nn.Parameter(torch.ones(2, 2))
-    store = CpuMasterParameterStore.from_model(source, dtype=torch.float32)
-    stats = SimpleNamespace(total_params=4, tensor_count=1, layer_indices=(0, 1))
-    return store, stats
-
-  def fake_train_step(*, model, cpu_optimizer, resident_non_backbone_optimizer, batch, **kwargs):
-    assert cpu_optimizer is None
-    if resident_non_backbone_optimizer is not None:
-      checkpoint_state_seen_by_resume.append(bool(resident_non_backbone_optimizer.state_dict()["state"]))
-      resident_non_backbone_optimizer.zero_grad(set_to_none=True)
-      visual_loss = sum(parameter.float().sum() for parameter in model.memory_bridge.parameters())
-      visual_loss.backward()
-      resident_non_backbone_optimizer.step()
-      resident_non_backbone_optimizer.zero_grad(set_to_none=True)
-    return _QwenTrainStepInternalResult(
-      loss=1.0,
-      resident_update_params=sum(parameter.numel() for parameter in model.memory_bridge.parameters()),
-      resident_optimizer_state_tensors=2,
-      resident_optimizer_state_numel=8,
-      seq_len=int(batch.input_ids.shape[1]),
-      batch_size=int(batch.input_ids.shape[0]),
-    )
-
-  monkeypatch.setattr(training_mod.GuiVLAModel, "from_config_on_meta", staticmethod(fake_from_config_on_meta))
-  patch_fake_lora_attachment(monkeypatch)
-  monkeypatch.setattr(training_mod, "load_qwen_non_backbone_resident", fake_load_non_backbone)
-  monkeypatch.setattr(training_mod, "_load_train_window_store", fake_load_train_window_store)
-  monkeypatch.setattr(training_mod, "build_qwen_safetensors_multi_resident_manager", lambda *args, **kwargs: FakeClosableManager())
-  monkeypatch.setattr(training_mod, "_qwen_train_step_once", fake_train_step)
-
-  first = run_qwen_window_training_loop(
-    model_path="fake-model",
-    train_window_index=0,
-    window_size=2,
-    steps=1,
-    text_pair_cycler=FakeVisualBatchCycler(),
-    checkpoint_dir=checkpoint_dir,
-    checkpoint_interval_steps=1,
-    metrics_jsonl_path=tmp_path / "first_metrics.jsonl",
-    device="cpu",
-    dtype=torch.float32,
-  )
-  checkpoint_path = first.checkpoint_paths[0]
-
-  import json
-
-  sidecar = json.loads(checkpoint_path.with_suffix(checkpoint_path.suffix + ".metadata.json").read_text(encoding="utf-8"))
-  assert sidecar["version"] == 2
-  assert sidecar["metadata"]["resident_parameter_names"] == [
-    "memory_encoder.weight",
-    "memory_bridge.weight",
-  ]
-  assert sidecar["metadata"]["resident_optimizer_state_tensors"] > 0
-
-  checkpoint_state_seen_by_resume.clear()
-  resumed = run_qwen_window_training_loop(
-    model_path="fake-model",
-    train_window_index=0,
-    window_size=2,
-    steps=2,
-    text_pair_cycler=FakeVisualBatchCycler(),
-    resume_from_checkpoint=checkpoint_path,
-    metrics_jsonl_path=tmp_path / "resume_metrics.jsonl",
-    device="cpu",
-    dtype=torch.float32,
-  )
-
-  assert resumed.start_step == 1
-  assert resumed.losses == (1.0, 1.0)
-  assert checkpoint_state_seen_by_resume == [True]
-
-
 def test_qwen_train_loop_passes_qat_post_materialize_hook(monkeypatch, tmp_path):
   captured = {}
 
@@ -2032,7 +1765,7 @@ def test_qwen_train_loop_passes_qat_post_materialize_hook(monkeypatch, tmp_path)
       names=(),
     )
 
-  def fake_load_train_window_store(*args, **kwargs):
+  def fake_load_frozen_backbone_store(*args, **kwargs):
     source = torch.nn.Module()
     source.weight = torch.nn.Parameter(torch.ones(2, 2))
     store = CpuMasterParameterStore.from_model(source, dtype=torch.float32)
@@ -2057,14 +1790,12 @@ def test_qwen_train_loop_passes_qat_post_materialize_hook(monkeypatch, tmp_path)
   monkeypatch.setattr(training_mod.GuiVLAModel, "from_config_on_meta", staticmethod(fake_from_config_on_meta))
   patch_fake_lora_attachment(monkeypatch)
   monkeypatch.setattr(training_mod, "load_qwen_non_backbone_resident", fake_load_non_backbone)
-  monkeypatch.setattr(training_mod, "_load_train_window_store", fake_load_train_window_store)
+  monkeypatch.setattr(training_mod, "_load_frozen_backbone_store_from_source", fake_load_frozen_backbone_store)
   monkeypatch.setattr(training_mod, "build_qwen_safetensors_multi_resident_manager", fake_build_manager)
   monkeypatch.setattr(training_mod, "_qwen_train_step_once", fake_train_step)
 
-  run_qwen_window_training_loop(
+  run_qwen_lora_resident_training_loop(
     model_path="fake-model",
-    train_window_index=0,
-    window_size=2,
     steps=1,
     text_pair_cycler=StaticBatchCycler(),
     qat_routed_experts=True,
@@ -2089,7 +1820,7 @@ def test_qwen_train_loop_writes_profile_metrics_when_enabled(monkeypatch, tmp_pa
       names=(),
     )
 
-  def fake_load_train_window_store(*args, **kwargs):
+  def fake_load_frozen_backbone_store(*args, **kwargs):
     source = torch.nn.Module()
     source.weight = torch.nn.Parameter(torch.ones(2, 2))
     store = CpuMasterParameterStore.from_model(source, dtype=torch.float32)
@@ -2123,16 +1854,14 @@ def test_qwen_train_loop_writes_profile_metrics_when_enabled(monkeypatch, tmp_pa
   monkeypatch.setattr(training_mod.GuiVLAModel, "from_config_on_meta", staticmethod(fake_from_config_on_meta))
   patch_fake_lora_attachment(monkeypatch)
   monkeypatch.setattr(training_mod, "load_qwen_non_backbone_resident", fake_load_non_backbone)
-  monkeypatch.setattr(training_mod, "_load_train_window_store", fake_load_train_window_store)
+  monkeypatch.setattr(training_mod, "_load_frozen_backbone_store_from_source", fake_load_frozen_backbone_store)
   monkeypatch.setattr(training_mod, "build_qwen_safetensors_multi_resident_manager", lambda *args, **kwargs: FakeClosableManager())
   monkeypatch.setattr(training_mod, "_qwen_train_step_once", fake_train_step)
   monkeypatch.setenv("GUIPILOT_TRAIN_PROFILE", "1")
   monkeypatch.setenv("GUIPILOT_TRAIN_PROFILE_STEPS", "1")
 
-  run_qwen_window_training_loop(
+  run_qwen_lora_resident_training_loop(
     model_path="fake-model",
-    train_window_index=0,
-    window_size=1,
     steps=2,
     text_pair_cycler=StaticBatchCycler(),
     metrics_jsonl_path=tmp_path / "metrics.jsonl",

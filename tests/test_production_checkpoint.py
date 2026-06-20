@@ -47,10 +47,9 @@ def test_production_checkpoint_manifest_verifies_full_weight_files(tmp_path):
     full_weight_coverage=True,
     training_state={
       "current_epoch_sequence_position": 0,
-      "current_layer_window": 0,
-      "steps_in_current_window": 0,
-      "train_layer_window_size": 6,
-      "train_layer_window_steps": 100,
+      "lora_rank": 1024,
+      "gpu_resident_chunk_layers": 1,
+      "checkpoint_recompute_layers": 1,
       "optimizer_state_location": "cpu",
     },
     tokenizer={

@@ -62,9 +62,7 @@ class FakeTwoModuleWrappedQwen(nn.Module):
 def make_schedule() -> TrainingScheduleConfig:
   return TrainingScheduleConfig(
     num_layers=3,
-    train_layer_window_size=1,
-    train_layer_window_steps=1,
-    gpu_resident_chunk_layers=4,
+    gpu_resident_chunk_layers=1,
     checkpoint_recompute_layers=4,
     gradient_accumulation_steps=1,
     layer_types=("linear_attention", "linear_attention", "full_attention"),
@@ -95,9 +93,7 @@ def make_store_factory(source_model: nn.Module):
 def make_one_layer_schedule() -> TrainingScheduleConfig:
   return TrainingScheduleConfig(
     num_layers=1,
-    train_layer_window_size=1,
-    train_layer_window_steps=1,
-    gpu_resident_chunk_layers=4,
+    gpu_resident_chunk_layers=1,
     checkpoint_recompute_layers=4,
     gradient_accumulation_steps=1,
     layer_types=("linear_attention",),

@@ -1,4 +1,4 @@
-import json
+﻿import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,8 +19,6 @@ def test_training_cli_defaults_match_confirmed_plan():
   args = build_arg_parser().parse_args(["--dry-run"])
   config = config_from_args(args)
 
-  assert config.schedule.train_layer_window_size == 1
-  assert config.schedule.train_layer_window_steps == 100
   assert config.schedule.gpu_resident_chunk_layers == 1
   assert config.schedule.checkpoint_recompute_layers == 4
   assert config.schedule.h2d_prefetch_distance_layers == 1
@@ -33,15 +31,12 @@ def test_training_cli_defaults_match_confirmed_plan():
   assert args.recording_session_dir is None
   assert args.dataset_limit == 0
   assert args.qwen_mode == "production-session-train"
-  assert args.train_window_index == 0
-  assert args.train_window_count == 1
   assert args.use_cpu_optimizer is False
   assert config.max_resident_parameter_gb == 0.0
   assert args.metrics_jsonl is None
   assert args.debug_profile is False
   assert args.layer_profile is False
   assert args.profile_steps == 3
-  assert args.checkpoint_keep_last == 0
   assert args.full_save_interval_steps == 100
   assert args.qat_routed_experts is False
 
@@ -55,17 +50,6 @@ def test_training_cli_rejects_negative_dataset_limit():
     assert "dataset-limit cannot be negative" in str(exc)
   else:
     raise AssertionError("config_from_args should reject negative dataset limits")
-
-
-def test_training_cli_rejects_negative_checkpoint_keep_last():
-  args = build_arg_parser().parse_args(["--checkpoint-keep-last", "-1"])
-
-  try:
-    config_from_args(args)
-  except ValueError as exc:
-    assert "checkpoint-keep-last cannot be negative" in str(exc)
-  else:
-    raise AssertionError("config_from_args should reject negative checkpoint keep-last")
 
 
 def test_training_cli_rejects_negative_full_save_interval_steps():
@@ -122,17 +106,6 @@ def test_training_cli_rejects_multiple_dataset_sources(tmp_path):
     assert "Use only one dataset source" in str(exc)
   else:
     raise AssertionError("config_from_args should reject multiple dataset sources")
-
-
-def test_training_cli_rejects_nonpositive_train_window_count():
-  args = build_arg_parser().parse_args(["--train-window-count", "0"])
-
-  try:
-    config_from_args(args)
-  except ValueError as exc:
-    assert "train-window-count must be positive" in str(exc)
-  else:
-    raise AssertionError("config_from_args should reject nonpositive train window count")
 
 
 def test_training_cli_configures_max_resident_parameter_budget():
@@ -224,8 +197,6 @@ def test_qwen_production_session_train_uses_shared_master_store(monkeypatch, tmp
       str(session_dir),
       "--target-epochs",
       "2",
-      "--train-window-index",
-      "2",
       "--output-dir",
       str(output_dir),
       "--device",
@@ -266,9 +237,9 @@ def test_qwen_production_session_train_uses_shared_master_store(monkeypatch, tmp
 
   def fake_train(*args, **kwargs):
     captured.update(kwargs)
-    return FakeQwenRotatingScheduleResult(metrics_path=kwargs["metrics_jsonl_path"])
+    return FakeQwenLoraResidentScheduleResult(metrics_path=kwargs["metrics_jsonl_path"])
 
-  monkeypatch.setattr(cli, "train_qwen_rotating_schedule", fake_train)
+  monkeypatch.setattr(cli, "train_qwen_lora_resident_schedule", fake_train)
 
   result = cli._run_qwen_production_session_train_backend(args, config)
 
@@ -282,7 +253,7 @@ def test_qwen_production_session_train_uses_shared_master_store(monkeypatch, tmp
   assert callable(captured["on_epoch_complete"])
   assert callable(captured["on_fixed_step_complete"])
   assert captured["fixed_step_save_interval_steps"] == 100
-  assert captured["start_window_index"] == 2
+  assert "start_window_index" not in captured
   resident_state = captured["resident_training_state"]
   assert isinstance(resident_state, dict)
   assert set(resident_state["module_state"]) == {"memory_encoder.weight", "memory_bridge.weight"}
@@ -350,9 +321,9 @@ def test_qwen_production_session_train_passes_resident_parameter_limit(monkeypat
 
   def fake_train(*args, **kwargs):
     captured.update(kwargs)
-    return FakeQwenRotatingScheduleResult(metrics_path=kwargs["metrics_jsonl_path"])
+    return FakeQwenLoraResidentScheduleResult(metrics_path=kwargs["metrics_jsonl_path"])
 
-  monkeypatch.setattr(cli, "train_qwen_rotating_schedule", fake_train)
+  monkeypatch.setattr(cli, "train_qwen_lora_resident_schedule", fake_train)
 
   result = cli._run_qwen_production_session_train_backend(args, config)
 
@@ -418,9 +389,9 @@ def test_qwen_production_session_train_resumes_from_current_epoch_step(monkeypat
 
   def fake_train(*args, **kwargs):
     captured.update(kwargs)
-    return FakeQwenRotatingScheduleResult(metrics_path=kwargs["metrics_jsonl_path"])
+    return FakeQwenLoraResidentScheduleResult(metrics_path=kwargs["metrics_jsonl_path"])
 
-  monkeypatch.setattr(cli, "train_qwen_rotating_schedule", fake_train)
+  monkeypatch.setattr(cli, "train_qwen_lora_resident_schedule", fake_train)
 
   result = cli._run_qwen_production_session_train_backend(args, config)
 
@@ -477,7 +448,7 @@ def test_qwen_production_session_train_noops_when_target_epoch_already_complete(
   )
   monkeypatch.setattr(
     cli,
-    "train_qwen_rotating_schedule",
+    "train_qwen_lora_resident_schedule",
     lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("train should not start")),
   )
 
@@ -537,9 +508,9 @@ def test_qwen_production_session_train_normalizes_resume_step_when_session_combo
 
   def fake_train(*args, **kwargs):
     captured.update(kwargs)
-    return FakeQwenRotatingScheduleResult(metrics_path=kwargs["metrics_jsonl_path"])
+    return FakeQwenLoraResidentScheduleResult(metrics_path=kwargs["metrics_jsonl_path"])
 
-  monkeypatch.setattr(cli, "train_qwen_rotating_schedule", fake_train)
+  monkeypatch.setattr(cli, "train_qwen_lora_resident_schedule", fake_train)
 
   result = cli._run_qwen_production_session_train_backend(args, config)
 
@@ -643,10 +614,10 @@ def test_qwen_production_session_train_passes_micro_batch_size(monkeypatch, tmp_
 
   def fake_train(*args, **kwargs):
     captured["train_kwargs"] = kwargs
-    return FakeQwenRotatingScheduleResult(metrics_path=kwargs["metrics_jsonl_path"])
+    return FakeQwenLoraResidentScheduleResult(metrics_path=kwargs["metrics_jsonl_path"])
 
   monkeypatch.setattr(cli, "build_session_training_cycler", fake_cycler)
-  monkeypatch.setattr(cli, "train_qwen_rotating_schedule", fake_train)
+  monkeypatch.setattr(cli, "train_qwen_lora_resident_schedule", fake_train)
 
   result = cli._run_qwen_production_session_train_backend(args, config)
 
@@ -709,8 +680,8 @@ def test_qwen_production_session_train_omits_static_resource_profile(monkeypatch
   )
   monkeypatch.setattr(
     cli,
-    "train_qwen_rotating_schedule",
-    lambda *args, **kwargs: FakeQwenRotatingScheduleResult(metrics_path=kwargs["metrics_jsonl_path"]),
+    "train_qwen_lora_resident_schedule",
+    lambda *args, **kwargs: FakeQwenLoraResidentScheduleResult(metrics_path=kwargs["metrics_jsonl_path"]),
   )
 
   result = cli._run_qwen_production_session_train_backend(args, config)
@@ -777,13 +748,13 @@ def test_runtime_pinned_memory_margin_keeps_required_buffers_available():
   assert cli._runtime_pinned_memory_margin_bytes(20 * gib, minimum_required_bytes=20 * gib) == 0
 
 
-def test_preferred_pinned_layer_order_defers_current_train_window():
-  args = SimpleNamespace(train_window_index=1)
-  config = SimpleNamespace(schedule=SimpleNamespace(num_layers=10, train_layer_window_size=3))
+def test_preferred_pinned_layer_order_follows_backbone_order():
+  args = SimpleNamespace()
+  config = SimpleNamespace(schedule=SimpleNamespace(num_layers=10))
 
   order = cli._preferred_pinned_layer_order(args, config)
 
-  assert order == (6, 7, 8, 9, 0, 1, 2, 3, 4, 5)
+  assert order == tuple(range(10))
 
 
 def test_qwen_production_session_train_applies_pinned_host_param_plan(monkeypatch, capsys):
@@ -803,8 +774,8 @@ def test_qwen_production_session_train_applies_pinned_host_param_plan(monkeypatc
       self.model = FakeRoot()
 
   store = CpuMasterParameterStore.from_model(FakeWrappedQwen(), dtype=torch.float32)
-  args = SimpleNamespace(device="cuda", train_window_index=0)
-  config = SimpleNamespace(schedule=SimpleNamespace(num_layers=2, train_layer_window_size=1))
+  args = SimpleNamespace(device="cuda")
+  config = SimpleNamespace(schedule=SimpleNamespace(num_layers=2))
   captured = {}
 
   def fake_pin_by_plan(plan):
@@ -858,13 +829,13 @@ def test_qwen_production_session_train_epoch_callback_saves_final_artifact(monke
 
   def fake_train(*args, **kwargs):
     kwargs["on_epoch_complete"](1)
-    return FakeQwenRotatingScheduleResult(metrics_path=kwargs["metrics_jsonl_path"])
+    return FakeQwenLoraResidentScheduleResult(metrics_path=kwargs["metrics_jsonl_path"])
 
   def fake_save(**kwargs):
     saved.append(kwargs)
     return SimpleNamespace(artifact_dir=output_dir / "production-000001", verified=True)
 
-  monkeypatch.setattr(cli, "train_qwen_rotating_schedule", fake_train)
+  monkeypatch.setattr(cli, "train_qwen_lora_resident_schedule", fake_train)
   monkeypatch.setattr(cli, "_save_production_session_artifact", fake_save)
   monkeypatch.setattr(cli, "prune_verified_epoch_checkpoints", lambda output_dir: pruned.append(output_dir) or ())
 
@@ -918,13 +889,13 @@ def test_qwen_production_session_train_fixed_step_callback_saves_step_artifact(m
 
   def fake_train(*args, **kwargs):
     kwargs["on_fixed_step_complete"](0, 10, 10, "cache-state")
-    return FakeQwenRotatingScheduleResult(metrics_path=kwargs["metrics_jsonl_path"])
+    return FakeQwenLoraResidentScheduleResult(metrics_path=kwargs["metrics_jsonl_path"])
 
   def fake_save(**kwargs):
     saved.append(kwargs)
     return SimpleNamespace(artifact_dir=output_dir / "step-000000010", verified=True)
 
-  monkeypatch.setattr(cli, "train_qwen_rotating_schedule", fake_train)
+  monkeypatch.setattr(cli, "train_qwen_lora_resident_schedule", fake_train)
   monkeypatch.setattr(cli, "_save_production_session_artifact", fake_save)
   monkeypatch.setattr(cli, "prune_previous_verified_step_checkpoints", lambda output_dir, *, keep: pruned.append((output_dir, keep)) or ())
 
@@ -1103,34 +1074,6 @@ def test_save_production_session_artifact_requires_non_layer_qwen_weights(monkey
 
   assert metadata.full_weight_coverage is False
   assert metadata.verified is False
-
-
-def test_qwen_schedule_inspect_prints_schedule_windows(capsys):
-  args = build_arg_parser().parse_args(
-    [
-      "--backend",
-      "qwen",
-      "--qwen-mode",
-      "schedule-inspect",
-      "--train-window-index",
-      "4",
-      "--train-window-count",
-      "2",
-      "--device",
-      "cpu",
-    ]
-  )
-  config = config_from_args(args)
-
-  result = cli._run_qwen_backend(args, config)
-
-  output = capsys.readouterr().out
-  assert result == 0
-  assert "qwen_backend_mode=schedule-inspect" in output
-  assert "qwen_schedule_inspect_window_indices=(4, 5)" in output
-  assert "qwen_schedule_window_plan=index:4,layers:4-4" in output
-  assert "qwen_schedule_window_plan=index:5,layers:5-5" in output
-  assert "qwen_schedule_inspect=ok" in output
 
 
 def test_qwen_dataset_inspect_requires_jsonl():
@@ -1378,14 +1321,11 @@ class FakeResidentStats:
 
 
 @dataclass
-class FakeQwenRotatingScheduleResult:
-  start_window_index: int = 4
-  window_count: int = 2
-  steps_per_window: int = 3
-  window_indices: tuple[int, ...] = (4, 5)
+class FakeQwenLoraResidentScheduleResult:
   metrics_path: str | None = None
   checkpoint_paths: tuple[str, ...] = ()
-  losses_by_window: tuple[tuple[float, ...], ...] = ((0.5, 0.4, 0.3), (0.6, 0.5, 0.4))
+  losses_by_step_segment: tuple[tuple[float, ...], ...] = ((0.5, 0.4, 0.3), (0.6, 0.5, 0.4))
+  step_results: tuple[object, ...] = (object(), object())
   cuda_peak_allocated_gb: float = 0.0
 
 

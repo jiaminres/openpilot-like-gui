@@ -56,7 +56,7 @@ def build_runtime_model(
   device: str = "cpu",
   checkpoint_path: str | Path | None = None,
   model_path: str | Path = DEFAULT_QWEN36_LOCAL_PATH,
-  qwen_window_size: int = 6,
+  qwen_resident_chunk_layers: int = 6,
   cuda_safety_margin_gb: float = 5.0,
 ) -> RuntimeModelHandle:
   if checkpoint_path is not None:
@@ -68,7 +68,7 @@ def build_runtime_model(
     model = GuiVLARuntimeModel(
       model_path=model_path,
       device=device,
-      qwen_window_size=qwen_window_size,
+      qwen_resident_chunk_layers=qwen_resident_chunk_layers,
       cuda_safety_margin_gb=cuda_safety_margin_gb,
     )
     vision = GuiVLAModelConfig().vision
@@ -115,11 +115,11 @@ class GuiVLARuntimeModel:
     model_path: str | Path = DEFAULT_QWEN36_LOCAL_PATH,
     device: str | torch.device = "cuda",
     dtype: torch.dtype = torch.bfloat16,
-    qwen_window_size: int = 6,
+    qwen_resident_chunk_layers: int = 6,
     cuda_safety_margin_gb: float = 5.0,
   ) -> None:
-    if qwen_window_size <= 0:
-      raise ValueError("qwen_window_size must be positive")
+    if qwen_resident_chunk_layers <= 0:
+      raise ValueError("qwen_resident_chunk_layers must be positive")
     self.model_path = Path(model_path)
     self.device = str(_resolve_device(device))
     self.torch_device = torch.device(self.device)
@@ -141,7 +141,7 @@ class GuiVLARuntimeModel:
       include_visual=False,
       cuda_safety_margin_bytes=safety_margin_bytes,
     )
-    schedule = TrainingScheduleConfig(train_layer_window_size=qwen_window_size)
+    schedule = TrainingScheduleConfig(gpu_resident_chunk_layers=qwen_resident_chunk_layers)
     self.resident_manager = build_qwen_safetensors_resident_manager(
       self.model,
       model_path=self.model_path,

@@ -13207,3 +13207,37 @@ Verification:
 - Direct CUDA smoke for text full attention passed for both no-mask
   `flash_attn_func` and 2D-padding-mask `flash_attn_varlen_func` forward/backward
   paths.
+
+## 2026-06-21 Restore module-owned forward boundaries
+
+The local Qwen modules should own their normal `forward` methods. Disabling
+`forward` at the module boundary made source reading and debugging confusing,
+because some computation lived inside modules while the top-level model forward
+was externally reimplemented.
+
+Confirmed boundary:
+
+- `GuiPilotQwen3_5MoeTextModel.forward` owns the normal text-backbone path:
+  embedding, position splitting, full/linear masks, decoder layer execution, and
+  final norm.
+- `GuiPilotQwen3_5MoeModel.forward` owns the normal Qwen native text/image/video
+  path and delegates to the text model.
+- `GuiPilotQwen3_5MoeForConditionalGeneration.forward` owns lm_head projection
+  and ordinary causal LM loss.
+- `GuiVLAModel.forward` still owns GUI-specific input construction, including
+  openpilot_like historical visual memory.
+- Non-resident GUI VLA forward delegates to the local Qwen module forward after
+  it has constructed GUI-specific embeddings.
+- Resident training keeps the existing explicit per-layer management path so
+  resident materialization, cache handling, and profiling semantics are not
+  changed.
+
+Verification:
+
+- `python -m py_compile guipilot/guipilot/models/qwen3_5_moe_local.py
+  guipilot/guipilot/models/qwen_gui_vla.py` passed.
+- `pytest tests/test_qwen_local_model.py tests/test_gui_vla_forward.py -q`
+  passed.
+- `pytest tests/test_qwen_runtime.py tests/test_training_operators.py
+  tests/test_qwen_window_training.py tests/test_continuous_batch.py -q`
+  passed.

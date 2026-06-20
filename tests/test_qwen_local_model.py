@@ -302,25 +302,26 @@ def test_build_local_qwen3_5_moe_keeps_training_attribute_paths(tmp_path: Path) 
   assert "lm_head.weight" in names
 
 
-def test_local_qwen_model_class_rejects_direct_forward(tmp_path: Path) -> None:
+def test_local_qwen_model_classes_own_forward_methods(tmp_path: Path) -> None:
   config_dir = tmp_path / "qwen"
   config_dir.mkdir()
-  (config_dir / "config.json").write_text(json.dumps(_small_qwen_config()), encoding="utf-8")
-  config = load_qwen3_5_moe_config_from_local_json(
-    config_dir,
-    attn_implementation="eager",
-    experts_implementation="eager",
-  )
+  payload = _small_qwen_config()
+  payload["text_config"]["num_hidden_layers"] = 0
+  payload["text_config"]["layer_types"] = []
+  (config_dir / "config.json").write_text(json.dumps(payload), encoding="utf-8")
+  config = load_qwen3_5_moe_config_from_local_json(config_dir)
   model = build_local_qwen3_5_moe_for_conditional_generation(config)
+  input_ids = torch.tensor([[1, 2, 3]], dtype=torch.long)
+  labels = torch.tensor([[-100, -100, 3]], dtype=torch.long)
 
-  with pytest.raises(RuntimeError, match="Direct Qwen forward is disabled"):
-    model(input_ids=torch.zeros((1, 2), dtype=torch.long))
+  text_output = model.model.language_model(input_ids=input_ids)
+  model_output = model.model(input_ids=input_ids)
+  lm_output = model(input_ids=input_ids, labels=labels, logits_to_keep=2)
 
-  with pytest.raises(RuntimeError, match="Direct Qwen model forward is disabled"):
-    model.model(input_ids=torch.zeros((1, 2), dtype=torch.long))
-
-  with pytest.raises(RuntimeError, match="Direct Qwen text model forward is disabled"):
-    model.model.language_model(input_ids=torch.zeros((1, 2), dtype=torch.long))
+  assert text_output.last_hidden_state.shape == (1, 3, config.text_config.hidden_size)
+  assert model_output.last_hidden_state.shape == (1, 3, config.text_config.hidden_size)
+  assert lm_output.logits.shape == (1, 2, config.text_config.vocab_size)
+  assert torch.isfinite(lm_output.loss)
 
 
 def test_local_qwen_model_root_computes_placeholder_mask_and_3d_positions(tmp_path: Path) -> None:

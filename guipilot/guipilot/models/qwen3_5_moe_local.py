@@ -6,6 +6,7 @@ import json
 import copy
 import itertools
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import torch
@@ -1942,6 +1943,46 @@ class GuiPilotQwen3_5MoeDecoderLayer(nn.Module):
         return residual + hidden_states
 
 
+def _qwen_text_and_rope_position_ids(
+        *,
+        position_ids: torch.LongTensor | None,
+        inputs_embeds: torch.Tensor,
+        past_key_values: Any | None,
+) -> tuple[torch.LongTensor | None, torch.LongTensor]:
+    # inputs_embeds: [B, T, D]，用于生成缺省位置和 batch 展开。
+    batch_size, seq_len, _ = inputs_embeds.shape
+    device = inputs_embeds.device
+
+    # position_ids 缺失时按已有 cache 长度继续生成普通文本位置。
+    if position_ids is None:
+        # past_seen_tokens 是当前 suffix 前的历史 token 数。
+        past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
+        # DynamicCache 可能返回 tensor，这里转成同设备标量。
+        if isinstance(past_seen_tokens, torch.Tensor):
+            past_seen_tokens = past_seen_tokens.to(device=device)
+        # text_position_ids: [B, T]。
+        text_position_ids = torch.arange(seq_len, device=device, dtype=torch.long) + past_seen_tokens
+        text_position_ids = text_position_ids.view(1, -1).expand(batch_size, -1)
+        # rope_position_ids: [3, B, T]，三维 RoPE 默认复用文本位置。
+        rope_position_ids = text_position_ids.unsqueeze(0).expand(3, batch_size, seq_len)
+        return text_position_ids, rope_position_ids
+
+    # 2D position_ids 表示普通文本位置 [B, T]。
+    if position_ids.ndim == 2:
+        # text_position_ids 直接使用输入。
+        text_position_ids = position_ids.to(device=device)
+        # rope_position_ids 扩展为 [3, B, T]。
+        rope_position_ids = text_position_ids.unsqueeze(0).expand(3, text_position_ids.shape[0], text_position_ids.shape[1])
+        return text_position_ids, rope_position_ids
+
+    # [4, B, T] 表示 [text, temporal, height, width]。
+    if position_ids.ndim == 3 and position_ids.shape[0] == 4:
+        return position_ids[0].to(device=device), position_ids[1:].to(device=device)
+
+    # [3, B, T] 或其它 RoPE 专用形状没有独立 text position。
+    return None, position_ids.to(device=device)
+
+
 class GuiPilotQwen3_5MoeTextModel(nn.Module):
     """Qwen 文本主干容器，暴露训练调度器需要遍历的本地层级结构。"""
 
@@ -1969,12 +2010,79 @@ class GuiPilotQwen3_5MoeTextModel(nn.Module):
         # gradient_checkpointing 字段保留给外部训练控制读取。
         self.gradient_checkpointing = False
 
-    def forward(self, *args: Any, **kwargs: Any) -> Any:
-        # 禁止直接调用容器 forward，防止绕过项目的 GUI VLA/resident 调度路径。
-        del args, kwargs
-        # 训练和推理必须走 GUI VLA 包装层。
-        raise RuntimeError(
-            "Direct Qwen text model forward is disabled; use GuiVLAModel.forward"
+    def forward(
+            self,
+            input_ids: torch.LongTensor | None = None,
+            attention_mask: torch.Tensor | None = None,
+            position_ids: torch.LongTensor | None = None,
+            past_key_values: Any | None = None,
+            inputs_embeds: torch.Tensor | None = None,
+            use_cache: bool | None = None,
+            **kwargs: Any,
+    ) -> Any:
+        # TextModel.forward 只负责 Qwen 文本主干，不处理 GUI openpilot 历史视觉构造。
+        # GUI VLA 的 resident 训练路径仍可绕过这里，使用训练器的显式逐层调度。
+        if inputs_embeds is None:
+            if input_ids is None:
+                raise ValueError("input_ids or inputs_embeds is required for Qwen text model forward")
+            # input_ids: [B, T] -> inputs_embeds: [B, T, D]。
+            inputs_embeds = self.embed_tokens(input_ids)
+
+        # runtime helper 提供当前项目统一的 cache/mask 适配。
+        from guipilot.models.qwen3_5_moe_runtime import require_qwen3_5_moe_runtime
+
+        runtime = require_qwen3_5_moe_runtime()
+
+        # use_cache=True 且没有外部 cache 时创建通用 DynamicCache。
+        if use_cache and past_key_values is None:
+            past_key_values = runtime.DynamicCache(config=self.config)
+
+        # 拆分普通文本位置和 RoPE/MRoPE 位置。
+        text_position_ids, rope_position_ids = _qwen_text_and_rope_position_ids(
+            position_ids=position_ids,
+            inputs_embeds=inputs_embeds,
+            past_key_values=past_key_values,
+        )
+
+        # full attention mask 和 linear attention mask 分开计算。
+        causal_mask = runtime.create_causal_mask(
+            config=self.config,
+            inputs_embeds=inputs_embeds,
+            attention_mask=attention_mask,
+            past_key_values=past_key_values,
+            position_ids=text_position_ids,
+        )
+        linear_attn_mask = self._update_linear_attn_mask(attention_mask, past_key_values)
+
+        # hidden_states 初始为 token/native visual/openpilot visual 融合后的 embedding。
+        hidden_states = inputs_embeds
+        # position_embeddings 供所有 full_attention layer 复用。
+        position_embeddings = self.rotary_emb(hidden_states, rope_position_ids)
+
+        # 按配置层类型执行 decoder layers。
+        for layer_index, decoder_layer in enumerate(self.layers[: int(self.config.num_hidden_layers)]):
+            layer_type = self.config.layer_types[layer_index] if self.config.layer_types else decoder_layer.layer_type
+            layer_mask = linear_attn_mask if layer_type == "linear_attention" else causal_mask
+            hidden_states = decoder_layer(
+                hidden_states,
+                position_embeddings=position_embeddings,
+                attention_mask=layer_mask,
+                position_ids=text_position_ids,
+                past_key_values=past_key_values,
+                use_cache=use_cache,
+                **kwargs,
+            )
+
+        # final norm 输出 [B, T, D]。
+        hidden_states = self.norm(hidden_states)
+
+        # 返回轻量对象，保持调用方能按 HF 风格读取 last_hidden_state/past_key_values。
+        return SimpleNamespace(
+            last_hidden_state=hidden_states,
+            past_key_values=past_key_values,
+            hidden_states=None,
+            attentions=None,
+            router_logits=None,
         )
 
     def _update_linear_attn_mask(
@@ -2188,13 +2296,74 @@ class GuiPilotQwen3_5MoeModel(nn.Module):
         # HuggingFace 兼容接口：替换文本 embedding。
         self.language_model.embed_tokens = value
 
-    def forward(self, *args: Any, **kwargs: Any) -> Any:
-        # 顶层直接 forward 会绕过 GUI VLA 的视觉 memory 和训练调度，因此禁用。
-        del args, kwargs
-        # 调用方必须使用 GuiVLAModel.forward。
-        raise RuntimeError(
-            "Direct Qwen model forward is disabled in GuiPilot local Qwen; "
-            "use GuiVLAModel.forward"
+    def forward(
+            self,
+            input_ids: torch.LongTensor | None = None,
+            attention_mask: torch.Tensor | None = None,
+            position_ids: torch.LongTensor | None = None,
+            past_key_values: Any | None = None,
+            inputs_embeds: torch.Tensor | None = None,
+            use_cache: bool | None = None,
+            pixel_values: torch.Tensor | None = None,
+            pixel_values_videos: torch.Tensor | None = None,
+            image_grid_thw: torch.LongTensor | None = None,
+            video_grid_thw: torch.LongTensor | None = None,
+            mm_token_type_ids: torch.IntTensor | None = None,
+            **kwargs: Any,
+    ) -> Any:
+        # QwenModel.forward 负责原生 Qwen 文本/视觉路径。
+        # GUI openpilot 历史视觉 memory 仍由 GuiVLAModel 在调用本模块前写入 inputs_embeds。
+        if inputs_embeds is None:
+            if input_ids is None:
+                raise ValueError("input_ids or inputs_embeds is required for Qwen model forward")
+            # input_ids: [B, T] -> inputs_embeds: [B, T, D]。
+            inputs_embeds = self.get_input_embeddings()(input_ids)
+
+        # 原生图像输入存在时，先通过 Qwen native visual tower 得到图像 token embedding。
+        if pixel_values is not None:
+            # image_embeds: [N_image_tokens, D]。
+            image_embeds = self.get_image_features(pixel_values, image_grid_thw, **kwargs).pooler_output
+            # get_image_features 返回按图像拆分的 tuple，这里恢复为连续 token 矩阵。
+            image_embeds = torch.cat(tuple(image_embeds), dim=0)
+            # image_mask: [B, T, D]，标记 image placeholder embedding 位置。
+            image_mask, _ = self.get_placeholder_mask(input_ids, inputs_embeds, image_features=image_embeds)
+            # 将视觉 embedding 写入 placeholder token 位置。
+            inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds.to(inputs_embeds.device, inputs_embeds.dtype))
+
+        # 原生视频输入复用视觉塔路径。
+        if pixel_values_videos is not None:
+            # video_embeds: [N_video_tokens, D]。
+            video_embeds = self.get_video_features(pixel_values_videos, video_grid_thw, **kwargs).pooler_output
+            # get_video_features 返回按视频片段拆分的 tuple，这里恢复为连续 token 矩阵。
+            video_embeds = torch.cat(tuple(video_embeds), dim=0)
+            # video_mask: [B, T, D]，标记 video placeholder embedding 位置。
+            _, video_mask = self.get_placeholder_mask(input_ids, inputs_embeds, video_features=video_embeds)
+            # 将视频 embedding 写入 placeholder token 位置。
+            inputs_embeds = inputs_embeds.masked_scatter(video_mask, video_embeds.to(inputs_embeds.device, inputs_embeds.dtype))
+
+        # 原生 Qwen 视觉输入会影响 MRoPE 位置；未显式传入时由模型自己计算。
+        if position_ids is None and any(
+                value is not None for value in (pixel_values, pixel_values_videos, image_grid_thw, video_grid_thw)
+        ):
+            position_ids = self.compute_3d_position_ids(
+                input_ids=input_ids,
+                inputs_embeds=inputs_embeds,
+                image_grid_thw=image_grid_thw,
+                video_grid_thw=video_grid_thw,
+                attention_mask=attention_mask,
+                past_key_values=past_key_values,
+                mm_token_type_ids=mm_token_type_ids,
+            )
+
+        # 文本主干 forward 返回 last_hidden_state/past_key_values。
+        return self.language_model(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            **kwargs,
         )
 
     def get_vision_position_ids(
@@ -2538,14 +2707,99 @@ class GuiPilotQwen3_5MoeForConditionalGeneration(nn.Module):
         # 外壳接口透传到底层模型的图像特征提取。
         return self.model.get_image_features(pixel_values, image_grid_thw, **kwargs)
 
-    def forward(self, *args: Any, **kwargs: Any) -> Any:
-        # 禁止直接调用本地 Qwen 外壳，避免绕过 GUI VLA 的训练数据构造和 resident 调度。
-        del args, kwargs
-        # 调用方必须走 GuiVLAModel.forward。
-        raise RuntimeError(
-            "Direct Qwen forward is disabled in GuiPilot local Qwen; "
-            "use GuiVLAModel.forward"
+    def forward(
+            self,
+            input_ids: torch.LongTensor | None = None,
+            attention_mask: torch.Tensor | None = None,
+            labels: torch.LongTensor | None = None,
+            position_ids: torch.LongTensor | None = None,
+            past_key_values: Any | None = None,
+            inputs_embeds: torch.Tensor | None = None,
+            use_cache: bool | None = None,
+            pixel_values: torch.Tensor | None = None,
+            pixel_values_videos: torch.Tensor | None = None,
+            image_grid_thw: torch.LongTensor | None = None,
+            video_grid_thw: torch.LongTensor | None = None,
+            mm_token_type_ids: torch.IntTensor | None = None,
+            logits_to_keep: int | torch.Tensor = 0,
+            **kwargs: Any,
+    ) -> Any:
+        # ForConditionalGeneration.forward 负责 Qwen 原生前向和 lm_head/loss。
+        # GUI VLA 可传入已经融合 openpilot 历史视觉 memory 的 inputs_embeds。
+        model_output = self.model(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            pixel_values=pixel_values,
+            pixel_values_videos=pixel_values_videos,
+            image_grid_thw=image_grid_thw,
+            video_grid_thw=video_grid_thw,
+            mm_token_type_ids=mm_token_type_ids,
+            **kwargs,
         )
+
+        # hidden_states: [B, T, D]。
+        hidden_states = model_output.last_hidden_state
+        # logits_to_keep 控制只计算尾部 token logits；0 表示保留完整序列。
+        if isinstance(logits_to_keep, int):
+            slice_indices = slice(-logits_to_keep, None) if logits_to_keep > 0 else slice(None)
+        else:
+            slice_indices = logits_to_keep
+        # lm_head: [B, T_keep, D] -> [B, T_keep, vocab]。
+        logits = self.lm_head(hidden_states[:, slice_indices, :])
+
+        # labels 存在时计算 causal LM loss。
+        loss = None
+        if labels is not None:
+            loss = _qwen_local_causal_lm_loss(logits, labels, vocab_size=self.config.text_config.vocab_size)
+
+        # 返回轻量 CausalLM 输出对象。
+        return SimpleNamespace(
+            loss=loss,
+            logits=logits,
+            past_key_values=model_output.past_key_values,
+            hidden_states=hidden_states,
+            attentions=getattr(model_output, "attentions", None),
+            router_logits=getattr(model_output, "router_logits", None),
+            last_hidden_state=hidden_states,
+        )
+
+
+def _qwen_local_causal_lm_loss(
+        logits: torch.Tensor,
+        labels: torch.Tensor,
+        *,
+        vocab_size: int,
+        ignore_index: int = -100,
+) -> torch.Tensor:
+    # logits: [B, T_keep, vocab]；labels: [B, T_full]。
+    if logits.ndim != 3:
+        raise ValueError("logits must have shape [batch, seq, vocab]")
+    if labels.ndim != 2:
+        raise ValueError("labels must have shape [batch, seq]")
+    if logits.shape[0] != labels.shape[0]:
+        raise ValueError("logits and labels must share batch dimension")
+    if logits.shape[-1] != int(vocab_size):
+        raise ValueError("logits vocab dimension does not match vocab_size")
+    if logits.shape[1] > labels.shape[1]:
+        raise ValueError("logits sequence length cannot exceed labels sequence length")
+
+    # causal LM 目标右移：当前位置 logits 预测下一个 token。
+    shifted_labels = F.pad(labels.to(device=logits.device), (0, 1), value=ignore_index)[..., 1:]
+    # logits 只保留尾部时，labels 也只取尾部对齐。
+    shifted_labels = shifted_labels[..., -logits.shape[1]:].contiguous()
+    if not torch.any(shifted_labels != ignore_index):
+        raise ValueError("labels contain no supervised token after causal shift")
+
+    # 使用 PyTorch CE；生产训练的 fused CE 仍在训练器路径中处理，不在普通 module forward 中接管。
+    return F.cross_entropy(
+        logits.float().reshape(-1, int(vocab_size)),
+        shifted_labels.reshape(-1),
+        ignore_index=ignore_index,
+    )
 
 
 def _init_resized_vocab_weights(weight: torch.Tensor, initializer_range: float) -> None:

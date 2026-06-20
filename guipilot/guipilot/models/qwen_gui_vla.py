@@ -356,8 +356,22 @@ class GuiVLAModel(nn.Module):
             **kwargs,
         )
 
-        # text_model 是 Qwen 语言模型主体。
+        # 非 resident 路径交给本地 Qwen 模块自己的 forward，避免 GUI VLA 重复接管文本主干执行。
         qwen = self.qwen
+        if resident_controller is None:
+            return qwen(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                labels=labels,
+                position_ids=position_ids,
+                past_key_values=past_key_values,
+                inputs_embeds=inputs_embeds,
+                use_cache=use_cache,
+                logits_to_keep=logits_to_keep,
+                **kwargs,
+            )
+
+        # resident 路径保持原来的显式逐层管理逻辑，确保 resident_controller 能逐层 materialize/evict。
         text_model = getattr(getattr(qwen, "model", None), "language_model", None)
         if text_model is None:
             # 没有语言模型主体无法执行 VLA 前向。

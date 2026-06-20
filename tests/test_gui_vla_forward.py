@@ -6,30 +6,37 @@ import guipilot.models.qwen_gui_vla as qwen_gui_vla_mod
 from guipilot.models.qwen_gui_vla import GuiVLAModel
 
 
-def test_qwen_moe_forward_uses_project_owned_loss(monkeypatch):
+def test_gui_vla_model_forward_delegates_to_qwen_forward():
   qwen = FakeQwenMoeForRuntimeLoss()
   model = GuiVLAModel(qwen=qwen, resize_qwen_vocab=False)
   input_ids = torch.tensor([[0, 1, 2, 3]], dtype=torch.long)
   labels = torch.tensor([[-100, -100, -100, 2]], dtype=torch.long)
 
-  monkeypatch.setattr(qwen_gui_vla_mod, "require_qwen3_5_moe_runtime", lambda: FakeQwenRuntime)
-
   output = model(input_ids=input_ids, labels=labels, logits_to_keep=2)
 
+  assert qwen.forward_calls == 1
   assert output.logits.shape == (1, 2, qwen.vocab_size)
   assert torch.isfinite(output.loss)
 
 
-def test_gui_vla_model_forward_does_not_call_qwen_forward(monkeypatch):
+def test_gui_vla_resident_forward_keeps_explicit_layer_management(monkeypatch):
   qwen = FakeQwenMoeForRuntimeLoss()
+  qwen.raise_on_forward = True
   model = GuiVLAModel(qwen=qwen, resize_qwen_vocab=False)
   input_ids = torch.tensor([[0, 1, 2, 3]], dtype=torch.long)
   labels = torch.tensor([[-100, -100, -100, 2]], dtype=torch.long)
 
   monkeypatch.setattr(qwen_gui_vla_mod, "require_qwen3_5_moe_runtime", lambda: FakeQwenRuntime)
 
-  output = model(input_ids=input_ids, labels=labels, logits_to_keep=2)
+  output = model(
+    input_ids=input_ids,
+    labels=labels,
+    logits_to_keep=2,
+    resident_controller=FakeResidentController(),
+    allow_grad_with_residency=True,
+  )
 
+  assert qwen.forward_calls == 0
   assert output.logits.shape == (1, 2, qwen.vocab_size)
   assert torch.isfinite(output.loss)
 
@@ -92,6 +99,8 @@ class FakeQwenMoeForRuntimeLoss(torch.nn.Module):
   def __init__(self):
     super().__init__()
     self.vocab_size = 8
+    self.forward_calls = 0
+    self.raise_on_forward = False
     hidden_size = 5
     text_model = FakeQwenMoeTextModel(vocab_size=self.vocab_size, hidden_size=hidden_size)
     self.model = torch.nn.Module()
@@ -107,5 +116,28 @@ class FakeQwenMoeForRuntimeLoss(torch.nn.Module):
     raise AssertionError("GuiVLAModel.forward must not call qwen.loss_function")
 
   def forward(self, *args, **kwargs):
-    del args, kwargs
-    raise AssertionError("GuiVLAModel.forward must not call qwen.forward")
+    del args
+    if self.raise_on_forward:
+      raise AssertionError("resident GuiVLAModel.forward must not call qwen.forward")
+    self.forward_calls += 1
+    inputs_embeds = kwargs["inputs_embeds"]
+    logits_to_keep = kwargs.get("logits_to_keep", 0)
+    labels = kwargs.get("labels")
+    slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) and logits_to_keep > 0 else slice(None)
+    logits = self.lm_head(inputs_embeds[:, slice_indices, :])
+    loss = None
+    if labels is not None:
+      loss = qwen_gui_vla_mod._qwen_causal_lm_loss(logits, labels, vocab_size=self.vocab_size)
+    return SimpleNamespace(
+      loss=loss,
+      logits=logits,
+      past_key_values=kwargs.get("past_key_values"),
+      hidden_states=inputs_embeds,
+      attentions=None,
+      router_logits=None,
+    )
+
+
+class FakeResidentController:
+  def ensure_layer_resident(self, layer_index: int) -> None:
+    del layer_index

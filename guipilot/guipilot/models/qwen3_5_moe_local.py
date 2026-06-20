@@ -17,6 +17,11 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.modeling_outputs import BaseModelOutputWithPooling
 from transformers.utils.generic import is_flash_attention_requested
 
+from guipilot.models.qwen_vision_ops import (
+    apply_flash_attn_vision_rotary,
+    qwen_vision_position_embedding,
+)
+
 try:
     # causal-conv1d 是线性注意力卷积状态更新的快速 CUDA 路径。
     from causal_conv1d import causal_conv1d_fn, causal_conv1d_update
@@ -456,6 +461,159 @@ def load_qwen3_5_moe_config_from_local_json(
     )
     # 返回已完成后端同步的项目内本地 config。
     return local_config
+
+
+def _qwen_vision_bilinear_indices_and_weights(
+        grid_thw: torch.Tensor,
+        *,
+        num_grid_per_side: int,
+        spatial_merge_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # side 是视觉位置 embedding 原始方形网格边长。
+    side = int(num_grid_per_side)
+
+    # merge_size 是 Qwen 原生视觉塔的空间合并步长。
+    merge_size = int(spatial_merge_size)
+
+    # device 跟随 grid_thw，保证索引和权重直接可用于当前视觉塔设备。
+    device = grid_thw.device
+
+    # idx_parts 按四个双线性角点分别累积每个图像/视频片段的索引。
+    idx_parts: list[list[torch.Tensor]] = [[] for _ in range(4)]
+
+    # weight_parts 按四个双线性角点分别累积每个图像/视频片段的权重。
+    weight_parts: list[list[torch.Tensor]] = [[] for _ in range(4)]
+
+    # grid_thw 每行是一个视觉片段的 [T, H, W] patch 网格。
+    for temporal, height, width in grid_thw.tolist():
+        # temporal/height/width 转成 Python int，便于 reshape 和 repeat 计算。
+        temporal, height, width = int(temporal), int(height), int(width)
+
+        # h_grid 把当前高度网格线性映射到原始位置表坐标。
+        h_grid = torch.linspace(0, side - 1, height, device=device)
+
+        # w_grid 把当前宽度网格线性映射到原始位置表坐标。
+        w_grid = torch.linspace(0, side - 1, width, device=device)
+
+        # h_floor 是高度方向左/上角点坐标。
+        h_floor = h_grid.int()
+
+        # w_floor 是宽度方向左/上角点坐标。
+        w_floor = w_grid.int()
+
+        # h_ceil 是高度方向右/下角点坐标，边界处钳制到 side-1。
+        h_ceil = (h_floor + 1).clamp(max=side - 1)
+
+        # w_ceil 是宽度方向右/下角点坐标，边界处钳制到 side-1。
+        w_ceil = (w_floor + 1).clamp(max=side - 1)
+
+        # h_frac 是高度方向插值小数部分。
+        h_frac = h_grid - h_floor
+
+        # w_frac 是宽度方向插值小数部分。
+        w_frac = w_grid - w_floor
+
+        # h_floor_offset 把二维表行号转成一维位置表 offset。
+        h_floor_offset = h_floor * side
+
+        # h_ceil_offset 把二维表行号转成一维位置表 offset。
+        h_ceil_offset = h_ceil * side
+
+        # corner_indices 保存左上、右上、左下、右下四个角点的一维位置表索引。
+        corner_indices = [
+            (h_floor_offset[:, None] + w_floor[None, :]).flatten(),
+            (h_floor_offset[:, None] + w_ceil[None, :]).flatten(),
+            (h_ceil_offset[:, None] + w_floor[None, :]).flatten(),
+            (h_ceil_offset[:, None] + w_ceil[None, :]).flatten(),
+        ]
+
+        # corner_weights 保存四个角点的双线性插值权重。
+        corner_weights = [
+            ((1 - h_frac)[:, None] * (1 - w_frac)[None, :]).flatten(),
+            ((1 - h_frac)[:, None] * w_frac[None, :]).flatten(),
+            (h_frac[:, None] * (1 - w_frac)[None, :]).flatten(),
+            (h_frac[:, None] * w_frac[None, :]).flatten(),
+        ]
+
+        # h_idx 按空间合并块重排高度索引，匹配 patch merger 前的 token 顺序。
+        h_idx = torch.arange(height, device=device).view(height // merge_size, merge_size)
+
+        # w_idx 按空间合并块重排宽度索引。
+        w_idx = torch.arange(width, device=device).view(width // merge_size, merge_size)
+
+        # reorder 把原始 H*W 顺序改成 Qwen merge block 顺序，并复制到 temporal 帧。
+        reorder = (h_idx[:, :, None, None] * width + w_idx[None, None, :, :]).transpose(1, 2).flatten().repeat(temporal)
+
+        # 四个角点分别按 reorder 收集索引和权重。
+        for corner_index in range(4):
+            # 当前角点位置索引追加到累积列表。
+            idx_parts[corner_index].append(corner_indices[corner_index][reorder])
+            # 当前角点插值权重追加到累积列表。
+            weight_parts[corner_index].append(corner_weights[corner_index][reorder])
+
+    # bilinear_indices: [4, S_total]，四个角点各一行。
+    bilinear_indices = torch.stack([torch.cat(parts) for parts in idx_parts])
+
+    # bilinear_weights: [4, S_total]，与 indices 对齐。
+    bilinear_weights = torch.stack([torch.cat(parts) for parts in weight_parts])
+
+    # 返回本地计算的视觉位置插值索引和权重。
+    return bilinear_indices, bilinear_weights
+
+
+def _qwen_vision_position_ids(
+        grid_thw: torch.Tensor,
+        spatial_merge_size: int | torch.Tensor,
+) -> torch.Tensor:
+    # device 跟随 grid_thw，确保后续 RoPE 表在同一设备上索引。
+    device = grid_thw.device
+    # spatial_merge_size 支持 int 或按图像提供的 tensor。
+    if isinstance(spatial_merge_size, int):
+        # int 形式扩展为每个视觉片段一个 merge size。
+        spatial_merge_size = torch.tensor([spatial_merge_size], device=device).expand(len(grid_thw))
+
+    # position_parts 收集每个视觉片段的 [S_i, 2] row/col 位置。
+    position_parts: list[torch.Tensor] = []
+    # 同步遍历每个视觉片段的 grid 和对应 merge size。
+    for grid, merge_size_value in zip(grid_thw.tolist(), spatial_merge_size.tolist()):
+        # temporal/height/width 是当前视觉片段的 patch 网格。
+        temporal, height, width = (int(grid[0]), int(grid[1]), int(grid[2]))
+        # merge_size_value 是当前片段使用的空间合并步长。
+        merge_size = int(merge_size_value)
+        # hpos_ids: [H, W]，每个 patch 的高度坐标。
+        hpos_ids = torch.arange(height, device=device).unsqueeze(1).expand(-1, width)
+        # hpos_ids 按 merge block 顺序重排成 [H*W]。
+        hpos_ids = hpos_ids.reshape(
+            height // merge_size,
+            merge_size,
+            width // merge_size,
+            merge_size,
+        ).transpose(1, 2).flatten()
+        # wpos_ids: [H, W]，每个 patch 的宽度坐标。
+        wpos_ids = torch.arange(width, device=device).unsqueeze(0).expand(height, -1)
+        # wpos_ids 按 merge block 顺序重排成 [H*W]。
+        wpos_ids = wpos_ids.reshape(
+            height // merge_size,
+            merge_size,
+            width // merge_size,
+            merge_size,
+        ).transpose(1, 2).flatten()
+        # 当前片段 position_ids: [T*H*W, 2]，时间帧复用同一空间位置表。
+        position_parts.append(torch.stack([hpos_ids, wpos_ids], dim=-1).repeat(temporal, 1))
+
+    # 拼接全部图像/视频片段，得到 packed 视觉 token 的位置表。
+    return torch.cat(position_parts, dim=0)
+
+
+def _qwen_vision_cu_seqlens(
+        grid_thw: torch.Tensor,
+) -> torch.Tensor:
+    # 每个时间帧是一段视觉 attention 序列，长度为 H*W。
+    per_frame_lengths = torch.repeat_interleave(grid_thw[:, 1] * grid_thw[:, 2], grid_thw[:, 0])
+    # 累加得到每段视觉序列的右边界，dtype 与 flash attention cu_seqlens 约定一致。
+    cu_seqlens = per_frame_lengths.cumsum(dim=0, dtype=grid_thw.dtype if torch.jit.is_tracing() else torch.int32)
+    # 左侧补 0，得到 packed cu_seqlens。
+    return F.pad(cu_seqlens, (1, 0), value=0)
 
 
 class GuiPilotQwen3_5MoeRMSNorm(nn.Module):
@@ -1076,22 +1234,29 @@ class GuiPilotQwen3_5MoeVisionPatchEmbed(nn.Module):
     def __init__(self, config: LocalQwen3_5MoeVisionConfig) -> None:
         # 初始化 nn.Module，注册 Conv3d 权重。
         super().__init__()
+
         # patch_size 是空间 patch 边长。
         self.patch_size = config.patch_size
+
         # temporal_patch_size 是时间维 patch 长度。
         self.temporal_patch_size = config.temporal_patch_size
+
         # in_channels 通常为 RGB 三通道。
         self.in_channels = config.in_channels
+
         # embed_dim 是视觉塔 hidden_size。
         self.embed_dim = config.hidden_size
+
         # kernel_size 同时覆盖时间、高、宽三个维度。
         kernel_size = [self.temporal_patch_size, self.patch_size, self.patch_size]
+
         # Conv3d 将每个 3D patch 投影到视觉 hidden 维度。
         self.proj = nn.Conv3d(self.in_channels, self.embed_dim, kernel_size=kernel_size, stride=kernel_size, bias=True)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # target_dtype 跟随 patch embedding 权重，避免输入 dtype 与权重不一致。
         target_dtype = self.proj.weight.dtype
+
         # hidden_states: [N_patch, C*T*H*W] -> [N_patch, C, T, H, W]。
         hidden_states = hidden_states.view(
             -1,
@@ -1100,6 +1265,7 @@ class GuiPilotQwen3_5MoeVisionPatchEmbed(nn.Module):
             self.patch_size,
             self.patch_size,
         )
+
         # Conv3d 输出 [N_patch, embed_dim, 1, 1, 1]，再展平为 [N_patch, embed_dim]。
         return self.proj(hidden_states.to(dtype=target_dtype)).view(-1, self.embed_dim)
 
@@ -1195,33 +1361,19 @@ def _qwen_eager_attention_forward(
     return attn_output.transpose(1, 2).contiguous(), attn_weights
 
 
+def _qwen_missing_flash_attention_forward(*args: Any, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:
+    # 删除未使用参数；这个函数只作为 flash 后端缺失时的严格失败入口。
+    del args, kwargs
+    # 生产训练不允许 Qwen 原生视觉 attention 回退到 eager/sdpa 慢路径。
+    raise RuntimeError("Qwen native visual attention requires registered flash_attention_2 backend")
+
+
 def _rotate_half(x: torch.Tensor) -> torch.Tensor:
     # x1/x2 平分最后一维，配合 RoPE 做二维旋转。
     x1 = x[..., : x.shape[-1] // 2]
     x2 = x[..., x.shape[-1] // 2:]
     # 返回 [-x2, x1]，等价于复数平面旋转中的 90 度旋转。
     return torch.cat((-x2, x1), dim=-1)
-
-
-def _apply_rotary_pos_emb_vision(
-        q: torch.Tensor,
-        k: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    # 保存原 dtype，旋转内部转 float32 后需要恢复。
-    orig_q_dtype = q.dtype
-    orig_k_dtype = k.dtype
-    # q/k 和 cos/sin 转 float32，减少旋转计算误差。
-    q, k = q.float(), k.float()
-    # cos/sin 扩展 head 维，适配视觉 q/k 的 [S, H, D] 布局。
-    cos, sin = cos.unsqueeze(-2).float(), sin.unsqueeze(-2).float()
-    # 对 query 应用 RoPE。
-    q_embed = (q * cos) + (_rotate_half(q) * sin)
-    # 对 key 应用 RoPE。
-    k_embed = (k * cos) + (_rotate_half(k) * sin)
-    # 恢复原 dtype，减少后续 attention 显存。
-    return q_embed.to(orig_q_dtype), k_embed.to(orig_k_dtype)
 
 
 def _apply_rotary_pos_emb(
@@ -1279,72 +1431,50 @@ class GuiPilotQwen3_5MoeVisionAttention(nn.Module):
         # 视觉 attention 必须有视觉 RoPE 位置编码。
         if position_embeddings is None:
             raise ValueError("position_embeddings is required for Qwen native visual attention")
+        # 生产训练要求 Qwen 原生视觉 attention 必须走 flash attention，不能回退到 eager 慢路径。
+        if not is_flash_attention_requested(self.config):
+            raise RuntimeError("Qwen native visual attention requires flash_attention_2")
         # seq_length 是视觉 token 总数 S。
         seq_length = hidden_states.shape[0]
         # qkv: [S, Dv] -> [3, S, H, Dh]。
         query_states, key_states, value_states = (
             self.qkv(hidden_states).reshape(seq_length, 3, self.num_heads, -1).permute(1, 0, 2, 3).unbind(0)
         )
-        # position_embeddings 是视觉 RoPE 的 cos/sin。
+        # position_embeddings 是 flash-attn RoPE 需要的 half-dim cos/sin。
         cos, sin = position_embeddings
-        # 对视觉 q/k 应用 RoPE。
-        query_states, key_states = _apply_rotary_pos_emb_vision(query_states, key_states, cos, sin)
+        # 对视觉 q/k 应用 flash-attn 的可反向 RoPE kernel。
+        query_states, key_states = apply_flash_attn_vision_rotary(query_states, key_states, cos, sin)
         # query_states: [S, H, Dh] -> [1, H, S, Dh]，适配 attention 分发接口。
         query_states = query_states.transpose(0, 1).unsqueeze(0)
         # key_states: [S, H, Dh] -> [1, H, S, Dh]。
         key_states = key_states.transpose(0, 1).unsqueeze(0)
         # value_states: [S, H, Dh] -> [1, H, S, Dh]。
         value_states = value_states.transpose(0, 1).unsqueeze(0)
-        # 根据 config._attn_implementation 选择 flash/eager attention。
+
+        # attention_interface 必须来自已注册的 flash_attention_2 后端；默认入口只负责报错，不执行慢路径。
         attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation,
-            _qwen_eager_attention_forward,
+            _qwen_missing_flash_attention_forward,
         )
 
+        # max_seqlen 是当前 packed batch 中最长视觉序列长度。
+        max_seqlen = (cu_seqlens[1:] - cu_seqlens[:-1]).max()
         # flash attention 可直接使用 packed cu_seqlens 处理多张图/视频 patch。
-        if is_flash_attention_requested(self.config):
-            # max_seqlen 是当前 packed batch 中最长视觉序列长度。
-            max_seqlen = (cu_seqlens[1:] - cu_seqlens[:-1]).max()
-            # flash attention 输出仍按 packed 视觉 token 排列。
-            attn_output, _ = attention_interface(
-                self,
-                query_states,
-                key_states,
-                value_states,
-                attention_mask=None,
-                scaling=self.scaling,
-                dropout=0.0 if not self.training else self.attention_dropout,
-                cu_seq_lens_q=cu_seqlens,
-                cu_seq_lens_k=cu_seqlens,
-                max_length_q=max_seqlen,
-                max_length_k=max_seqlen,
-                is_causal=False,
-                **kwargs,
-            )
-        else:
-            # eager 路径需要按 cu_seqlens 将 packed 视觉 token 拆成多个序列。
-            lengths = cu_seqlens[1:] - cu_seqlens[:-1]
-            # splits 中每个元素都是一张图/视频片段的 q/k/v。
-            splits = [
-                torch.split(tensor, lengths.tolist(), dim=2) for tensor in (query_states, key_states, value_states)
-            ]
-            # 逐序列计算 eager attention，避免不同图像 patch 互相可见。
-            attn_outputs = [
-                attention_interface(
-                    self,
-                    q,
-                    k,
-                    v,
-                    attention_mask=None,
-                    scaling=self.scaling,
-                    dropout=0.0 if not self.training else self.attention_dropout,
-                    is_causal=False,
-                    **kwargs,
-                )[0]
-                for q, k, v in zip(*splits)
-            ]
-            # 将拆分计算后的视觉 attention 输出重新拼回 packed 布局。
-            attn_output = torch.cat(attn_outputs, dim=1)
+        attn_output, _ = attention_interface(
+            self,
+            query_states,
+            key_states,
+            value_states,
+            attention_mask=None,
+            scaling=self.scaling,
+            dropout=0.0 if not self.training else self.attention_dropout,
+            cu_seq_lens_q=cu_seqlens,
+            cu_seq_lens_k=cu_seqlens,
+            max_length_q=max_seqlen,
+            max_length_k=max_seqlen,
+            is_causal=False,
+            **kwargs,
+        )
 
         # attn_output: [1, S, H, Dh] -> [S, Dv]。
         attn_output = attn_output.reshape(seq_length, -1).contiguous()
@@ -1620,12 +1750,16 @@ class GuiPilotQwen3_5MoeVisionBlock(nn.Module):
     def __init__(self, config: LocalQwen3_5MoeVisionConfig) -> None:
         # 初始化 nn.Module，注册视觉 attention 和视觉 MLP 子模块。
         super().__init__()
+
         # norm1 用于 attention 前归一化，保持视觉塔 PreNorm 结构。
         self.norm1 = nn.LayerNorm(config.hidden_size, eps=1e-6)
+
         # norm2 用于 MLP 前归一化。
         self.norm2 = nn.LayerNorm(config.hidden_size, eps=1e-6)
+
         # attn 处理同一张图或视频片段内的视觉 patch 关系。
         self.attn = GuiPilotQwen3_5MoeVisionAttention(config=config)
+
         # mlp 提供视觉 token 的逐位置非线性变换。
         self.mlp = GuiPilotQwen3_5MoeVisionMLP(config=config)
 
@@ -1643,6 +1777,7 @@ class GuiPilotQwen3_5MoeVisionBlock(nn.Module):
             position_embeddings=position_embeddings,
             **kwargs,
         )
+
         # MLP 残差分支输出仍为 [S, Dv]，供下一层视觉 block 使用。
         return hidden_states + self.mlp(self.norm2(hidden_states))
 
@@ -1813,10 +1948,66 @@ class GuiPilotQwen3_5MoeVisionModel(nn.Module):
         # gradient_checkpointing 字段保留给外部训练控制读取。
         self.gradient_checkpointing = False
 
+        # _metadata_cache 缓存只依赖 grid/device/配置的视觉 metadata，避免每步重复构造索引和 cu_seqlens。
+        self._metadata_cache: dict[tuple[Any, ...], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
+        # _metadata_cache_limit 防止极端多分辨率输入无限增长；GUI 录制训练通常只有少量固定 grid。
+        self._metadata_cache_limit = 64
+
     @property
     def dtype(self) -> torch.dtype:
         # 以 patch projection 权重 dtype 作为整个视觉塔的运行 dtype。
         return self.patch_embed.proj.weight.dtype
+
+    def _metadata_cache_key(self, grid_thw: torch.Tensor) -> tuple[Any, ...]:
+        # grid_tuple 记录当前 batch 中每个视觉片段的 T/H/W，作为 metadata 缓存的主要区分项。
+        grid_tuple = tuple(tuple(int(value) for value in row) for row in grid_thw.detach().cpu().tolist())
+
+        # device_key 区分 CPU/CUDA 以及 CUDA index，避免跨设备复用 metadata tensor。
+        device = grid_thw.device
+        device_key = (device.type, device.index)
+
+        # 缓存 key 同时包含影响 metadata 的视觉塔配置。
+        return (
+            device_key,
+            grid_tuple,
+            int(self.num_grid_per_side),
+            int(self.config.spatial_merge_size),
+            int(self.spatial_merge_size),
+        )
+
+    def _get_or_build_metadata(
+            self,
+            grid_thw: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        # cache_key 只依赖 grid/device/配置，不依赖图像像素或训练权重。
+        cache_key = self._metadata_cache_key(grid_thw)
+
+        # 命中缓存时直接返回同设备 metadata tensor。
+        cached = self._metadata_cache.get(cache_key)
+
+        if cached is not None:
+            return cached
+
+        # 未命中缓存时构造四项视觉 metadata。
+        bilinear_indices, bilinear_weights = _qwen_vision_bilinear_indices_and_weights(
+            grid_thw,
+            num_grid_per_side=self.num_grid_per_side,
+            spatial_merge_size=self.config.spatial_merge_size,
+        )
+
+        position_ids = _qwen_vision_position_ids(grid_thw, self.spatial_merge_size)
+
+        cu_seqlens = _qwen_vision_cu_seqlens(grid_thw)
+        metadata = (bilinear_indices, bilinear_weights, position_ids, cu_seqlens)
+
+        # 简单 FIFO 上限足够覆盖当前 GUI 固定分辨率场景，避免引入复杂 LRU 逻辑。
+        if len(self._metadata_cache) >= self._metadata_cache_limit:
+            self._metadata_cache.pop(next(iter(self._metadata_cache)))
+        self._metadata_cache[cache_key] = metadata
+
+        # 返回新构造并已缓存的 metadata。
+        return metadata
 
     def forward(self,
                 hidden_states: torch.Tensor,
@@ -1825,31 +2016,17 @@ class GuiPilotQwen3_5MoeVisionModel(nn.Module):
         # return_dict 由本地返回对象固定控制，这里移除外部重复参数。
         kwargs.pop("return_dict", None)
 
-        # bilinear_indices/weights 用于把视觉位置 embedding 插值到当前 grid。
-        bilinear_indices, bilinear_weights = get_vision_bilinear_indices_and_weights(
-            grid_thw,
-            num_grid_per_side=self.num_grid_per_side,
-            spatial_merge_size=self.config.spatial_merge_size,
-            kwargs=kwargs,
-        )
+        # 视觉 metadata 只依赖 grid/device/配置，可缓存复用。
+        bilinear_indices, bilinear_weights, position_ids, cu_seqlens = self._get_or_build_metadata(grid_thw)
 
-        # position_ids 是每个视觉 token 的二维位置索引。
-        position_ids = get_vision_position_ids(grid_thw, self.spatial_merge_size, kwargs=kwargs)
-
-        # cu_seqlens 标记 packed 多图/视频序列边界，避免视觉 token 跨样本互看。
-        cu_seqlens = get_vision_cu_seqlens(grid_thw, kwargs=kwargs)
+        # pos_embeds: [S, Dv]，通过带 backward 的视觉 position interpolation 算子得到。
+        pos_embeds = qwen_vision_position_embedding(self.pos_embed.weight, bilinear_indices, bilinear_weights)
 
         # patch_embed: 像素 patch -> [S, Dv]。
         hidden_states = self.patch_embed(hidden_states)
 
-        # pos_embeds: [S, Dv]，通过双线性权重从位置表插值得到。
-        pos_embeds = (self.pos_embed(bilinear_indices) * bilinear_weights[:, :, None]).sum(0)
-
         # 将视觉位置 embedding 加到 patch embedding 上。
         hidden_states = hidden_states + pos_embeds.to(hidden_states.dtype)
-
-        # rotary_pos_emb: [S, Dh/2]，供视觉 attention 旋转 q/k。
-        rotary_pos_emb = self.rotary_pos_emb(position_ids)
 
         # seq_len 是 packed 视觉 token 总数。
         seq_len, _ = hidden_states.size()
@@ -1857,14 +2034,14 @@ class GuiPilotQwen3_5MoeVisionModel(nn.Module):
         # hidden_states 保持二维 [S, Dv] 布局，适配视觉 block。
         hidden_states = hidden_states.reshape(seq_len, -1)
 
+        # rotary_pos_emb: [S, Dh/2]，供视觉 attention 旋转 q/k。
+        rotary_pos_emb = self.rotary_pos_emb(position_ids)
+
         # rotary_pos_emb 也整理成 [S, Dh/2]。
         rotary_pos_emb = rotary_pos_emb.reshape(seq_len, -1)
 
-        # emb 拼接两份 RoPE 维度，匹配视觉 q/k 的 head_dim。
-        emb = torch.cat((rotary_pos_emb, rotary_pos_emb), dim=-1)
-
-        # position_embeddings 是视觉 attention 需要的 cos/sin。
-        position_embeddings = (emb.cos(), emb.sin())
+        # position_embeddings 是 flash-attn RoPE 需要的 half-dim cos/sin。
+        position_embeddings = (rotary_pos_emb.cos(), rotary_pos_emb.sin())
 
         # 逐层执行视觉 Transformer block。
         for block in self.blocks:

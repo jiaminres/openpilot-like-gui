@@ -7,3 +7,6 @@
 [submodule "third_party/causal-conv1d"]
 	path = third_party/causal-conv1d
 	url = https://github.com/Dao-AILab/causal-conv1d.git
+[submodule "third_party/vllm"]
+	path = third_party/vllm
+	url = https://github.com/vllm-project/vllm.git

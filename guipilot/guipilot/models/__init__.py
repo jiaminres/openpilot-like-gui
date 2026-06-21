@@ -1,3 +1,4 @@
+# models 包对外导出 GUI token、openpilot_like 视觉、Qwen 本地模型和 GUI VLA 组件。
 from guipilot.models.gui_tokens import (
   FINAL_VOCAB_SIZE,
   GUI_BASE_TOKEN_ID,

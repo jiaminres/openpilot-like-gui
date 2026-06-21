@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
+# action parser 常量用于构造目标 GUI action token 序列。
 from guipilot.actions.parser import (
   ABS_X_START,
   ABS_Y_START,
@@ -23,31 +24,59 @@ from guipilot.actions.parser import (
   GUI_MOUSE_BUTTONS_NONE,
   KEY_START,
 )
+
+# capture 模块负责读取录制 session 和逐 step 帧/输入状态。
 from guipilot.capture import iter_recording_steps, load_recording_session
+
+# Qwen native 视觉预处理参数用于计算当前图像 token 数。
 from guipilot.capture.preprocess import QWEN_NATIVE_IMAGE_TOKEN_ID, qwen_smart_resize
+
+# GuiActionSupervisedSample 是导出 JSONL 后训练端使用的样本结构。
 from guipilot.data.gui_action import GuiActionSupervisedSample
+
+# dt token helper 将毫秒间隔映射到最近的 GUI dt bucket。
 from guipilot.inference.prompt import gui_dt_token_id_for_ms
+
+# gui_token_id 用固定 offset 生成 GUI token id。
 from guipilot.models.gui_tokens import gui_token_id
 
 
 @dataclass(frozen=True, slots=True)
 class RecordingSessionActionRecord:
+  # step_index 是当前帧 step，模型输入上下文基于它构造。
   step_index: int
+
+  # target_step_index 是下一帧 step，目标 action 表示从当前状态到下一状态的操作。
   target_step_index: int
+
+  # task_token_ids 是用户任务 token，训练中固定保留在 prompt 起点。
   task_token_ids: tuple[int, ...]
+
+  # target_action_ids 是监督输出的 GUI action token 序列。
   target_action_ids: tuple[int, ...]
+
+  # action_history_ids 是之前已发生 action 的 token 历史。
   action_history_ids: tuple[int, ...]
+
+  # metadata 保存 session、帧路径、训练有效性和人工标注信息。
   metadata: dict[str, Any]
+
+  # current_image_ids 是当前 Qwen native 图像占位 token 序列。
   current_image_ids: tuple[int, ...] = ()
+
+  # native_current_image 保存当前帧图像路径和 Qwen 视觉 token 元信息。
   native_current_image: dict[str, Any] | None = None
 
   def to_jsonl_payload(self) -> dict[str, Any]:
+    # JSONL 基本字段：任务、历史 action、目标 action 和 metadata。
     payload: dict[str, Any] = {
       "task_ids": list(self.task_token_ids),
       "action_history_ids": list(self.action_history_ids),
       "target_action_ids": list(self.target_action_ids),
       "metadata": self.metadata,
     }
+
+    # 只有包含 Qwen native 当前图像时，才写 current_image_ids 和 native_current_image。
     if self.native_current_image is not None:
       payload["current_image_ids"] = list(self.current_image_ids)
       payload["include_current_image_block"] = True
@@ -55,8 +84,11 @@ class RecordingSessionActionRecord:
     return payload
 
   def to_gui_action_sample(self) -> GuiActionSupervisedSample:
+    # 样本构造需要把 native_current_image 拆成路径和 image token id。
     native_path = "" if self.native_current_image is None else str(self.native_current_image["path"])
     native_token_id = None if self.native_current_image is None else int(self.native_current_image["image_token_id"])
+
+    # 复用 GuiActionSupervisedSample 做 prompt 构造和 target action 校验。
     return GuiActionSupervisedSample.from_sequences(
       task_token_ids=self.task_token_ids,
       action_history_token_ids=self.action_history_ids,
@@ -77,36 +109,66 @@ def iter_recording_session_action_records(
   max_history_token_count: int = 2048,
   action_space: str | None = None,
 ) -> Iterable[RecordingSessionActionRecord]:
+  # root 是录制 session 目录。
   root = Path(session_dir)
+
+  # session.json 里保存 task/intent/training segment 和全局配置。
   session = load_recording_session(root)
+
+  # steps 是按顺序读取的帧和输入状态记录。
   steps = tuple(iter_recording_steps(root))
+
+  # 需要至少当前帧和下一帧，才能构造一个监督 action。
   if len(steps) < 2:
     return
+
+  # task_ids 规范化并校验。
   task_ids = _validate_task_token_ids(task_token_ids)
+
+  # action_space 可以由调用方覆盖，也可以从 session.training.action_space 读取。
   resolved_action_space = _resolve_action_space(session, action_space)
+
+  # history 保存已经导出的 action token，作为后续样本上下文。
   history: list[int] = []
+
+  # 使用相邻 step 构造“当前状态 -> 下一状态”的监督样本。
   for current, target in zip(steps, steps[1:]):
+    # 当前和目标 step index。
     step_index = int(current["step_index"])
     target_step_index = int(target["step_index"])
+
+    # 训练有效性来自 frame override 或 training segment。
     training_validity = _training_validity_for_step(session, step_index)
+
+    # 根据下一帧 input_state 与当前 input_state 差异构造目标 action token。
     target_action_ids = input_state_target_action_token_ids(
       target["input_state"],
       current_input_state=current["input_state"],
       dt_ms=max(1, int(target["timestamp_ms"]) - int(current["timestamp_ms"])),
       action_space=resolved_action_space,
     )
+
+    # native_current_image 元信息描述当前帧如何作为 Qwen 原生视觉输入。
     native_current_image = (
       _native_current_image_metadata(current["frame"])
       if include_native_current_image
       else None
     )
+
+    # current_image_ids 是 prompt 中需要放置的 image placeholder token 数。
     current_image_ids = (
       (QWEN_NATIVE_IMAGE_TOKEN_ID,) * int(native_current_image["image_token_count"])
       if native_current_image is not None
       else ()
     )
+
+    # intent_segment 是当前 step 所属的人工意图段。
     intent_segment = _segment_for_step(session["intent_segments"], step_index)
+
+    # frame_intent_override 是单帧覆盖意图，优先级高于 segment。
     frame_intent_override = _frame_intent_override_for_step(session, step_index)
+
+    # 构造当前样本记录。
     record = RecordingSessionActionRecord(
       step_index=step_index,
       target_step_index=target_step_index,
@@ -137,9 +199,15 @@ def iter_recording_session_action_records(
         "target_input_state": target["input_state"],
       },
     )
+
+    # 流式产出记录。
     yield record
+
+    # 记录本 target action 作为后续样本 action history。
     if include_action_history:
       history.extend(target_action_ids)
+
+      # 历史过长时只保留最近 max_history_token_count 个 token。
       if max_history_token_count > 0 and len(history) > max_history_token_count:
         history = history[-max_history_token_count:]
 
@@ -154,9 +222,16 @@ def export_recording_session_gui_action_jsonl(
   max_history_token_count: int = 2048,
   action_space: str | None = None,
 ) -> int:
+  # output 是目标 JSONL 路径。
   output = Path(output_path)
+
+  # 确保输出目录存在。
   output.parent.mkdir(parents=True, exist_ok=True)
+
+  # count 统计写出的样本数量。
   count = 0
+
+  # 覆盖写出 JSONL，每条记录一行。
   with output.open("w", encoding="utf-8") as handle:
     for record in iter_recording_session_action_records(
       session_dir,
@@ -168,6 +243,8 @@ def export_recording_session_gui_action_jsonl(
     ):
       handle.write(json.dumps(record.to_jsonl_payload(), ensure_ascii=False, sort_keys=True) + "\n")
       count += 1
+
+  # 0 条记录通常表示 session 太短。
   if count <= 0:
     raise ValueError("recording session must contain at least two steps")
   return count
@@ -180,56 +257,84 @@ def input_state_target_action_token_ids(
   current_input_state: Mapping[str, Any] | None = None,
   action_space: str = "absolute_pointer",
 ) -> tuple[int, ...]:
+  # cursor 描述目标帧鼠标位置和参考坐标系。
   cursor = input_state.get("cursor")
   if not isinstance(cursor, Mapping):
     raise ValueError("input_state.cursor must be an object")
+
+  # action_space 决定导出绝对坐标还是相对位移。
   action_space = _validate_action_space(action_space)
+
+  # keys_down/mouse_buttons_down 是目标状态中保持按下的键鼠集合。
   keys_down = tuple(str(key) for key in input_state.get("keys_down", ()))
   mouse_buttons_down = tuple(str(button) for button in input_state.get("mouse_buttons_down", ()))
+
+  # reference_width/height 是录制时归一化鼠标坐标所用的参考尺寸。
   reference_width = int(cursor.get("reference_width", 1500))
   reference_height = int(cursor.get("reference_height", 1500))
 
+  # action 序列固定为一个 step：begin、dt、mode、状态块、坐标/位移、commit、end。
   token_ids: list[int] = [
     GUI_ACTION_BEGIN,
     GUI_ACTION_STEP_BEGIN,
     gui_dt_token_id_for_ms(int(dt_ms)),
     ABSOLUTE_POINTER_MODE if action_space == "absolute_pointer" else RELATIVE_MOUSE_MODE,
   ]
+
+  # 键盘状态块。
   token_ids.extend(_key_block_tokens(keys_down))
+
+  # 鼠标按钮状态块。
   token_ids.extend(_mouse_button_block_tokens(mouse_buttons_down))
+
+  # absolute_pointer 使用目标帧绝对坐标。
   if action_space == "absolute_pointer":
     abs_x_bin = _normalized_axis_to_1024_bin(int(cursor["x"]), reference_width)
     abs_y_bin = _normalized_axis_to_1024_bin(int(cursor["y"]), reference_height)
     token_ids.append(ABS_X_START + abs_x_bin)
     token_ids.append(ABS_Y_START + abs_y_bin)
   else:
+    # relative_mouse 需要当前帧 cursor 作为差分基准。
     if current_input_state is None:
       raise ValueError("current_input_state is required for relative_mouse action space")
     current_cursor = current_input_state.get("cursor")
     if not isinstance(current_cursor, Mapping):
       raise ValueError("current_input_state.cursor must be an object")
+
+    # 目标位置 - 当前位置 = 相对位移。
     dx = int(cursor["x"]) - int(current_cursor["x"])
     dy = int(cursor["y"]) - int(current_cursor["y"])
     token_ids.append(DX_START + _relative_delta_to_1024_bin(dx))
     token_ids.append(DY_START + _relative_delta_to_1024_bin(dy))
+
+  # 导出的监督 action 总是显式 commit 并闭合 step/action。
   token_ids.extend([GUI_EXEC_COMMIT, GUI_ACTION_STEP_END, GUI_ACTION_END])
   return tuple(token_ids)
 
 
+# 绝对指针和相对鼠标 mode token。
 ABSOLUTE_POINTER_MODE = gui_token_id(33)
 RELATIVE_MOUSE_MODE = gui_token_id(34)
+
+# 当前导出器支持的动作空间。
 ACTION_SPACES = ("absolute_pointer", "relative_mouse")
 
 
 def _key_block_tokens(keys_down: Sequence[str]) -> tuple[int, ...]:
+  # 没有按键时写 GUI_KEYS_NONE。
   if not keys_down:
     return (GUI_KEYS_NONE,)
+
+  # 有按键时写 begin、排序去重后的 key token、end。
   return (GUI_KEYS_BEGIN,) + tuple(KEY_START + _canonical_key_index(key) for key in sorted(set(keys_down))) + (GUI_KEYS_END,)
 
 
 def _mouse_button_block_tokens(buttons_down: Sequence[str]) -> tuple[int, ...]:
+  # 没有鼠标按钮时写 GUI_MOUSE_BUTTONS_NONE。
   if not buttons_down:
     return (GUI_MOUSE_BUTTONS_NONE,)
+
+  # 有按钮时按固定顺序写 begin、button token、end。
   return (
     (GUI_MOUSE_BUTTONS_BEGIN,)
     + tuple(_mouse_button_token(button) for button in _ordered_mouse_buttons(buttons_down))
@@ -238,12 +343,14 @@ def _mouse_button_block_tokens(buttons_down: Sequence[str]) -> tuple[int, ...]:
 
 
 def _ordered_mouse_buttons(buttons_down: Sequence[str]) -> tuple[str, ...]:
+  # order 固定鼠标按钮输出顺序，避免 set 顺序导致训练数据不稳定。
   order = ("MOUSE_LEFT", "MOUSE_RIGHT", "MOUSE_MIDDLE", "MOUSE_X1", "MOUSE_X2")
   button_set = set(buttons_down)
   return tuple(button for button in order if button in button_set)
 
 
 def _mouse_button_token(button: str) -> int:
+  # 系统按钮名到 GUI mouse button token 的映射。
   mapping = {
     "MOUSE_LEFT": gui_token_id(164),
     "MOUSE_RIGHT": gui_token_id(165),
@@ -251,20 +358,29 @@ def _mouse_button_token(button: str) -> int:
     "MOUSE_X1": gui_token_id(167),
     "MOUSE_X2": gui_token_id(168),
   }
+
+  # 不支持的按钮直接失败，避免生成错误 token。
   if button not in mapping:
     raise ValueError(f"unsupported mouse button: {button}")
   return mapping[button]
 
 
 def _canonical_key_index(key: str) -> int:
+  # KEY_A..KEY_Z 映射到 0..25。
   if len(key) == 5 and key.startswith("KEY_") and "A" <= key[-1] <= "Z":
     return ord(key[-1]) - ord("A")
+
+  # KEY_0..KEY_9 映射到 26..35。
   if len(key) == 5 and key.startswith("KEY_") and "0" <= key[-1] <= "9":
     return 26 + int(key[-1])
+
+  # KEY_F1..KEY_F12 映射到 36..47。
   if key.startswith("KEY_F"):
     index = int(key.removeprefix("KEY_F"))
     if 1 <= index <= 12:
       return 35 + index
+
+  # 常用具名键映射到固定编号。
   named = {
     "KEY_CTRL": 48,
     "KEY_ALT": 49,
@@ -286,29 +402,44 @@ def _canonical_key_index(key: str) -> int:
     "KEY_PAGE_DOWN": 65,
     "KEY_CAPSLOCK": 66,
   }
+
+  # 命中具名键直接返回编号。
   if key in named:
     return named[key]
+
+  # 数字小键盘映射到 67..76。
   if key.startswith("KEY_NUMPAD_"):
     digit = int(key.removeprefix("KEY_NUMPAD_"))
     if 0 <= digit <= 9:
       return 67 + digit
+
+  # 未知键名不能静默导出。
   raise ValueError(f"unsupported key name: {key}")
 
 
 def _normalized_axis_to_1024_bin(value: int, reference: int) -> int:
+  # reference 是坐标参考宽/高，必须为正。
   if reference <= 0:
     raise ValueError("cursor reference size must be positive")
+
+  # 先裁剪到 [0, reference]。
   clamped = max(0, min(int(reference), int(value)))
+
+  # 再映射到 0..1023 桶。
   return max(0, min(1023, int(round(clamped * 1023 / reference))))
 
 
 def _relative_delta_to_1024_bin(value: int) -> int:
+  # 相对位移中心桶 512 表示 0，最终裁剪到 0..1023。
   return max(0, min(1023, int(value) + 512))
 
 
 def _resolve_action_space(session: Mapping[str, Any], override: str | None) -> str:
+  # CLI/调用方覆盖优先。
   if override is not None:
     return _validate_action_space(override)
+
+  # 没有覆盖时从 session.training.action_space 读取。
   training = session.get("training", {})
   if not isinstance(training, Mapping):
     return "absolute_pointer"
@@ -316,35 +447,50 @@ def _resolve_action_space(session: Mapping[str, Any], override: str | None) -> s
 
 
 def _validate_action_space(value: str) -> str:
+  # 只允许当前导出器实现的动作空间。
   if value not in ACTION_SPACES:
     raise ValueError(f"action_space must be one of {ACTION_SPACES}, got {value!r}")
   return value
 
 
 def _segment_for_step(segments: Sequence[Mapping[str, Any]], step_index: int) -> dict[str, Any] | None:
+  # 遍历 segment，找到覆盖当前 step 的区间。
   for segment in segments:
     start = int(segment.get("start_step", 0))
     end = segment.get("end_step", None)
+
+    # 没有 end_step 的未闭合 segment 当前不参与训练导出。
     if end is None:
       continue
     if start <= step_index < int(end):
       return dict(segment)
+
+  # 没有覆盖 segment。
   return None
 
 
 def _frame_intent_override_for_step(session: Mapping[str, Any], step_index: int) -> dict[str, Any] | None:
+  # frame_intent_overrides 以 step_index 字符串为 key。
   overrides = session.get("frame_intent_overrides", {})
   if not isinstance(overrides, Mapping):
     return None
+
+  # 取当前 step 的单帧意图覆盖。
   override = overrides.get(str(int(step_index)))
   if not isinstance(override, Mapping):
     return None
+
+  # mode=empty 表示显式清空该帧意图。
   mode = str(override.get("mode", "text"))
   if mode == "empty":
     return {"mode": "empty", "source": "frame_override", "text": ""}
+
+  # text 模式下去掉首尾空白；空文本也等价于 empty。
   text = str(override.get("text", "")).strip()
   if not text:
     return {"mode": "empty", "source": "frame_override", "text": ""}
+
+  # 返回规范化后的单帧意图覆盖。
   return {"mode": "text", "source": "frame_override", "text": text}
 
 
@@ -353,6 +499,7 @@ def _resolved_assistant_intent(
   intent_segment: Mapping[str, Any] | None,
   frame_intent_override: Mapping[str, Any] | None,
 ) -> dict[str, Any] | None:
+  # 单帧覆盖优先于 intent segment。
   if frame_intent_override is not None:
     if str(frame_intent_override.get("mode", "text")) == "empty":
       return None
@@ -361,26 +508,38 @@ def _resolved_assistant_intent(
       "source": "frame_override",
       "text": str(frame_intent_override.get("text", "")),
     }
+
+  # 没有 intent segment 时返回 None。
   if intent_segment is None:
     return None
+
+  # segment 文本为空时也不输出 assistant_intent。
   text = str(intent_segment.get("text", "")).strip()
   if not text:
     return None
+
+  # 默认输出来自 intent_segment。
   output = {
     "mode": "text",
     "source": "intent_segment",
     "text": text,
   }
+
+  # intent_id 可选保留，方便追踪人工标注段。
   if "intent_id" in intent_segment:
     output["intent_id"] = str(intent_segment["intent_id"])
   return output
 
 
 def _training_validity_for_step(session: Mapping[str, Any], step_index: int) -> dict[str, Any]:
+  # index 是当前帧 step。
   index = int(step_index)
+
+  # frame_training_overrides 拥有最高优先级。
   overrides = session.get("frame_training_overrides", {})
   override = overrides.get(str(index)) if isinstance(overrides, Mapping) else None
   if isinstance(override, Mapping):
+    # mode=exclude 表示不参与 loss，但仍保留在上下文。
     mode = _validate_training_mode(str(override.get("mode", "include")))
     return {
       "mode": mode,
@@ -390,12 +549,15 @@ def _training_validity_for_step(session: Mapping[str, Any], step_index: int) -> 
       "reason": str(override.get("reason", "")),
       "notes": str(override.get("notes", "")),
     }
+
+  # training_segments 按后写覆盖前写的语义倒序查找。
   for segment in reversed(tuple(session.get("training_segments", ()))):
     if not isinstance(segment, Mapping):
       continue
     start = int(segment.get("start_step", 0))
     end = int(segment.get("end_step", 0))
     if start <= index < end:
+      # segment 命中后返回对应训练有效性。
       mode = _validate_training_mode(str(segment.get("mode", "include")))
       return {
         "mode": mode,
@@ -405,6 +567,8 @@ def _training_validity_for_step(session: Mapping[str, Any], step_index: int) -> 
         "reason": str(segment.get("reason", "")),
         "notes": str(segment.get("notes", "")),
       }
+
+  # 默认参与 loss，并保留在上下文。
   return {
     "mode": "include",
     "source": "default",
@@ -416,16 +580,21 @@ def _training_validity_for_step(session: Mapping[str, Any], step_index: int) -> 
 
 
 def _validate_training_mode(value: str) -> str:
+  # 非 include/exclude 的值按 include 处理，避免旧数据写坏训练。
   if value not in {"include", "exclude"}:
     return "include"
   return value
 
 
 def _validate_task_token_ids(task_token_ids: Sequence[int]) -> tuple[int, ...]:
+  # 任务 token 不能为空。
   if not task_token_ids:
     raise ValueError("task_token_ids cannot be empty")
+
+  # 输出规范化后的 int tuple。
   output = []
   for token_id in task_token_ids:
+    # bool 不能作为 token id；token id 必须非负。
     if isinstance(token_id, bool) or not isinstance(token_id, int) or token_id < 0:
       raise ValueError("task_token_ids must be non-negative integers")
     output.append(int(token_id))
@@ -433,10 +602,17 @@ def _validate_task_token_ids(task_token_ids: Sequence[int]) -> tuple[int, ...]:
 
 
 def _native_current_image_metadata(frame: Mapping[str, Any]) -> dict[str, Any]:
+  # 读取当前帧原始宽高。
   width = _positive_int(frame.get("width"), "frame.width")
   height = _positive_int(frame.get("height"), "frame.height")
+
+  # 计算 Qwen native 视觉塔 patch grid 高宽。
   grid_h, grid_w = _qwen_grid_hw(height=height, width=width)
+
+  # Qwen 视觉 merger 以 2x2 patch 合并成一个语言 token。
   image_token_count = int(grid_h * grid_w // 4)
+
+  # 返回写入 JSONL 的 native_current_image 元信息。
   return {
     "path": str(frame["path"]),
     "image_token_id": QWEN_NATIVE_IMAGE_TOKEN_ID,
@@ -447,15 +623,19 @@ def _native_current_image_metadata(frame: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _qwen_grid_hw(*, height: int, width: int, patch_size: int = 16, merge_size: int = 2) -> tuple[int, int]:
+  # qwen_smart_resize 会把图像尺寸调整到 patch_size*merge_size 的倍数。
   resized_height, resized_width = qwen_smart_resize(
     height,
     width,
     factor=patch_size * merge_size,
   )
+
+  # 返回 patch grid 高宽。
   return resized_height // patch_size, resized_width // patch_size
 
 
 def _positive_int(value: Any, name: str) -> int:
+  # bool 是 int 子类，但不能作为尺寸。
   if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
     raise ValueError(f"{name} must be a positive integer")
   return int(value)

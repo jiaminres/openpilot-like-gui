@@ -1,3 +1,4 @@
+# training 包对外导出 resident 训练、continuous batch、checkpoint、metrics 和权重加载接口。
 from guipilot.training.async_pipeline import (
   LayerParameterSlot,
   LayerParameterSlotPool,

@@ -31,6 +31,7 @@ from guipilot.models.openpilot_like_vision import (
 )
 # 本地 Qwen 构造入口直接读取 config.json 并实例化具体 Qwen3.5/3.6 MoE 模块图。
 from guipilot.models.qwen3_5_moe_local import (
+    GuiPilotQwen3_5MoeForConditionalGeneration,
     build_local_qwen3_5_moe_from_model_path,
     load_local_qwen3_5_moe_config,
 )
@@ -76,7 +77,7 @@ class GuiVLAModelConfig:
 class GuiVLAModel(nn.Module):
     def __init__(
             self,
-            qwen: nn.Module,
+            qwen: GuiPilotQwen3_5MoeForConditionalGeneration,
             config: GuiVLAModelConfig = GuiVLAModelConfig(),
             memory_encoder: OpenpilotLikeVisionEncoder | None = None,
             memory_bridge: VisualMemoryBridge | None = None,
@@ -88,8 +89,8 @@ class GuiVLAModel(nn.Module):
         # 保存 GUI VLA 配置，后续注入 memory token 和扩展词表都依赖这里的 token id。
         self.config = config
 
-        # qwen 是 Qwen3.5/3.6 MoE 主模型，负责文本、当前高保真视觉和最终 logits。
-        self.qwen = qwen
+        # qwen 是项目本地 Qwen3.5/3.6 MoE 条件生成外壳，提供 embedding、lm_head 和 forward 接口。
+        self.qwen: GuiPilotQwen3_5MoeForConditionalGeneration = qwen
 
         # memory_encoder 编码历史帧压缩片段，输入通常是 [B, M, C, H, W]。
         self.memory_encoder = memory_encoder or OpenpilotLikeVisionEncoder(config.vision)
@@ -200,25 +201,8 @@ class GuiVLAModel(nn.Module):
         if current > final_vocab_size:
             raise ValueError(f"Qwen embedding rows {current} exceed final vocab size {final_vocab_size}")
 
-        # 优先关闭 mean_resizing，避免 HuggingFace 对新增 GUI token 做语义均值初始化。
-        try:
-            self.qwen.resize_token_embeddings(final_vocab_size, mean_resizing=False)
-        except TypeError:
-            # 兼容旧版 transformers：旧 API 不接受 mean_resizing 参数。
-            self.qwen.resize_token_embeddings(final_vocab_size)
-
-        # qwen_config 是 HuggingFace 模型配置对象，扩展词表后需要同步 vocab_size 元数据。
-        qwen_config = getattr(self.qwen, "config", None)
-
-        # 没有 config 的测试模型可以跳过元数据同步，真实 Qwen 通常会进入该分支。
-        if qwen_config is not None:
-            # text_config.vocab_size 是部分 Qwen 配置读取词表大小的位置。
-            if hasattr(qwen_config, "text_config"):
-                qwen_config.text_config.vocab_size = final_vocab_size
-
-            # vocab_size 是顶层配置读取词表大小的位置，需要与 text_config 保持一致。
-            if hasattr(qwen_config, "vocab_size"):
-                qwen_config.vocab_size = final_vocab_size
+        # 本地 Qwen resize 会同时扩展 embedding/lm_head，并同步顶层与 text_config 词表大小。
+        self.qwen.resize_token_embeddings(final_vocab_size)
 
     def prepare_inputs_embeds(
             self,

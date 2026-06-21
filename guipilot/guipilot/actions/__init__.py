@@ -1,3 +1,4 @@
+# actions 包对外导出 GUI action token 解析、约束解码和控制计划转换接口。
 from guipilot.actions.adapter import (
   GUI_KEY_NAMES,
   GuiActionControlPlan,

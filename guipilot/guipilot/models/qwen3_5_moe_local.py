@@ -1964,7 +1964,8 @@ def _qwen_text_and_rope_position_ids(
         # text_position_ids 直接使用输入。
         text_position_ids = position_ids.to(device=device)
         # rope_position_ids 扩展为 [3, B, T]。
-        rope_position_ids = text_position_ids.unsqueeze(0).expand(3, text_position_ids.shape[0], text_position_ids.shape[1])
+        rope_position_ids = text_position_ids.unsqueeze(0).expand(3, text_position_ids.shape[0],
+                                                                  text_position_ids.shape[1])
         return text_position_ids, rope_position_ids
 
     # [4, B, T] 表示 [text, temporal, height, width]。
@@ -2281,11 +2282,11 @@ class GuiPilotQwen3_5MoeModel(nn.Module):
         self.rope_deltas: torch.Tensor | None = None
 
     def get_input_embeddings(self) -> nn.Embedding:
-        # HuggingFace 兼容接口：返回文本 embedding。
+        # 返回文本 embedding，供 GUI VLA 构造输入 embedding 和扩展词表使用。
         return self.language_model.embed_tokens
 
     def set_input_embeddings(self, value: nn.Embedding) -> None:
-        # HuggingFace 兼容接口：替换文本 embedding。
+        # 替换文本 embedding，resize_token_embeddings 会通过它写回新词表。
         self.language_model.embed_tokens = value
 
     def forward(
@@ -2320,7 +2321,8 @@ class GuiPilotQwen3_5MoeModel(nn.Module):
             # image_mask: [B, T, D]，标记 image placeholder embedding 位置。
             image_mask, _ = self.get_placeholder_mask(input_ids, inputs_embeds, image_features=image_embeds)
             # 将视觉 embedding 写入 placeholder token 位置。
-            inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds.to(inputs_embeds.device, inputs_embeds.dtype))
+            inputs_embeds = inputs_embeds.masked_scatter(image_mask,
+                                                         image_embeds.to(inputs_embeds.device, inputs_embeds.dtype))
 
         # 原生视频输入复用视觉塔路径。
         if pixel_values_videos is not None:
@@ -2331,7 +2333,8 @@ class GuiPilotQwen3_5MoeModel(nn.Module):
             # video_mask: [B, T, D]，标记 video placeholder embedding 位置。
             _, video_mask = self.get_placeholder_mask(input_ids, inputs_embeds, video_features=video_embeds)
             # 将视频 embedding 写入 placeholder token 位置。
-            inputs_embeds = inputs_embeds.masked_scatter(video_mask, video_embeds.to(inputs_embeds.device, inputs_embeds.dtype))
+            inputs_embeds = inputs_embeds.masked_scatter(video_mask,
+                                                         video_embeds.to(inputs_embeds.device, inputs_embeds.dtype))
 
         # 原生 Qwen 视觉输入会影响 MRoPE 位置；未显式传入时由模型自己计算。
         if position_ids is None and any(
@@ -2632,32 +2635,50 @@ class GuiPilotQwen3_5MoeForConditionalGeneration(nn.Module):
         self.lm_head = nn.Linear(config.text_config.hidden_size, config.text_config.vocab_size, bias=False)
 
     def get_input_embeddings(self) -> nn.Embedding:
-        # HuggingFace 兼容接口：读取底层文本 embedding。
+        # 读取底层文本 embedding。
         return self.model.get_input_embeddings()
 
     def set_input_embeddings(self, value: nn.Embedding) -> None:
-        # HuggingFace 兼容接口：替换底层文本 embedding。
+        # 替换底层文本 embedding。
         self.model.set_input_embeddings(value)
 
-    def resize_token_embeddings(self, new_num_tokens: int, **kwargs: Any) -> nn.Embedding:
-        # 本地实现不消费额外 kwargs，显式删除保持接口兼容。
-        del kwargs
+    def resize_token_embeddings(self, new_num_tokens: int) -> nn.Embedding:
         # old_embed 是扩展前的 token embedding。
         old_embed = self.get_input_embeddings()
+
         # old_head 是扩展前的 lm_head。
         old_head = self.lm_head
+
         # hidden 是 embedding/lm_head 共享的 hidden 维度。
         hidden = old_embed.embedding_dim
+
         # 新权重沿用旧 embedding 所在 device。
         device = old_embed.weight.device
+
         # 新权重沿用旧 embedding dtype。
         dtype = old_embed.weight.dtype
+
         # padding_idx 保持文本配置中的 pad token 语义。
         padding_idx = getattr(self.config.text_config, "pad_token_id", None)
+
         # new_embed 以新词表大小创建 embedding。
-        new_embed = nn.Embedding(new_num_tokens, hidden, padding_idx=padding_idx, device=device, dtype=dtype)
+        new_embed = nn.Embedding(
+            new_num_tokens,
+            hidden,
+            padding_idx=padding_idx,
+            device=device,
+            dtype=dtype
+        )
+
         # new_head 以新词表大小创建输出投影。
-        new_head = nn.Linear(hidden, new_num_tokens, bias=False, device=device, dtype=dtype)
+        new_head = nn.Linear(
+            hidden,
+            new_num_tokens,
+            bias=False,
+            device=device,
+            dtype=dtype
+        )
+
         # meta 参数没有真实存储，不能执行初始化和拷贝。
         if not old_embed.weight.is_meta:
             # 初始化新增 embedding 行。
@@ -2672,21 +2693,29 @@ class GuiPilotQwen3_5MoeForConditionalGeneration(nn.Module):
                 new_embed.weight[:rows].copy_(old_embed.weight[:rows])
                 # 保留旧 lm_head 的已有词表行。
                 new_head.weight[:rows].copy_(old_head.weight[:rows])
+
         # 替换底层文本 embedding。
         self.set_input_embeddings(new_embed)
+
         # 替换输出 lm_head。
         self.lm_head = new_head
+
         # 同步文本配置词表大小。
         self.config.text_config.vocab_size = new_num_tokens
+
         # 同步顶层配置词表大小。
         self.config.vocab_size = new_num_tokens
+
         # 同步顶层 payload 词表大小，保证导出配置正确。
         self.config.payload["vocab_size"] = new_num_tokens
+
         # 同步嵌套 text_config payload 词表大小。
         self.config.payload["text_config"]["vocab_size"] = new_num_tokens
+
         # 同步文本子配置 payload 词表大小。
         self.config.text_config.payload["vocab_size"] = new_num_tokens
-        # 返回新的 embedding，保持 HuggingFace resize 接口语义。
+
+        # 返回新的 embedding，供调用方确认当前输入词表已经切换到新对象。
         return new_embed
 
     def get_video_features(self, pixel_values_videos: torch.FloatTensor, video_grid_thw: torch.LongTensor | None = None,
@@ -2801,13 +2830,13 @@ def _init_resized_vocab_weights(weight: torch.Tensor, initializer_range: float) 
 
 def build_local_qwen3_5_moe_for_conditional_generation(
         config: Any,
-) -> Any:
+) -> GuiPilotQwen3_5MoeForConditionalGeneration:
     """按项目本地入口构造 Qwen3.5/3.6 MoE 条件生成模型。"""
 
     return GuiPilotQwen3_5MoeForConditionalGeneration(config)
 
 
-def local_qwen3_5_moe_model_class() -> type:
+def local_qwen3_5_moe_model_class() -> type[GuiPilotQwen3_5MoeForConditionalGeneration]:
     """Return the project-owned Qwen3.5/3.6 MoE model class boundary."""
 
     return GuiPilotQwen3_5MoeForConditionalGeneration
@@ -2817,7 +2846,7 @@ def build_local_qwen3_5_moe_from_model_path(
         model_path: str | Path,
         *,
         local_files_only: bool = True,
-) -> Any:
+) -> GuiPilotQwen3_5MoeForConditionalGeneration:
     """从本地 Qwen 目录构造模型结构，权重加载由训练 resident/store 流程负责。"""
 
     # config 由本地 JSON 解析得到，避免 AutoConfig 网络/缓存分发逻辑。

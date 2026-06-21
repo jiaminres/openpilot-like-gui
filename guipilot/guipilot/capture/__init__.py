@@ -1,3 +1,4 @@
+# capture 包对外导出屏幕捕获、输入采样、图像预处理和录制 session 接口。
 from guipilot.capture.demo_screen import DemoScreenSource
 from guipilot.capture.input_state import (
   GuiInputSnapshot,

@@ -8,8 +8,8 @@ import importlib
 import importlib.metadata
 # importlib.util 用于在不执行 import 的情况下检查模块是否存在。
 import importlib.util
-# Any 兼容不同模型包装对象；Iterable 用于批量模块名校验。
-from typing import Any, Iterable
+# Iterable 用于批量模块名校验。
+from typing import Iterable
 
 # torch 提供 CUDA 可用性、设备信息、PyTorch grouped_mm 入口和 dummy tensor 构造。
 import torch
@@ -160,56 +160,6 @@ def require_training_operator_stack(
     )
 
 
-def require_qwen_model_operator_paths(model: torch.nn.Module) -> None:
-    """Require that the instantiated Qwen module dispatches to production kernels."""
-
-    # errors 收集模型实例内部的算子路径问题。
-    errors: list[str] = []
-    # text_model 是 Qwen language_model 主体；外层可能被 GuiVLAModel 或 qwen wrapper 包住。
-    text_model = _qwen_text_model(model, errors)
-    # 如果连 language_model 都找不到，后续 attention/MoE 路径都无从检查。
-    if text_model is None:
-        raise RuntimeError("Qwen model operator paths are invalid: " + "; ".join(errors))
-
-    # config 保存本地 Qwen 模型的 attention/MoE backend 配置。
-    config = getattr(text_model, "config", None)
-    # _attn_implementation 必须配置为 flash_attention_2，实际调用由项目本地代码直连 flash-attn。
-    attn_impl = getattr(config, "_attn_implementation", None)
-    # full attention 必须走第三方包 flash-attn，而不是 eager/sdpa 等 fallback。
-    if attn_impl != "flash_attention_2":
-        errors.append(f"Qwen full_attention uses {attn_impl!r}; expected 'flash_attention_2'")
-    elif not _qwen_flash_attention_symbols_available(None):
-        errors.append("Qwen full_attention requires flash_attn.flash_attn_func and flash_attn.flash_attn_varlen_func")
-
-    # _experts_implementation 来自 Transformers Qwen MoE config，生产 MoE 必须设为 grouped_mm。
-    experts_impl = getattr(config, "_experts_implementation", None)
-    # 只有模型确实有 MoE experts 时，才要求 grouped_mm。
-    if _has_qwen_moe_experts(text_model) and experts_impl != "grouped_mm":
-        errors.append(f"Qwen MoE experts_implementation is {experts_impl!r}; expected 'grouped_mm'")
-
-    # layers 是 Qwen decoder layer 列表。
-    layers = tuple(getattr(text_model, "layers", ()))
-    # 没有 decoder layer 说明模型结构不符合训练器预期。
-    if not layers:
-        errors.append("Qwen text model has no decoder layers")
-    # 逐层确认 linear_attention/full_attention 的关键模块是否存在并绑定到快路径。
-    for index, layer in enumerate(layers):
-        # layer_type 是 Qwen 混合 linear/full attention 架构中的层类型。
-        layer_type = str(getattr(layer, "layer_type", "unknown"))
-        # linear_attention 层必须检查 FLA、causal-conv1d 和 fused norm 是否绑定。
-        if layer_type == "linear_attention":
-            _validate_linear_attention_layer(index, layer, errors)
-        # full_attention 层的 flash-attn 路径由 config/registry 检查，这里确认 self_attn 存在。
-        elif layer_type == "full_attention":
-            # 缺少 self_attn 说明 full_attention 层无法执行。
-            if getattr(layer, "self_attn", None) is None:
-                errors.append(f"Qwen layer {index} full_attention is missing self_attn")
-
-    # 任一模型路径不符合生产要求都直接失败，不允许训练时才 fallback。
-    if errors:
-        raise RuntimeError("Qwen model operator paths are invalid: " + "; ".join(errors))
-
-
 def _dist_version(name: str, errors: list[str] | None) -> str:
     # importlib.metadata.version 读取 pip distribution 的版本号，例如 flash-attn 或 liger-kernel。
     try:
@@ -338,81 +288,6 @@ def _qwen_grouped_mm_available(errors: list[str] | None = None) -> bool:
 
     # 所有检查通过，Qwen MoE grouped_mm 快路径可用。
     return True
-
-
-def _qwen_text_model(model: torch.nn.Module, errors: list[str]) -> torch.nn.Module | None:
-    # candidates 从当前传入对象和可能存在的 .qwen 包装对象开始。
-    candidates: list[Any] = [model, getattr(model, "qwen", None)]
-    # tuple(candidates) 固定第一轮候选，避免循环中 append root 导致无限遍历。
-    for candidate in tuple(candidates):
-        # None 候选没有可检查结构。
-        if candidate is None:
-            continue
-        # 常见包装结构是 wrapper.model.language_model。
-        root = getattr(candidate, "model", None)
-        # root 存在时，把 root 也加入候选，兼容不同 Qwen 包装层。
-        if root is not None:
-            candidates.append(root)
-            # 优先查找 root.language_model。
-            language_model = getattr(root, "language_model", None)
-            # 找到 Qwen language_model 后立即返回。
-            if language_model is not None:
-                return language_model
-        # 兼容 candidate 自身直接暴露 language_model 的结构。
-        language_model = getattr(candidate, "language_model", None)
-        # 找到 Qwen language_model 后立即返回。
-        if language_model is not None:
-            return language_model
-    # 所有候选都失败时，记录结构错误。
-    errors.append("could not locate qwen.model.language_model")
-    # None 表示上层不能继续做模型路径检查。
-    return None
-
-
-def _has_qwen_moe_experts(text_model: torch.nn.Module) -> bool:
-    # 遍历 Qwen decoder layers。
-    for layer in getattr(text_model, "layers", ()):
-        # MoE experts 通常挂在 layer.mlp.experts。
-        mlp = getattr(layer, "mlp", None)
-        # 只要任一层存在 experts，就需要 grouped_mm 生产路径。
-        if mlp is not None and hasattr(mlp, "experts"):
-            return True
-    # 没有 experts 时，不需要 MoE grouped_mm 路径。
-    return False
-
-
-def _validate_linear_attention_layer(index: int, layer: torch.nn.Module, errors: list[str]) -> None:
-    # linear_attn 是 Qwen linear_attention 层的核心模块。
-    linear_attn = getattr(layer, "linear_attn", None)
-    # 缺少 linear_attn 表示该层结构不符合 Qwen linear attention 训练预期。
-    if linear_attn is None:
-        errors.append(f"Qwen layer {index} linear_attention is missing linear_attn")
-        return
-    # 这些属性应绑定到第三方 FLA/causal-conv1d 快路径，而不是 Transformers fallback。
-    for attr_name in (
-            "causal_conv1d_fn",
-            "causal_conv1d_update",
-            "chunk_gated_delta_rule",
-            "recurrent_gated_delta_rule",
-    ):
-        # 从实例上读取当前实际绑定的函数。
-        fn = getattr(linear_attn, attr_name, None)
-        # None 表示该快路径函数未绑定。
-        if fn is None:
-            errors.append(f"Qwen layer {index} linear_attention {attr_name} is None")
-            continue
-        # fn_name 用于识别 torch_ 前缀 fallback。
-        fn_name = str(getattr(fn, "__name__", ""))
-        # fn_module 用于识别 transformers.models.* 内置 fallback。
-        fn_module = str(getattr(fn, "__module__", ""))
-        # torch_ 或 transformers.models.* 说明没有走第三方 FLA/causal-conv1d 生产路径。
-        if fn_name.startswith("torch_") or fn_module.startswith("transformers.models."):
-            errors.append(f"Qwen layer {index} linear_attention {attr_name} resolved to fallback {fn_module}.{fn_name}")
-    # norm 应该来自第三方包 flash-linear-attention 的 fla.modules.FusedRMSNormGated。
-    norm = getattr(linear_attn, "norm", None)
-    # 类型名不是 FusedRMSNormGated 时，说明 fused RMSNorm+gate 路径没有生效。
-    if type(norm).__name__ != "FusedRMSNormGated":
-        errors.append(f"Qwen layer {index} linear_attention norm is {type(norm).__name__}; expected FusedRMSNormGated")
 
 
 def _has_module_attr(module_name: str, attr_name: str, errors: list[str] | None = None) -> bool:

@@ -7,66 +7,93 @@ import math
 import numpy as np
 
 
+# Qwen 原生视觉占位 token id，来自本地 Qwen 词表配置。
 QWEN_NATIVE_IMAGE_TOKEN_ID = 248_056
 
 
 @dataclass(frozen=True, slots=True)
 class QwenNativeImageFeatures:
+  # pixel_values 是 Qwen 原生视觉塔需要的展平 patch 矩阵，形状为 [S, patch_dim]。
   pixel_values: np.ndarray
+
+  # image_grid_thw 是 [T, H_grid, W_grid]，用于 Qwen 视觉位置编码和 image token 数量计算。
   image_grid_thw: np.ndarray
+
+  # image_token_id 是文本 token 序列中的 <image_pad> 占位 id。
   image_token_id: int = QWEN_NATIVE_IMAGE_TOKEN_ID
 
   @property
   def image_token_count(self) -> int:
+    # Qwen 视觉 merger 每 2x2 个 patch 合并为 1 个语言侧视觉 token。
     return int(np.prod(self.image_grid_thw) // (2 * 2))
 
 
 def rgb_to_yuv420_6ch(frame: np.ndarray) -> np.ndarray:
-  """Convert an RGB frame to openpilot-style 6-channel YUV420 layout.
+  """将 RGB 帧转换为 openpilot 风格的 6 通道 YUV420 布局。
 
-  Input shape is H x W x 3 with even H/W.
-  Output shape is 6 x H/2 x W/2:
+  输入形状是 H x W x 3，且 H/W 必须为偶数。
+  输出形状是 6 x H/2 x W/2：
     Y00, Y01, Y10, Y11, U, V
   """
+  # 先统一校验 RGB 形状和数值 dtype。
   rgb = _validate_rgb_frame(frame)
+
+  # YUV420 需要 2x2 下采样，因此高宽必须是偶数。
   height, width, _ = rgb.shape
   if height % 2 or width % 2:
     raise ValueError("RGB frame height and width must be even for YUV420 conversion")
 
+  # RGB 转 float32 计算，copy=False 避免输入已经是 float32 时重复分配。
   rgb_f = rgb.astype(np.float32, copy=False)
+
+  # r/g/b 形状均为 [H, W]。
   r = rgb_f[:, :, 0]
   g = rgb_f[:, :, 1]
   b = rgb_f[:, :, 2]
 
+  # BT.601 近似转换得到全分辨率 Y/U/V。
   y = 0.299 * r + 0.587 * g + 0.114 * b
   u = -0.168736 * r - 0.331264 * g + 0.5 * b + 128.0
   v = 0.5 * r - 0.418688 * g - 0.081312 * b + 128.0
 
+  # Y 平面按 2x2 子像素拆成 4 个通道，保留亮度细节。
   y00 = y[0::2, 0::2]
   y01 = y[0::2, 1::2]
   y10 = y[1::2, 0::2]
   y11 = y[1::2, 1::2]
+
+  # U/V 色度平面做 2x2 平均下采样。
   u420 = _downsample_2x2(u)
   v420 = _downsample_2x2(v)
+
+  # 堆叠成 [6, H/2, W/2] 并裁剪回 uint8。
   return _clip_uint8(np.stack([y00, y01, y10, y11, u420, v420], axis=0))
 
 
 def rgb_pair_to_yuv420_12ch(previous_frame: np.ndarray, current_frame: np.ndarray) -> np.ndarray:
+  # previous/current 各自转为 [6, H/2, W/2]。
   previous = rgb_to_yuv420_6ch(previous_frame)
   current = rgb_to_yuv420_6ch(current_frame)
+  # 两帧尺寸必须一致，否则无法拼成同一个 openpilot_like clip。
   if previous.shape != current.shape:
     raise ValueError(f"frame pair converted shapes differ: {previous.shape} != {current.shape}")
+  # 拼接后得到 [12, H/2, W/2]，表达前一帧和当前帧的短时变化。
   return np.concatenate([previous, current], axis=0)
 
 
 def rgb_frames_to_yuv420_history_clips(frames: Sequence[np.ndarray]) -> np.ndarray:
+  # 至少需要一帧；第一帧会与自身配对。
   if not frames:
     raise ValueError("frames cannot be empty")
   clips: list[np.ndarray] = []
+
+  # previous 初始化为第一帧，使 clip[0] 表示“无历史变化”的起始状态。
   previous = frames[0]
   for frame in frames:
+    # 每个 clip 都是 previous->current 的 12 通道 YUV420 表示。
     clips.append(rgb_pair_to_yuv420_12ch(previous, frame))
     previous = frame
+  # 输出 [M, 12, H/2, W/2]，M 是历史帧数量。
   return np.stack(clips, axis=0)
 
 
@@ -80,13 +107,18 @@ def rgb_frame_to_qwen_native_image_features(
   max_pixels: int = 32 * 32 * 768,
   image_token_id: int = QWEN_NATIVE_IMAGE_TOKEN_ID,
 ) -> QwenNativeImageFeatures:
+  # Qwen 原生视觉路径仍从 RGB H x W x 3 输入开始。
   rgb = _validate_rgb_frame(frame)
+
+  # patch、temporal patch 和 merge 都必须为正，否则无法构造 grid。
   if patch_size <= 0:
     raise ValueError("patch_size must be positive")
   if temporal_patch_size <= 0:
     raise ValueError("temporal_patch_size must be positive")
   if merge_size <= 0:
     raise ValueError("merge_size must be positive")
+
+  # 按 Qwen smart resize 规则把尺寸调整到 patch_size*merge_size 的整数倍。
   height, width, _ = rgb.shape
   resized_height, resized_width = qwen_smart_resize(
     height,
@@ -95,13 +127,22 @@ def rgb_frame_to_qwen_native_image_features(
     min_pixels=min_pixels,
     max_pixels=max_pixels,
   )
+  # resized 形状为 [H', W', 3]。
   resized = _resize_rgb_frame(rgb, resized_height, resized_width)
+
+  # 归一化到 [-1, 1]，匹配 Qwen 原生视觉塔输入。
   patches = resized.astype(np.float32, copy=False) / 255.0
   patches = (patches - 0.5) / 0.5
+
+  # [H', W', C] -> [C, H', W']。
   patches = np.transpose(patches, (2, 0, 1))
   channel = patches.shape[0]
+
+  # grid_h/grid_w 是空间 patch 网格大小。
   grid_h = resized_height // patch_size
   grid_w = resized_width // patch_size
+
+  # 先拆出 merge_size 和 patch_size 维度，形状变为 [C, Hg, Mh, Ph, Wg, Mw, Pw]。
   patches = patches.reshape(
     channel,
     grid_h // merge_size,
@@ -111,12 +152,17 @@ def rgb_frame_to_qwen_native_image_features(
     merge_size,
     patch_size,
   )
+  # 调整成 [Hg, Wg, Mh, Mw, C, Ph, Pw]，使空间合并后的 token 顺序与 Qwen 一致。
   patches = np.transpose(patches, (1, 4, 2, 5, 0, 3, 6))
+
+  # 图像输入没有真实时间维，expand 后 repeat temporal_patch_size 模拟 Qwen 视频 patch 布局。
   flatten_patches = (
     np.expand_dims(patches, axis=5)
     .repeat(temporal_patch_size, axis=5)
     .reshape(grid_h * grid_w, channel * temporal_patch_size * patch_size * patch_size)
   )
+
+  # pixel_values: [grid_h*grid_w, C*Tpatch*Ph*Pw]；image_grid_thw 固定 T=1。
   return QwenNativeImageFeatures(
     pixel_values=flatten_patches.astype(np.float32, copy=False),
     image_grid_thw=np.array([1, grid_h, grid_w], dtype=np.int64),
@@ -132,51 +178,72 @@ def qwen_smart_resize(
   min_pixels: int = 32 * 32,
   max_pixels: int = 32 * 32 * 768,
 ) -> tuple[int, int]:
+  # factor 通常是 patch_size * merge_size，输出高宽必须是它的倍数。
   if factor <= 0:
     raise ValueError("factor must be positive")
+  # 输入尺寸和像素上下界必须为正数。
   if height <= 0 or width <= 0:
     raise ValueError("height and width must be positive")
   if min_pixels <= 0 or max_pixels <= 0:
     raise ValueError("min_pixels and max_pixels must be positive")
+  # min_pixels 不能大于 max_pixels，否则无法找到合法尺寸。
   if min_pixels > max_pixels:
     raise ValueError("min_pixels cannot exceed max_pixels")
+  # 过端长宽比会导致 Qwen 视觉 token 分布异常，沿用 Qwen 官方约束。
   if max(height, width) / min(height, width) > 200:
     raise ValueError(f"absolute aspect ratio must be smaller than 200, got {max(height, width) / min(height, width)}")
+
+  # 初始尺寸先四舍五入到 factor 的倍数，且至少为 factor。
   h_bar = max(factor, round(height / factor) * factor)
   w_bar = max(factor, round(width / factor) * factor)
+
+  # 若像素数超过上限，按面积比例缩小。
   if h_bar * w_bar > max_pixels:
     beta = math.sqrt((height * width) / max_pixels)
     h_bar = max(factor, math.floor(height / beta / factor) * factor)
     w_bar = max(factor, math.floor(width / beta / factor) * factor)
+  # 若像素数低于下限，按面积比例放大。
   elif h_bar * w_bar < min_pixels:
     beta = math.sqrt(min_pixels / (height * width))
     h_bar = math.ceil(height * beta / factor) * factor
     w_bar = math.ceil(width * beta / factor) * factor
+  # 返回可被 factor 整除的目标高宽。
   return h_bar, w_bar
 
 
 def _validate_rgb_frame(frame: np.ndarray) -> np.ndarray:
+  # np.asarray 允许传入 PIL/列表等 array-like，但不强制 copy。
   array = np.asarray(frame)
+  # RGB 图像必须是三维，并且最后一维为 3 个通道。
   if array.ndim != 3 or array.shape[2] != 3:
     raise ValueError("RGB frame must have shape H x W x 3")
+  # 只接受数值 dtype，避免字符串/object 数组进入图像计算。
   if not np.issubdtype(array.dtype, np.integer) and not np.issubdtype(array.dtype, np.floating):
     raise ValueError("RGB frame dtype must be numeric")
   return array
 
 
 def _resize_rgb_frame(frame: np.ndarray, height: int, width: int) -> np.ndarray:
+  # 尺寸已匹配时直接返回原数组，避免不必要的重采样。
   if frame.shape[0] == height and frame.shape[1] == width:
     return frame
+
+  # 只有需要 resize 时才导入 Pillow，降低普通路径依赖成本。
   try:
     from PIL import Image
   except ImportError as exc:
     raise RuntimeError("Pillow is required to resize Qwen native image inputs") from exc
+
+  # Pillow 输入必须是 uint8，因此先裁剪转换。
   image = Image.fromarray(_clip_uint8(frame))
+
+  # BICUBIC 与 Qwen 视觉预处理常用重采样方式一致。
   resized = image.resize((width, height), resample=Image.Resampling.BICUBIC)
   return np.asarray(resized, dtype=np.uint8)
 
 
 def _downsample_2x2(channel: np.ndarray) -> np.ndarray:
+  # 取每个 2x2 block 的四个子像素平均，输出 [H/2, W/2]。
   return (
     channel[0::2, 0::2]
     + channel[0::2, 1::2]
@@ -186,4 +253,5 @@ def _downsample_2x2(channel: np.ndarray) -> np.ndarray:
 
 
 def _clip_uint8(values: np.ndarray) -> np.ndarray:
+  # 图像值裁剪到 [0, 255] 后四舍五入为 uint8。
   return np.rint(np.clip(values, 0.0, 255.0)).astype(np.uint8)

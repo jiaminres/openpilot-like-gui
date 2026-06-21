@@ -1,3 +1,4 @@
+# data 包对外导出 JSONL、录制 session 和训练样本构造相关接口。
 from guipilot.data.jsonl import (
   GuiActionJsonlRecord,
   TextPairJsonlRecord,

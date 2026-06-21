@@ -17,6 +17,7 @@ from guipilot.inference.runtime import (
   GuiVisualMemoryBuffer,
 )
 
+# inference 包对外导出 GUI prompt 构造、Qwen action 推理和运行时封装。
 __all__ = [
   "GuiAgentRuntime",
   "GuiAgentRuntimeConfig",

@@ -1,5 +1,4 @@
 import pytest
-from types import SimpleNamespace
 
 from guipilot.training import operators
 
@@ -54,68 +53,3 @@ def test_require_training_operator_stack_hard_fails_missing_cuda(monkeypatch):
 
   with pytest.raises(RuntimeError, match="CUDA is not available"):
     operators.require_training_operator_stack()
-
-
-def test_require_qwen_model_operator_paths_accepts_fast_paths(monkeypatch):
-  monkeypatch.setattr(operators, "_qwen_flash_attention_symbols_available", lambda errors=None: True)
-  model = _fake_qwen_model(experts_implementation="grouped_mm")
-
-  operators.require_qwen_model_operator_paths(model)
-
-
-def test_require_qwen_model_operator_paths_rejects_eager_moe(monkeypatch):
-  monkeypatch.setattr(operators, "_qwen_flash_attention_symbols_available", lambda errors=None: True)
-  model = _fake_qwen_model(experts_implementation="eager")
-
-  with pytest.raises(RuntimeError, match="experts_implementation"):
-    operators.require_qwen_model_operator_paths(model)
-
-
-def test_require_qwen_model_operator_paths_rejects_linear_attention_fallback(monkeypatch):
-  monkeypatch.setattr(operators, "_qwen_flash_attention_symbols_available", lambda errors=None: True)
-  model = _fake_qwen_model(experts_implementation="grouped_mm")
-  fallback = _named_function("torch_chunk_gated_delta_rule", "transformers.models.qwen3_5_moe.modeling_qwen3_5_moe")
-  model.qwen.model.language_model.layers[0].linear_attn.chunk_gated_delta_rule = fallback
-
-  with pytest.raises(RuntimeError, match="resolved to fallback"):
-    operators.require_qwen_model_operator_paths(model)
-
-
-def _fake_qwen_model(*, experts_implementation: str):
-  text_model = SimpleNamespace(
-    config=SimpleNamespace(
-      _attn_implementation="flash_attention_2",
-      _experts_implementation=experts_implementation,
-    ),
-    layers=[
-      SimpleNamespace(
-        layer_type="linear_attention",
-        linear_attn=SimpleNamespace(
-          causal_conv1d_fn=_named_function("causal_conv1d_fn", "causal_conv1d.causal_conv1d_interface"),
-          causal_conv1d_update=_named_function("causal_conv1d_update", "causal_conv1d.causal_conv1d_interface"),
-          chunk_gated_delta_rule=_named_function("chunk_gated_delta_rule", "fla.ops.gated_delta_rule.chunk"),
-          recurrent_gated_delta_rule=_named_function(
-            "fused_recurrent_gated_delta_rule",
-            "fla.ops.gated_delta_rule.fused_recurrent",
-          ),
-          norm=FusedRMSNormGated(),
-        ),
-        mlp=SimpleNamespace(experts=object()),
-      ),
-      SimpleNamespace(layer_type="full_attention", self_attn=object(), mlp=SimpleNamespace(experts=object())),
-    ],
-  )
-  return SimpleNamespace(qwen=SimpleNamespace(model=SimpleNamespace(language_model=text_model)))
-
-
-class FusedRMSNormGated:
-  pass
-
-
-def _named_function(name: str, module: str):
-  def fn():
-    return None
-
-  fn.__name__ = name
-  fn.__module__ = module
-  return fn

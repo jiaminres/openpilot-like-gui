@@ -1,3 +1,4 @@
+# quant 包对外导出 routed expert QAT 相关配置和 fake quant 工具。
 from guipilot.quant.qat import (
   QAT_TARGET_NAME_FRAGMENTS,
   QATMaterializationSummary,

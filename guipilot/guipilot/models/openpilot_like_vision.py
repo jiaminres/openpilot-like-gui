@@ -432,16 +432,28 @@ class OpenpilotLikeVisionEncoder(nn.Module):
 class VisualMemoryBridge(nn.Module):
     def __init__(self, config: VisualMemoryBridgeConfig = VisualMemoryBridgeConfig()):
         super().__init__()
+        # config 保存 bridge 的输入/输出 hidden 宽度、最大 memory slot 和 dt bucket 数。
         self.config = config
+
         # norm/proj1/proj2 把 openpilot_like memory 向量投影到 Qwen hidden 维度。
         self.norm = nn.LayerNorm(config.memory_hidden_dim)
+
+        # proj1 先把 D_mem 投影到中间宽度 D_bridge。
         self.proj1 = nn.Linear(config.memory_hidden_dim, config.bridge_hidden_dim)
+
+        # proj2 再把 D_bridge 投影到 Qwen hidden 宽度 D_qwen。
         self.proj2 = nn.Linear(config.bridge_hidden_dim, config.qwen_hidden_dim)
+
+        # out_norm 稳定投影后的 Qwen memory token 尺度。
         self.out_norm = RMSNorm(config.qwen_hidden_dim)
+
         # type_embedding 标识“这是压缩历史视觉 token”，区别于普通文本 embedding。
         self.type_embedding = nn.Parameter(torch.zeros(config.qwen_hidden_dim))
+
         # frame_index_embedding 编码历史槽位/帧序号，frame_dt_embedding 编码相邻历史帧时间间隔 bucket。
         self.frame_index_embedding = nn.Embedding(config.max_memory_slots, config.qwen_hidden_dim)
+
+        # frame_dt_embedding 为每个离散时间间隔 bucket 提供一个 [D_qwen] 向量。
         self.frame_dt_embedding = nn.Embedding(config.dt_bucket_count, config.qwen_hidden_dim)
 
     def forward(
@@ -453,32 +465,54 @@ class VisualMemoryBridge(nn.Module):
         # visual_memory_raw: [B, M, D_mem]，M 是历史视觉槽位数。
         if visual_memory_raw.ndim != 3:
             raise ValueError("visual_memory_raw must be B x M x D")
+
+        # batch=B，memory=M，最后一维必须是 D_mem。
         batch, memory, _ = visual_memory_raw.shape
+
+        # 后续默认索引张量和 embedding 查表都跟随 visual_memory_raw 所在设备。
         device = visual_memory_raw.device
 
         if frame_indices is None:
             # 默认 frame_indices=[0,1,...,M-1]，表示仅按当前 memory 槽位顺序编码位置。
+            # arange 得到 [M]；unsqueeze(0) 变成 [1, M]；expand 复用同一行视图得到 [B, M]。
             frame_indices = torch.arange(memory, device=device).unsqueeze(0).expand(batch, memory)
+
         if dt_buckets is None:
             # 默认时间间隔 bucket 为 0；真实训练/推理应传入离散化后的 dt_buckets。
             dt_buckets = torch.zeros((batch, memory), dtype=torch.long, device=device)
 
         if frame_indices.shape != (batch, memory):
             raise ValueError(f"frame_indices shape {tuple(frame_indices.shape)} != {(batch, memory)}")
+
         if dt_buckets.shape != (batch, memory):
             raise ValueError(f"dt_buckets shape {tuple(dt_buckets.shape)} != {(batch, memory)}")
 
         # norm 保持 [B, M, D_mem]。
         v = self.norm(visual_memory_raw)
+
         # proj1: [B, M, D_mem] -> [B, M, D_bridge]。
+        # silu 提供非线性门控，使 bridge 不只是单纯线性投影。
         v = F.silu(self.proj1(v))
+
         # proj2: [B, M, D_bridge] -> [B, M, D_qwen]。
         v = self.proj2(v)
+
         # out_norm 保持 [B, M, D_qwen]。
         v = self.out_norm(v)
+
         # type/frame/dt embedding 都 broadcast 到 [B, M, D_qwen] 后相加。
+        # type_embedding 原始形状 [D_qwen]，会沿 B/M 两维自动 broadcast。
         v = v + self.type_embedding.to(device=device, dtype=v.dtype)
-        v = v + self.frame_index_embedding(frame_indices.clamp(0, self.config.max_memory_slots - 1)).to(dtype=v.dtype)
-        v = v + self.frame_dt_embedding(dt_buckets.clamp(0, self.config.dt_bucket_count - 1)).to(dtype=v.dtype)
+
+        # frame_indices 先 clamp 到 embedding 表范围，再查表得到 [B, M, D_qwen]。
+        v = v + self.frame_index_embedding(
+            frame_indices.clamp(0, self.config.max_memory_slots - 1)
+        ).to(dtype=v.dtype)
+
+        # dt_buckets 同样 clamp 后查表，为 memory token 加入时间间隔信息。
+        v = v + self.frame_dt_embedding(
+            dt_buckets.clamp(0, self.config.dt_bucket_count - 1)
+        ).to(dtype=v.dtype)
+
         # 输出 [B, M, D_qwen]，可直接写入 GUI memory pad token 的 embedding 位置。
         return v

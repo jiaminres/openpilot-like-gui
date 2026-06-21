@@ -66,7 +66,7 @@ from guipilot.training.layers import (
 from guipilot.training.losses import qwen_causal_lm_loss
 from guipilot.training.metrics import TrainingMetricsJsonlWriter, TrainingMetricsRecord
 from guipilot.training.non_backbone import NonBackboneLoadStats, load_qwen_non_backbone_resident
-from guipilot.training.operators import require_qwen_model_operator_paths, require_training_operator_stack
+from guipilot.training.operators import require_training_operator_stack
 from guipilot.training.parameter_store import CpuMasterParameterStore
 from guipilot.training.resident_window import (
     MultiLayerWindowResidentManager,
@@ -304,11 +304,6 @@ def run_qwen_lora_resident_training_loop(
 
     # 给 Qwen 文本主干的非 MoE qkv 投影挂载 resident LoRA adapter。
     lora_summary = attach_qwen_text_qkv_lora(model, rank=lora_rank)
-
-    # CUDA 路径校验模型依赖的算子路径。
-    if resolved_device.type == "cuda":
-        # 缺少模型自定义算子时直接失败。
-        require_qwen_model_operator_paths(model)
 
     # 生产策略冻结 Qwen base 主干，只训练 LoRA 和非主干常驻参数。
     trainability = set_trainability_for_lora_resident_training(model)

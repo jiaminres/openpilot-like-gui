@@ -2,7 +2,11 @@ from dataclasses import replace
 
 import torch
 
-from guipilot.models.openpilot_like_vision import OpenpilotLikeVisionConfig, OpenpilotLikeVisionEncoder
+from guipilot.models.openpilot_like_vision import (
+  NonOverlappingPatchConv2d,
+  OpenpilotLikeVisionConfig,
+  OpenpilotLikeVisionEncoder,
+)
 
 
 def _small_vision_config() -> OpenpilotLikeVisionConfig:
@@ -22,6 +26,25 @@ def _small_vision_config() -> OpenpilotLikeVisionConfig:
     output_hidden_dim=16,
     encoder_mlp_dim=32,
   )
+
+
+def test_non_overlapping_patch_conv2d_matches_stride_conv2d():
+  torch.manual_seed(0)
+  optimized = NonOverlappingPatchConv2d(3, 5, kernel_size=2)
+  reference = torch.nn.Conv2d(3, 5, kernel_size=2, stride=2)
+  reference.load_state_dict(optimized.state_dict())
+  x_optimized = torch.randn(2, 3, 8, 10, requires_grad=True)
+  x_reference = x_optimized.detach().clone().requires_grad_(True)
+
+  optimized_output = optimized(x_optimized)
+  reference_output = reference(x_reference)
+  torch.testing.assert_close(optimized_output, reference_output)
+
+  optimized_output.square().mean().backward()
+  reference_output.square().mean().backward()
+  torch.testing.assert_close(x_optimized.grad, x_reference.grad)
+  torch.testing.assert_close(optimized.weight.grad, reference.weight.grad)
+  torch.testing.assert_close(optimized.bias.grad, reference.bias.grad)
 
 
 def test_training_clip_chunked_forward_matches_full_batch_and_keeps_gradients():

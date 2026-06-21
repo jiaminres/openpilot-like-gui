@@ -172,6 +172,7 @@ class QwenLoraResidentTrainingLoopResult:
         # 将清理后分配量换算成 GB。
         return self.cuda_allocated_after_close_bytes / 1_000_000_000
 
+
 @dataclass(frozen=True, slots=True)
 class QwenLoraResidentScheduleResult:
     # model_path 是 Qwen 模型目录。
@@ -294,9 +295,6 @@ def run_qwen_lora_resident_training_loop(
         gpu_resident_chunk_layers=gpu_resident_chunk_layers,
         checkpoint_recompute_layers=checkpoint_recompute_layers,
     )
-
-    # 非主干参数是生产训练的必训集合，不再由 batch 形态或开关决定。
-    # batch 是否真的携带历史视觉/当前帧视觉，只影响 forward 是否使用对应模块。
 
     # ------------------ 模型骨架与非主干常驻模块 ------------------
     # 构造统一 meta 模型；Qwen、openpilot_like 视觉模块和 bridge 后续由加载/驻留流程整体 materialize。

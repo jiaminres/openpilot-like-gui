@@ -13321,3 +13321,426 @@ Verification:
 - The production trainer module itself was renamed from
   `training/qwen_window_training.py` to
   `training/qwen_lora_resident_training.py`.
+
+## 2026-06-23 Megatron-style continuous bucket transfer target
+
+The LoRA production trainer must not treat frozen Qwen backbone materialization
+as a per-layer lazy safetensors operation. A measured `materialize` stage around
+0.5s for one Qwen layer is not an acceptable pure H2D number: a single 35B-A3B
+layer is about 1.56-1.57GiB bf16, so 0.5s means only about 3GiB/s effective
+throughput and indicates Python / safetensors / pageable copy / scheduling
+overhead in the path.
+
+Confirmed production target:
+
+- Follow the Megatron-style model more strictly:
+  - load frozen backbone bf16 parameters into startup-time CPU continuous
+    parameter buckets;
+  - expose model parameters as views into those bucket storages;
+  - traverse buckets with a rolling H2D chain rather than rebuilding CPU stores
+    or materializing by safetensors shard during each step;
+  - keep the GPU resident budget as a hard cap for how many bucket slots may be
+    live, but do not make layer count the primary transfer unit.
+- Trainable parameters are resident GPU parameters:
+  - LoRA qkv adapters;
+  - Qwen native visual tower;
+  - openpilot_like visual encoder and bridge;
+  - lm_head, embedding, final norm, and other non-backbone trainable modules.
+- Estimated trainable scale is about 3B parameters. CPU budget should be planned
+  at roughly:
+  - trainable fp32 master parameters;
+  - trainable fp32 Adam m/v state;
+  - trainable bf16 gradient staging;
+  - frozen backbone bf16 parameter buckets.
+  This is expected to be about 100GB order-of-magnitude host memory, not a small
+  resident optimizer path.
+- Pinned memory allocation policy:
+  - use the practical Windows/CUDA pinned-memory upper limit;
+  - first reserve required trainable gradient D2H staging;
+  - then reserve required H2D staging buffers;
+  - use the remaining pinned budget for frozen backbone bf16 parameter buckets;
+  - pageable frozen buckets must pass through pinned staging before H2D.
+- Transfer throughput target:
+  - pageable host path should be treated as roughly 15GB/s order-of-magnitude;
+  - pinned host path should be treated as roughly 50GB/s order-of-magnitude;
+  - measured effective H2D must be reported against transferred bucket bytes, so
+    slow Python or safetensors work cannot be hidden inside "H2D" timing.
+- The implementation must reduce Python interpreter involvement in the hot
+  training step:
+  - no per-step safetensors reopen/reload for frozen backbone;
+  - no per-step reconstruction of CPU master stores;
+  - no layer-window training code path;
+  - transfer scheduling should be bucket-chain based and asynchronous where CUDA
+    stream semantics allow it.
+- Validation must include both:
+  - startup memory accounting for frozen bucket store, trainable CPU master,
+    optimizer state, gradient staging, and pinned allocation;
+  - steady-step timing that separates bucket H2D bytes/seconds from compute,
+    backward, optimizer, and D2H.
+
+## 2026-06-23 LoRA resident transfer tuning result
+
+Short production-session CLI measurements used:
+
+- sessions: `D:\dnf-session` and `D:\dnf-session2`;
+- supervision policy: `keyframes`;
+- sample limit: `1`;
+- steps: `2`;
+- context: `max_context_tokens=2048`;
+- test LoRA rank: `64`;
+- checkpoint saving disabled.
+
+Confirmed implementation details:
+
+- Frozen Qwen backbone is loaded once at startup into contiguous CPU parameter
+  buckets and reused by the resident manager. The hot step must not reopen
+  safetensors or rebuild a per-step CPU store.
+- The runtime H2D unit is a parameter bucket, not a layer. Current Qwen layers
+  may require multiple buckets; measured worst case is 4 buckets per layer.
+- Checkpoint recompute span must be capped by bucket pressure:
+  `resident_bucket_slots // max_buckets_per_layer`.
+  With 8 resident bucket slots and 4 buckets per layer, the safe recompute span
+  is 2 layers, not 4.
+- Grad recompute bucket lifetime is now controlled by module backward hooks:
+  during checkpoint recompute, bucket slots are kept after forward and released
+  when the module backward hook confirms that bucket is no longer needed.
+- Backward hook release must not trigger forward-style prefetch. Prefetch after
+  backward release can refill the ring with buckets that the completed forward
+  will never use, causing deadlock.
+
+Measured tuning results:
+
+- Previous hot step baseline after CPU Adam/foreach copy optimization:
+  about `11.42s` per hot step, process peak about `21.31GiB`.
+- Checkpoint recompute by bucket pressure (`checkpoint_recompute_layers=2`)
+  reduced the hot step to about `10.79s`.
+- Raising resident parameter slots from 8GiB to 12GiB did not improve hot-step
+  time; hot step measured about `11.23s`, with process peak about `25.34GiB`.
+  Current default should remain 8GiB resident bucket budget unless a later
+  workload shows real overlap benefit.
+- Raising frozen pinned host parameter budget from 48GiB to 56GiB reduced hot
+  step to about `9.89s`.
+- Raising frozen pinned host parameter budget to 64GiB was stable on the current
+  machine. Actual applied frozen pinned parameters were about `60.7GiB`, with
+  about `2.0GiB` still pageable. Hot step measured about `9.09s`; process peak
+  stayed about `21.34GiB`.
+- Reducing CPU Adam chunk size from `16,777,216` to `8,388,608` elements did
+  not improve the resident optimizer stage. Hot step measured about `9.46s`,
+  and `cpu_adam` remained about `2.18s`. Keep the 16M default; further Adam
+  improvement should come from a lower-level fused/contiguous optimizer state
+  implementation rather than smaller Python-scheduled chunks.
+
+Current default decision:
+
+- Use `DEFAULT_AUTO_PINNED_HOST_PARAM_BYTES = 64GiB`.
+- Keep `DEFAULT_AUTO_RESIDENT_PARAMETER_BYTES = 8GiB`.
+- Reserve at least `9GiB` pinned memory for resident trainable gradient staging
+  before assigning remaining pinned memory to frozen backbone buckets.
+
+Latest hot-step profile at pinned-host 64GiB:
+
+- `train_step_seconds`: about `9.09s`;
+- `backbone_forward`: about `3.51s`;
+- `backbone.nograd.materialize`: about `1.46s`;
+- `backbone.grad.materialize`: about `1.48s`;
+- `backward`: about `2.38s`;
+- `resident_non_backbone_optimizer`: about `2.92s`;
+- `cpu_adam`: about `2.20s`;
+- `reload_h2d`: about `0.57s`;
+- `grad_d2h`: about `0.15s`.
+
+Remaining optimization priority:
+
+- The dominant irreducible-looking cost is still repeated frozen-backbone H2D
+  caused by activation checkpointing. To reach the 5s target, the next
+  optimization must reduce one of:
+  - no-grad checkpoint forward compute/materialize;
+  - backward materialize;
+  - CPU Adam resident update.
+- Disabling checkpoint without a saved-tensor bucket-token mechanism is not
+  allowed, because forward would need too many bucket slots alive until
+  backward. A future implementation may add true saved-tensor bucket tokens or
+  a lower-level C++/CUDA resident scheduler.
+
+## 2026-06-23 Resident Transfer Optimization Direction
+
+Confirmed optimization scope:
+
+- Pinned memory priority is now:
+  1. resident trainable bf16 gradient receive buffers;
+  2. resident trainable bf16 H2D reload staging buffers;
+  3. frozen-backbone H2D staging buckets;
+  4. remaining pinned budget for frozen-backbone host parameter buckets.
+- Resident trainable gradients should D2H as bf16, not fp32. CPU AdamW may cast
+  each chunk to fp32 scratch during update, but PCIe/D2H traffic must keep the
+  original bf16 width.
+- Resident trainable parameter reload should not H2D fp32 master tensors
+  directly. CPU fp32 master parameters are first cast into pinned bf16 staging
+  buffers; H2D then transfers bf16 bytes into resident GPU parameters.
+- Frozen backbone remains bf16 in CPU bucket storage and GPU resident bucket
+  storage. It continues to use bucket-level H2D and pinned host buckets where
+  budget allows.
+- Gradient accumulation is a production performance lever. Multiple
+  micro-batches can accumulate gradients on resident GPU trainable parameters;
+  D2H, CPU AdamW, and H2D reload occur only at the accumulation boundary.
+- Reported throughput should include both:
+  - optimizer step time for one full update;
+  - average sample time, e.g. `micro_batch_size=4` and
+    `gradient_accumulation_steps=4` means one update covers 16 samples.
+
+Implementation note:
+
+- This follows the Megatron-style split between compute dtype model weights and
+  fp32 master/optimizer state. The current project still uses Python-level
+  foreach copies for resident trainable parameter staging; a later lower-level
+  C++/CUDA path can replace the same staging buffers without changing training
+  semantics.
+- Startup validation showed that pinning the whole frozen backbone
+  (`~62.7GiB`) before allocating H2D staging can starve CUDA pinned-memory
+  allocation. The automatic frozen host parameter cap is therefore tightened to
+  `60GiB` so bf16 gradient/reload staging remains the first priority.
+
+Validation run after implementation:
+
+- Test runs used `lora_rank=64`, `max_context_tokens=2048`, no checkpoint save,
+  and session data from `D:\dnf-session` plus `D:\dnf-session2`.
+- Throughput statistics below exclude the first cold-start / prefix-replay step.
+  The first step is useful for startup diagnostics but must not be used as the
+  steady-state training speed baseline.
+- `micro_batch=1`, `gradient_accumulation_steps=2`:
+  - warm steps: 3 steps / 3 samples / 2 updates;
+  - warm average training time about `9.10s/sample`;
+  - warm average training time about `13.66s/update`;
+  - update boundary D2H about `0.056s`, CPU Adam about `3.15s`, reload H2D
+    about `0.37s`;
+  - process peak about `24.24GiB`.
+- `micro_batch=2`, `gradient_accumulation_steps=2`:
+  - warm steps: 3 steps / 6 samples / 2 updates;
+  - warm average training time about `5.04s/sample`;
+  - warm average training time about `15.11s/update`;
+  - update boundary D2H about `0.067s`, CPU Adam about `3.68s`, reload H2D
+    about `0.34s`;
+  - process peak about `28.33GiB`.
+- `micro_batch=2`, `gradient_accumulation_steps=4`:
+  - warm steps: 3 steps / 6 samples / 1 update;
+  - warm average training time about `5.05s/sample`;
+  - warm average training time about `30.29s/update`;
+  - update boundary D2H about `0.068s`, CPU Adam about `5.73s`, reload H2D
+    about `1.15s`;
+  - process peak about `28.33GiB`.
+- `micro_batch=4`, `gradient_accumulation_steps=2` does not currently fit the
+  32GiB GPU at this context/profile. The failed run needed about `1.69GB` extra
+  resident materialization while global free memory was about `1.36GB`.
+
+Current stable tuning point:
+
+- Use `micro_batch=2` as the current GPU-safe batch ceiling.
+- Use `gradient_accumulation_steps=4` when maximizing average sample
+  throughput is more important than frequent parameter updates.
+- Use `gradient_accumulation_steps=2` when more frequent updates and clearer
+  short-run loss movement are desired.
+
+## 2026-06-23 CPU AdamW Bottleneck Follow-up
+
+Confirmed after focused benchmark:
+
+- The observed CPU AdamW cost is not from scalar arithmetic throughput. It is
+  dominated by memory traffic and tensor scheduling overhead.
+- A C++ extension prototype was added for the production dtype pattern:
+  `bf16 gradient + fp32 master parameter + fp32 Adam m/v`.
+- The prototype includes a fused C++ update and a vectorized `at::vec` variant.
+  On a 128M-parameter hot benchmark, the fused/vectorized path was slower than
+  the existing PyTorch foreach/chunk path:
+  - existing Python/PyTorch path: about `0.26s` hot time;
+  - fused vector C++ path: about `0.43s` hot time.
+- Therefore the fused CPU AdamW extension must not be enabled by default.
+  It is gated behind `GUIPILOT_CPU_ADAMW_FUSED=1` for future experiments only.
+
+Next optimization direction:
+
+- Do not keep optimizing the Adam formula as isolated C++ scalar/vector code
+  until profiling shows a clear win.
+- The next real target is continuous-buffer optimizer layout:
+  - fp32 master parameters already use `CpuMasterParameterStore` buckets;
+  - Adam `exp_avg` / `exp_avg_sq` should be bucketed with the same execution
+    order;
+  - resident bf16 gradient receive buffers should be bucketed instead of being
+    separate per-parameter tensors;
+  - resident bf16 H2D reload staging should also be bucketed.
+- Once gradients, master params, moments, and reload staging are bucket-aligned,
+  CPU AdamW can update large contiguous spans with fewer Python calls and fewer
+  small-tensor foreach entries. This matches the intended Megatron-style memory
+  layout more closely than only fusing the per-element formula.
+
+## 2026-06-23 CPU AdamW Bucket-Aligned State Result
+
+Implemented resident trainable optimizer state alignment:
+
+- CPU AdamW `exp_avg` and `exp_avg_sq` now share the same parameter bucket
+  order as the fp32 CPU master parameter store.
+- Resident bf16 gradient receive buffers are allocated as bucket-aligned
+  contiguous CPU storages, then exposed as per-parameter tensor views.
+- Resident bf16 reload staging buffers use the same bucket-aligned allocation
+  pattern.
+- CPU AdamW can consume a whole gradient bucket when a bucket is composed of
+  many small tensors. Large tensor buckets still fall back to the existing
+  per-parameter parallel path, because synthetic tests showed whole-bucket
+  single-thread update is slower for large matrix buckets.
+- The experimental C++ fused AdamW extension remains disabled by default. It is
+  only enabled by `GUIPILOT_CPU_ADAMW_FUSED=1`, because the local hot benchmark
+  showed it slower than the PyTorch chunk path.
+
+Focused validation:
+
+- Unit tests:
+  - `python -m pytest tests/test_cpu_adamw.py tests/test_qwen_lora_resident_training.py -q`
+  - result: `61 passed`.
+- Synthetic optimizer benchmark:
+  - many small tensors (`512 x 32768` elements): bucket path about `0.023s`
+    hot, plain per-parameter path about `0.072s`;
+  - larger tensors (`256 x 262144` elements): heuristic falls back to
+    per-parameter parallel path, about `0.064s` hot.
+
+Short production-session validation:
+
+- command shape:
+  - sessions: `D:\dnf-session` and `D:\dnf-session2`;
+  - `supervision_policy=keyframes`;
+  - `lora_rank=64`;
+  - `max_context_tokens=2048`;
+  - checkpoint saving disabled by `full_save_interval_steps=0`.
+- `micro_batch=2`, `gradient_accumulation_steps=4` did not complete in the
+  current desktop/GPU environment. It OOMed in `loss_forward` after two
+  profiled steps, while `lpminer.exe` was present on the GPU. The partial run
+  therefore is only evidence that this environment was not stable for the old
+  `mb=2` comparison point at that moment.
+- `micro_batch=1`, `gradient_accumulation_steps=4` completed 5 profiled steps:
+  - metrics path:
+    `D:\openpilot-like-gui-train\cli-lora-bucketaligned-mb1ga4-20260623_182109\metrics.jsonl`;
+  - losses:
+    `[11.8387, 13.5988, 14.4927, 13.1653, 12.8176]`;
+  - update-boundary CPU AdamW: about `3.07s` to `3.08s`;
+  - update-boundary gradient D2H: about `0.068s`;
+  - update-boundary reload H2D: about `0.346s` to `0.350s`;
+  - resident optimizer total: about `3.49s` to `3.50s`;
+  - process peak: about `25.9GiB`.
+
+Interpretation:
+
+- Bucket-aligned state improves the pathological many-small-tensor optimizer
+  case, but it does not materially reduce the production resident optimizer
+  update. The production trainable set is dominated by large tensors, where the
+  previous parallel per-parameter update was already close to the better path.
+- Current remaining wall-clock bottleneck is not CPU AdamW. In the successful
+  `mb=1,ga=4` run, profiled steps were dominated by:
+  - backbone forward;
+  - backbone backward;
+  - loss forward on longer suffix/prefix states.
+- Further speed work should return to model execution and resident bucket
+  scheduling: reduce repeated no-grad checkpoint forward, reduce backward
+  materialization pressure, and investigate why full/linear attention compute
+  time rises sharply under the current desktop GPU load.
+
+## 2026-06-23 Large LoRA Resident Budget Restart
+
+User request:
+
+- Stop the previous long training run.
+- Increase LoRA size to the about-1B-parameter class.
+- Reduce maximum resident frozen-parameter prefetch/materialization budget from
+  8GiB to 4GiB, so the larger always-resident LoRA/gradient footprint can fit.
+- Restart production training and monitor both loss and CUDA OOM.
+
+Chosen runtime configuration:
+
+- output:
+  `D:\openpilot-like-gui-train\longrun-lora1b-res4g-20260623_224550`;
+- sessions:
+  `D:\dnf-session`, `D:\dnf-session2`;
+- `lora_rank=2176`, observed `lora_parameter_count=1,002,700,800`;
+- observed total trainable parameters:
+  `2,776,009,008`;
+- `max_resident_parameter_gb=4`;
+- derived resident schedule:
+  `max_resident_parameter_bytes=4294967296`,
+  `resident_bucket_slots=4`, `current_bucket_slots=1`,
+  `prefetch_bucket_slots=3`;
+- `micro_batch_size=2`, `gradient_accumulation_steps=4`;
+- `max_context_tokens=2048`;
+- `supervision_policy=keyframes`;
+- checkpoint full-save disabled for this probe:
+  `full_save_interval_steps=0`;
+- learning rate:
+  `1e-5`.
+
+Initial monitoring result:
+
+- Process is running without CUDA OOM through at least step 134.
+- Samples consumed at step 134:
+  `268`.
+- First 10 loss average:
+  `13.066099`.
+- Last 10 loss average at step 134:
+  `6.799359`.
+- Best observed loss by step 134:
+  `5.844988`.
+- Latest loss at step 134:
+  `6.829176`.
+- Average training time:
+  about `4.864s/sample`.
+- Average full step wall time:
+  about `7.799s/sample` from metrics and about `7.601s/sample` from wall clock.
+- Process peak GPU memory reported by current process accounting:
+  about `29.899GiB`.
+- `nvidia-smi` at the same monitoring point reported whole-GPU usage around
+  `27441MiB` used and `4747MiB` free.
+
+Interpretation:
+
+- The larger LoRA rank is active and has moved the resident trainable footprint
+  into the intended about-1B LoRA scale.
+- Lowering resident frozen-parameter budget to 4GiB still allows progress.
+- Loss is already clearly below the early-run average, so the run is useful for
+  continued loss/OOM observation.
+
+Continued monitoring at step 168:
+
+- Process still running without CUDA OOM.
+- Samples consumed:
+  `336`.
+- Last 20 loss average:
+  `6.381574`.
+- Last 10 loss average:
+  `6.296901`.
+- Latest loss:
+  `6.387100`.
+- Best observed loss remains:
+  `5.844988`.
+- Average training time remains about `4.802s/sample`; full metric step time
+  remains about `7.687s/sample`.
+- Process peak GPU memory remains in the same band, about `29.5GiB`; no
+  monotonic leak-like rise was observed in this window.
+
+Manual stop result:
+
+- User concluded that this training method is sufficient to prove GUI training
+  feasibility and requested the process stop.
+- Process was stopped after step 218.
+- Samples consumed before stop:
+  `436`.
+- Latest loss before stop:
+  `5.703759`.
+- Best observed loss before stop:
+  `5.023344`.
+- Last 10 loss average before stop:
+  `5.644985`.
+- Last 20 loss average before stop:
+  `5.634739`.
+- Average training time before stop:
+  about `4.732s/sample`.
+- Average full metric step time before stop:
+  about `7.610s/sample`.
+- Process peak GPU memory before stop:
+  about `29.908GiB`.
+- After stopping, `nvidia-smi` reported about `344MiB` GPU memory used, meaning
+  the training CUDA allocation was released.

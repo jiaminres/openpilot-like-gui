@@ -1326,10 +1326,23 @@ def _apply_rotary_pos_emb(
     # cos/sin 扩展到 query/key 的 head 维。
     cos = cos.unsqueeze(unsqueeze_dim)
     sin = sin.unsqueeze(unsqueeze_dim)
-    # 对 query 应用文本 RoPE。
-    q_embed = (q * cos) + (_rotate_half(q) * sin)
-    # 对 key 应用文本 RoPE。
-    k_embed = (k * cos) + (_rotate_half(k) * sin)
+    # Qwen3.6 使用 partial_rotary_factor，只有每个 head 前 D_rope 维参与 RoPE。
+    rotary_dim = int(cos.shape[-1])
+    if rotary_dim > int(q.shape[-1]) or rotary_dim > int(k.shape[-1]):
+        raise ValueError(
+            f"RoPE rotary_dim={rotary_dim} exceeds q/k head dims: q={q.shape[-1]} k={k.shape[-1]}"
+        )
+    # 切出参与旋转的前缀维度，剩余维度不进入 RoPE。
+    q_rot, q_pass = q[..., :rotary_dim], q[..., rotary_dim:]
+    k_rot, k_pass = k[..., :rotary_dim], k[..., rotary_dim:]
+    # 对 query/key 的 RoPE 前缀维应用文本 RoPE。
+    q_embed = (q_rot * cos) + (_rotate_half(q_rot) * sin)
+    k_embed = (k_rot * cos) + (_rotate_half(k_rot) * sin)
+    # partial RoPE 后把未旋转维度原样拼回，恢复 [B, H, T, head_dim]。
+    if q_pass.numel() > 0:
+        q_embed = torch.cat((q_embed, q_pass), dim=-1)
+    if k_pass.numel() > 0:
+        k_embed = torch.cat((k_embed, k_pass), dim=-1)
     # 返回旋转后的 q/k。
     return q_embed, k_embed
 
@@ -1343,6 +1356,33 @@ def _require_flash_attention_symbols() -> None:
     # 文本 full attention 需要普通 batch 接口，视觉和 padding 场景需要 varlen 接口。
     if flash_attn_func is None or flash_attn_varlen_func is None:
         raise RuntimeError("Qwen attention requires flash_attn.flash_attn_func and flash_attn.flash_attn_varlen_func")
+
+
+def _expand_flash_attention_mask_for_cached_kv(
+        attention_mask: torch.Tensor,
+        *,
+        batch_size: int,
+        query_length: int,
+        key_value_length: int,
+        device: torch.device,
+) -> torch.Tensor:
+    # attention_mask 来自当前 suffix 时形状为 [B, Q]；带 full KV cache 时 flash-attn 需要 [B, KV]。
+    mask = attention_mask.to(device=device, dtype=torch.bool)
+
+    # 已经是完整 KV mask 时直接使用。
+    if tuple(mask.shape) == (batch_size, key_value_length):
+        return mask
+
+    # continuous cache 下 prefix KV 已经是 committed 有效历史；这里给 prefix 补全 True，再拼接 suffix mask。
+    if tuple(mask.shape) == (batch_size, query_length) and key_value_length > query_length:
+        prefix_length = key_value_length - query_length
+        prefix_mask = torch.ones((batch_size, prefix_length), device=device, dtype=torch.bool)
+        return torch.cat((prefix_mask, mask), dim=1)
+
+    raise ValueError(
+        f"Qwen flash attention_mask shape must be {(batch_size, key_value_length)} "
+        f"or suffix-only {(batch_size, query_length)}, got {tuple(mask.shape)}"
+    )
 
 
 def _flash_attention_direct(
@@ -1383,10 +1423,13 @@ def _flash_attention_direct(
 
     batch_size, query_length, num_query_heads, head_dim = query.shape
     key_value_length = key.shape[1]
-    mask = attention_mask.to(device=query.device, dtype=torch.bool)
-    if tuple(mask.shape) != (batch_size, key_value_length):
-        raise ValueError(
-            f"Qwen flash attention_mask shape must be {(batch_size, key_value_length)}, got {tuple(mask.shape)}")
+    mask = _expand_flash_attention_mask_for_cached_kv(
+        attention_mask,
+        batch_size=batch_size,
+        query_length=query_length,
+        key_value_length=key_value_length,
+        device=query.device,
+    )
 
     # query 只对应 KV 右侧 query_length 个位置；若 query 位置被 padding，则不送入 varlen kernel。
     query_mask = mask[:, -query_length:]

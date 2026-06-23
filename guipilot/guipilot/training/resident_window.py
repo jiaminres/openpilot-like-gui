@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
+import os
 from pathlib import Path
 from time import perf_counter
 
@@ -95,6 +96,17 @@ def _cuda_memory_debug_fields(device: torch.device) -> str:
     f" cuda_global_free={int(free_bytes)}"
     f" cuda_global_total={int(total_bytes)}"
   )
+
+
+def _bucket_live_trace_enabled() -> bool:
+  # 只在显式开发诊断时打印 bucket 调度，避免生产训练刷屏。
+  return os.environ.get("GUIPILOT_TRAIN_BUCKET_LIVE") == "1"
+
+
+def _bucket_live_trace(message: str) -> None:
+  # bucket trace 用于定位 H2D/slot/event 阻塞点。
+  if _bucket_live_trace_enabled():
+    print(f"[bucket-live] {message}", flush=True)
 
 
 class LayerWindowResidentManager:
@@ -836,7 +848,8 @@ class _LazyParameterBucketWindow:
     self.manager = manager
     self.window = window
     self.active: ActiveResidentWindow | None = None
-    self._handles: list[object] = []
+    self._pre_hook_handles: list[object] = []
+    self._backward_hook_handles: list[object] = []
     self._results_by_bucket: dict[int, LayerParameterTransferResult] = {}
     self._ready_buckets: set[int] = set()
     self._post_materialized_buckets: set[int] = set()
@@ -844,7 +857,9 @@ class _LazyParameterBucketWindow:
     self._visible_bucket_indices: tuple[int, ...] = ()
     self._bucket_position: dict[int, int] = {}
     self._bucket_indices_by_module_id: dict[int, tuple[int, ...]] = {}
+    self._backward_pending_module_ids_by_bucket: dict[int, set[int]] = {}
     self._prefetch_cursor_position = 0
+    self._release_by_backward_hooks = False
     self._closed = False
 
   def __enter__(self) -> ActiveResidentWindow:
@@ -859,6 +874,10 @@ class _LazyParameterBucketWindow:
     self.manager._expected_bytes_by_window[window_index] = expected_bytes
     self._visible_bucket_indices = store.visible_bucket_indices()
     self._bucket_position = {bucket_index: position for position, bucket_index in enumerate(self._visible_bucket_indices)}
+    _bucket_live_trace(
+      f"enter window={window_index} buckets={self._visible_bucket_indices} "
+      f"free_slots={self.manager.free_parameter_transfer_slots}"
+    )
     stats = ResidentWindowStats(
       window_index=window_index,
       layer_indices=self.window.layer_indices,
@@ -889,14 +908,20 @@ class _LazyParameterBucketWindow:
     if self._closed:
       return
     self._closed = True
-    for handle in self._handles:
+    for handle in self._pre_hook_handles:
       remove = getattr(handle, "remove", None)
       if remove is not None:
         remove()
-    self._handles.clear()
+    self._pre_hook_handles.clear()
     active = self.active
     if active is None:
+      self._remove_backward_hook_handles()
       return
+    if self._release_by_backward_hooks:
+      self._release_backward_ready_buckets()
+      self._finalize_if_all_buckets_released()
+      return
+    self._remove_backward_hook_handles()
     started = perf_counter()
     for bucket_index in tuple(self._results_by_bucket):
       self._release_bucket(bucket_index, wait_ready=True, prefetch_after_release=False)
@@ -919,12 +944,35 @@ class _LazyParameterBucketWindow:
     for module, bucket_indices in buckets_by_module.items():
       ordered = tuple(bucket_index for bucket_index in self._visible_bucket_indices if bucket_index in bucket_indices)
       self._bucket_indices_by_module_id[id(module)] = ordered
-      self._handles.append(module.register_forward_pre_hook(self._make_pre_hook(ordered)))
+      module_id = id(module)
+      self._pre_hook_handles.append(module.register_forward_pre_hook(self._make_pre_hook(module_id, ordered)))
+      self._backward_hook_handles.append(module.register_full_backward_hook(self._make_backward_hook(module_id, ordered)))
 
-  def _make_pre_hook(self, bucket_indices: tuple[int, ...]):
+  def _make_pre_hook(self, module_id: int, bucket_indices: tuple[int, ...]):
     def hook(module: nn.Module, inputs: tuple[object, ...]) -> None:
       del module, inputs
+      if torch.is_grad_enabled() and self._release_by_backward_hooks:
+        for bucket_index in bucket_indices:
+          self._backward_pending_module_ids_by_bucket.setdefault(bucket_index, set()).add(module_id)
       self.ensure_buckets(bucket_indices)
+
+    return hook
+
+  def _make_backward_hook(self, module_id: int, bucket_indices: tuple[int, ...]):
+    def hook(module: nn.Module, grad_input: tuple[object, ...], grad_output: tuple[object, ...]) -> None:
+      del module, grad_input, grad_output
+      if not self._release_by_backward_hooks:
+        return
+      for bucket_index in reversed(bucket_indices):
+        pending_module_ids = self._backward_pending_module_ids_by_bucket.get(bucket_index)
+        if pending_module_ids is None:
+          continue
+        pending_module_ids.discard(module_id)
+        if pending_module_ids:
+          continue
+        self._backward_pending_module_ids_by_bucket.pop(bucket_index, None)
+        self._release_bucket(bucket_index, wait_ready=True, prefetch_after_release=False)
+      self._finalize_if_all_buckets_released()
 
     return hook
 
@@ -946,18 +994,30 @@ class _LazyParameterBucketWindow:
 
   @contextmanager
   def saved_tensors_context(self):
-    yield
+    self._release_by_backward_hooks = True
+    try:
+      yield
+    except Exception:
+      self._release_by_backward_hooks = False
+      raise
 
   def _ensure_bucket_ready(self, bucket_index: int, *, register_gradient_hooks: bool) -> None:
     if bucket_index in self._ready_buckets:
       return
     result = self._results_by_bucket.get(bucket_index)
     if result is None:
+      _bucket_live_trace(f"wait-start missing bucket={bucket_index} block=True")
       result = self._start_bucket_transfer(bucket_index, block=True)
     pool = self._require_transfer_pool()
+    _bucket_live_trace(
+      f"wait bucket={bucket_index} slot={result.slot.slot_id} bytes={result.bytes_used}"
+    )
     pool.wait_ready(result)
     self._ready_buckets.add(bucket_index)
     self._run_post_materialize_for_bucket(bucket_index)
+    _bucket_live_trace(
+      f"ready bucket={bucket_index} slot={result.slot.slot_id} free_slots={self.manager.free_parameter_transfer_slots}"
+    )
     del register_gradient_hooks
 
   def _prefetch_until_full(self) -> None:
@@ -969,12 +1029,20 @@ class _LazyParameterBucketWindow:
       self._prefetch_cursor_position += 1
       if bucket_index in self._released_buckets or bucket_index in self._results_by_bucket:
         continue
+      _bucket_live_trace(
+        f"prefetch bucket={bucket_index} free_slots_before={self.manager.free_parameter_transfer_slots}"
+      )
       self._start_bucket_transfer(bucket_index, block=False)
 
   def _start_bucket_transfer(self, bucket_index: int, *, block: bool) -> LayerParameterTransferResult:
     active = self._require_active()
     pool = self._require_transfer_pool()
     result = pool.load_bucket(active.store, bucket_index=bucket_index, block=block)
+    _bucket_live_trace(
+      f"started bucket={bucket_index} slot={result.slot.slot_id} bytes={result.bytes_used} "
+      f"direct_tensors={result.direct_tensor_count} staged_tensors={result.staged_tensor_count} "
+      f"free_slots_after={self.manager.free_parameter_transfer_slots}"
+    )
     self._released_buckets.discard(bucket_index)
     self._results_by_bucket[bucket_index] = result
     active.transfer_results = tuple(
@@ -1018,6 +1086,9 @@ class _LazyParameterBucketWindow:
       return
     active = self._require_active()
     pool = self._require_transfer_pool()
+    _bucket_live_trace(
+      f"release bucket={bucket_index} slot={result.slot.slot_id} wait_ready={wait_ready}"
+    )
     if wait_ready:
       pool.wait_ready(result)
     names = active.store.bucket_names(bucket_index)
@@ -1037,6 +1108,32 @@ class _LazyParameterBucketWindow:
     )
     if prefetch_after_release:
       self._prefetch_until_full()
+
+  def _release_backward_ready_buckets(self) -> None:
+    releasable = tuple(
+      bucket_index
+      for bucket_index in self._results_by_bucket
+      if not self._backward_pending_module_ids_by_bucket.get(bucket_index)
+    )
+    for bucket_index in releasable:
+      self._release_bucket(bucket_index, wait_ready=True, prefetch_after_release=False)
+
+  def _finalize_if_all_buckets_released(self) -> None:
+    active = self.active
+    if active is None or self._results_by_bucket:
+      return
+    self._remove_backward_hook_handles()
+    self.manager._active.pop(active.window.index, None)
+    self.manager._expected_bytes_by_window.pop(active.window.index, None)
+    self.active = None
+
+  def _remove_backward_hook_handles(self) -> None:
+    for handle in self._backward_hook_handles:
+      remove = getattr(handle, "remove", None)
+      if remove is not None:
+        remove()
+    self._backward_hook_handles.clear()
+
   def _record_reuse_ready_event(self) -> ReadyEvent | None:
     if self.manager.device.type != "cuda":
       return None

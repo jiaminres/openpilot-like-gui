@@ -4,6 +4,7 @@ logs/
 /models/
 checkpoints/
 outputs/
+/build/
 guipilot/build/
 guipilot/.sconsign.dblite
 result.jsonl
@@ -20,6 +21,7 @@ result.jsonl
 # Local third-party/model downloads that are not submodules
 third_party/_downloads/
 third_party/qwen3_6_35b_a3b_tokenizer/
+third_party/Megatron-LM/
 
 # Earlier reference clones kept local
 openplot/
@@ -29,6 +31,10 @@ openvla/
 __pycache__/
 *.py[cod]
 *.so
+*.pyd
+*.dll
+*.lib
+*.exp
 *.os
 .pytest_cache/
 .ruff_cache/

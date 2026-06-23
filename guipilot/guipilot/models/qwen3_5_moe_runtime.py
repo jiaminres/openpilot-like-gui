@@ -83,9 +83,6 @@ def qwen_update_linear_attention_mask(
 ) -> torch.Tensor | None:
     """Return the mask used by a Qwen linear-attention layer."""
 
-    # 当前过渡期仍调用 text_model 的实现，但调用点已收敛到项目 runtime helper。
-    if not hasattr(text_model, "_update_linear_attn_mask"):
-        raise NotImplementedError("Qwen text model must expose _update_linear_attn_mask")
     return text_model._update_linear_attn_mask(attention_mask, past_key_values)
 
 
@@ -97,9 +94,6 @@ def qwen_rotary_position_embeddings(
     """Return Qwen RoPE/M-RoPE position embeddings for decoder layers."""
 
     # hidden_states: [B, T, D]；rope_position_ids 通常为 [3, B, T]，返回每层 attention 使用的 cos/sin。
-    # rotary_emb 是 Qwen text_model 的位置编码入口；后续本地实现只需替换这里。
-    if not hasattr(text_model, "rotary_emb"):
-        raise NotImplementedError("Qwen text model must expose rotary_emb")
     return text_model.rotary_emb(hidden_states, rope_position_ids)
 
 
@@ -133,9 +127,6 @@ def qwen_final_norm(text_model: torch.nn.Module, hidden_states: torch.Tensor) ->
     """Apply Qwen language-model final normalization."""
 
     # hidden_states: [B, T, D]；final norm 不改变形状。
-    # final norm 是 logits/loss 前的固定边界。
-    if not hasattr(text_model, "norm"):
-        raise NotImplementedError("Qwen text model must expose norm")
     return text_model.norm(hidden_states)
 
 
@@ -152,9 +143,6 @@ def qwen_native_image_embeds(
     # image_grid_thw 是 Qwen vision tower 需要的图像网格元数据。
     if image_grid_thw is None:
         raise ValueError("image_grid_thw is required when pixel_values are provided")
-    # 当前过渡期仍调用 qwen.get_image_features，但入口已收敛到 runtime helper。
-    if not hasattr(qwen, "get_image_features"):
-        raise NotImplementedError("native Qwen visual inputs require qwen.get_image_features")
     # 确保 Qwen native visual tower 与 pixel_values 在同一设备。
     qwen_ensure_native_visual_device(qwen, pixel_values.device)
     # image_outputs.pooler_output 是按图像分组的视觉 token embedding 列表。
@@ -176,9 +164,6 @@ def qwen_native_video_embeds(
     # video_grid_thw 是 Qwen video tower 需要的视频网格元数据。
     if video_grid_thw is None:
         raise ValueError("video_grid_thw is required when pixel_values_videos are provided")
-    # 当前过渡期仍调用 qwen.get_video_features，但入口已收敛到 runtime helper。
-    if not hasattr(qwen, "get_video_features"):
-        raise NotImplementedError("native Qwen visual inputs require qwen.get_video_features")
     # 确保 Qwen native visual tower 与 pixel_values_videos 在同一设备。
     qwen_ensure_native_visual_device(qwen, pixel_values_videos.device)
     # video_outputs.pooler_output 是按视频分组的视觉 token embedding 列表。
@@ -188,7 +173,7 @@ def qwen_native_video_embeds(
 
 
 def qwen_placeholder_mask(
-        qwen_model: torch.nn.Module | None,
+        qwen_model: torch.nn.Module,
         input_ids: torch.LongTensor,
         inputs_embeds: torch.Tensor,
         *,
@@ -198,9 +183,6 @@ def qwen_placeholder_mask(
     """Return Qwen image/video placeholder masks for native visual embeddings."""
 
     # input_ids: [B, T]，inputs_embeds: [B, T, D_qwen]；返回 mask 与 embedding 布局对齐。
-    # qwen_model 必须提供 placeholder mask 计算。
-    if qwen_model is None or not hasattr(qwen_model, "get_placeholder_mask"):
-        raise NotImplementedError("native Qwen visual inputs require qwen.model.get_placeholder_mask")
     # 返回 image_mask 和 video_mask。
     return qwen_model.get_placeholder_mask(
         input_ids,
@@ -211,7 +193,7 @@ def qwen_placeholder_mask(
 
 
 def qwen_compute_3d_position_ids(
-        qwen_model: torch.nn.Module | None,
+        qwen_model: torch.nn.Module,
         *,
         input_ids: torch.LongTensor,
         inputs_embeds: torch.Tensor,
@@ -224,9 +206,6 @@ def qwen_compute_3d_position_ids(
     """Compute Qwen native visual 3D position ids through the runtime boundary."""
 
     # input_ids: [B, T]，inputs_embeds: [B, T, D_qwen]；输出通常为 [4, B, T]。
-    # Qwen native visual 位置编码依赖 compute_3d_position_ids。
-    if qwen_model is None or not hasattr(qwen_model, "compute_3d_position_ids"):
-        raise NotImplementedError("native Qwen visual inputs require qwen.model.compute_3d_position_ids")
     return qwen_model.compute_3d_position_ids(
         input_ids=input_ids,
         inputs_embeds=inputs_embeds,
@@ -241,13 +220,8 @@ def qwen_compute_3d_position_ids(
 def qwen_ensure_native_visual_device(qwen: torch.nn.Module, device: torch.device) -> None:
     """Move Qwen native visual tower to the target device when needed."""
 
-    # qwen_model 是 Qwen 内部模型。
-    qwen_model = getattr(qwen, "model", None)
     # visual 是 Qwen native visual tower。
-    visual = getattr(qwen_model, "visual", None)
-    # 没有 visual tower 时无需处理。
-    if visual is None:
-        return
+    visual = qwen.model.visual
     # visual 参数不能仍在 meta 设备。
     if any(parameter.is_meta for parameter in visual.parameters()):
         raise RuntimeError("Qwen native visual parameters are still on meta device")
@@ -268,11 +242,11 @@ def _qwen_module_needs_device_transfer(module: torch.nn.Module, device: torch.de
     return False
 
 
-def qwen_layer_type(text_model: torch.nn.Module, layer_index: int, *, default: str = "unknown") -> str:
+def qwen_layer_type(text_model: torch.nn.Module, layer_index: int) -> str:
     """Return the attention layer type for one Qwen layer."""
 
     # layer_type 当前存放在每个 decoder layer 上。
-    return str(getattr(text_model.layers[layer_index], "layer_type", default))
+    return str(text_model.layers[layer_index].layer_type)
 
 
 def qwen_layer_types(text_model: torch.nn.Module) -> tuple[str, ...]:

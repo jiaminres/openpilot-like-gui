@@ -8,6 +8,11 @@ from typing import Iterable
 
 import torch
 
+from guipilot.training.cpu_adamw_fused import (
+  adamw_bf16_grad_fp32_master_,
+  adamw_bf16_grad_fp32_master_tensors_,
+  fused_cpu_adamw_available,
+)
 from guipilot.training.parameter_store import CpuMasterParameterStore
 
 
@@ -134,10 +139,14 @@ class CpuAdamWStateStore:
     self.config = config
     # _step 是 AdamW 的 optimizer step 计数。
     self._step = 0
-    # _exp_avg: 每个参数一个 fp32 一阶动量张量，形状与参数相同。
-    self._exp_avg = {name: torch.zeros_like(self._parameter_tensors[name], dtype=torch.float32, device="cpu") for name in self.names}
-    # _exp_avg_sq: 每个参数一个 fp32 二阶动量张量，形状与参数相同。
-    self._exp_avg_sq = {name: torch.zeros_like(self._parameter_tensors[name], dtype=torch.float32, device="cpu") for name in self.names}
+    # _bucket_exp_avg_flat 保存 bucket-aligned 一阶动量连续 storage，生产 fp32 master 路径会启用。
+    self._bucket_exp_avg_flat: dict[int, torch.Tensor] = {}
+    # _bucket_exp_avg_sq_flat 保存 bucket-aligned 二阶动量连续 storage。
+    self._bucket_exp_avg_sq_flat: dict[int, torch.Tensor] = {}
+    # _bucket_managed_names 记录每个 bucket 中由当前 optimizer 管理的参数名。
+    self._bucket_managed_names: dict[int, tuple[str, ...]] = {}
+    # _exp_avg/_exp_avg_sq: 每个参数一个 fp32 动量 view；生产路径中这些 view 指向 bucket storage。
+    self._exp_avg, self._exp_avg_sq = self._allocate_moment_tensors()
     # _parallel_executor 延迟创建，只有并行更新时才占用线程池。
     self._parallel_executor: ThreadPoolExecutor | None = None
     # _parallel_executor_workers 记录当前线程池容量，便于复用或重建。
@@ -280,6 +289,18 @@ class CpuAdamWStateStore:
     # scalars 保存本 step 所有 chunk 共享的偏置修正和衰减标量。
     scalars = self._step_scalars()
 
+    # 生产热路径：CPU fp32 master/m/v + CPU bf16 gradient 时，一次 C++ 调用更新整组张量。
+    if self._can_apply_fused_cpu_adamw(prepared):
+      self._apply_fused_cpu_adamw_tensors(prepared, scalars)
+      return CpuAdamWUpdateSummary(
+        updated_tensors=len(prepared),
+        updated_params=updated_params,
+        step=self._step,
+        task_count=len(prepared),
+        worker_count=torch.get_num_threads(),
+        update_chunk_numel=0,
+      )
+
     # chunk 使用调用方覆盖值，否则使用配置默认值。
     chunk = update_chunk_numel if update_chunk_numel is not None else self.config.update_chunk_numel
     # chunk 必须为正，保证任务划分能向前推进。
@@ -328,6 +349,106 @@ class CpuAdamWStateStore:
       update_chunk_numel=chunk,
     )
 
+  def apply_bucketed_gradients_parallel(
+    self,
+    gradients: dict[str, torch.Tensor],
+    *,
+    gradient_bucket_storages: dict[int, torch.Tensor],
+    advance_step: bool = True,
+    max_workers: int | None = None,
+    update_chunk_numel: int | None = None,
+  ) -> CpuAdamWUpdateSummary:
+    # 没有 bucket state 时退回普通路径；普通路径仍保持数值正确。
+    if not self._bucket_exp_avg_flat:
+      return self.apply_gradients_parallel(
+        gradients,
+        advance_step=advance_step,
+        max_workers=max_workers,
+        update_chunk_numel=update_chunk_numel,
+      )
+    # 并行路径同样先验证梯度名是否属于当前 optimizer。
+    self._validate_gradient_names(gradients)
+    if not gradients:
+      return CpuAdamWUpdateSummary(
+        updated_tensors=0,
+        updated_params=0,
+        step=self._step,
+        update_chunk_numel=self.config.update_chunk_numel,
+      )
+    if not advance_step and self._step <= 0:
+      raise ValueError("advance_step=False requires an existing optimizer step")
+    if self.config.validate_gradients:
+      _validate_finite_gradients(gradients)
+
+    prepared: dict[str, torch.Tensor] = {}
+    updated_params = 0
+    for name, gradient in gradients.items():
+      expected_shape = self._parameter_shapes[name]
+      if tuple(gradient.shape) != expected_shape:
+        raise ValueError(f"Gradient shape mismatch for {name}: grad={tuple(gradient.shape)} param={expected_shape}")
+      grad = gradient.detach()
+      if grad.device.type != "cpu":
+        grad = grad.to(device="cpu", non_blocking=True)
+      prepared[name] = grad
+      updated_params += self._parameter_numels[name]
+
+    if advance_step:
+      self._step += 1
+    scalars = self._step_scalars()
+
+    chunk = update_chunk_numel if update_chunk_numel is not None else self.config.update_chunk_numel
+    if chunk <= 0:
+      raise ValueError("update_chunk_numel must be positive")
+
+    remaining = set(prepared)
+    bucket_tasks: list[tuple[int, int, int]] = []
+    for bucket_index, bucket_names in self._bucket_managed_names.items():
+      if bucket_index not in gradient_bucket_storages:
+        continue
+      if not bucket_names or any(name not in remaining for name in bucket_names):
+        continue
+      if not self._can_update_entire_bucket(bucket_index, bucket_names, gradient_bucket_storages[bucket_index]):
+        continue
+      bucket_numel = int(self._bucket_exp_avg_flat[bucket_index].numel())
+      for start in range(0, bucket_numel, chunk):
+        bucket_tasks.append((bucket_index, start, min(start + chunk, bucket_numel)))
+      remaining.difference_update(bucket_names)
+
+    parameter_tasks: list[tuple[str, int, int]] = []
+    for name in prepared:
+      if name not in remaining:
+        continue
+      parameter_numel = self._parameter_numels[name]
+      for start in range(0, parameter_numel, chunk):
+        parameter_tasks.append((name, start, min(start + chunk, parameter_numel)))
+
+    task_count = len(bucket_tasks) + len(parameter_tasks)
+    worker_count = _choose_cpu_adam_workers(task_count, max_workers=max_workers)
+    if worker_count <= 1:
+      for bucket_index, start, end in bucket_tasks:
+        self._apply_bucket_chunk(bucket_index, gradient_bucket_storages[bucket_index], start, end, scalars)
+      for name, start, end in parameter_tasks:
+        self._apply_chunk(name, prepared[name], start, end, scalars)
+    else:
+      executor = self._executor_for_workers(worker_count)
+      task_groups = _partition_mixed_tasks(bucket_tasks, parameter_tasks, worker_count)
+      futures = [
+        executor.submit(self._apply_mixed_task_group, group, prepared, gradient_bucket_storages, scalars)
+        for group in task_groups
+        if group
+      ]
+      for future in futures:
+        future.result()
+
+    return CpuAdamWUpdateSummary(
+      updated_tensors=len(prepared),
+      updated_params=updated_params,
+      step=self._step,
+      task_count=task_count,
+      worker_count=worker_count,
+      update_chunk_numel=chunk,
+    )
+
   def close(self) -> None:
     # 线程池状态修改需要加锁，避免其他线程同时创建 executor。
     with self._parallel_executor_lock:
@@ -343,6 +464,54 @@ class CpuAdamWStateStore:
       executor.shutdown(wait=True)
     # 重置 thread local scratch，释放当前线程持有的临时 fp32 buffer。
     self._thread_local = threading.local()
+
+  def _can_apply_fused_cpu_adamw(self, gradients: dict[str, torch.Tensor]) -> bool:
+    # 当前 fused C++ prototype 在本机 128M 参数热测慢于 PyTorch 多算子路径，默认不进入生产训练。
+    if os.environ.get("GUIPILOT_CPU_ADAMW_FUSED") != "1":
+      return False
+    # C++ fused op 只覆盖生产路径；扩展不可用时保留现有 Python 实现供测试/开发环境使用。
+    if not fused_cpu_adamw_available():
+      return False
+    # 逐个张量确认 dtype/device/layout 符合 fused kernel 的硬约束。
+    for name, gradient in gradients.items():
+      parameter = self._parameter_tensors[name]
+      exp_avg = self._exp_avg[name]
+      exp_avg_sq = self._exp_avg_sq[name]
+      if parameter.device.type != "cpu" or gradient.device.type != "cpu":
+        return False
+      if parameter.dtype != torch.float32 or gradient.dtype != torch.bfloat16:
+        return False
+      if exp_avg.dtype != torch.float32 or exp_avg_sq.dtype != torch.float32:
+        return False
+      if not parameter.is_contiguous() or not gradient.is_contiguous():
+        return False
+      if not exp_avg.is_contiguous() or not exp_avg_sq.is_contiguous():
+        return False
+    return True
+
+  def _apply_fused_cpu_adamw_tensors(
+    self,
+    gradients: dict[str, torch.Tensor],
+    scalars: _CpuAdamWStepScalars,
+  ) -> None:
+    # 整组张量展平成 [P] 视图后一次传入 C++，减少 Python chunk 调度和多次算子启动。
+    names = tuple(gradients)
+    parameters = [self._parameter_tensors[name].view(-1) for name in names]
+    gradient_tensors = [gradients[name].view(-1) for name in names]
+    exp_avgs = [self._exp_avg[name].view(-1) for name in names]
+    exp_avg_sqs = [self._exp_avg_sq[name].view(-1) for name in names]
+    adamw_bf16_grad_fp32_master_tensors_(
+      parameters=parameters,
+      gradients=gradient_tensors,
+      exp_avgs=exp_avgs,
+      exp_avg_sqs=exp_avg_sqs,
+      beta1=self.config.beta1,
+      beta2=self.config.beta2,
+      eps=self.config.eps,
+      step_size=scalars.step_size,
+      bias_correction2_sqrt=scalars.bias_correction2_sqrt,
+      weight_decay_scale=scalars.weight_decay_scale,
+    )
 
   def _executor_for_workers(self, worker_count: int) -> ThreadPoolExecutor:
     # 该 helper 只服务并行路径，因此 worker_count 必须大于 1。
@@ -377,6 +546,55 @@ class CpuAdamWStateStore:
     if unexpected:
       # 错误信息列出所有未知参数，便于定位梯度收集逻辑。
       raise KeyError(f"Gradient names are not managed by this optimizer: {sorted(unexpected)}")
+
+  def _allocate_moment_tensors(self) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+    # 只有 fp32 CPU master 可以与参数 bucket 使用完全一致的元素布局。
+    if self._can_allocate_bucket_moments():
+      return self._allocate_bucket_moment_tensors()
+    # 兼容测试或非 fp32 master：仍按参数单独分配 m/v。
+    exp_avg = {
+      name: torch.zeros_like(self._parameter_tensors[name], dtype=torch.float32, device="cpu")
+      for name in self.names
+    }
+    exp_avg_sq = {
+      name: torch.zeros_like(self._parameter_tensors[name], dtype=torch.float32, device="cpu")
+      for name in self.names
+    }
+    return exp_avg, exp_avg_sq
+
+  def _can_allocate_bucket_moments(self) -> bool:
+    # 没有连续 bucket storage 时无法对齐 m/v。
+    if not self.parameter_store.bucket_storages:
+      return False
+    # bucket moment 需要所有 CPU master 参数都是 fp32。
+    return all(tensor.device.type == "cpu" and tensor.dtype == torch.float32 for tensor in self._parameter_tensors.values())
+
+  def _allocate_bucket_moment_tensors(self) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+    # exp_avg/exp_avg_sq dict 仍按参数名暴露，但每个值是连续 bucket storage 的 view。
+    exp_avg: dict[str, torch.Tensor] = {}
+    exp_avg_sq: dict[str, torch.Tensor] = {}
+    name_set = set(self.names)
+    for bucket_index in self.parameter_store.bucket_indices_for_names(self.names):
+      storage = self.parameter_store.bucket_storage(bucket_index)
+      if storage.numel() % torch.empty((), dtype=torch.float32).element_size() != 0:
+        raise RuntimeError(f"Parameter bucket {bucket_index} is not fp32 aligned")
+      bucket_numel = storage.numel() // torch.empty((), dtype=torch.float32).element_size()
+      exp_avg_flat = torch.zeros(bucket_numel, dtype=torch.float32, device="cpu")
+      exp_avg_sq_flat = torch.zeros(bucket_numel, dtype=torch.float32, device="cpu")
+      bucket_names: list[str] = []
+      for spec in self.parameter_store.bucket_tensor_specs(bucket_index):
+        if spec.name not in name_set:
+          continue
+        if spec.dtype != torch.float32:
+          raise RuntimeError(f"Bucket moment layout requires fp32 parameter: {spec.name}")
+        offset = spec.offset_bytes // torch.empty((), dtype=torch.float32).element_size()
+        exp_avg[spec.name] = exp_avg_flat[offset: offset + spec.numel].view(spec.shape)
+        exp_avg_sq[spec.name] = exp_avg_sq_flat[offset: offset + spec.numel].view(spec.shape)
+        bucket_names.append(spec.name)
+      self._bucket_exp_avg_flat[bucket_index] = exp_avg_flat
+      self._bucket_exp_avg_sq_flat[bucket_index] = exp_avg_sq_flat
+      self._bucket_managed_names[bucket_index] = tuple(bucket_names)
+    return exp_avg, exp_avg_sq
 
   def _step_scalars(self) -> _CpuAdamWStepScalars:
     # cfg 是当前 optimizer 超参数的局部引用。
@@ -462,6 +680,62 @@ class CpuAdamWStateStore:
       # 对指定参数的 [start, end) 区间执行 AdamW 更新。
       self._apply_chunk(name, gradients[name], start, end, scalars)
 
+  def _apply_mixed_task_group(
+    self,
+    tasks: tuple[tuple[str, int | str, int, int], ...],
+    gradients: dict[str, torch.Tensor],
+    gradient_bucket_storages: dict[int, torch.Tensor],
+    scalars: _CpuAdamWStepScalars,
+  ) -> None:
+    # mixed task 允许同一线程同时处理整 bucket chunk 和少量 fallback 参数 chunk。
+    for kind, key, start, end in tasks:
+      if kind == "bucket":
+        self._apply_bucket_chunk(int(key), gradient_bucket_storages[int(key)], start, end, scalars)
+      else:
+        name = str(key)
+        self._apply_chunk(name, gradients[name], start, end, scalars)
+
+  def _can_update_entire_bucket(
+    self,
+    bucket_index: int,
+    bucket_names: tuple[str, ...],
+    gradient_bucket_storage: torch.Tensor,
+  ) -> bool:
+    # 当前 store 可见 bucket 必须完全由当前 optimizer 管理，否则整 bucket 更新会碰到非本 optimizer 参数。
+    if tuple(self.parameter_store.bucket_names(bucket_index)) != bucket_names:
+      return False
+    # 梯度 bucket 必须是 CPU bf16 连续 storage，并与 fp32 master bucket 元素数一致。
+    if gradient_bucket_storage.device.type != "cpu" or not gradient_bucket_storage.is_contiguous():
+      return False
+    if gradient_bucket_storage.dtype != torch.bfloat16:
+      return False
+    # bucket 更新主要解决大量小张量调度开销；平均参数过大时普通 per-parameter 并行更快。
+    max_avg_numel = int(os.environ.get("GUIPILOT_CPU_ADAMW_BUCKET_MAX_AVG_NUMEL", "65536"))
+    if max_avg_numel > 0 and gradient_bucket_storage.numel() // max(1, len(bucket_names)) > max_avg_numel:
+      return False
+    return int(gradient_bucket_storage.numel()) == int(self._bucket_exp_avg_flat[bucket_index].numel())
+
+  def _apply_bucket_chunk(
+    self,
+    bucket_index: int,
+    gradient_bucket_storage: torch.Tensor,
+    start: int,
+    end: int,
+    scalars: _CpuAdamWStepScalars,
+  ) -> None:
+    # parameter_flat 是当前 bucket 的 fp32 CPU master 连续视图。
+    parameter_flat = self.parameter_store.bucket_storage(bucket_index).view(torch.float32)
+    # 对 bucket 的 [start, end) 连续区域应用 AdamW。
+    self._apply_dense_chunk(
+      parameter_flat,
+      gradient_bucket_storage,
+      self._bucket_exp_avg_flat[bucket_index],
+      self._bucket_exp_avg_sq_flat[bucket_index],
+      start,
+      end,
+      scalars,
+    )
+
   def _apply_chunk(
     self,
     name: str,
@@ -470,8 +744,6 @@ class CpuAdamWStateStore:
     end: int,
     scalars: _CpuAdamWStepScalars,
   ) -> None:
-    # cfg 是当前 optimizer 超参数的局部引用。
-    cfg = self.config
     # parameter_cpu 是 CPU master 参数张量，形状与模型参数一致。
     parameter_cpu = self._parameter_tensors[name]
     # exp_avg 是该参数的一阶动量，形状与参数一致。
@@ -487,36 +759,93 @@ class CpuAdamWStateStore:
     exp_avg_flat = exp_avg.view(-1)
     # exp_avg_sq_flat: [P]，二阶动量展平成同布局一维。
     exp_avg_sq_flat = exp_avg_sq.view(-1)
+    # 对参数的 [start, end) 连续区域应用 AdamW。
+    self._apply_dense_chunk(param_flat, grad_flat, exp_avg_flat, exp_avg_sq_flat, start, end, scalars)
+
+  def _apply_dense_chunk(
+    self,
+    param_flat: torch.Tensor,
+    grad_flat: torch.Tensor,
+    exp_avg_flat: torch.Tensor,
+    exp_avg_sq_flat: torch.Tensor,
+    start: int,
+    end: int,
+    scalars: _CpuAdamWStepScalars,
+  ) -> None:
+    # cfg 是当前 optimizer 超参数的局部引用。
+    cfg = self.config
     # chunk_numel 是当前 [start, end) 区间的元素数。
     chunk_numel = int(end - start)
-    # grad_fp32/param_fp32/denom: [chunk_numel]，当前线程临时工作区视图。
-    grad_fp32, param_fp32, denom = self._scratch_views(chunk_numel)
-    # grad_fp32 接收当前 chunk 梯度，必要时从 bf16/fp16 转成 fp32。
-    grad_fp32.copy_(grad_flat[start:end])
-    # param_fp32 接收当前 chunk 参数，CPU AdamW 在 fp32 工作副本上更新。
-    param_fp32.copy_(param_flat[start:end])
-    # 有 weight_decay 时先对参数工作副本应用解耦衰减。
-    if scalars.weight_decay_scale is not None:
-      # param_fp32: [chunk_numel]，乘以 1 - lr * wd。
-      param_fp32.mul_(scalars.weight_decay_scale)
-
+    # master 参数已经是 fp32 时，直接在 CPU master chunk 上原地更新。
+    # 当前生产 resident optimizer 是 fp32 master + bf16 grad，只需要把 grad 转 fp32 scratch。
+    param_chunk = param_flat[start:end]
+    grad_chunk = grad_flat[start:end]
     # exp_avg_chunk: [chunk_numel]，一阶动量当前 chunk 视图。
     exp_avg_chunk = exp_avg_flat[start:end]
     # exp_avg_sq_chunk: [chunk_numel]，二阶动量当前 chunk 视图。
     exp_avg_sq_chunk = exp_avg_sq_flat[start:end]
+    # 生产热路径使用 C++ fused op：一次内存扫描内完成 bf16 梯度读取、fp32 AdamW 更新和 m/v 写回。
+    if (
+      os.environ.get("GUIPILOT_CPU_ADAMW_FUSED") == "1"
+      and param_flat.dtype == torch.float32
+      and grad_flat.dtype == torch.bfloat16
+      and fused_cpu_adamw_available()
+    ):
+      adamw_bf16_grad_fp32_master_(
+        parameter=param_chunk,
+        gradient=grad_chunk,
+        exp_avg=exp_avg_chunk,
+        exp_avg_sq=exp_avg_sq_chunk,
+        beta1=cfg.beta1,
+        beta2=cfg.beta2,
+        eps=cfg.eps,
+        step_size=scalars.step_size,
+        bias_correction2_sqrt=scalars.bias_correction2_sqrt,
+        weight_decay_scale=scalars.weight_decay_scale,
+      )
+      return
+    if param_flat.dtype == torch.float32:
+      # denom: [chunk_numel]，当前线程临时工作区；只保留 Adam 分母 scratch。
+      grad_fp32, _, denom = self._scratch_views(chunk_numel)
+      # bf16/fp16 梯度只复制到 fp32 scratch；fp32 梯度直接使用原 chunk。
+      if grad_flat.dtype != torch.float32:
+        # grad_fp32: [chunk_numel]，保存当前 chunk 的 fp32 梯度工作副本。
+        grad_fp32.copy_(grad_chunk)
+        # 后续 AdamW 公式使用 fp32 梯度 scratch。
+        grad_chunk = grad_fp32
+      # 有 weight_decay 时直接对 master 参数 chunk 应用解耦衰减。
+      if scalars.weight_decay_scale is not None:
+        # param_chunk: [chunk_numel]，乘以 1 - lr * wd。
+        param_chunk.mul_(scalars.weight_decay_scale)
+    else:
+      # 兼容测试或旧路径：非 fp32 master/grad 仍使用 fp32 工作副本，最后再写回目标 dtype。
+      grad_fp32, param_fp32, denom = self._scratch_views(chunk_numel)
+      # grad_fp32 接收当前 chunk 梯度，必要时从 bf16/fp16 转成 fp32。
+      grad_fp32.copy_(grad_chunk)
+      # param_fp32 接收当前 chunk 参数，CPU AdamW 在 fp32 工作副本上更新。
+      param_fp32.copy_(param_chunk)
+      # 有 weight_decay 时先对参数工作副本应用解耦衰减。
+      if scalars.weight_decay_scale is not None:
+        # param_fp32: [chunk_numel]，乘以 1 - lr * wd。
+        param_fp32.mul_(scalars.weight_decay_scale)
+      # 后续公式统一读取 fp32 梯度和 fp32 参数工作区。
+      grad_chunk = grad_fp32
+      param_chunk = param_fp32
+
     # m_t = beta1*m_{t-1} + (1-beta1)*grad。
-    exp_avg_chunk.mul_(cfg.beta1).add_(grad_fp32, alpha=1 - cfg.beta1)
+    exp_avg_chunk.mul_(cfg.beta1).add_(grad_chunk, alpha=1 - cfg.beta1)
     # v_t = beta2*v_{t-1} + (1-beta2)*grad^2。
-    exp_avg_sq_chunk.mul_(cfg.beta2).addcmul_(grad_fp32, grad_fp32, value=1 - cfg.beta2)
+    exp_avg_sq_chunk.mul_(cfg.beta2).addcmul_(grad_chunk, grad_chunk, value=1 - cfg.beta2)
 
     # denom: [chunk_numel] = sqrt(v_t)。
     torch.sqrt(exp_avg_sq_chunk, out=denom)
     # denom: [chunk_numel] = sqrt(v_t)/sqrt(1-beta2^t) + eps。
     denom.div_(scalars.bias_correction2_sqrt).add_(cfg.eps)
-    # param_fp32: [chunk_numel] -= step_size * m_t / denom。
-    param_fp32.addcdiv_(exp_avg_chunk, denom, value=-scalars.step_size)
-    # 把 fp32 工作副本写回 CPU master 参数 chunk，目标 dtype 由 param_flat 决定。
-    param_flat[start:end].copy_(param_fp32)
+    # param_chunk: [chunk_numel] -= step_size * m_t / denom。
+    param_chunk.addcdiv_(exp_avg_chunk, denom, value=-scalars.step_size)
+    # 兼容非 fp32 master：把 fp32 工作副本写回 CPU master 参数 chunk。
+    if param_chunk.data_ptr() != param_flat[start:end].data_ptr():
+      param_flat[start:end].copy_(param_chunk)
 
   def _scratch_views(self, numel: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     # scratch 至少需要一个元素，空 chunk 表示调用方区间错误。
@@ -617,6 +946,35 @@ def _partition_tasks(
     # index % len(groups) 把任务分散到各组。
     groups[index % len(groups)].append(task)
   # 返回不可变 tuple，避免提交线程池后任务组被修改。
+  return tuple(tuple(group) for group in groups)
+
+
+def _partition_mixed_tasks(
+  bucket_tasks: list[tuple[int, int, int]],
+  parameter_tasks: list[tuple[str, int, int]],
+  worker_count: int,
+) -> tuple[tuple[tuple[str, int | str, int, int], ...], ...]:
+  # bucket task 和 parameter task 统一转换成带 kind 的任务，便于同一线程池执行。
+  mixed: list[tuple[str, int | str, int, int]] = [
+    ("bucket", bucket_index, start, end)
+    for bucket_index, start, end in bucket_tasks
+  ]
+  mixed.extend(
+    ("parameter", name, start, end)
+    for name, start, end in parameter_tasks
+  )
+  # worker_count 必须为正。
+  if worker_count <= 0:
+    raise ValueError("worker_count must be positive")
+  # 空任务返回空分组。
+  if not mixed:
+    return ()
+  # 按 worker 数轮询分配，保持与普通 task 分组策略一致。
+  groups: list[list[tuple[str, int | str, int, int]]] = [
+    [] for _index in range(min(worker_count, len(mixed)))
+  ]
+  for index, task in enumerate(mixed):
+    groups[index % len(groups)].append(task)
   return tuple(tuple(group) for group in groups)
 
 

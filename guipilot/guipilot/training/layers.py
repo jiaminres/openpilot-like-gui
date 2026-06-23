@@ -77,26 +77,38 @@ def set_trainability_for_lora_resident_training(model: nn.Module) -> Trainabilit
     # 遍历完整模型参数，根据路径决定 requires_grad。
     for name, parameter in model.named_parameters():
         count = parameter.numel()
+
         total_params += count
+
         layer_index = parameter_layer_index(name)
+
         is_lora = is_lora_parameter_name(name)
 
         if layer_index is None:
             # 非主干模块直接训练，并常驻 GPU。
             parameter.requires_grad = True
+
             non_backbone_params += count
+
             trainable_non_backbone_params += count
+
             trainable_params += count
             continue
 
         backbone_params += count
+
         if is_lora:
             # LoRA adapter 位于 Qwen layer 路径下，但它是唯一可训练的主干侧 tensor。
             parameter.requires_grad = True
+
             trainable_layers.add(int(layer_index))
+
             trainable_backbone_params += count
+
             trainable_params += count
+
             lora_params += count
+
             trainable_lora_params += count
             continue
 

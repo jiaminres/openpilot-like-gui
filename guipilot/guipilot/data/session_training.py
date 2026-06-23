@@ -353,8 +353,6 @@ class SessionTrainingBatchCycler:
       take = min(self.micro_batch_size, len(self.samples) - start)
       # indices 是本次 batch 使用的连续样本下标。
       indices = tuple(range(start, start + take))
-      # cursor 前进实际读取数量。
-      self._cursor += take
     # 非 sequential 模式按 step * micro_batch_size 做可重复取样。
     else:
       # start 使用取模循环，适合测试反复取样。
@@ -363,22 +361,37 @@ class SessionTrainingBatchCycler:
       take = min(self.micro_batch_size, len(self.samples) - start)
       # indices 是本次 batch 使用的样本下标。
       indices = tuple(range(start, start + take))
-    # 保存最近 batch 下标，供 metrics_for_last_batch 回看。
-    self._last_sample_indices = indices
+    # selected_samples 是本次要打包的样本，后续会据此计算真实共享 prefix。
+    selected_samples = [self.samples[index] for index in indices]
     # 默认使用调用方传入的逐样本 history 起点。
     effective_loaded_starts = loaded_history_start_counts
     # 标量 loaded_history_start_count 会扩展成当前 batch 每个样本的起点。
     if loaded_history_start_count is not None:
       # 生成长度等于 batch size 的 history 起点 tuple。
       effective_loaded_starts = tuple(int(loaded_history_start_count) for _index in indices)
+    # 计算 batch 内真实共享 prefix/history；上下文截断后不能继续复用更长的旧 base_state。
+    shared_prefix_len, shared_history_count = _shared_continuous_prefix_metadata(selected_samples)
+    # 如果调用方传入的已加载 history 起点超过当前共享 history，说明旧 reusable cache 已不适配当前 batch。
+    if effective_loaded_starts is not None and any(int(start) > shared_history_count for start in effective_loaded_starts):
+      # 清空 loaded starts，后续 continuous cache prepare 会重新 replay 当前 batch 的真实 prefix。
+      effective_loaded_starts = None
     # 根据样本下标构造 GuiTextPairBatch。
-    return build_session_training_batch(
-      [self.samples[index] for index in indices],
+    batch = build_session_training_batch(
+      selected_samples,
       max_context_tokens=self.max_context_tokens,
       ignore_index=self.ignore_index,
       pad_token_id=self.pad_token_id,
+      shared_prefix_token_count=shared_prefix_len,
+      shared_prefix_history_count=shared_history_count,
       loaded_history_start_counts=effective_loaded_starts,
     )
+    # 保存最近 batch 下标，供 metrics_for_last_batch 回看；只有 batch 构造成功才更新。
+    self._last_sample_indices = indices
+    # sequential cursor 只有在 batch 构造成功后才前进，避免异常重试跳过样本。
+    if self.sequential:
+      self._cursor += take
+    # 返回构造完成的 batch。
+    return batch
 
   def metrics_for_last_batch(self) -> dict[str, Any]:
     # 没有生成过 batch 时没有可报告指标。
@@ -692,10 +705,14 @@ def build_session_training_batch(
   if not samples:
     # 空 batch 没有任何可训练 token。
     raise ValueError("samples cannot be empty")
+  # 自动模式下取 batch 内真实共同的 token/history 前缀，而不是盲用第一个样本的完整可提交 prefix。
+  inferred_prefix_len, inferred_prefix_history_count = _shared_continuous_prefix_metadata(samples)
   # prefix_len 默认取第一个样本的可复用 continuous prefix 长度。
-  prefix_len = int(samples[0].continuous_prefix_token_count if shared_prefix_token_count is None else shared_prefix_token_count)
+  prefix_len = int(inferred_prefix_len if shared_prefix_token_count is None else shared_prefix_token_count)
   # prefix_history_count 默认取第一个样本全部历史作为共享 history 前缀。
-  prefix_history_count = int(len(samples[0].history_frame_pairs) if shared_prefix_history_count is None else shared_prefix_history_count)
+  prefix_history_count = int(
+    inferred_prefix_history_count if shared_prefix_history_count is None else shared_prefix_history_count
+  )
   # 多样本 continuous batch 必须共享相同文本前缀和历史视觉前缀。
   _validate_shared_continuous_prefix(
     samples,
@@ -780,6 +797,70 @@ def build_session_training_batch(
     continuous_safe_commit_history_lengths=tuple(len(sample.history_frame_pairs) for sample in samples),
     loaded_history_start_lengths=loaded_history_starts,
   )
+
+
+def _shared_continuous_prefix_metadata(samples: Sequence[SessionTrainingSample]) -> tuple[int, int]:
+  # 至少需要一个样本；调用方已经校验，这里保留防御以便单独测试 helper。
+  if not samples:
+    # 空序列没有共同 prefix。
+    raise ValueError("samples cannot be empty")
+  # token_prefix_cap 是所有样本都声明为可复用上下文的最短长度。
+  token_prefix_cap = min(int(sample.continuous_prefix_token_count) for sample in samples)
+  # common_token_prefix 是 context_ids 从开头逐 token 完全一致的长度。
+  common_token_prefix = _common_token_prefix_length(tuple(sample.context_ids for sample in samples))
+  # prefix_len 不能超过任一样本自己的 safe reusable prefix。
+  prefix_len = min(token_prefix_cap, common_token_prefix)
+  # 多样本 batch 至少要共享一个 token；否则应拆 batch，而不是构造含义不明的 continuous batch。
+  if len(samples) > 1 and prefix_len <= 0:
+    # 这通常说明 system/user 起始上下文都不同，不能共享 base_state。
+    raise ValueError("continuous batch samples must share at least one prefix token")
+  # 当 token prefix 被截断到任一样本 safe prefix 之前时，无法可靠判断其中包含了多少完整历史 entry。
+  if prefix_len < token_prefix_cap:
+    # 保守置 0，避免 prefix replay 中出现 memory pad token 与 history tensor 数量不一致。
+    return prefix_len, 0
+  # token prefix 覆盖到最短 safe prefix 时，history 可以按真实历史帧元数据取共同前缀。
+  return prefix_len, _common_history_prefix_length(samples)
+
+
+def _common_token_prefix_length(rows: Sequence[Sequence[int]]) -> int:
+  # 没有行时共同长度为 0。
+  if not rows:
+    # 调用方一般不会传空。
+    return 0
+  # max_len 先取最短行长度，避免越界。
+  max_len = min(len(row) for row in rows)
+  # 逐 token 比较所有行。
+  for offset in range(max_len):
+    # expected 是第 0 行当前 token。
+    expected = rows[0][offset]
+    # 任一行不同则当前 offset 就是共同前缀长度。
+    if any(row[offset] != expected for row in rows[1:]):
+      # 返回第一个不一致位置。
+      return offset
+  # 所有最短长度内 token 都一致。
+  return max_len
+
+
+def _common_history_prefix_length(samples: Sequence[SessionTrainingSample]) -> int:
+  # history_cap 是所有样本历史槽位的最短长度。
+  history_cap = min(len(sample.history_frame_pairs) for sample in samples)
+  # 逐 history slot 比较 frame pair、frame index 和 dt bucket。
+  for offset in range(history_cap):
+    # 第 0 行作为基准。
+    expected_pair = samples[0].history_frame_pairs[offset]
+    expected_index = samples[0].history_frame_indices[offset]
+    expected_dt = samples[0].history_dt_bucket_indices[offset]
+    # 任一元数据不同则停止。
+    if any(
+      sample.history_frame_pairs[offset] != expected_pair
+      or sample.history_frame_indices[offset] != expected_index
+      or sample.history_dt_bucket_indices[offset] != expected_dt
+      for sample in samples[1:]
+    ):
+      # 返回第一个不一致历史槽位。
+      return offset
+  # 全部最短历史都一致。
+  return history_cap
 
 
 def _normalize_loaded_history_start_counts(

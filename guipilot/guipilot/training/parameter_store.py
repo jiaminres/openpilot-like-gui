@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import Iterable
+from typing import Callable, Iterable
 
 import torch
 from torch import nn
@@ -192,6 +192,7 @@ class CpuMasterParameterStore:
     names: Iterable[str] | None = None,
     bucket_layer_count: int = 1,
     bucket_max_bytes: int | None = DEFAULT_PARAMETER_BUCKET_MAX_BYTES,
+    pack_buckets: bool = True,
   ) -> "CpuMasterParameterStore":
     # tensors 累积从模型参数复制出的 CPU master 张量。
     tensors: dict[str, torch.Tensor] = {}
@@ -250,8 +251,104 @@ class CpuMasterParameterStore:
     return cls(
       tensors,
       specs,
+      pack_buckets=pack_buckets,
       bucket_layer_count=bucket_layer_count,
       bucket_max_bytes=bucket_max_bytes,
+    )
+
+  @classmethod
+  def from_specs_and_tensor_loader(
+    cls,
+    specs: dict[str, ParameterSpec],
+    load_tensor: Callable[[str], torch.Tensor],
+    *,
+    bucket_layer_count: int = 1,
+    bucket_max_bytes: int | None = DEFAULT_PARAMETER_BUCKET_MAX_BYTES,
+  ) -> "CpuMasterParameterStore":
+    # 该入口用于大模型 safetensors 加载：直接写入连续 bucket，避免先保留一份全量临时 tensor dict。
+    layout_tensors = {
+      name: torch.empty(spec.shape, dtype=spec.dtype, device="meta")
+      for name, spec in specs.items()
+    }
+    groups = _parameter_bucket_groups(
+      layout_tensors,
+      specs,
+      bucket_layer_count=bucket_layer_count,
+      bucket_max_bytes=bucket_max_bytes,
+    )
+    packed_tensors: dict[str, torch.Tensor] = {}
+    packed_specs: dict[str, ParameterSpec] = {}
+    bucket_storages: list[torch.Tensor] = []
+    bucket_specs_by_name: dict[str, ParameterBucketTensorSpec] = {}
+    pending_buckets: list[tuple[tuple[str, ...], tuple[int, ...], tuple[ParameterBucketTensorSpec, ...], int]] = []
+
+    for bucket_index, names in enumerate(groups):
+      offset = 0
+      tensor_specs: list[ParameterBucketTensorSpec] = []
+      layer_indices = tuple(
+        sorted(
+          {
+            int(specs[name].layer_index)
+            for name in names
+            if specs[name].layer_index is not None
+          }
+        )
+      )
+      for name in names:
+        spec = specs[name]
+        item_size = torch.empty((), dtype=spec.dtype).element_size()
+        offset = _align_to(offset, item_size)
+        num_bytes = int(spec.numel) * item_size
+        tensor_spec = ParameterBucketTensorSpec(
+          name=name,
+          shape=tuple(spec.shape),
+          dtype=spec.dtype,
+          numel=int(spec.numel),
+          layer_index=spec.layer_index,
+          bucket_index=bucket_index,
+          offset_bytes=offset,
+          num_bytes=num_bytes,
+        )
+        tensor_specs.append(tensor_spec)
+        bucket_specs_by_name[name] = tensor_spec
+        offset += num_bytes
+
+      storage = _empty_cpu_uint8_storage(offset, pin_memory=False)
+      for tensor_spec in tensor_specs:
+        source = load_tensor(tensor_spec.name).to(dtype=tensor_spec.dtype).contiguous()
+        if tuple(source.shape) != tuple(tensor_spec.shape):
+          raise RuntimeError(
+            f"Loaded tensor shape mismatch for {tensor_spec.name}: "
+            f"expected={tensor_spec.shape} actual={tuple(source.shape)}"
+          )
+        view = _parameter_bucket_storage_view(storage, tensor_spec)
+        view.copy_(source)
+        packed_tensors[tensor_spec.name] = view
+        packed_specs[tensor_spec.name] = replace(specs[tensor_spec.name], pinned=view.is_pinned())
+        del source
+      bucket_storages.append(storage)
+      pending_buckets.append((tuple(names), layer_indices, tuple(tensor_specs), offset))
+
+    buckets: list[ParameterBucket] = []
+    for index, (names, layer_indices, tensor_specs, total_bytes) in enumerate(pending_buckets):
+      buckets.append(
+        ParameterBucket(
+          index=index,
+          names=names,
+          layer_indices=layer_indices,
+          tensor_specs=tensor_specs,
+          total_bytes=total_bytes,
+          prev_bucket_index=index - 1 if index > 0 else None,
+          next_bucket_index=index + 1 if index + 1 < len(pending_buckets) else None,
+        )
+      )
+
+    return cls(
+      packed_tensors,
+      packed_specs,
+      bucket_layout=ParameterBucketLayout(buckets=tuple(buckets), specs_by_name=bucket_specs_by_name),
+      bucket_storages=tuple(bucket_storages),
+      pack_buckets=False,
     )
 
   @property

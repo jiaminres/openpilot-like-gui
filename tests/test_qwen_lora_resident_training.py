@@ -14,6 +14,7 @@ from guipilot.training.resident_window import MultiLayerWindowResidentManager
 from guipilot.training.safetensors_manifest import LayerWindowLoadPlan
 from guipilot.training.schedule import TrainingScheduleConfig
 from guipilot.training.qwen_lora_resident_training import (
+  CpuResidentNonBackboneOptimizer,
   _QwenTrainStepInternalResult,
   _layer_span_chunks,
   _local_layer_span_chunks,
@@ -46,6 +47,33 @@ class StaticBatchCycler:
   def batch_for_step(self, step: int) -> GuiTextPairBatch:
     del step
     return self.batch
+
+
+class TinyResidentTrainableModule(torch.nn.Module):
+  def __init__(self):
+    super().__init__()
+    self.first = torch.nn.Parameter(torch.tensor([[1.0, -2.0]], dtype=torch.float32))
+    self.second = torch.nn.Parameter(torch.tensor([[3.0, -4.0]], dtype=torch.float32))
+
+
+def test_resident_optimizer_allocates_bucket_aligned_cpu_buffers():
+  module = TinyResidentTrainableModule()
+  optimizer = CpuResidentNonBackboneOptimizer(
+    module,
+    learning_rate=1e-3,
+    master_dtype=torch.float32,
+  )
+
+  bucket_index = optimizer.parameter_store.bucket_indices_for_names(optimizer.names)[0]
+  gradient_storage = optimizer.gradient_bucket_storages[bucket_index]
+  first_gradient = optimizer.gradient_buffers["first"]
+  second_gradient = optimizer.gradient_buffers["second"]
+
+  assert optimizer.cpu_optimizer._bucket_exp_avg_flat
+  assert gradient_storage.is_contiguous()
+  assert first_gradient.data_ptr() == gradient_storage.data_ptr()
+  assert second_gradient.data_ptr() > gradient_storage.data_ptr()
+  optimizer.cpu_optimizer.close()
 
 
 def patch_fake_lora_attachment(monkeypatch) -> None:
@@ -1355,7 +1383,14 @@ def test_resident_non_backbone_training_includes_native_visual_when_available():
   )
   before = model.qwen.model.visual.weight.detach().clone()
 
-  assert set(resident_modules.keys()) == {"memory_encoder", "memory_bridge", "qwen_visual"}
+  assert set(resident_modules.keys()) == {
+    "memory_encoder",
+    "memory_bridge",
+    "qwen_input_embeddings",
+    "qwen_final_norm",
+    "qwen_lm_head",
+    "qwen_visual",
+  }
   loss = model.qwen.model.visual(torch.ones(1, 2)).sum()
   loss.backward()
   assert model.qwen.model.visual.weight.grad is not None
@@ -1461,6 +1496,44 @@ def test_qwen_schedule_splits_only_at_epoch_and_fixed_save_boundaries(monkeypatc
   assert fixed_saves == [(1, 4, 9, states[0])]
   assert completed_epochs == [2]
   assert len(result.step_results) == 3
+
+
+def test_qwen_schedule_does_not_split_at_epoch_without_epoch_callback(monkeypatch, tmp_path):
+  schedule = TrainingScheduleConfig(
+    num_layers=4,
+    gpu_resident_chunk_layers=4,
+    checkpoint_recompute_layers=4,
+    layer_types=("linear_attention",) * 4,
+  )
+  calls = []
+
+  def fake_run(*args, **kwargs):
+    del args
+    calls.append(kwargs)
+    return SimpleNamespace(
+      checkpoint_paths=(),
+      losses=(1.0,) * int(kwargs["steps"]),
+      cuda_peak_allocated_gb=0.0,
+      device="cpu",
+      final_reusable_prefix_state=None,
+    )
+
+  monkeypatch.setattr(training_mod, "run_qwen_lora_resident_training_loop", fake_run)
+
+  result = train_qwen_lora_resident_schedule(
+    model_path="model",
+    schedule=schedule,
+    total_steps=3,
+    text_pair_cycler=object(),
+    metrics_jsonl_path=tmp_path / "metrics.jsonl",
+    device="cpu",
+    epoch_steps=1,
+    on_epoch_complete=None,
+  )
+
+  assert [call["steps"] for call in calls] == [3]
+  assert result.total_steps == 3
+  assert len(result.step_results) == 1
 
 
 def test_qwen_train_loop_uses_shared_master_store_for_manager_and_optimizer(monkeypatch, tmp_path):
@@ -1935,7 +2008,14 @@ class FakeGuiVLAForResidentCheckpoint(torch.nn.Module):
     super().__init__()
     self.memory_encoder = torch.nn.Linear(2, 2, bias=False)
     self.memory_bridge = torch.nn.Linear(2, 2, bias=False)
-    self.qwen = SimpleNamespace(model=SimpleNamespace(language_model=FakeQwenTextModel(layer_count=2)))
+    self.qwen = torch.nn.Module()
+    self.qwen.embed_tokens = torch.nn.Embedding(4, 2)
+    self.qwen.get_input_embeddings = lambda: self.qwen.embed_tokens
+    self.qwen.lm_head = torch.nn.Linear(2, 4, bias=False)
+    self.qwen.model = torch.nn.Module()
+    self.qwen.model.language_model = FakeQwenTextModel(layer_count=2)
+    self.qwen.model.language_model.norm = torch.nn.LayerNorm(2)
+    self.qwen.model.visual = torch.nn.Linear(2, 2, bias=False)
 
 
 class FakeGuiVLAWithNativeVisual(torch.nn.Module):
@@ -1943,7 +2023,14 @@ class FakeGuiVLAWithNativeVisual(torch.nn.Module):
     super().__init__()
     self.memory_encoder = torch.nn.Linear(2, 2, bias=False)
     self.memory_bridge = torch.nn.Linear(2, 2, bias=False)
-    self.qwen = SimpleNamespace(model=SimpleNamespace(visual=torch.nn.Linear(2, 2, bias=False)))
+    self.qwen = torch.nn.Module()
+    self.qwen.embed_tokens = torch.nn.Embedding(4, 2)
+    self.qwen.get_input_embeddings = lambda: self.qwen.embed_tokens
+    self.qwen.lm_head = torch.nn.Linear(2, 4, bias=False)
+    self.qwen.model = torch.nn.Module()
+    self.qwen.model.language_model = torch.nn.Module()
+    self.qwen.model.language_model.norm = torch.nn.LayerNorm(2)
+    self.qwen.model.visual = torch.nn.Linear(2, 2, bias=False)
 
 
 class FakeBackboneParameterRoot(torch.nn.Module):

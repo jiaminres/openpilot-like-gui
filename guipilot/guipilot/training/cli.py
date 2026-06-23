@@ -68,7 +68,8 @@ from guipilot.training.schedule import (
 )
 
 
-DEFAULT_AUTO_PINNED_HOST_PARAM_BYTES = 48 * 1024**3
+DEFAULT_AUTO_PINNED_HOST_PARAM_BYTES = 60 * 1024**3
+DEFAULT_AUTO_RESIDENT_PARAMETER_BYTES = 8 * 1024**3
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -99,6 +100,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
   parser.add_argument("--max-steps", type=int, default=10)
   parser.add_argument("--learning-rate", type=float, default=1e-3)
   parser.add_argument("--lora-rank", type=int, default=DEFAULT_QWEN36_QKV_LORA_RANK)
+  parser.add_argument("--gradient-accumulation-steps", type=int, default=1)
   parser.add_argument("--full-save-interval-steps", type=int, default=100)
   parser.add_argument("--qat-routed-experts", action="store_true")
   parser.add_argument("--use-continuous-cache-adapter", action="store_true")
@@ -137,7 +139,9 @@ def config_from_args(args: argparse.Namespace) -> TrainingRuntimeConfig:
     raise ValueError("max-resident-parameter-gb cannot be negative")
   if args.lora_rank <= 0:
     raise ValueError("lora-rank must be positive")
-  schedule = TrainingScheduleConfig()
+  if args.gradient_accumulation_steps <= 0:
+    raise ValueError("gradient-accumulation-steps must be positive")
+  schedule = TrainingScheduleConfig(gradient_accumulation_steps=args.gradient_accumulation_steps)
   sequence = SequencePackingConfig(
     max_context_tokens=args.max_context_tokens,
     max_target_loss_tokens=args.max_target_loss_tokens,
@@ -179,6 +183,7 @@ def main(argv: list[str] | None = None) -> int:
   print(f"max_steps={args.max_steps}")
   print(f"learning_rate={args.learning_rate}")
   print(f"lora_rank={args.lora_rank}")
+  print(f"gradient_accumulation_steps={config.schedule.gradient_accumulation_steps}")
   print(f"full_save_interval_steps={args.full_save_interval_steps}")
   print(f"qat_routed_experts={args.qat_routed_experts}")
   effective_continuous_cache_adapter = args.use_continuous_cache_adapter or args.qwen_mode == "production-session-train"
@@ -523,7 +528,7 @@ def _run_qwen_production_session_train_backend_locked(args: argparse.Namespace, 
     initial_completed_epochs=completed_epochs,
     initial_epoch_step=resume_epoch_step,
     metrics_total_target_steps=target_steps,
-    on_epoch_complete=on_epoch_complete,
+    on_epoch_complete=None,
     fixed_step_save_interval_steps=args.full_save_interval_steps,
     on_fixed_step_complete=on_fixed_step_complete if args.full_save_interval_steps > 0 else None,
     initial_reusable_prefix_state=initial_reusable_prefix_state,
@@ -560,9 +565,10 @@ def _run_qwen_production_session_train_backend_locked(args: argparse.Namespace, 
 
 def _config_with_derived_schedule_for_store(
   config: TrainingRuntimeConfig,
-  master_store: CpuMasterParameterStore,
+  master_store: CpuMasterParameterStore | None,
 ) -> TrainingRuntimeConfig:
-  # max_resident_parameter_bytes 是唯一外部可控的参数驻留预算。
+  if master_store is None:
+    raise RuntimeError("production Qwen training requires a startup-loaded CPU backbone bucket store")
   max_resident_parameter_bytes = _max_resident_parameter_bytes(config)
   # schedule 细节由参数 bucket 布局和驻留预算推导。
   schedule = _derive_schedule_from_resident_parameter_budget(
@@ -636,6 +642,15 @@ def _max_backbone_layer_window_bytes(
   return max_window_bytes
 
 
+
+def _max_backbone_layer_bucket_count(master_store: CpuMasterParameterStore) -> int:
+  buckets_by_layer: dict[int, int] = {}
+  for bucket in master_store.bucket_layout.buckets:
+    for layer_index in bucket.layer_indices:
+      buckets_by_layer[int(layer_index)] = buckets_by_layer.get(int(layer_index), 0) + 1
+  if not buckets_by_layer:
+    raise RuntimeError("Cannot derive resident checkpoint span without backbone buckets")
+  return max(buckets_by_layer.values())
 def _derive_schedule_from_resident_parameter_budget(
   base_schedule: TrainingScheduleConfig,
   master_store: CpuMasterParameterStore,
@@ -654,9 +669,12 @@ def _derive_schedule_from_resident_parameter_budget(
   # max_bucket_bytes 是单个 bucket 最坏驻留字节，用它推导可同时驻留的 bucket 数。
   max_bucket_bytes = max(parameter_bucket_bytes)
   max_current_layer_bytes = _max_backbone_layer_window_bytes(master_store, layer_count=1)
-  # 预算为 None/0 时采用内部默认：当前 bucket + 一个 future bucket。
   if max_resident_parameter_bytes is None or max_resident_parameter_bytes <= 0:
-    resident_slots = 2
+    resident_slots = _auto_resident_bucket_slots(
+      max_bucket_bytes=max_bucket_bytes,
+      max_current_layer_bytes=max_current_layer_bytes,
+      bucket_count=len(parameter_bucket_bytes),
+    )
   else:
     # 当前 layer entry 仍会一次 materialize 一个 layer 的所有 byte buckets。
     required_single_window_bytes = max(max_bucket_bytes, max_current_layer_bytes)
@@ -671,8 +689,10 @@ def _derive_schedule_from_resident_parameter_budget(
   chunk_layers = 1
   # prefetch_distance 是剩余 slot 可容纳的 future bucket 数。
   prefetch_distance = max(0, resident_slots - chunk_layers)
-  # checkpoint 重算块跟随当前 resident chunk，避免重算跨越不可驻留范围。
-  checkpoint_layers = 1
+  # Checkpoint segment is capped by actual bucket pressure: resident_slots must hold all buckets in the recompute segment.
+  max_buckets_per_layer = _max_backbone_layer_bucket_count(master_store)
+  checkpoint_slot_layers = max(1, resident_slots // max_buckets_per_layer)
+  checkpoint_layers = max(1, min(base_schedule.checkpoint_recompute_layers, checkpoint_slot_layers))
   return TrainingScheduleConfig(
     num_layers=base_schedule.num_layers,
     gpu_resident_chunk_layers=chunk_layers,
@@ -682,6 +702,21 @@ def _derive_schedule_from_resident_parameter_budget(
     layer_types=base_schedule.layer_types,
   )
 
+
+def _auto_resident_bucket_slots(
+  *,
+  max_bucket_bytes: int,
+  max_current_layer_bytes: int,
+  bucket_count: int,
+) -> int:
+  if max_bucket_bytes <= 0:
+    raise ValueError("max_bucket_bytes must be positive")
+  if bucket_count <= 0:
+    raise ValueError("bucket_count must be positive")
+  slots_for_one_layer = max(1, (int(max_current_layer_bytes) + int(max_bucket_bytes) - 1) // int(max_bucket_bytes))
+  slots_for_auto_budget = max(1, int(DEFAULT_AUTO_RESIDENT_PARAMETER_BYTES) // int(max_bucket_bytes))
+  target_slots = max(slots_for_one_layer + 1, slots_for_auto_budget)
+  return max(1, min(int(bucket_count), int(target_slots)))
 
 def _resolve_pinned_host_parameter_budget_if_possible(
   args: argparse.Namespace,
@@ -765,11 +800,29 @@ def _estimate_pinned_transfer_buffer_bytes(
     return 512 * 1024**2
   h2d_stage_slots = estimate_h2d_staging_bucket_slots(schedule)
   h2d_stage_bytes = sum(bucket_sizes[: max(1, min(h2d_stage_slots, len(bucket_sizes)))])
-  # 主干冻结后不再需要主干 D2H 梯度桶；pinned 优先级改为 trainable LoRA fp32 gradient staging。
-  lora_gradient_bytes = _estimate_qwen_qkv_lora_parameter_bytes(master_store, lora_rank=lora_rank, element_size=4)
+  resident_gradient_bytes = _estimate_resident_trainable_buffer_bytes(master_store, lora_rank=lora_rank, element_size=2)
+  resident_reload_stage_bytes = _estimate_resident_trainable_buffer_bytes(master_store, lora_rank=lora_rank, element_size=2)
   metadata_bytes = 512 * 1024**2
-  return int(h2d_stage_bytes + lora_gradient_bytes + metadata_bytes)
+  return int(h2d_stage_bytes + resident_gradient_bytes + resident_reload_stage_bytes + metadata_bytes)
 
+
+def _estimate_resident_trainable_buffer_bytes(
+  master_store: CpuMasterParameterStore,
+  *,
+  lora_rank: int,
+  element_size: int,
+) -> int:
+  qwen_non_backbone_bytes = sum(
+    master_store.tensor(name).numel() * int(element_size)
+    for name in master_store.names
+    if _is_qwen_resident_trainable_name(str(name))
+  )
+  lora_bytes = _estimate_qwen_qkv_lora_parameter_bytes(master_store, lora_rank=lora_rank, element_size=element_size)
+  return int(qwen_non_backbone_bytes + lora_bytes)
+
+
+def _is_qwen_resident_trainable_name(name: str) -> bool:
+  return ".language_model.layers." not in name
 
 def _estimate_qwen_qkv_lora_parameter_bytes(
   master_store: CpuMasterParameterStore,
@@ -844,20 +897,22 @@ def _load_production_backbone_master_store(
   config: TrainingRuntimeConfig,
   *,
   dtype: torch.dtype,
-) -> tuple[CpuMasterParameterStore, str, ProductionCheckpointMetadata | None]:
+) -> tuple[CpuMasterParameterStore | None, str, ProductionCheckpointMetadata | None]:
   resume_root = args.resume_from or config.output_dir
   resume_artifact = _resolve_production_resume_artifact(resume_root)
   if resume_artifact is not None:
     return load_parameter_store_safetensors(_qwen_weight_file_from_artifact(resume_artifact), dtype=dtype), "full_artifact", resume_artifact
 
+  # LoRA production training freezes the Qwen base backbone, but forward/backward still needs those weights every step.
+  # Load the frozen backbone once into a contiguous CPU bucket store so resident manager can use bucket H2D transfer slots.
   manifest = build_safetensors_manifest(config.model_path)
   store = load_cpu_master_store_from_safetensors(
     manifest,
+    layer_indices=range(config.schedule.num_layers),
     dtype=dtype,
     model_name_prefix="qwen.",
   )
-  return store, "base_model", None
-
+  return store, "base_model_bucket_store", None
 
 def _qwen_hidden_size_from_config(model_path: Path) -> int:
   return int(_qwen_text_config(model_path).get("hidden_size", 2048))

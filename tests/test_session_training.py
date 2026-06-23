@@ -11,6 +11,7 @@ from guipilot.data import (
   QWEN_IM_START_TOKEN_ID,
   QWEN_VISION_END_TOKEN_ID,
   QWEN_VISION_START_TOKEN_ID,
+  SessionTrainingBatchCycler,
   SessionTrainingBuildConfig,
   build_continuous_prefix_replay_batch,
   build_continuous_suffix_batch,
@@ -387,6 +388,68 @@ def test_session_training_batch_supports_multi_sample_shared_prefix(tmp_path):
     samples[0].turn.current_image_token_count,
     samples[1].turn.current_image_token_count,
   ]
+
+
+def test_session_training_batch_shortens_shared_prefix_after_context_diverges(tmp_path):
+  session_dir = _write_session(tmp_path / "session", steps=4)
+  samples = build_session_training_samples(
+    [session_dir],
+    tokenizer=DeterministicTextTokenizer(),
+    config=SessionTrainingBuildConfig(max_context_tokens=2048),
+  )
+  shared_len = 10
+  changed_context = (
+    tuple(samples[0].context_ids[:shared_len])
+    + (999999,)
+    + tuple(samples[1].context_ids[shared_len + 1 :])
+  )
+  changed = replace(
+    samples[1],
+    context_ids=changed_context,
+    continuous_prefix_token_count=max(shared_len + 5, samples[1].continuous_prefix_token_count),
+    history_frame_pairs=(),
+    history_frame_indices=(),
+    history_dt_bucket_indices=(),
+  )
+
+  batch = build_session_training_batch(
+    [samples[0], changed],
+    max_context_tokens=2048,
+  )
+  suffix_batch = build_continuous_suffix_batch(batch)
+
+  assert batch.continuous_prefix_lengths == (shared_len, shared_len)
+  assert batch.continuous_prefix_history_lengths == (0, 0)
+  assert suffix_batch.input_ids.shape[0] == 2
+
+
+def test_session_training_cycler_drops_stale_loaded_history_after_context_diverges(tmp_path):
+  session_dir = _write_session(tmp_path / "session", steps=4)
+  samples = build_session_training_samples(
+    [session_dir],
+    tokenizer=DeterministicTextTokenizer(),
+    config=SessionTrainingBuildConfig(max_context_tokens=2048),
+  )
+  shared_len = 10
+  changed = replace(
+    samples[1],
+    context_ids=tuple(samples[0].context_ids[:shared_len]) + (999999,) + tuple(samples[1].context_ids[shared_len + 1 :]),
+    history_frame_pairs=(),
+    history_frame_indices=(),
+    history_dt_bucket_indices=(),
+  )
+  cycler = SessionTrainingBatchCycler.from_samples(
+    [samples[0], changed],
+    max_context_tokens=2048,
+    micro_batch_size=2,
+    sequential=True,
+  )
+
+  batch = cycler.batch_for_step(0, loaded_history_start_count=99)
+
+  assert batch.continuous_prefix_lengths == (shared_len, shared_len)
+  assert batch.loaded_history_start_lengths == (0, 0)
+  assert cycler._cursor == 2
 
 
 def test_session_training_batch_can_load_only_tail_history_slots(tmp_path):

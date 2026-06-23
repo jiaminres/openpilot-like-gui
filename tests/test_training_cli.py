@@ -250,7 +250,7 @@ def test_qwen_production_session_train_uses_shared_master_store(monkeypatch, tmp
   assert captured["initial_completed_epochs"] == 1
   assert captured["initial_epoch_step"] == 0
   assert captured["metrics_total_target_steps"] == 6
-  assert callable(captured["on_epoch_complete"])
+  assert captured["on_epoch_complete"] is None
   assert callable(captured["on_fixed_step_complete"])
   assert captured["fixed_step_save_interval_steps"] == 100
   assert "start_window_index" not in captured
@@ -792,7 +792,7 @@ def test_qwen_production_session_train_applies_pinned_host_param_plan(monkeypatc
   assert "pinned_host_params_applied=bytes:0,tensors:0" in output
 
 
-def test_qwen_production_session_train_epoch_callback_saves_final_artifact(monkeypatch, tmp_path, capsys):
+def test_qwen_production_session_train_does_not_save_epoch_artifact(monkeypatch, tmp_path, capsys):
   output_dir = tmp_path / "out"
   args = build_arg_parser().parse_args(
     [
@@ -828,7 +828,7 @@ def test_qwen_production_session_train_epoch_callback_saves_final_artifact(monke
   )
 
   def fake_train(*args, **kwargs):
-    kwargs["on_epoch_complete"](1)
+    assert kwargs["on_epoch_complete"] is None
     return FakeQwenLoraResidentScheduleResult(metrics_path=kwargs["metrics_jsonl_path"])
 
   def fake_save(**kwargs):
@@ -843,11 +843,10 @@ def test_qwen_production_session_train_epoch_callback_saves_final_artifact(monke
 
   output = capsys.readouterr().out
   assert result == 0
-  assert saved[0]["artifact_type"] == cli.FULL_PRODUCTION_MODEL
-  assert saved[0]["completed_epochs"] == 1
-  assert pruned == [output_dir]
+  assert saved == []
+  assert pruned == []
   assert "qwen_production_saved_artifacts=" in output
-  assert "qwen_production_saved_artifacts_verified=[True]" in output
+  assert "qwen_production_saved_artifacts_verified=[]" in output
 
 
 def test_qwen_production_session_train_fixed_step_callback_saves_step_artifact(monkeypatch, tmp_path, capsys):
@@ -914,7 +913,7 @@ def test_qwen_production_session_train_fixed_step_callback_saves_step_artifact(m
   assert "qwen_production_fixed_step_artifact=finished,epoch:0,epoch_step:10,step:10" in output
 
 
-def test_production_base_model_master_store_loads_full_qwen_weights(monkeypatch, tmp_path):
+def test_production_base_model_loads_contiguous_bucket_store_without_resume(monkeypatch, tmp_path):
   args = build_arg_parser().parse_args(
     [
       "--backend",
@@ -928,27 +927,27 @@ def test_production_base_model_master_store_loads_full_qwen_weights(monkeypatch,
     ]
   )
   config = config_from_args(args)
-  captured = {}
+  loaded = {}
 
   monkeypatch.setattr(cli, "_resolve_production_resume_artifact", lambda resume_root: None)
+
+  def fake_load(*args, **kwargs):
+    loaded["args"] = args
+    loaded["kwargs"] = kwargs
+    return "bucket-store"
+
   monkeypatch.setattr(cli, "build_safetensors_manifest", lambda model_path: "manifest")
-
-  def fake_load(manifest, **kwargs):
-    captured["manifest"] = manifest
-    captured.update(kwargs)
-    return object()
-
   monkeypatch.setattr(cli, "load_cpu_master_store_from_safetensors", fake_load)
 
   store, source, artifact = cli._load_production_backbone_master_store(args, config, dtype=torch.bfloat16)
 
-  assert store is not None
-  assert source == "base_model"
+  assert store == "bucket-store"
+  assert source == "base_model_bucket_store"
   assert artifact is None
-  assert captured["manifest"] == "manifest"
-  assert "layer_indices" not in captured
-  assert "names" not in captured
-  assert captured["model_name_prefix"] == "qwen."
+  assert loaded["args"] == ("manifest",)
+  assert loaded["kwargs"]["layer_indices"] == range(config.schedule.num_layers)
+  assert loaded["kwargs"]["dtype"] is torch.bfloat16
+  assert loaded["kwargs"]["model_name_prefix"] == "qwen."
 
 
 def test_save_production_session_artifact_writes_verified_full_files(monkeypatch, tmp_path):

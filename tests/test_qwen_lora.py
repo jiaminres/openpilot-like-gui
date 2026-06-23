@@ -39,8 +39,10 @@ class _FakeDecoderLayer(nn.Module):
   def __init__(self, *, linear_attention: bool = False) -> None:
     super().__init__()
     if linear_attention:
+      self.layer_type = "linear_attention"
       self.linear_attn = _FakeLinearAttention()
     else:
+      self.layer_type = "full_attention"
       self.self_attn = _FakeFullAttention()
     self.mlp = _FakeMlp()
 
@@ -78,6 +80,8 @@ def test_attach_qwen_text_qkv_lora_targets_only_non_moe_qkv_projections():
   assert tuple(iter_lora_module_names(model)) == summary.module_names
   assert isinstance(model.qwen.model.language_model.layers[0].self_attn.q_proj, LoRALinear)
   assert isinstance(model.qwen.model.language_model.layers[1].linear_attn.in_proj_qkv, LoRALinear)
+  assert model.qwen.model.language_model.layers[0].self_attn.q_proj.lora_a.dtype is torch.bfloat16
+  assert model.qwen.model.language_model.layers[0].self_attn.q_proj.lora_b.dtype is torch.bfloat16
   assert not isinstance(model.qwen.model.language_model.layers[0].self_attn.o_proj, LoRALinear)
   assert not isinstance(model.qwen.model.language_model.layers[0].mlp.gate_proj, LoRALinear)
   assert summary.parameter_count == 2 * ((8 + 8) + (8 + 4) + (8 + 4) + (8 + 16))

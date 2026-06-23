@@ -17,6 +17,8 @@ from guipilot.models.qwen3_5_moe_local import (
   load_local_qwen3_5_moe_config,
   load_qwen3_5_moe_config_from_local_json,
   local_qwen3_5_moe_model_class,
+  _apply_rotary_pos_emb,
+  _expand_flash_attention_mask_for_cached_kv,
   _qwen_vision_bilinear_indices_and_weights,
   _qwen_vision_cu_seqlens,
   _qwen_vision_position_ids,
@@ -132,6 +134,22 @@ def test_local_qwen_vision_position_helpers_do_not_depend_on_hf_vision_utils() -
     ),
   )
   assert torch.equal(cu_seqlens, torch.tensor([0, 4, 8, 12], dtype=torch.int32))
+
+
+def test_text_rope_rotates_only_partial_head_dim() -> None:
+  q = torch.arange(1 * 2 * 3 * 8, dtype=torch.float32).reshape(1, 2, 3, 8)
+  k = q + 100
+  cos = torch.ones((1, 3, 4), dtype=torch.float32)
+  sin = torch.zeros((1, 3, 4), dtype=torch.float32)
+
+  q_rotated, k_rotated = _apply_rotary_pos_emb(q, k, cos, sin)
+
+  assert q_rotated.shape == q.shape
+  assert k_rotated.shape == k.shape
+  assert torch.equal(q_rotated[..., :4], q[..., :4])
+  assert torch.equal(k_rotated[..., :4], k[..., :4])
+  assert torch.equal(q_rotated[..., 4:], q[..., 4:])
+  assert torch.equal(k_rotated[..., 4:], k[..., 4:])
 
 
 def test_local_qwen_vision_position_embedding_cpu_matches_reference() -> None:
@@ -351,6 +369,21 @@ def test_local_qwen_model_root_computes_placeholder_mask_and_3d_positions(tmp_pa
   assert position_ids.shape == (3, 1, 3)
   assert position_ids[:, 0, 0].tolist() == [0, 0, 0]
   assert position_ids[:, 0, 2].tolist() == [2, 2, 2]
+
+
+def test_flash_attention_mask_expands_suffix_mask_for_cached_kv() -> None:
+  suffix_mask = torch.tensor([[1, 0, 1]], dtype=torch.long)
+
+  mask = _expand_flash_attention_mask_for_cached_kv(
+    suffix_mask,
+    batch_size=1,
+    query_length=3,
+    key_value_length=5,
+    device=torch.device("cpu"),
+  )
+
+  assert mask.dtype == torch.bool
+  assert mask.tolist() == [[True, True, True, False, True]]
 
 
 def test_local_qwen_native_visual_container_hard_requires_flash_attention(tmp_path: Path) -> None:

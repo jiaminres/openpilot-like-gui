@@ -127,6 +127,49 @@ def test_cpu_adamw_parallel_matches_torch_adamw():
   assert torch.allclose(store.tensor("second"), reference.second.detach(), atol=1e-7)
 
 
+def test_cpu_adamw_bucketed_gradients_match_parameter_path():
+  source = TwoParameterModel()
+  reference = TwoParameterModel()
+  names = ("first", "second")
+  source_store = CpuMasterParameterStore.from_model(source, dtype=torch.float32, bucket_max_bytes=1024)
+  reference_store = CpuMasterParameterStore.from_model(reference, dtype=torch.float32, pack_buckets=False)
+  source_optimizer = CpuAdamWStateStore(
+    source_store,
+    names,
+    CpuAdamWConfig(learning_rate=1e-3, weight_decay=0.0, update_chunk_numel=2),
+  )
+  reference_optimizer = CpuAdamWStateStore(
+    reference_store,
+    names,
+    CpuAdamWConfig(learning_rate=1e-3, weight_decay=0.0, update_chunk_numel=2),
+  )
+  gradients = {
+    "first": torch.tensor([[0.125, -0.25]], dtype=torch.bfloat16),
+    "second": torch.tensor([[0.5, -0.75]], dtype=torch.bfloat16),
+  }
+
+  bucket_storages = {}
+  bucket_index = source_store.bucket_indices_for_names(names)[0]
+  bucket_storage = torch.empty(source_store.bucket_storage(bucket_index).numel() // 4, dtype=torch.bfloat16)
+  for spec in source_store.bucket_tensor_specs(bucket_index):
+    offset = spec.offset_bytes // 4
+    bucket_storage[offset: offset + spec.numel].view(spec.shape).copy_(gradients[spec.name])
+  bucket_storages[bucket_index] = bucket_storage
+
+  source_summary = source_optimizer.apply_bucketed_gradients_parallel(
+    gradients,
+    gradient_bucket_storages=bucket_storages,
+    max_workers=2,
+  )
+  reference_summary = reference_optimizer.apply_gradients_parallel(gradients, max_workers=2)
+
+  assert source_summary.updated_params == reference_summary.updated_params == 4
+  assert source_summary.step == reference_summary.step == 1
+  assert source_optimizer._bucket_exp_avg_flat
+  assert torch.allclose(source_store.tensor("first"), reference_store.tensor("first"), atol=1e-7)
+  assert torch.allclose(source_store.tensor("second"), reference_store.tensor("second"), atol=1e-7)
+
+
 def test_cpu_adamw_bf16_gradient_updates_match_fp32_state_formula():
   source = SingleParameterModel().to(dtype=torch.bfloat16)
   store = CpuMasterParameterStore.from_model(source, dtype=torch.bfloat16)

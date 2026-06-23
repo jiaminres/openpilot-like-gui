@@ -39,7 +39,7 @@ class LoRALinear(nn.Module):
             *,
             rank: int,
             alpha: float | None = None,
-            lora_dtype: torch.dtype = torch.float32,
+            lora_dtype: torch.dtype = torch.bfloat16,
     ) -> None:
         # 先初始化 nn.Module，随后才能注册复用的 base 参数和新增 LoRA 参数。
         super().__init__()
@@ -58,24 +58,27 @@ class LoRALinear(nn.Module):
 
         # LoRA 缩放遵循 alpha/rank 规则；alpha 默认等于 rank，此时初始缩放为 1。
         self.rank = int(rank)
+
         self.alpha = float(rank if alpha is None else alpha)
+
         self.scaling = self.alpha / float(self.rank)
 
-        # lora_a: [rank, in_features]，把输入 hidden 投影到低秩空间。
+        # lora_a: [rank, in_features]，把输入 hidden 投影到低秩空间；设备侧默认 bf16。
         self.lora_a = nn.Parameter(torch.empty((self.rank, self.in_features), dtype=lora_dtype))
 
-        # lora_b: [out_features, rank]，把低秩空间投回原 Linear 输出维度。
+        # lora_b: [out_features, rank]，把低秩空间投回原 Linear 输出维度；CPU master 另存 fp32。
         self.lora_b = nn.Parameter(torch.empty((self.out_features, self.rank), dtype=lora_dtype))
 
         # A 随机、B 置零，使初始 LoRA delta 精确为 0，不改变 base 模型初始输出。
         nn.init.kaiming_uniform_(self.lora_a, a=math.sqrt(5))
+
         nn.init.zeros_(self.lora_b)
 
     def forward(self, input_tensor: torch.Tensor) -> torch.Tensor:
         # base_output: [..., in_features] -> [..., out_features]，走冻结 base 权重。
         base_output = F.linear(input_tensor, self.weight, self.bias)
 
-        # LoRA 分支使用 LoRA 参数 dtype 计算，生产默认 fp32，避免低秩更新精度过低。
+        # LoRA 分支使用设备侧 LoRA 参数 dtype 计算；CPU master/Adam 状态在 optimizer 内保持 fp32。
         lora_input = input_tensor.to(dtype=self.lora_a.dtype)
 
         # lora_hidden: [..., in_features] -> [..., rank]。
@@ -132,21 +135,19 @@ def attach_qwen_text_qkv_lora(
         raise ValueError("LoRA rank must be positive")
 
     # GuiVLAModel 中 Qwen 文本层路径固定为 qwen.model.language_model.layers。
-    text_model = getattr(getattr(getattr(model, "qwen", None), "model", None), "language_model", None)
-    if text_model is None:
-        raise ValueError("Qwen text model is required before attaching LoRA")
+    text_model = model.qwen.model.language_model
 
     # layers 是 Qwen decoder layer 列表。
-    layers = getattr(text_model, "layers", None)
-    if layers is None:
-        raise ValueError("Qwen text model has no decoder layers")
+    layers = text_model.layers
 
     # attached 收集成功挂载 LoRA 的模块全名。
     attached: list[str] = []
+
     for layer_index, layer in enumerate(layers):
         # full_attention 层暴露独立 q/k/v projection。
-        self_attn = getattr(layer, "self_attn", None)
-        if isinstance(self_attn, nn.Module):
+        if layer.layer_type == "full_attention":
+            self_attn = layer.self_attn
+
             for projection_name in ("q_proj", "k_proj", "v_proj"):
                 _replace_linear_with_lora(
                     self_attn,
@@ -161,8 +162,8 @@ def attach_qwen_text_qkv_lora(
             continue
 
         # linear_attention 层使用一个 packed qkv projection：in_proj_qkv。
-        linear_attn = getattr(layer, "linear_attn", None)
-        if isinstance(linear_attn, nn.Module):
+        if layer.layer_type == "linear_attention":
+            linear_attn = layer.linear_attn
             _replace_linear_with_lora(
                 linear_attn,
                 "in_proj_qkv",
@@ -170,6 +171,9 @@ def attach_qwen_text_qkv_lora(
                 rank=rank,
                 attached=attached,
             )
+            continue
+
+        raise RuntimeError(f"Unsupported Qwen layer_type for LoRA attachment: {layer.layer_type}")
 
     # 没有任何目标模块说明模型结构不符合当前 LoRA 训练策略。
     if not attached:
@@ -192,7 +196,7 @@ def _replace_linear_with_lora(
         attached: list[str],
 ) -> None:
     # 目标属性必须是 nn.Linear，或者已经挂载过的 LoRALinear。
-    projection = getattr(parent, attribute_name, None)
+    projection = getattr(parent, attribute_name)
 
     # 已经是 LoRALinear 时，允许同 rank 重入，便于 resume 或测试重复调用。
     if isinstance(projection, LoRALinear):

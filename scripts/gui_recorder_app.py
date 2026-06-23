@@ -234,6 +234,7 @@ def build_production_training_command(
   full_save_interval_steps: str,
   learning_rate: str,
   lora_rank: str = "2816",
+  gradient_accumulation_steps: str = "1",
 ) -> tuple[list[str], Path]:
   if not session_dirs:
     raise ValueError("至少选择一个 session 目录")
@@ -259,6 +260,8 @@ def build_production_training_command(
     str(continuous_cache_block_size_tokens),
     "--micro-batch-size",
     str(micro_batch_size),
+    "--gradient-accumulation-steps",
+    str(gradient_accumulation_steps),
     "--lora-rank",
     str(lora_rank),
     "--supervision-policy",
@@ -331,6 +334,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
   parser.add_argument("--training-max-resident-parameter-gb", type=float, default=0.0)
   parser.add_argument("--training-full-save-interval-steps", type=int, default=None)
   parser.add_argument("--training-micro-batch-size", type=int, default=None)
+  parser.add_argument("--training-gradient-accumulation-steps", type=int, default=None)
   parser.add_argument("--training-lora-rank", type=int, default=None)
   parser.add_argument("--training-supervision-policy", choices=("all", "keyframes"), default="keyframes")
   parser.add_argument("--training-debug-profile", action="store_true")
@@ -1012,6 +1016,7 @@ def run_desktop_app(args: argparse.Namespace) -> None:
       self.training_learning_rate = tk.StringVar(value="0.00001")
       self.training_continuous_cache_block_size = tk.StringVar(value="128")
       self.training_micro_batch_size = tk.StringVar(value=str(args.training_micro_batch_size or 4))
+      self.training_gradient_accumulation_steps = tk.StringVar(value=str(args.training_gradient_accumulation_steps or 1))
       self.training_lora_rank = tk.StringVar(value=str(args.training_lora_rank or 2816))
       self.training_supervision_policy = tk.StringVar(value=str(args.training_supervision_policy or "keyframes"))
       self.training_debug_profile = tk.BooleanVar(value=bool(args.training_debug_profile))
@@ -1560,7 +1565,10 @@ def run_desktop_app(args: argparse.Namespace) -> None:
       batch = tk.Frame(rail_inner, background="#FFFFFF")
       batch.pack(fill=tk.X, pady=(0, 8))
       self._record_small_entry(batch, "Micro batch", self.training_micro_batch_size, 0)
-      self._record_small_entry(batch, "Full save", self.training_full_save_interval_steps, 1)
+      self._record_small_entry(batch, "Grad accum", self.training_gradient_accumulation_steps, 1)
+      save_row = tk.Frame(rail_inner, background="#FFFFFF")
+      save_row.pack(fill=tk.X, pady=(0, 8))
+      self._record_small_entry(save_row, "Full save", self.training_full_save_interval_steps, 0)
       self._record_label(rail_inner, "LoRA rank")
       self._record_entry(rail_inner, self.training_lora_rank).pack(fill=tk.X, pady=(0, 8))
 
@@ -2020,6 +2028,7 @@ def run_desktop_app(args: argparse.Namespace) -> None:
         max_resident_parameter_gb=self.training_max_resident_parameter_gb.get(),
         continuous_cache_block_size_tokens=self.training_continuous_cache_block_size.get(),
         micro_batch_size=self.training_micro_batch_size.get(),
+        gradient_accumulation_steps=self.training_gradient_accumulation_steps.get(),
         lora_rank=self.training_lora_rank.get(),
         supervision_policy=self.training_supervision_policy.get(),
         full_save_interval_steps=self.training_full_save_interval_steps.get(),

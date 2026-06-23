@@ -346,15 +346,7 @@ class GuiVLAModel(nn.Module):
             )
 
         # resident 路径保持原来的显式逐层管理逻辑，确保 resident_controller 能逐层 materialize/evict。
-        text_model = getattr(getattr(qwen, "model", None), "language_model", None)
-        if text_model is None:
-            # 没有语言模型主体无法执行 VLA 前向。
-            raise TypeError("model.qwen must expose model.language_model")
-
-        # Qwen MoE/线性注意力实现必须具有 rotary_emb 和 _update_linear_attn_mask。
-        if not (hasattr(text_model, "rotary_emb") and hasattr(text_model, "_update_linear_attn_mask")):
-            # 旧轻量替身 fallback 已移除；生产路径必须使用项目本地 Qwen3.5/3.6 MoE 实现。
-            raise TypeError("model.qwen must expose the production Qwen3.5/3.6 MoE text runtime")
+        text_model = qwen.model.language_model
 
         # runtime 封装当前 Qwen cache/mask helper，模型 forward 不直接依赖 Transformers 内部模块路径。
         runtime = require_qwen3_5_moe_runtime()
@@ -405,9 +397,9 @@ class GuiVLAModel(nn.Module):
         # position_embeddings 是 rotary_emb 输出，供每层 attention 使用。
         position_embeddings = runtime.rotary_position_embeddings(text_model, hidden_states, rope_position_ids)
         # layer_types 指示每层 full_attention/linear_attention。
-        layer_types = tuple(getattr(config, "layer_types", ()))
+        layer_types = tuple(config.layer_types)
         # num_layers 是实际执行的 decoder layer 数量。
-        num_layers = int(getattr(config, "num_hidden_layers"))
+        num_layers = int(config.num_hidden_layers)
 
         # 按层顺序显式执行 decoder layer，并在每层前通知 resident manager。
         for layer_index, decoder_layer in enumerate(text_model.layers[:num_layers]):
@@ -416,8 +408,7 @@ class GuiVLAModel(nn.Module):
                 resident_controller.ensure_layer_resident(layer_index)
 
             # layer_type 决定使用 full attention mask 还是 linear attention mask。
-            layer_type = layer_types[layer_index] if layer_types else getattr(decoder_layer, "layer_type",
-                                                                              "full_attention")
+            layer_type = layer_types[layer_index]
             layer_mask = linear_attn_mask if layer_type == "linear_attention" else causal_mask
             # decoder_layer_forward 输入/输出均为 [B, T, D_qwen]。
             hidden_states = runtime.decoder_layer_forward(
@@ -479,7 +470,7 @@ def prepare_gui_vla_inputs_embeds(
     )
     # qwen_model 是 Qwen wrapper 内部模型，提供 placeholder mask 和 3D position。
     qwen = model.qwen
-    qwen_model = getattr(qwen, "model", None)
+    qwen_model = qwen.model
 
     # pixel_values 存在时，需要编码 Qwen native 当前图像。
     if pixel_values is not None:

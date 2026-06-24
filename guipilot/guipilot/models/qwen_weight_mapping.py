@@ -11,10 +11,13 @@ class QwenWeightNameMapping:
     # model_prefix 是 GuiVLAModel 包装后 Qwen 子模块在 model.named_parameters() 中的前缀。
     model_prefix: str = "qwen."
 
-    # qwen_visual_resident_prefix 是 resident state 中 Qwen 原生视觉塔的局部前缀。
+    # qwen_visual_resident_prefix 是项目 resident ModuleDict/state_dict 中的视觉塔前缀。
+    # 例如 _build_resident_non_backbone_modules() 把 model.qwen.model.visual 挂成
+    # modules["qwen_visual"]，所以保存到 gui_resident_modules.safetensors 后名字是 qwen_visual.*。
     qwen_visual_resident_prefix: str = "qwen_visual."
 
-    # qwen_visual_external_prefix 是外部/base Qwen safetensors 中视觉塔的参数前缀。
+    # qwen_visual_external_prefix 是外部/base Qwen safetensors 中同一视觉塔的原始前缀。
+    # 例如 base 权重文件中视觉塔名字是 model.visual.*，导出全量 Qwen 权重时需要写回这个命名空间。
     qwen_visual_external_prefix: str = "model.visual."
 
     def model_parameter_name(self, external_name: str) -> str:
@@ -37,19 +40,20 @@ class QwenWeightNameMapping:
 
     def resident_qwen_visual_name_to_model_parameter(self, resident_name: str) -> str | None:
         # resident_name 来自 gui_resident_modules.safetensors，例如 qwen_visual.patch_embed.proj.weight。
+        # 它表示“训练后的 resident 视觉塔参数”，不是 base safetensors 中的原始名字。
         resident_name = str(resident_name)
 
         # 只处理 Qwen 原生视觉塔 resident 参数，memory_encoder/memory_bridge 返回 None。
         if not resident_name.startswith(self.qwen_visual_resident_prefix):
             return None
 
-        # local_suffix 是 qwen_visual. 后的视觉塔内部参数名。
+        # local_suffix 是 qwen_visual. 后的视觉塔内部参数名，两个命名空间共用这段后缀。
         local_suffix = resident_name[len(self.qwen_visual_resident_prefix):]
 
-        # 外部视觉塔参数位于 model.visual.*。
+        # 外部视觉塔参数位于 model.visual.*，因此把 resident 前缀替换回 external 前缀。
         external_name = f"{self.qwen_visual_external_prefix}{local_suffix}"
 
-        # 再映射到 GuiVLAModel 参数名 qwen.model.visual.*。
+        # 再映射到 GuiVLAModel 参数名 qwen.model.visual.*，用于覆盖 CPU master store / 导出全量权重。
         return self.model_parameter_name(external_name)
 
 

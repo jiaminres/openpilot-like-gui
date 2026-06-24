@@ -293,30 +293,6 @@ def test_resident_manager_runs_post_materialize_hook_on_working_copy_only():
   assert not torch.allclose(active.store.tensor(name), torch.full((2, 2), 7.0))
 
 
-def test_resident_manager_rejects_window_over_materialized_limit():
-  source = FakeWrappedQwen()
-  target = FakeWrappedQwen()
-  target.model.language_model.layers[0] = nn.Linear(2, 2, bias=False, device="meta")
-  manager = LayerWindowResidentManager(
-    target,
-    make_schedule(),
-    make_store_factory(source),
-    device="cpu",
-    dtype=torch.float32,
-    max_materialized_bytes=1,
-  )
-
-  try:
-    manager.materialize_window(0)
-  except RuntimeError as exc:
-    assert "exceeds configured materialized limit" in str(exc)
-  else:
-    raise AssertionError("Expected resident manager to reject over-budget window")
-
-  assert manager.active is None
-  assert dict(target.named_parameters())["model.language_model.layers.0.weight"].is_meta is True
-
-
 def test_multi_resident_manager_keeps_multiple_windows_resident():
   source = FakeWrappedQwen()
   target = FakeWrappedQwen()
@@ -557,27 +533,3 @@ def test_multi_resident_manager_evict_except_keeps_train_window():
   assert manager.active_windows == (1,)
   assert dict(target.named_parameters())["model.language_model.layers.1.weight"].is_meta is False
 
-
-def test_multi_resident_manager_enforces_total_materialized_limit():
-  source = FakeWrappedQwen()
-  target = FakeWrappedQwen()
-  target.model.language_model.layers[0] = nn.Linear(2, 2, bias=False, device="meta")
-  target.model.language_model.layers[1] = nn.Linear(2, 2, bias=False, device="meta")
-  manager = MultiLayerWindowResidentManager(
-    target,
-    make_schedule(),
-    make_store_factory(source),
-    device="cpu",
-    dtype=torch.float32,
-    max_materialized_bytes=16,
-  )
-
-  manager.materialize_window(0)
-  try:
-    manager.materialize_window(1)
-  except RuntimeError as exc:
-    assert "Resident windows exceed configured materialized limit" in str(exc)
-  else:
-    raise AssertionError("Expected total resident limit to reject second window")
-
-  assert manager.active_windows == (0,)

@@ -1401,6 +1401,27 @@ def test_resident_non_backbone_training_includes_native_visual_when_available():
   assert model.qwen.model.visual.weight.grad is None
 
 
+def test_resident_non_backbone_training_rejects_meta_gui_modules():
+  model = FakeGuiVLAWithNativeVisual()
+  with torch.device("meta"):
+    memory_encoder = torch.nn.Linear(2, 2, bias=False)
+    memory_bridge = torch.nn.Linear(2, 2, bias=False)
+  model.memory_encoder = memory_encoder
+  model.memory_bridge = memory_bridge
+
+  try:
+    _prepare_resident_non_backbone_training(
+      model,
+      device=torch.device("cpu"),
+      dtype=torch.float32,
+      learning_rate=1e-3,
+    )
+  except RuntimeError as exc:
+    assert "GUI visual modules must be materialized" in str(exc)
+  else:
+    raise AssertionError("Expected resident training prep to reject meta GUI modules")
+
+
 def test_qwen_schedule_runs_one_segment_without_train_windows(monkeypatch, tmp_path):
   schedule = TrainingScheduleConfig(
     num_layers=4,

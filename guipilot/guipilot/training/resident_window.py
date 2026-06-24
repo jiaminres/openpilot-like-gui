@@ -121,8 +121,6 @@ class LayerWindowResidentManager:
     device: torch.device | str = "cuda",
     dtype: torch.dtype = torch.bfloat16,
     non_blocking: bool = True,
-    max_materialized_bytes: int | None = None,
-    cuda_safety_margin_bytes: int = 1 * 1024**3,
     post_materialize: PostMaterializeHook | None = None,
     use_parameter_transfer_slots: bool = False,
     parameter_transfer_pool: LayerParameterTransferPool | None = None,
@@ -141,10 +139,6 @@ class LayerWindowResidentManager:
     self.dtype = dtype
     # non_blocking 控制普通 load_to_model/sync_from_model 是否尝试异步 copy。
     self.non_blocking = non_blocking
-    # max_materialized_bytes 是单窗口驻留参数上限。
-    self.max_materialized_bytes = max_materialized_bytes
-    # cuda_safety_margin_bytes 是 materialize 前要求保留的 CUDA 空闲余量。
-    self.cuda_safety_margin_bytes = cuda_safety_margin_bytes
     # post_materialize 可在参数加载后执行 QAT 等处理。
     self.post_materialize = post_materialize
     # use_parameter_transfer_slots 控制是否通过 H2D slot pool 加载参数。
@@ -201,10 +195,6 @@ class LayerWindowResidentManager:
     store, plan = self.store_factory(window)
     # load_seconds 是 CPU master store 构造耗时。
     load_seconds = perf_counter() - load_started
-    # expected_bytes 是预计 materialize 到设备的参数字节数。
-    expected_bytes = _expected_materialized_bytes(store, plan, self.dtype)
-    # materialize 前检查显存/上限是否足够。
-    self._assert_materialize_fits(expected_bytes)
 
     # materialize_started 统计参数进设备的耗时。
     materialize_started = perf_counter()
@@ -335,40 +325,6 @@ class LayerWindowResidentManager:
     # close 等价于释放当前 active。
     self.evict_active()
 
-  def _assert_materialize_fits(self, expected_bytes: int) -> None:
-    # 配置了单窗口驻留上限时先检查逻辑预算。
-    if self.max_materialized_bytes is not None and expected_bytes > self.max_materialized_bytes:
-      # 超过上限直接拒绝 materialize。
-      raise RuntimeError(
-        "Resident window exceeds configured materialized limit: "
-        f"expected={expected_bytes} limit={self.max_materialized_bytes}"
-      )
-
-    # CPU 路径不做 CUDA 显存检查。
-    if self.device.type != "cuda":
-      # 直接通过。
-      return
-    # free_bytes 是驱动口径当前空闲显存。
-    free_bytes, _ = torch.cuda.mem_get_info(self.device)
-    # required_bytes = 预计参数字节 + 安全余量。
-    required_bytes = expected_bytes + max(self.cuda_safety_margin_bytes, 0)
-    # 空闲不足时先尝试清 PyTorch cache。
-    if required_bytes > free_bytes:
-      # 释放 caching allocator 中可释放 block。
-      torch.cuda.empty_cache()
-      # 同步当前 stream，确保释放可见。
-      torch.cuda.current_stream(self.device).synchronize()
-      # 重新读取空闲显存。
-      free_bytes, _ = torch.cuda.mem_get_info(self.device)
-    # 清 cache 后仍不足则报错。
-    if required_bytes > free_bytes:
-      # 错误消息附带 PyTorch 和驱动显存口径。
-      raise RuntimeError(
-        "Resident window does not fit current CUDA free memory: "
-        f"expected={expected_bytes} safety_margin={self.cuda_safety_margin_bytes} free={free_bytes}"
-        f"{_cuda_memory_debug_fields(self.device)}"
-      )
-
 
 class MultiLayerWindowResidentManager:
   """管理多个可同时驻留或预取的主干 layer windows。"""
@@ -382,8 +338,6 @@ class MultiLayerWindowResidentManager:
     device: torch.device | str = "cuda",
     dtype: torch.dtype = torch.bfloat16,
     non_blocking: bool = True,
-    max_materialized_bytes: int | None = None,
-    cuda_safety_margin_bytes: int = 1 * 1024**3,
     post_materialize: PostMaterializeHook | None = None,
     use_parameter_transfer_slots: bool = False,
     parameter_transfer_pool: LayerParameterTransferPool | None = None,
@@ -402,10 +356,6 @@ class MultiLayerWindowResidentManager:
     self.dtype = dtype
     # non_blocking 控制普通 copy 是否非阻塞。
     self.non_blocking = non_blocking
-    # max_materialized_bytes 是多窗口总驻留预算。
-    self.max_materialized_bytes = max_materialized_bytes
-    # cuda_safety_margin_bytes 是每次新增窗口前要求的显存余量。
-    self.cuda_safety_margin_bytes = cuda_safety_margin_bytes
     # post_materialize 是参数加载后的钩子。
     self.post_materialize = post_materialize
     # use_parameter_transfer_slots 控制是否走 H2D slot pool。
@@ -530,8 +480,6 @@ class MultiLayerWindowResidentManager:
     load_seconds = perf_counter() - load_started
     # expected_bytes 是该窗口预计新增驻留字节。
     expected_bytes = _expected_materialized_bytes(store, plan, self.dtype)
-    # 检查多窗口总预算和当前显存是否足够。
-    self._assert_materialize_fits(expected_bytes)
 
     # materialize_started 统计参数进入设备耗时。
     materialize_started = perf_counter()
@@ -628,8 +576,6 @@ class MultiLayerWindowResidentManager:
     load_seconds = perf_counter() - load_started
     # expected_bytes 是该预取窗口预计驻留字节。
     expected_bytes = _expected_materialized_bytes(store, plan, self.dtype)
-    # 预取也要占用未来驻留预算。
-    self._assert_materialize_fits(expected_bytes)
 
     # 发起 H2D transfer，但不等待 ready。
     transfer_pool, transfer_results = _load_store_with_transfer_slots(
@@ -799,46 +745,6 @@ class MultiLayerWindowResidentManager:
     # 返回释放统计。
     return stats
 
-  def _assert_materialize_fits(self, additional_bytes: int) -> None:
-    # expected_total 是已有 active/prefetched 加上本次新增后的预计驻留字节。
-    expected_total = self.expected_materialized_bytes + additional_bytes
-    # 配置了总驻留上限时先做逻辑检查。
-    if self.max_materialized_bytes is not None and expected_total > self.max_materialized_bytes:
-      # 超过总上限直接拒绝新增窗口。
-      raise RuntimeError(
-        "Resident windows exceed configured materialized limit: "
-        f"expected_total={expected_total} limit={self.max_materialized_bytes}"
-      )
-    # CPU 路径不需要 CUDA 显存检查。
-    if self.device.type != "cuda":
-      # 直接通过。
-      return
-    # free_bytes 是当前驱动口径空闲显存。
-    free_bytes, _ = torch.cuda.mem_get_info(self.device)
-    # required_bytes 只针对本次新增窗口和安全余量。
-    required_bytes = additional_bytes + max(self.cuda_safety_margin_bytes, 0)
-    # 空闲不足时尝试清理 PyTorch cache。
-    if required_bytes > free_bytes:
-      # 释放 caching allocator 可回收显存。
-      torch.cuda.empty_cache()
-      # 同步当前 stream，确保释放可见。
-      torch.cuda.current_stream(self.device).synchronize()
-      # 重新读取空闲显存。
-      free_bytes, _ = torch.cuda.mem_get_info(self.device)
-    # 清理后仍不足则报错。
-    if required_bytes > free_bytes:
-      # 错误包含 active/prefetched 窗口和 transfer slot 状态。
-      raise RuntimeError(
-        "Resident window does not fit current CUDA free memory: "
-        f"additional={additional_bytes} safety_margin={self.cuda_safety_margin_bytes} free={free_bytes}"
-        f" expected_materialized={self.expected_materialized_bytes}"
-        f" active_windows={self.active_windows}"
-        f" prefetched_windows={self.prefetched_windows}"
-        f" free_parameter_transfer_slots={self.free_parameter_transfer_slots}"
-        f"{_cuda_memory_debug_fields(self.device)}"
-      )
-
-
 class _LazyParameterBucketWindow:
   def __init__(
     self,
@@ -870,7 +776,6 @@ class _LazyParameterBucketWindow:
     store, plan = self.manager.store_factory(self.window)
     load_seconds = perf_counter() - load_started
     expected_bytes = _expected_materialized_bytes(store, plan, self.manager.dtype)
-    self.manager._assert_materialize_fits(expected_bytes)
     self.manager._expected_bytes_by_window[window_index] = expected_bytes
     self._visible_bucket_indices = store.visible_bucket_indices()
     self._bucket_position = {bucket_index: position for position, bucket_index in enumerate(self._visible_bucket_indices)}
@@ -1160,9 +1065,6 @@ def build_qwen_safetensors_resident_manager(
   schedule: TrainingScheduleConfig = TrainingScheduleConfig(),
   device: torch.device | str = "cuda",
   dtype: torch.dtype = torch.bfloat16,
-  pin_backbone_layers: int = 0,
-  max_materialized_bytes: int | None = None,
-  cuda_safety_margin_bytes: int = 1 * 1024**3,
   post_materialize: PostMaterializeHook | None = None,
   use_parameter_transfer_slots: bool = False,
   parameter_transfer_pool: LayerParameterTransferPool | None = None,
@@ -1173,11 +1075,9 @@ def build_qwen_safetensors_resident_manager(
   return LayerWindowResidentManager(
     model,
     schedule,
-    _qwen_store_factory(manifest, dtype=dtype, pin_backbone_layers=pin_backbone_layers),
+    _qwen_store_factory(manifest, dtype=dtype),
     device=device,
     dtype=dtype,
-    max_materialized_bytes=max_materialized_bytes,
-    cuda_safety_margin_bytes=cuda_safety_margin_bytes,
     post_materialize=post_materialize,
     use_parameter_transfer_slots=use_parameter_transfer_slots,
     parameter_transfer_pool=parameter_transfer_pool,
@@ -1191,10 +1091,7 @@ def build_qwen_safetensors_multi_resident_manager(
   schedule: TrainingScheduleConfig = TrainingScheduleConfig(),
   device: torch.device | str = "cuda",
   dtype: torch.dtype = torch.bfloat16,
-  pin_backbone_layers: int = 0,
   override_store: CpuMasterParameterStore | None = None,
-  max_materialized_bytes: int | None = None,
-  cuda_safety_margin_bytes: int = 1 * 1024**3,
   post_materialize: PostMaterializeHook | None = None,
   use_parameter_transfer_slots: bool = False,
   parameter_transfer_pool: LayerParameterTransferPool | None = None,
@@ -1205,11 +1102,9 @@ def build_qwen_safetensors_multi_resident_manager(
   return MultiLayerWindowResidentManager(
     model,
     schedule,
-    _qwen_store_factory(manifest, dtype=dtype, pin_backbone_layers=pin_backbone_layers, override_store=override_store),
+    _qwen_store_factory(manifest, dtype=dtype, override_store=override_store),
     device=device,
     dtype=dtype,
-    max_materialized_bytes=max_materialized_bytes,
-    cuda_safety_margin_bytes=cuda_safety_margin_bytes,
     post_materialize=post_materialize,
     use_parameter_transfer_slots=use_parameter_transfer_slots,
     parameter_transfer_pool=parameter_transfer_pool,
@@ -1220,7 +1115,6 @@ def _qwen_store_factory(
   manifest: SafetensorsModelManifest,
   *,
   dtype: torch.dtype,
-  pin_backbone_layers: int,
   override_store: CpuMasterParameterStore | None = None,
 ) -> WindowStoreFactory:
   # factory 延迟到具体 window materialize 时才加载对应层参数。
@@ -1248,7 +1142,6 @@ def _qwen_store_factory(
       layer_indices=window.layer_indices,
       dtype=dtype,
       model_name_prefix="qwen.",
-      pin_backbone_layers=pin_backbone_layers,
     )
     # 返回 store 和 load plan。
     return store, plan

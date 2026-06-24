@@ -328,15 +328,9 @@ def test_qwen_production_session_train_passes_resident_parameter_limit(monkeypat
   result = cli._run_qwen_production_session_train_backend(args, config)
 
   output = capsys.readouterr().out
-  expected_limit = cli._resident_parameter_materialization_limit_bytes(
-    SimpleNamespace(schedule=captured["schedule"]),
-    master_store,
-  )
   assert result == 0
   assert captured["master_parameter_store"] is master_store
-  assert captured["max_materialized_bytes"] == expected_limit
-  assert expected_limit > 0
-  assert "resident_materialization_limit_bytes:" in output
+  assert "resident_bucket_slots:" in output
 
 
 def test_qwen_production_session_train_resumes_from_current_epoch_step(monkeypatch, tmp_path):

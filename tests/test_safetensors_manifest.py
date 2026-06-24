@@ -4,7 +4,7 @@ import torch
 from safetensors.torch import save_file
 
 from guipilot.models.qwen_weight_mapping import QwenWeightNameMapping
-from guipilot.training import build_safetensors_manifest, load_cpu_master_store_from_safetensors
+from guipilot.training import ParameterSpec, build_safetensors_manifest, load_cpu_master_store_from_safetensors
 
 
 def write_fake_sharded_model(tmp_path):
@@ -47,6 +47,33 @@ def test_build_safetensors_manifest_reads_shapes_layers_and_qat_targets(tmp_path
   assert expert.layer_index == 0
   assert expert.is_qat_target is True
   assert lm_head.layer_index is None
+
+
+def test_build_safetensors_manifest_orders_backbone_by_execution(tmp_path):
+  tensors = {
+    "model.language_model.layers.10.mlp.experts.down_proj": torch.zeros(1, dtype=torch.float32),
+    "model.language_model.layers.2.mlp.experts.down_proj": torch.zeros(1, dtype=torch.float32),
+    "model.language_model.layers.2.self_attn.q_proj.weight": torch.zeros((1, 1), dtype=torch.float32),
+    "model.language_model.layers.2.input_layernorm.weight": torch.ones(1, dtype=torch.float32),
+  }
+  save_file(tensors, tmp_path / "model-00001-of-00001.safetensors", metadata={"format": "pt"})
+  with (tmp_path / "model.safetensors.index.json").open("w", encoding="utf-8") as f:
+    json.dump(
+      {
+        "metadata": {"total_size": 0},
+        "weight_map": {name: "model-00001-of-00001.safetensors" for name in tensors},
+      },
+      f,
+    )
+
+  manifest = build_safetensors_manifest(tmp_path)
+
+  assert manifest.names == (
+    "model.language_model.layers.2.input_layernorm.weight",
+    "model.language_model.layers.2.self_attn.q_proj.weight",
+    "model.language_model.layers.2.mlp.experts.down_proj",
+    "model.language_model.layers.10.mlp.experts.down_proj",
+  )
 
 
 def test_manifest_selects_entries_by_layer_and_shard(tmp_path):
@@ -107,6 +134,47 @@ def test_load_cpu_master_store_from_safetensors_uses_qwen_name_mapping(tmp_path)
 
   assert store.names == ("local_qwen.lm_head.weight",)
   assert torch.equal(store.tensor("local_qwen.lm_head.weight"), torch.zeros(3, 4, dtype=torch.float32))
+
+
+def test_load_cpu_master_store_from_safetensors_accepts_extra_model_specs_and_loaders(tmp_path):
+  manifest = build_safetensors_manifest(write_fake_sharded_model(tmp_path))
+
+  store = load_cpu_master_store_from_safetensors(
+    manifest,
+    names=["lm_head.weight"],
+    dtype=torch.float32,
+    extra_model_specs={
+      "memory_encoder.weight": ParameterSpec(
+        name="memory_encoder.weight",
+        shape=(2, 3),
+        dtype=torch.float32,
+        numel=6,
+        layer_index=None,
+        pinned=False,
+      ),
+      "memory_bridge.weight": ParameterSpec(
+        name="memory_bridge.weight",
+        shape=(3, 2),
+        dtype=torch.float32,
+        numel=6,
+        layer_index=None,
+        pinned=False,
+      ),
+    },
+    extra_model_loaders={
+      "memory_encoder.weight": lambda: torch.ones((2, 3), dtype=torch.float32),
+      "memory_bridge.weight": lambda: torch.full((3, 2), 2.0, dtype=torch.float32),
+    },
+  )
+
+  assert store.names == (
+    "memory_encoder.weight",
+    "memory_bridge.weight",
+    "qwen.lm_head.weight",
+  )
+  assert torch.equal(store.tensor("memory_encoder.weight"), torch.ones((2, 3), dtype=torch.float32))
+  assert torch.equal(store.tensor("memory_bridge.weight"), torch.full((3, 2), 2.0, dtype=torch.float32))
+  assert any("memory_encoder.weight" in bucket.names for bucket in store.bucket_layout.buckets)
 
 
 def test_qwen_weight_name_mapping_round_trips_external_and_resident_names():

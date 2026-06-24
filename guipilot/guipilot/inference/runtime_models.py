@@ -70,7 +70,6 @@ def build_runtime_model(
   checkpoint_path: str | Path | None = None,
   model_path: str | Path = DEFAULT_QWEN36_LOCAL_PATH,
   qwen_resident_chunk_layers: int = 6,
-  cuda_safety_margin_gb: float = 5.0,
 ) -> RuntimeModelHandle:
   # 生产 runtime 暂不允许外部 checkpoint_path 注入，避免旧 checkpoint 语义混入当前路径。
   if checkpoint_path is not None:
@@ -87,7 +86,6 @@ def build_runtime_model(
       model_path=model_path,
       device=device,
       qwen_resident_chunk_layers=qwen_resident_chunk_layers,
-      cuda_safety_margin_gb=cuda_safety_margin_gb,
     )
     # vision 配置决定 live 输入尺寸；当前预处理期望录制区域按 2x 缩放到模型输入。
     vision = GuiVLAModelConfig().vision
@@ -154,7 +152,6 @@ class GuiVLARuntimeModel:
     device: str | torch.device = "cuda",
     dtype: torch.dtype = torch.bfloat16,
     qwen_resident_chunk_layers: int = 6,
-    cuda_safety_margin_gb: float = 5.0,
   ) -> None:
     # resident chunk 层数必须为正，推理时至少要能 materialize 一层 Qwen 主干。
     if qwen_resident_chunk_layers <= 0:
@@ -181,9 +178,6 @@ class GuiVLARuntimeModel:
     # _closed 防止 close 后继续使用已释放 resident manager。
     self._closed = False
 
-    # safety_margin_bytes 传给 resident 加载路径，避免一次 materialize 占满显存。
-    safety_margin_bytes = int(cuda_safety_margin_gb * 1024**3)
-
     # 构造 meta 模型骨架，真实权重由 resident manager 和非主干加载器填充。
     self.model = GuiVLAModel.from_config_on_meta(
       model_path=self.model_path,
@@ -196,7 +190,6 @@ class GuiVLARuntimeModel:
       device=self.torch_device,
       dtype=dtype,
       include_visual=False,
-      cuda_safety_margin_bytes=safety_margin_bytes,
     )
 
     # 推理 resident schedule 只关心每次驻留的 Qwen 主干层 chunk 数。
@@ -209,7 +202,6 @@ class GuiVLARuntimeModel:
       schedule=schedule,
       device=self.torch_device,
       dtype=dtype,
-      cuda_safety_margin_bytes=safety_margin_bytes,
     )
 
   def __call__(self, **kwargs):

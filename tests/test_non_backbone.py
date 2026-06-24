@@ -30,6 +30,13 @@ class FakeGuiRoot(nn.Module):
     self.qwen.lm_head = nn.Linear(2, 5, bias=False, device="meta")
 
 
+class FakeGuiLocalRoot(FakeGuiRoot):
+  def __init__(self):
+    super().__init__()
+    self.memory_encoder = nn.Linear(2, 3, bias=True, device="meta")
+    self.memory_bridge = nn.Linear(3, 2, bias=False, device="meta")
+
+
 class FakeLocalRoot(nn.Module):
   def __init__(self):
     super().__init__()
@@ -97,3 +104,25 @@ def test_load_non_backbone_resident_uses_qwen_name_mapping(tmp_path):
   assert "local.lm_head.weight" in resident.names
   assert model.local.model.language_model.embed_tokens.weight.is_meta is False
   assert model.local.lm_head.weight.is_meta is False
+
+
+def test_load_non_backbone_resident_initializes_missing_gui_local_modules(tmp_path):
+  write_fake_model(tmp_path)
+  manifest = build_safetensors_manifest(tmp_path)
+  model = FakeGuiLocalRoot()
+
+  resident = load_non_backbone_resident_from_manifest(
+    model,
+    manifest=manifest,
+    device="cpu",
+    dtype=torch.float32,
+  )
+
+  assert "memory_encoder.weight" in resident.names
+  assert "memory_encoder.bias" in resident.names
+  assert "memory_bridge.weight" in resident.names
+  assert model.memory_encoder.weight.is_meta is False
+  assert model.memory_encoder.bias.is_meta is False
+  assert model.memory_bridge.weight.is_meta is False
+  assert tuple(resident.store.tensor("memory_encoder.weight").shape) == (3, 2)
+  assert tuple(resident.store.tensor("memory_bridge.weight").shape) == (2, 3)

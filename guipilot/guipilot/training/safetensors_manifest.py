@@ -4,7 +4,8 @@ from collections import defaultdict
 from dataclasses import dataclass
 import json
 from pathlib import Path
-from typing import Iterable
+import re
+from typing import Callable, Iterable, Mapping
 
 import torch
 from safetensors import safe_open
@@ -83,7 +84,9 @@ class SafetensorsTensorEntry:
         # 简单 prefix 映射，保留给旧调用方。
         return f"{prefix}{self.name}" if prefix else self.name
 
-    def mapped_model_parameter_name(self, mapping: QwenWeightNameMapping = DEFAULT_QWEN_WEIGHT_NAME_MAPPING) -> str:
+    def mapped_model_parameter_name(
+            self,
+            mapping: QwenWeightNameMapping = DEFAULT_QWEN_WEIGHT_NAME_MAPPING) -> str:
         # 使用 QwenWeightNameMapping 做完整权重名映射。
         return mapping.model_parameter_name(self.name)
 
@@ -208,35 +211,191 @@ def build_safetensors_manifest(model_path: str | Path, *, read_metadata: bool = 
 
     # index 文件记录每个 tensor 属于哪个 shard。
     index_path = model_path / "model.safetensors.index.json"
+
+    # raw_index 是 HuggingFace 分片索引 JSON，核心字段是 weight_map 和可选 metadata。
     with index_path.open("r", encoding="utf-8") as f:
         raw_index = json.load(f)
 
     # weight_map: tensor name -> shard filename。
     weight_map: dict[str, str] = raw_index["weight_map"]
+
+    # entries 收集最终 manifest 条目，key 使用原始 safetensors tensor name。
     entries: dict[str, SafetensorsTensorEntry] = {}
 
     # 先按 shard 分组，后续每个 shard 只打开一次。
     names_by_shard: dict[str, list[str]] = defaultdict(list)
+
+    #
     for name, shard in weight_map.items():
+        # 同一个 shard 下的 tensor name 聚合到一起，减少 safe_open 次数。
         names_by_shard[shard].append(name)
 
     if read_metadata:
         # 读取每个 tensor 的 shape/dtype，但不加载完整 tensor 数据。
         for shard, names in names_by_shard.items():
+            # safe_open 打开 shard 的 header/索引视图；device=cpu 只影响真正取 tensor 时的目标设备。
             with safe_open(str(model_path / shard), framework="pt", device="cpu") as f:
                 for name in names:
+                    # tensor_slice 是 safetensors 的惰性切片句柄，持有文件内 offset/shape/dtype 元信息。
+                    # 这里不执行 tensor_slice[:] 或 f.get_tensor(name)，所以不会把完整权重加载进内存。
                     tensor_slice = f.get_slice(name)
+
+                    # get_shape 只读 header 中的形状信息。
                     shape = tuple(int(dim) for dim in tensor_slice.get_shape())
+
+                    # get_dtype 只读 header 中的 dtype 字符串，例如 BF16/F16/F32。
                     dtype = str(tensor_slice.get_dtype())
-                    entries[name] = _entry_from_parts(name=name, shard=shard, shape=shape, dtype=dtype)
+
+                    # _entry_from_parts 根据 name 推断 layer_index/QAT 标记，并计算 numel。
+                    entries[name] = _entry_from_parts(
+                        name=name,
+                        shard=shard,
+                        shape=shape,
+                        dtype=dtype
+                    )
     else:
         # 不读 metadata 时只保留 name/shard，shape/dtype 填占位值。
         for name, shard in weight_map.items():
-            entries[name] = _entry_from_parts(name=name, shard=shard, shape=(), dtype="UNKNOWN")
+            # 该分支用于只需要文件路由、不需要参数量/字节估算的快速路径。
+            entries[name] = _entry_from_parts(
+                name=name,
+                shard=shard,
+                shape=(),
+                dtype="UNKNOWN"
+            )
 
-    # entries 按 name 排序，保证 manifest 输出稳定。
-    return SafetensorsModelManifest(model_path=model_path, entries=dict(sorted(entries.items())),
-                                    metadata=raw_index.get("metadata", {}))
+    # entries 按模型执行顺序排列，后续连续 bucket 才能沿 forward 顺序滚动 H2D。
+    return SafetensorsModelManifest(
+        model_path=model_path,
+        entries=_entries_in_execution_order(entries),
+        metadata=raw_index.get("metadata", {})
+    )
+
+
+_NATURAL_PART_RE = re.compile(r"(\d+)")
+
+_LAYER_PARAMETER_EXECUTION_PREFIXES: tuple[str, ...] = (
+    "input_layernorm.",
+    "self_attn.q_proj.",
+    "self_attn.k_proj.",
+    "self_attn.v_proj.",
+    "self_attn.q_norm.",
+    "self_attn.k_norm.",
+    "self_attn.o_proj.",
+    "linear_attn.in_proj_qkv.",
+    "linear_attn.in_proj_z.",
+    "linear_attn.in_proj_b.",
+    "linear_attn.in_proj_a.",
+    "linear_attn.conv1d.",
+    "linear_attn.dt_bias",
+    "linear_attn.A_log",
+    "linear_attn.norm.",
+    "linear_attn.out_proj.",
+    "post_attention_layernorm.",
+    "mlp.gate.",
+    "mlp.shared_expert_gate.",
+    "mlp.shared_expert.",
+    "mlp.experts.gate_up_proj.",
+    "mlp.experts.down_proj.",
+    "mlp.",
+)
+
+_NON_BACKBONE_EXECUTION_PREFIXES: tuple[tuple[str, int], ...] = (
+    ("model.visual.", 0),
+    ("memory_encoder.", 1),
+    ("memory_bridge.", 2),
+    ("model.language_model.embed_tokens.", 3),
+    ("model.language_model.norm.", 20),
+    ("lm_head.", 21),
+)
+
+
+def _entries_in_execution_order(
+        entries: dict[str, SafetensorsTensorEntry],
+) -> dict[str, SafetensorsTensorEntry]:
+    # manifest 的插入顺序会传递到 ParameterSpec，再传递到连续 bucket 分组。
+    # 因此这里必须按模型执行顺序排序，而不是按字符串名字排序。
+    ordered = sorted(
+        entries.items(),
+        key=lambda item: _entry_execution_order_key(item[1]),
+    )
+    return dict(ordered)
+
+
+def _entry_execution_order_key(entry: SafetensorsTensorEntry) -> tuple[object, ...]:
+    # entry.name 是 safetensors 外部名，直接交给通用参数排序函数处理。
+    return _parameter_execution_order_key(entry.name, entry.layer_index)
+
+
+def _parameter_execution_order_key(name: str, layer_index: int | None) -> tuple[object, ...]:
+    # normalized_name 去掉 qwen./local_qwen. 这类包装前缀，使外部名和模型内部名共享排序规则。
+    normalized_name = _normalize_execution_order_name(name)
+
+    # 主干参数先按数字 layer_index 排序，避免字符串排序把 layer.10 放到 layer.2 前面。
+    if layer_index is not None:
+        suffix = _layer_parameter_suffix(normalized_name, layer_index)
+        return (
+            # 10 表示主干 decoder layer 参数；非主干视觉/embedding 会排在它前后。
+            10,
+
+            # layer_index 使用整数排序，避免字符串排序把 layer.10 放到 layer.2 前。
+            int(layer_index),
+
+            # layer 内部按 forward 使用顺序排序，保证 bucket 预取顺序贴近真实计算顺序。
+            _layer_parameter_execution_rank(suffix),
+
+            # 同一执行阶段内使用自然排序，处理 experts.10 / experts.2 这类数字片段。
+            _natural_key(suffix),
+
+            # 最后用完整参数名兜底，保证完全相同排序条件下输出稳定。
+            normalized_name,
+        )
+
+    # 非主干参数按 forward 中大致使用顺序排列：视觉塔/embedding 在前，final norm/lm_head 在后。
+    for prefix, rank in _NON_BACKBONE_EXECUTION_PREFIXES:
+        if normalized_name.startswith(prefix):
+            return (rank, _natural_key(normalized_name), normalized_name)
+
+    # 未识别参数放在最后，仍使用自然排序保证输出可复现。
+    return (40, _natural_key(normalized_name), normalized_name)
+
+
+def _normalize_execution_order_name(name: str) -> str:
+    # 训练 bucket 内部名常带 qwen. 或自定义模型前缀；排序只关心真实 Qwen/GUI 参数路径。
+    name = str(name)
+    for marker in (
+            "model.visual.",
+            "model.language_model.",
+            "lm_head.",
+            "memory_encoder.",
+            "memory_bridge.",
+    ):
+        index = name.find(marker)
+        if index >= 0:
+            return name[index:]
+    return name
+
+
+def _layer_parameter_suffix(name: str, layer_index: int) -> str:
+    # 取出 layer 内部的局部参数名，例如 self_attn.q_proj.weight。
+    marker = f"model.language_model.layers.{layer_index}."
+    if marker not in name:
+        return name
+    return name.split(marker, 1)[1]
+
+
+def _layer_parameter_execution_rank(layer_suffix: str) -> int:
+    # layer 内部按 forward 访问顺序排列，bucket 链就能提前预取后续真正会用到的参数。
+    for index, prefix in enumerate(_LAYER_PARAMETER_EXECUTION_PREFIXES):
+        if layer_suffix.startswith(prefix):
+            return index
+    return len(_LAYER_PARAMETER_EXECUTION_PREFIXES)
+
+
+def _natural_key(value: str) -> tuple[object, ...]:
+    # 自然排序把数字片段转成 int，例如 layer.10 会排在 layer.2 后面。
+    parts = _NATURAL_PART_RE.split(value)
+    return tuple(int(part) if part.isdigit() else part for part in parts)
 
 
 def load_cpu_master_store_from_safetensors(
@@ -247,32 +406,50 @@ def load_cpu_master_store_from_safetensors(
         dtype: torch.dtype = torch.bfloat16,
         model_name_prefix: str = "qwen.",
         name_mapping: QwenWeightNameMapping | None = None,
-        pin_backbone_layers: int = 0,
+        model_name_overrides: Mapping[str, str] | None = None,
+        extra_model_specs: Mapping[str, ParameterSpec] | None = None,
+        extra_model_loaders: Mapping[str, Callable[[], torch.Tensor]] | None = None,
 ) -> CpuMasterParameterStore:
     # names 和 layer_indices 是互斥筛选方式。
     if names is not None and layer_indices is not None:
+        # 同时传入会让筛选语义不唯一，直接拒绝。
         raise ValueError("Specify either names or layer_indices, not both")
 
     # 根据传入条件选择要加载的 manifest 条目。
     if names is not None:
+        # names 分支用于精确加载若干 safetensors 原始 tensor 名。
         selected = manifest.entries_for_names(names)
+
     elif layer_indices is not None:
+        # layer_indices 分支用于加载指定 Qwen decoder layer 的全部参数。
         selected = manifest.entries_for_layers(layer_indices)
+
     else:
+        # 不传筛选条件时加载整个 manifest。
         selected = tuple(manifest.entries.values())
 
     # specs 先描述最终 CPU bucket store 的参数布局，不保留全量临时 tensor dict。
     specs: dict[str, ParameterSpec] = {}
 
     # mapping 负责 safetensors 原始名到模型参数名的转换。
-    mapping = name_mapping if name_mapping is not None else QwenWeightNameMapping(model_prefix=model_name_prefix)
+    mapping = name_mapping \
+        if name_mapping is not None else QwenWeightNameMapping(model_prefix=model_name_prefix)
 
     # entries_by_model_name 让 bucket loader 可从模型参数名反查原始 safetensors entry。
     entries_by_model_name: dict[str, SafetensorsTensorEntry] = {}
+
     for entry in selected:
         # model_name 是 CpuMasterParameterStore 内部使用的模型参数名。
         model_name = entry.mapped_model_parameter_name(mapping)
+
+        # 某些 manifest 条目可能已经是项目内部模型名；override 用于覆盖默认 qwen. 前缀映射。
+        if model_name_overrides is not None and entry.name in model_name_overrides:
+            model_name = str(model_name_overrides[entry.name])
+
+        # 保存 model_name -> entry 映射，供后面的 load_tensor 回调定位 shard 和原始 tensor 名。
         entries_by_model_name[model_name] = entry
+
+        # ParameterSpec 只描述目标连续 bucket 中的布局和 dtype，不持有真实权重数据。
         specs[model_name] = ParameterSpec(
             name=model_name,
             shape=entry.shape,
@@ -282,19 +459,66 @@ def load_cpu_master_store_from_safetensors(
             pinned=False,
         )
 
-    # pin_backbone_layers 旧参数由后续 bucket 级 pinned plan 统一处理，避免读取阶段制造第二份 pinned 副本。
-    del pin_backbone_layers
+    # extra_model_specs 来自官方 safetensors 之外的项目自有参数，例如 memory_encoder/bridge。
+    extra_model_specs = {} if extra_model_specs is None else dict(extra_model_specs)
+
+    # extra_model_loaders 与 extra_model_specs 同 key，负责在 bucket 填充阶段生成真实 CPU tensor。
+    extra_model_loaders = {} if extra_model_loaders is None else dict(extra_model_loaders)
+
+    # spec 存在但没有 loader 时，bucket 知道布局却没有数据来源，必须报错。
+    missing_loaders = sorted(set(extra_model_specs) - set(extra_model_loaders))
+    if missing_loaders:
+        raise ValueError(f"extra_model_specs missing tensor loaders: {missing_loaders}")
+
+    # loader 存在但没有 spec 时，bucket 无法为该 tensor 分配连续 storage，也必须报错。
+    unexpected_loaders = sorted(set(extra_model_loaders) - set(extra_model_specs))
+    if unexpected_loaders:
+        raise ValueError(f"extra_model_loaders without specs: {unexpected_loaders}")
+
+    # 把额外 GUI 参数并入统一 specs，后续会和官方权重一起排序、分桶。
+    for model_name, spec in extra_model_specs.items():
+
+        # 额外参数不能覆盖 safetensors 已加载参数，否则说明权重来源重复。
+        if model_name in specs:
+            raise ValueError(f"extra_model_specs duplicates safetensors parameter: {model_name}")
+
+        # spec 只进入布局表，真实 tensor 仍由 extra_model_loaders 延迟提供。
+        specs[model_name] = spec
+
+    # extra_model_specs 是后补进来的 GUI 本地参数；合并后必须重新按执行顺序排列。
+    specs = _specs_in_execution_order(specs)
 
     def load_tensor(model_name: str) -> torch.Tensor:
+        if model_name in extra_model_loaders:
+            return extra_model_loaders[model_name]().to(device="cpu", dtype=specs[model_name].dtype)
+
         # 每次只读取一个 safetensors tensor，直接写入连续 bucket 后释放临时引用。
         entry = entries_by_model_name[model_name]
+
+        # safe_open 只打开当前 tensor 所在 shard；这里才真正读取权重数据。
         with safe_open(str(manifest.model_path / entry.shard_file), framework="pt", device="cpu") as f:
+            # get_tensor 会把完整 tensor 载入 CPU；to(dtype) 对齐到 CPU master store 的保存 dtype。
             return f.get_tensor(entry.name).to(dtype=dtype)
 
+    # CpuMasterParameterStore 根据 specs 先分配连续 bucket，再逐个调用 load_tensor 填充。
     return CpuMasterParameterStore.from_specs_and_tensor_loader(specs, load_tensor)
 
 
-def _entry_from_parts(name: str, shard: str, shape: tuple[int, ...], dtype: str) -> SafetensorsTensorEntry:
+def _specs_in_execution_order(specs: dict[str, ParameterSpec]) -> dict[str, ParameterSpec]:
+    # specs 的插入顺序决定 CPU bucket 分组顺序，所以官方权重和本地补充权重合并后要再排序一次。
+    ordered = sorted(
+        specs.items(),
+        key=lambda item: _parameter_execution_order_key(item[0], item[1].layer_index),
+    )
+    return dict(ordered)
+
+
+def _entry_from_parts(
+        name: str,
+        shard: str,
+        shape: tuple[int, ...],
+        dtype: str
+) -> SafetensorsTensorEntry:
     # 根据 shape 计算 numel；没有 shape 时表示未读取 metadata。
     numel = 1
     for dim in shape:

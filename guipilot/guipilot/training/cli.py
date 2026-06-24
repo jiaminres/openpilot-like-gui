@@ -357,7 +357,6 @@ def _run_qwen_production_session_train_backend_locked(args: argparse.Namespace, 
     dtype=dtype,
   )
   config = _config_with_derived_schedule_for_store(config, master_store)
-  resident_parameter_limit_bytes = _resident_parameter_materialization_limit_bytes(config, master_store)
   _print_train_profile_stage("startup.load_parameter_store", stage_start, enabled=profile_enabled)
   stage_start = time.perf_counter()
   pinned_host_param_budget = _resolve_pinned_host_parameter_budget_if_possible(args, config, master_store)
@@ -519,8 +518,6 @@ def _run_qwen_production_session_train_backend_locked(args: argparse.Namespace, 
     device=args.device,
     dtype=dtype,
     learning_rate=args.learning_rate,
-    max_materialized_bytes=resident_parameter_limit_bytes,
-    cuda_safety_margin_bytes=0,
     qat_routed_experts=args.qat_routed_experts,
     master_parameter_store=master_store,
     resident_training_state=resident_training_state,
@@ -578,11 +575,9 @@ def _config_with_derived_schedule_for_store(
   )
   # 输出简短派生结果，供日志确认实际生产配置。
   resident_slots = estimate_resident_parameter_bucket_slots(schedule)
-  resident_limit_bytes = _resident_parameter_materialization_limit_bytes(replace(config, schedule=schedule), master_store)
   print(
     "qwen_production_derived_schedule="
     f"max_resident_parameter_bytes:{0 if max_resident_parameter_bytes is None else max_resident_parameter_bytes},"
-    f"resident_materialization_limit_bytes:{0 if resident_limit_bytes is None else resident_limit_bytes},"
     f"resident_bucket_slots:{resident_slots},"
     f"current_bucket_slots:{schedule.gpu_resident_chunk_layers},"
     f"prefetch_bucket_slots:{schedule.h2d_prefetch_distance_layers},"
@@ -591,30 +586,6 @@ def _config_with_derived_schedule_for_store(
   )
   # TrainingRuntimeConfig 是 frozen dataclass，replace 返回新配置。
   return replace(config, schedule=schedule)
-
-
-def _resident_parameter_materialization_limit_bytes(
-  config: TrainingRuntimeConfig,
-  master_store: object,
-) -> int | None:
-  if not isinstance(master_store, CpuMasterParameterStore):
-    return _max_resident_parameter_bytes(config)
-  parameter_bucket_bytes = [
-    master_store.bucket_storage(bucket.index).numel()
-    for bucket in master_store.bucket_layout.buckets
-    if bucket.layer_indices
-  ]
-  if not parameter_bucket_bytes:
-    raise RuntimeError("Cannot derive resident parameter materialization limit without backbone buckets")
-  resident_slots = estimate_resident_parameter_bucket_slots(config.schedule)
-  if resident_slots <= 0:
-    raise RuntimeError("resident parameter slot count must be positive")
-  bucket_slot_budget = int(resident_slots) * int(max(parameter_bucket_bytes))
-  current_window_budget = _max_backbone_layer_window_bytes(
-    master_store,
-    layer_count=config.schedule.gpu_resident_chunk_layers,
-  )
-  return max(bucket_slot_budget, current_window_budget)
 
 
 def _max_backbone_layer_window_bytes(

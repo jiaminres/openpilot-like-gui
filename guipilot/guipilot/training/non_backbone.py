@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
+import math
 from pathlib import Path
 from time import perf_counter
 
@@ -9,253 +11,454 @@ from torch import nn
 
 from guipilot.models.qwen_gui_vla import DEFAULT_QWEN36_LOCAL_PATH
 from guipilot.models.qwen_weight_mapping import QwenWeightNameMapping
-from guipilot.training.parameter_store import CpuMasterParameterStore
+from guipilot.training.layers import parameter_layer_index
+from guipilot.training.parameter_store import CpuMasterParameterStore, ParameterSpec
 from guipilot.training.safetensors_manifest import (
-  SafetensorsModelManifest,
-  build_safetensors_manifest,
-  load_cpu_master_store_from_safetensors,
+    SafetensorsModelManifest,
+    build_safetensors_manifest,
+    load_cpu_master_store_from_safetensors,
 )
 
 
 @dataclass(frozen=True, slots=True)
 class NonBackboneLoadStats:
-  # tensor_count 是实际加载到 CpuMasterParameterStore 的 tensor 数量。
-  tensor_count: int
+    # tensor_count 是实际加载到 CpuMasterParameterStore 的 tensor 数量。
+    tensor_count: int
 
-  # source_params 是 safetensors 源 tensor 的参数元素数。
-  source_params: int
+    # source_params 是 safetensors 源 tensor 的参数元素数。
+    source_params: int
 
-  # materialized_params 是按目标模型形状实际 materialize 的参数元素数。
-  materialized_params: int
+    # materialized_params 是按目标模型形状实际 materialize 的参数元素数。
+    materialized_params: int
 
-  # padded_tensor_count 统计因扩展词表等原因需要首维 padding 的 tensor 数量。
-  padded_tensor_count: int
+    # padded_tensor_count 统计因扩展词表等原因需要首维 padding 的 tensor 数量。
+    padded_tensor_count: int
 
-  # skipped_tensor_count 是 manifest 中无法映射到当前模型参数的非主干 tensor 数量。
-  skipped_tensor_count: int
+    # skipped_tensor_count 是 manifest 中无法映射到当前模型参数的非主干 tensor 数量。
+    skipped_tensor_count: int
 
-  # expected_materialized_bytes 是按 dtype 估算的设备侧常驻字节数。
-  expected_materialized_bytes: int
+    # expected_materialized_bytes 是按 dtype 估算的设备侧常驻字节数。
+    expected_materialized_bytes: int
 
-  # load_seconds 是从 safetensors 读取到 CPU store 的耗时。
-  load_seconds: float
+    # load_seconds 是从 safetensors 读取到 CPU store 的耗时。
+    load_seconds: float
 
-  # materialize_seconds 是从 CPU store 加载到模型设备的耗时。
-  materialize_seconds: float
+    # materialize_seconds 是从 CPU store 加载到模型设备的耗时。
+    materialize_seconds: float
 
-  @property
-  def expected_materialized_gb(self) -> float:
-    # 以十进制 GB 展示预期 materialize 体积。
-    return self.expected_materialized_bytes / 1_000_000_000
+    @property
+    def expected_materialized_gb(self) -> float:
+        # 以十进制 GB 展示预期 materialize 体积。
+        return self.expected_materialized_bytes / 1_000_000_000
 
 
 @dataclass(slots=True)
 class NonBackboneResidentStore:
-  # store 保存非主干参数的 CPU master copy。
-  store: CpuMasterParameterStore
+    # store 保存非主干参数的 CPU master copy。
+    store: CpuMasterParameterStore
 
-  # stats 保存本次加载/常驻统计。
-  stats: NonBackboneLoadStats
+    # stats 保存本次加载/常驻统计。
+    stats: NonBackboneLoadStats
 
-  @property
-  def names(self) -> tuple[str, ...]:
-    # names 透传 store 中的参数名。
-    return self.store.names
+    @property
+    def names(self) -> tuple[str, ...]:
+        # names 透传 store 中的参数名。
+        return self.store.names
 
 
 def load_qwen_non_backbone_resident(
-  model: nn.Module,
-  *,
-  model_path: str | Path = DEFAULT_QWEN36_LOCAL_PATH,
-  device: torch.device | str = "cuda",
-  dtype: torch.dtype = torch.bfloat16,
-  include_visual: bool = True,
-  model_name_prefix: str = "qwen.",
-  name_mapping: QwenWeightNameMapping | None = None,
-  max_materialized_bytes: int | None = None,
-  cuda_safety_margin_bytes: int = 1 * 1024**3,
+        model: nn.Module,
+        *,
+        model_path: str | Path = DEFAULT_QWEN36_LOCAL_PATH,
+        device: torch.device | str = "cuda",
+        dtype: torch.dtype = torch.bfloat16,
+        include_visual: bool = True,
+        model_name_prefix: str = "qwen.",
+        name_mapping: QwenWeightNameMapping | None = None,
 ) -> NonBackboneResidentStore:
-  # 从本地 Qwen safetensors index 构建 manifest。
-  manifest = build_safetensors_manifest(model_path)
+    # 从本地 Qwen safetensors index 构建 manifest。
+    manifest = build_safetensors_manifest(model_path)
 
-  # 复用 manifest 版本的加载逻辑。
-  return load_non_backbone_resident_from_manifest(
-    model,
-    manifest=manifest,
-    device=device,
-    dtype=dtype,
-    include_visual=include_visual,
-    model_name_prefix=model_name_prefix,
-    name_mapping=name_mapping,
-    max_materialized_bytes=max_materialized_bytes,
-    cuda_safety_margin_bytes=cuda_safety_margin_bytes,
-  )
+    # 复用 manifest 版本的加载逻辑。
+    return load_non_backbone_resident_from_manifest(
+        model,
+        manifest=manifest,
+        device=device,
+        dtype=dtype,
+        include_visual=include_visual,
+        model_name_prefix=model_name_prefix,
+        name_mapping=name_mapping,
+    )
 
 
 def load_non_backbone_resident_from_manifest(
-  model: nn.Module,
-  *,
-  manifest: SafetensorsModelManifest,
-  device: torch.device | str = "cuda",
-  dtype: torch.dtype = torch.bfloat16,
-  include_visual: bool = True,
-  model_name_prefix: str = "qwen.",
-  name_mapping: QwenWeightNameMapping | None = None,
-  max_materialized_bytes: int | None = None,
-  cuda_safety_margin_bytes: int = 1 * 1024**3,
+        model: nn.Module,
+        *,
+        manifest: SafetensorsModelManifest,
+        device: torch.device | str = "cuda",
+        dtype: torch.dtype = torch.bfloat16,
+        include_visual: bool = True,
+        model_name_prefix: str = "qwen.",
+        name_mapping: QwenWeightNameMapping | None = None,
 ) -> NonBackboneResidentStore:
-  # 当前模型参数名用于筛掉 manifest 中不属于本模型的 tensor。
-  model_parameter_names = set(dict(model.named_parameters()))
+    # 当前模型参数名用于筛掉 manifest 中不属于本模型的 tensor。
+    model_parameter_names = set(dict(model.named_parameters()))
 
-  # mapping 将 safetensors 原始权重名映射到 GuiVLAModel 参数名。
-  mapping = name_mapping if name_mapping is not None else QwenWeightNameMapping(model_prefix=model_name_prefix)
+    # mapping 将 safetensors 原始权重名映射到 GuiVLAModel 参数名。
+    mapping = name_mapping if name_mapping is not None else QwenWeightNameMapping(model_prefix=model_name_prefix)
 
-  # selected 保存需要加载的 safetensors 原始 tensor 名。
-  selected: list[str] = []
-  skipped_tensor_count = 0
+    # selected 保存需要从官方/base safetensors 读取的原始 tensor 名。
+    selected: list[str] = []
 
-  # 只选择非 decoder layer 参数；主干 layer 参数由 resident manager 按需加载。
-  for entry in manifest.entries.values():
-    if entry.layer_index is not None:
-      continue
+    # selected_model_names 保存 selected 映射后的模型参数名，用来避免 GUI 本地参数重复补入。
+    selected_model_names: set[str] = set()
 
-    # include_visual=False 时跳过 Qwen 原生视觉塔参数。
-    if not include_visual and ".visual" in entry.name:
-      continue
+    # model_name_overrides 记录“manifest 原名已经等于模型参数名”的特殊映射。
+    model_name_overrides: dict[str, str] = {}
 
-    # manifest 名必须能映射到当前模型参数。
-    if mapping.model_parameter_name(entry.name) not in model_parameter_names:
-      skipped_tensor_count += 1
-      continue
-    selected.append(entry.name)
+    # skipped_tensor_count 统计 manifest 中非主干但当前模型没有对应参数的 tensor。
+    skipped_tensor_count = 0
 
-  # 解析目标设备。
-  resolved_device = _resolve_device(device)
+    # 只选择非 decoder layer 参数；主干 layer 参数由 resident manager 按需加载。
+    for entry in manifest.entries.values():
+        # 跳过主干 decoder layer 参数，主干冻结参数由滚动 resident manager 处理。
+        if entry.layer_index is not None:
+            continue
 
-  # 从 safetensors 读取 selected 参数到 CPU master store。
-  load_started = perf_counter()
-  store = load_cpu_master_store_from_safetensors(
-    manifest,
-    names=selected,
-    dtype=dtype,
-    model_name_prefix=model_name_prefix,
-    name_mapping=mapping,
-  )
-  load_seconds = perf_counter() - load_started
+        # include_visual=False 时跳过 Qwen 原生视觉塔参数。
+        if not include_visual and ".visual" in entry.name:
+            continue
 
-  # 预估 materialize 到目标模型设备时的字节数和 padding 情况。
-  expected_bytes, materialized_params, padded_count = _materialization_plan(model, store, dtype)
+        # manifest 名必须能映射到当前模型参数。
+        model_name = mapping.model_parameter_name(entry.name)
 
-  # 在真正加载到设备前先做预算检查。
-  _assert_materialization_budget(
-    expected_bytes,
-    device=resolved_device,
-    max_materialized_bytes=max_materialized_bytes,
-    cuda_safety_margin_bytes=cuda_safety_margin_bytes,
-  )
+        # 有些 checkpoint 可能已经使用项目内部参数名，此时不再追加 qwen. 前缀。
+        # 主要是openpilot视觉编码器
+        if model_name not in model_parameter_names and entry.name in model_parameter_names:
+            model_name = entry.name
 
-  # 把 CPU store 中的非主干参数加载到模型对象。
-  materialize_started = perf_counter()
-  store.load_to_model(
-    model,
-    store.names,
-    device=resolved_device,
-    dtype=dtype,
-    allow_first_dim_padding=True,
-  )
+            # 把这个原名到本地名的关系传给底层 bucket loader。
+            model_name_overrides[entry.name] = entry.name
 
-  # CUDA 路径同步后再统计 materialize_seconds。
-  if resolved_device.type == "cuda":
-    torch.cuda.synchronize(resolved_device)
-  materialize_seconds = perf_counter() - materialize_started
+        # 映射后仍不存在于当前模型，说明该 tensor 不属于当前生产模型结构。
+        if model_name not in model_parameter_names:
+            skipped_tensor_count += 1
+            continue
 
-  # 汇总加载统计并返回 resident store。
-  stats = NonBackboneLoadStats(
-    tensor_count=len(store.names),
-    source_params=store.summary().total_params,
-    materialized_params=materialized_params,
-    padded_tensor_count=padded_count,
-    skipped_tensor_count=skipped_tensor_count,
-    expected_materialized_bytes=expected_bytes,
-    load_seconds=load_seconds,
-    materialize_seconds=materialize_seconds,
-  )
-  return NonBackboneResidentStore(store=store, stats=stats)
+        # selected 仍保存 safetensors 原名，方便底层按 shard 读取。
+        selected.append(entry.name)
+
+        # selected_model_names 保存模型名，供后续判断 GUI 自有参数是否缺失。
+        selected_model_names.add(model_name)
+
+    # GUI 自有 openpilot_like/bridge 参数若不在官方 Qwen 权重中，就本地初始化后补进同一 CPU bucket store。
+    extra_model_specs, extra_model_loaders = _missing_gui_local_non_backbone_specs_and_loaders(
+        model,
+        selected_model_names=selected_model_names,
+        dtype=dtype,
+    )
+
+    # 解析目标设备。
+    resolved_device = _resolve_device(device)
+
+    # 从 safetensors 读取 selected 参数到 CPU master store。
+    load_started = perf_counter()
+
+    # 底层 loader 会把官方权重和 GUI 本地参数一起打包成连续 CPU bucket。
+    store = load_cpu_master_store_from_safetensors(
+        manifest,
+        names=selected,
+        dtype=dtype,
+        model_name_prefix=model_name_prefix,
+        name_mapping=mapping,
+        model_name_overrides=model_name_overrides,
+        extra_model_specs=extra_model_specs,
+        extra_model_loaders=extra_model_loaders,
+    )
+
+    load_seconds = perf_counter() - load_started
+
+    # 预估 materialize 到目标模型设备时的字节数和 padding 情况；这里只统计，不再做旧显存上限拦截。
+    expected_bytes, materialized_params, padded_count = (
+        _materialization_plan(model, store, dtype))
+
+    # 把 CPU store 中的非主干参数加载到模型对象。
+    materialize_started = perf_counter()
+
+    store.load_to_model(
+        model,
+        store.names,
+        device=resolved_device,
+        dtype=dtype,
+        allow_first_dim_padding=True,
+    )
+
+    # CUDA load_to_model 是异步拷贝，必须同步后再统计 materialize_seconds。
+    if resolved_device.type == "cuda":
+        torch.cuda.synchronize(resolved_device)
+
+    materialize_seconds = perf_counter() - materialize_started
+
+    # 汇总加载统计并返回 resident store。
+    stats = NonBackboneLoadStats(
+        # tensor_count 是最终进入 CPU bucket store 的 tensor 数，包含补入的 GUI 本地参数。
+        tensor_count=len(store.names),
+
+        # source_params 是 bucket store 中所有参数元素数，包含官方权重和本地初始化权重。
+        source_params=store.summary().total_params,
+
+        # materialized_params 是目标模型实际参数元素数，扩展词表 padding 后可能大于 source。
+        materialized_params=materialized_params,
+
+        # padded_tensor_count 记录 embedding/lm_head 等首维扩展导致的 padding tensor 数。
+        padded_tensor_count=padded_count,
+
+        # skipped_tensor_count 保留 manifest 中被当前模型结构跳过的非主干 tensor 数。
+        skipped_tensor_count=skipped_tensor_count,
+
+        # expected_materialized_bytes 是按目标 dtype 估计的设备侧常驻字节数。
+        expected_materialized_bytes=expected_bytes,
+
+        # load_seconds 是读取/初始化并写入 CPU bucket 的耗时。
+        load_seconds=load_seconds,
+
+        # materialize_seconds 是从 CPU bucket 写入模型设备参数的耗时。
+        materialize_seconds=materialize_seconds,
+    )
+
+    # 返回 store 和统计信息，调用方后续用 store 维护 CPU master/optimizer 状态。
+    return NonBackboneResidentStore(store=store, stats=stats)
 
 
 def _materialization_plan(model: nn.Module, store: CpuMasterParameterStore, dtype: torch.dtype) -> tuple[int, int, int]:
-  # params 用于查询目标模型参数形状。
-  params = dict(model.named_parameters())
+    # params 用于查询目标模型参数形状。
+    params = dict(model.named_parameters())
 
-  # element_size 按目标 dtype 计算单元素字节数。
-  element_size = torch.empty((), dtype=dtype).element_size()
-  total_params = 0
-  padded_count = 0
+    # element_size 按目标 dtype 计算单元素字节数。
+    element_size = torch.empty((), dtype=dtype).element_size()
+    total_params = 0
+    padded_count = 0
 
-  # 遍历 store 中每个参数，确认能装入模型目标形状。
-  for name in store.names:
-    if name not in params:
-      raise KeyError(f"Model has no parameter named {name}")
+    # 遍历 store 中每个参数，确认能装入模型目标形状。
+    for name in store.names:
+        if name not in params:
+            raise KeyError(f"Model has no parameter named {name}")
 
-    # target_shape 是当前模型参数形状，source_shape 是 checkpoint tensor 形状。
-    target_shape = tuple(params[name].shape)
-    source_shape = tuple(store.tensor(name).shape)
-    target_numel = params[name].numel()
-    total_params += target_numel
+        # target_shape 是当前模型参数形状，source_shape 是 checkpoint tensor 形状。
+        target_shape = tuple(params[name].shape)
 
-    # 形状不同只允许首维 padding，例如扩展 GUI token 后 embedding/lm_head 变长。
-    if source_shape != target_shape:
-      if not _can_pad_first_dim(source_shape, target_shape):
-        raise ValueError(f"Cannot load {name}: source={source_shape} target={target_shape}")
-      padded_count += 1
+        source_shape = tuple(store.tensor(name).shape)
 
-  # 返回预期设备字节数、目标参数元素数和 padding tensor 数量。
-  return total_params * element_size, total_params, padded_count
+        target_numel = params[name].numel()
+
+        total_params += target_numel
+
+        # 形状不同只允许首维 padding，例如扩展 GUI token 后 embedding/lm_head 变长。
+        if source_shape != target_shape:
+
+            if not _can_pad_first_dim(source_shape, target_shape):
+                raise ValueError(f"Cannot load {name}: source={source_shape} target={target_shape}")
+
+            padded_count += 1
+
+    # 返回预期设备字节数、目标参数元素数和 padding tensor 数量。
+    return total_params * element_size, total_params, padded_count
 
 
-def _assert_materialization_budget(
-  expected_bytes: int,
-  *,
-  device: torch.device,
-  max_materialized_bytes: int | None,
-  cuda_safety_margin_bytes: int,
-) -> None:
-  # max_materialized_bytes 是显式上限，主要用于测试或保守运行。
-  if max_materialized_bytes is not None and expected_bytes > max_materialized_bytes:
-    raise RuntimeError(
-      "Non-backbone parameters exceed configured materialized limit: "
-      f"expected={expected_bytes} limit={max_materialized_bytes}"
+def _missing_gui_local_non_backbone_specs_and_loaders(
+        model: nn.Module,
+        *,
+        selected_model_names: set[str],
+        dtype: torch.dtype,
+) -> tuple[dict[str, ParameterSpec], dict[str, Callable[[], torch.Tensor]]]:
+    # GUI 自有 openpilot_like 模块不属于官方 Qwen safetensors，初始训练时必须补入同一 bucket store。
+    extra_specs: dict[str, ParameterSpec] = {}
+
+    # extra_loaders 延迟提供真实 tensor；这样 bucket storage 先统一分配，再逐个初始化并写入。
+    extra_loaders: dict[str, Callable[[], torch.Tensor]] = {}
+
+    # 当前只有 openpilot_like 历史视觉编码器和 bridge 是项目自有非 Qwen 官方参数。
+    for module_name in ("memory_encoder", "memory_bridge"):
+
+        # 读取 GuiVLAModel 上对应子模块；测试模型或裁剪模型可能没有这些模块。
+        module = getattr(model, module_name, None)
+        if module is None:
+            continue
+
+        # 遍历模块内每个参数，同时拿到参数所属的叶子模块，用于后续按类型初始化。
+        for parameter_name, owner_module, leaf_name, parameter in _owned_module_parameters(module):
+
+            # model_name 是完整模型参数名，例如 memory_encoder.stem.weight。
+            model_name = f"{module_name}.{parameter_name}"
+
+            # 如果 checkpoint/resident 权重里已经有同名参数，就不要再生成本地初始化版本。
+            if model_name in selected_model_names:
+                continue
+
+            # ParameterSpec 只记录 bucket 布局需要的元信息，不分配真实参数存储。
+            extra_specs[model_name] = ParameterSpec(
+                name=model_name,
+                shape=tuple(parameter.shape),
+                dtype=dtype,
+                numel=int(parameter.numel()),
+                layer_index=parameter_layer_index(model_name),
+                pinned=False,
+            )
+
+            # loader 在 CpuMasterParameterStore 填充 bucket 时才被调用，返回一个 CPU tensor 写入连续 storage。
+            extra_loaders[model_name] = _make_gui_local_parameter_loader(
+                owner_module=owner_module,
+                leaf_name=leaf_name,
+                parameter=parameter,
+                dtype=dtype,
+            )
+
+    # 返回两张同 key 的表：spec 负责布局，loader 负责生成或读取实际数值。
+    return extra_specs, extra_loaders
+
+
+def _owned_module_parameters(module: nn.Module) -> tuple[tuple[str, nn.Module, str, nn.Parameter], ...]:
+    # named_parameters() 只给完整路径；这里额外保留“参数归属的叶子模块”，用于按 Linear/Conv/Norm 语义初始化。
+    owned: list[tuple[str, nn.Module, str, nn.Parameter]] = []
+
+    # named_modules() 逐层返回子模块；module_prefix 是该子模块相对 module 的路径。
+    for module_prefix, child in module.named_modules():
+
+        # recurse=False 只取 child 自己直接持有的参数，避免子孙参数被重复收集。
+        for leaf_name, parameter in child.named_parameters(recurse=False):
+            # parameter_name 是完整局部参数名，例如 stage0.0.token_mixer.0.weight。
+            parameter_name = f"{module_prefix}.{leaf_name}" if module_prefix else leaf_name
+
+            # child/leaf_name 保留参数归属关系，后续可判断它是 Linear.weight 还是 Norm.bias。
+            owned.append((parameter_name, child, leaf_name, parameter))
+
+    # 返回 tuple，避免调用方误改收集结果。
+    return tuple(owned)
+
+
+def _make_gui_local_parameter_loader(
+        *,
+        owner_module: nn.Module,
+        leaf_name: str,
+        parameter: nn.Parameter,
+        dtype: torch.dtype,
+) -> Callable[[], torch.Tensor]:
+    # 非 meta 参数说明调用方传入的是已 materialize/恢复后的 GUI 模块，直接把当前值写入 bucket。
+    if not parameter.is_meta:
+        return lambda: parameter.detach().to(device="cpu", dtype=dtype).clone()
+
+    # meta 参数没有 storage；loader 在 bucket 填充阶段按参数归属模块初始化一个临时 tensor。
+    shape = tuple(parameter.shape)
+    return lambda: _initialize_gui_local_parameter(owner_module, leaf_name, shape=shape, dtype=dtype)
+
+
+def _initialize_gui_local_parameter(
+        owner_module: nn.Module,
+        leaf_name: str,
+        *,
+        shape: tuple[int, ...],
+        dtype: torch.dtype,
+) -> torch.Tensor:
+    # 先用 fp32 初始化，再转换到 CPU master dtype，避免 CPU bf16 随机初始化路径精度和兼容性问题。
+    tensor = torch.empty(shape, device="cpu", dtype=torch.float32)
+
+    # Linear.weight/bias 使用 PyTorch Linear.reset_parameters 的 kaiming/bias 规则。
+    if _is_linear_like_parameter(owner_module, leaf_name):
+        _init_linear_or_conv_parameter(tensor, owner_module, leaf_name)
+
+    # Conv2d/NonOverlappingPatchConv2d.weight/bias 使用 PyTorch Conv.reset_parameters 规则。
+    elif _is_conv_like_parameter(owner_module, leaf_name):
+        _init_linear_or_conv_parameter(tensor, owner_module, leaf_name)
+
+    # Embedding.weight 默认正态初始化；padding 行需要清零，保持 nn.Embedding 语义。
+    elif isinstance(owner_module, nn.Embedding) and leaf_name == "weight":
+        nn.init.normal_(tensor)
+
+        # padding_idx 可能为 None；存在时该 token 不参与有效语义，需要固定为 0。
+        padding_idx = getattr(owner_module, "padding_idx", None)
+        if padding_idx is not None:
+            tensor[int(padding_idx)].zero_()
+
+    # LayerNorm/RMSNorm/LayerNorm2d 的 weight=1、bias=0，与各自 reset_parameters 一致。
+    elif _is_norm_like_parameter(owner_module, leaf_name):
+        _init_norm_parameter(tensor, leaf_name)
+
+    # 位置表和 type embedding 是裸 Parameter，项目约定初始为 0，避免一开始扰动视觉特征。
+    elif leaf_name in {"stage2_pos", "stage3_pos", "type_embedding"}:
+        nn.init.zeros_(tensor)
+
+    # 出现未覆盖参数说明 GUI 模块新增了参数类型，必须显式补充初始化规则。
+    else:
+        raise RuntimeError(
+            f"Unsupported GUI local parameter initializer: "
+            f"module={owner_module.__class__.__name__} parameter={leaf_name} shape={shape}"
+        )
+
+    # 返回 CPU master dtype；此 tensor 随后会被拷贝进连续 bucket storage。
+    return tensor.to(dtype=dtype)
+
+
+def _is_linear_like_parameter(owner_module: nn.Module, leaf_name: str) -> bool:
+    # Linear 参数只有 weight/bias，初始化规则与 nn.Linear.reset_parameters 一致。
+    return isinstance(owner_module, nn.Linear) and leaf_name in {"weight", "bias"}
+
+
+def _is_conv_like_parameter(owner_module: nn.Module, leaf_name: str) -> bool:
+    # Conv2d 和项目 NonOverlappingPatchConv2d 都暴露 weight/bias、in_channels/out_channels/kernel_size。
+    return (
+            leaf_name in {"weight", "bias"}
+            and hasattr(owner_module, "weight")
+            and hasattr(owner_module, "kernel_size")
+            and hasattr(owner_module, "in_channels")
+            and hasattr(owner_module, "out_channels")
     )
 
-  # 非 CUDA 设备不做显存检查。
-  if device.type != "cuda":
-    return
 
-  # CUDA 路径检查当前 free memory 是否能容纳 expected + safety margin。
-  free_bytes, _ = torch.cuda.mem_get_info(device)
-  required_bytes = expected_bytes + max(cuda_safety_margin_bytes, 0)
-  if required_bytes > free_bytes:
-    raise RuntimeError(
-      "Non-backbone parameters do not fit current CUDA free memory: "
-      f"expected={expected_bytes} safety_margin={cuda_safety_margin_bytes} free={free_bytes}"
+def _is_norm_like_parameter(owner_module: nn.Module, leaf_name: str) -> bool:
+    # LayerNorm2d/RMSNorm 是项目自定义类，用类名识别；nn.LayerNorm 走 isinstance。
+    return (
+            leaf_name in {"weight", "bias"}
+            and (
+                    isinstance(owner_module, nn.LayerNorm)
+                    or owner_module.__class__.__name__ in {"LayerNorm2d", "RMSNorm"}
+            )
     )
+
+
+def _init_linear_or_conv_parameter(tensor: torch.Tensor, owner_module: nn.Module, leaf_name: str) -> None:
+    # weight 使用 kaiming_uniform；bias 使用 fan_in 边界，完全贴近 PyTorch Linear/Conv reset_parameters。
+    if leaf_name == "weight":
+        nn.init.kaiming_uniform_(tensor, a=math.sqrt(5))
+        return
+    weight = getattr(owner_module, "weight")
+    fan_in, _fan_out = nn.init._calculate_fan_in_and_fan_out(weight)
+    bound = 1 / math.sqrt(fan_in) if fan_in > 0 else 0
+    nn.init.uniform_(tensor, -bound, bound)
+
+
+def _init_norm_parameter(tensor: torch.Tensor, leaf_name: str) -> None:
+    # Norm weight 初始为 1，bias 初始为 0。
+    if leaf_name == "weight":
+        nn.init.ones_(tensor)
+        return
+    nn.init.zeros_(tensor)
 
 
 def _can_pad_first_dim(source_shape: tuple[int, ...], target_shape: tuple[int, ...]) -> bool:
-  # 只允许 rank 相同、首维 source<=target、其它维度完全一致的 padding。
-  return (
-    len(source_shape) == len(target_shape)
-    and len(source_shape) > 0
-    and source_shape[0] <= target_shape[0]
-    and source_shape[1:] == target_shape[1:]
-  )
+    # 只允许 rank 相同、首维 source<=target、其它维度完全一致的 padding。
+    return (
+            len(source_shape) == len(target_shape)
+            and len(source_shape) > 0
+            and source_shape[0] <= target_shape[0]
+            and source_shape[1:] == target_shape[1:]
+    )
 
 
 def _resolve_device(device: torch.device | str) -> torch.device:
-  # 统一解析 torch.device。
-  resolved = torch.device(device)
+    # 统一解析 torch.device。
+    resolved = torch.device(device)
 
-  # 明确请求 CUDA 但当前 torch 无 CUDA 时直接失败。
-  if resolved.type == "cuda" and not torch.cuda.is_available():
-    raise RuntimeError("CUDA device was requested, but this Python environment has CPU-only torch")
-  return resolved
+    # 明确请求 CUDA 但当前 torch 无 CUDA 时直接失败。
+    if resolved.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA device was requested, but this Python environment has CPU-only torch")
+    return resolved

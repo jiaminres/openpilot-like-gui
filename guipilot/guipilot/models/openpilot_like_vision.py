@@ -72,6 +72,11 @@ class LayerNorm2d(nn.Module):
         self.bias = nn.Parameter(torch.zeros(channels))
         self.eps = eps
 
+    def reset_parameters(self) -> None:
+        # LayerNorm 缩放参数恢复为 1，偏置恢复为 0，与构造函数初始化保持一致。
+        nn.init.ones_(self.weight)
+        nn.init.zeros_(self.bias)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # x: [B, C, H, W]，LayerNorm 只能直接规范化最后一维，所以先换成 [B, H, W, C]。
         x = x.permute(0, 2, 3, 1)
@@ -87,6 +92,10 @@ class RMSNorm(nn.Module):
         # RMSNorm 只保留缩放参数，不使用 bias；dim 对应最后一维 hidden 宽度。
         self.weight = nn.Parameter(torch.ones(dim))
         self.eps = eps
+
+    def reset_parameters(self) -> None:
+        # RMSNorm 初始只做单位缩放。
+        nn.init.ones_(self.weight)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # x: [..., D]，最后一维做 RMSNorm，前面的 batch/token 维保持不变。
@@ -288,6 +297,12 @@ class OpenpilotLikeVisionEncoder(nn.Module):
             nn.Linear(config.encoder_mlp_dim, config.output_hidden_dim),
         )
 
+    def reset_parameters(self) -> None:
+        # stage2/stage3 位置表是 OpenpilotLikeVisionEncoder 自己持有的裸 Parameter。
+        # 子模块 Linear/Conv/Norm 的初始化由各自 reset_parameters 负责。
+        nn.init.zeros_(self.stage2_pos)
+        nn.init.zeros_(self.stage3_pos)
+
     @staticmethod
     def _conv_hw(height: int, width: int, total_stride: int) -> tuple[int, int]:
         # 位置表是固定网格参数，所以输入尺寸必须能被累计 stride 整除。
@@ -455,6 +470,11 @@ class VisualMemoryBridge(nn.Module):
 
         # frame_dt_embedding 为每个离散时间间隔 bucket 提供一个 [D_qwen] 向量。
         self.frame_dt_embedding = nn.Embedding(config.dt_bucket_count, config.qwen_hidden_dim)
+
+    def reset_parameters(self) -> None:
+        # type_embedding 是 bridge 自己持有的裸 Parameter，初始为 0 表示不扰动投影输出。
+        # 其它 Linear/Embedding/Norm 子模块由各自 reset_parameters 初始化。
+        nn.init.zeros_(self.type_embedding)
 
     def forward(
             self,

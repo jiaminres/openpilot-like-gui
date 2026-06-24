@@ -39,7 +39,6 @@ from guipilot.models.qwen_gui_vla import (
     prepare_gui_vla_inputs_embeds,
     split_qwen_text_and_rope_position_ids,
 )
-from guipilot.models.openpilot_like_vision import OpenpilotLikeVisionEncoder, VisualMemoryBridge
 from guipilot.models.qwen_lora import (
     DEFAULT_QWEN36_QKV_LORA_RANK,
     LoRALinear,
@@ -220,8 +219,6 @@ def run_qwen_lora_resident_training_loop(
         device: torch.device | str = "cuda",
         dtype: torch.dtype = torch.bfloat16,
         learning_rate: float = 1e-4,
-        cuda_safety_margin_bytes: int = 5 * 1024 ** 3,
-        max_materialized_bytes: int | None = None,
         text_pair_cycler: BatchCycler | None = None,
         qat_routed_experts: bool = False,
         metrics_jsonl_path: str | Path | None = None,
@@ -307,15 +304,13 @@ def run_qwen_lora_resident_training_loop(
         gradient_accumulation_steps=int(gradient_accumulation_steps),
     )
 
-    # ------------------ 模型骨架与非主干常驻模块 ------------------
+    # ----------------- 模型骨架 ------------------------
     # 构造统一 meta 模型；Qwen、openpilot_like 视觉模块和 bridge 后续由加载/驻留流程整体 materialize。
     model = GuiVLAModel.from_config_on_meta(
         model_path=model_path,
     )
 
-    # GUI 自有视觉模块没有 base safetensors 来源，meta 构图后必须直接初始化真实 CPU 参数。
-    _materialize_gui_resident_modules(model, dtype=dtype)
-
+    # ------------------ 非主干常驻模块 ------------------
     # 给 Qwen 文本主干的非 MoE qkv 投影挂载 resident LoRA adapter。
     lora_summary = attach_qwen_text_qkv_lora(model, rank=lora_rank)
 
@@ -328,10 +323,9 @@ def run_qwen_lora_resident_training_loop(
         model_path=model_path,
         device=resolved_device,
         dtype=dtype,
-        cuda_safety_margin_bytes=cuda_safety_margin_bytes,
     )
 
-    # resident 非主干模块默认训练；不存在“不训练但 forward 常驻”的生产分支。
+    # 非主干模块默认训练
     resident_non_backbone_modules, resident_non_backbone_optimizer = \
         _prepare_resident_non_backbone_training(
             model,
@@ -351,7 +345,6 @@ def run_qwen_lora_resident_training_loop(
 
     # ------------------ 主干参数 store 与 resident manager ------------------
     # backbone_store 必须是启动期已经加载完成的连续 CPU bucket store。
-    # 生产训练不允许每个 step/window 再打开 safetensors 走 lazy 慢路径。
     backbone_store, backbone_resident_stats = _load_frozen_backbone_store_from_source(
         model_path=model_path,
         dtype=dtype,
@@ -384,8 +377,6 @@ def run_qwen_lora_resident_training_loop(
         device=resolved_device,
         dtype=dtype,
         override_store=backbone_store,
-        max_materialized_bytes=max_materialized_bytes,
-        cuda_safety_margin_bytes=cuda_safety_margin_bytes,
         post_materialize=qat_hook,
         use_parameter_transfer_slots=use_parameter_transfer_slots,
         parameter_transfer_pool=parameter_transfer_pool,
@@ -394,21 +385,28 @@ def run_qwen_lora_resident_training_loop(
     # ------------------ Loop 生命周期资源 ------------------
     # cpu_optimizer 是旧窗口层训练的 CPU Adam；LoRA 生产路径保持 None，避免主干 m/v 分配。
     cpu_optimizer: CpuAdamWStateStore | None = None
+
     # batch_prefetcher 延迟初始化，finally 中需要判空关闭。
     batch_prefetcher: _SessionTrainingBatchPrefetcher | None = None
+
     # try/finally 确保 batch prefetcher、CPU optimizer 和 manager 都能关闭。
     try:
         # ------------------ Optimizer、resume 与统计容器初始化 ------------------
         # text_model 是 Qwen language_model 主干。
         text_model = model.qwen.model.language_model
+
         # 生产路径冻结主干 base，不为 train_store 创建窗口层 CPU AdamW。
         cpu_optimizer = None
+
         # all_layer_types 是所有 Qwen 层类型。
         all_layer_types = qwen_layer_types(text_model)
+
         # start_step 是本 loop 实际开始的全局 step。
         start_step = 0
+
         # losses 收集本次训练片段内新增 loss。
         losses: list[float] = []
+
         # 目标 steps 必须大于已恢复 step。
         if start_step >= steps:
             # 否则没有剩余训练步可跑。
@@ -416,15 +414,20 @@ def run_qwen_lora_resident_training_loop(
 
         # seq_lens 收集每步真实序列长度 T。
         seq_lens: list[int] = []
+
         # batch_sizes 收集每步真实 batch 行数 B。
         batch_sizes: list[int] = []
+
         # 主干冻结后没有主干 CPU optimizer 更新或梯度桶统计。
         # checkpoint_paths 收集本 loop 保存的 checkpoint。
         checkpoint_paths: list[Path] = []
+
         # reusable_prefix_state 是跨 step 复用的 committed prefix KV/cache 状态。
         reusable_prefix_state: _QwenReusableContinuousPrefixState | None = initial_reusable_prefix_state
+
         # batch_prefetcher 负责在 CPU 侧异步准备下一批 session batch。
         batch_prefetcher = _SessionTrainingBatchPrefetcher()
+
         # metrics_writer 写 JSONL。
         metrics_writer = TrainingMetricsJsonlWriter(metrics_jsonl_path,
                                                     append=metrics_append) if metrics_jsonl_path is not None else None
@@ -435,12 +438,14 @@ def run_qwen_lora_resident_training_loop(
             for step_index in range(start_step, steps):
                 # step_iteration_started 用于统计整个 loop iteration 耗时。
                 step_iteration_started = perf_counter()
+
                 # step_profile 根据环境变量决定是否记录详细阶段耗时/显存。
                 step_profile = _TrainStepProfiler(
                     enabled=_train_profile_enabled_for_loop_step(step_index),
                     device=resolved_device,
                 )
                 # ------------------ 获取当前训练 batch ------------------
+
                 # batch_for_step 阶段包含 prefetch 消费和必要时同步构造 batch。
                 with step_profile.stage("batch_for_step"):
                     # resident non-backbone 训练会持有视觉/梯度状态；这里直接同步构造当前 batch。
@@ -449,16 +454,21 @@ def run_qwen_lora_resident_training_loop(
                         step_index,
                         reusable_prefix_state=reusable_prefix_state if use_continuous_cache_adapter else None,
                     )
+
                 # cycler 必须返回真实 batch。
                 if batch is None:
                     # 生产路径没有 synthetic batch fallback。
                     raise RuntimeError("training batch cycler returned no batch")
+
                 # batch_metrics 来自 cycler 最近一次 batch 的 session/epoch 信息。
                 batch_metrics = _cycler_metrics_for_last_batch(text_pair_cycler)
+
                 # train_batch 默认就是完整 batch；continuous cache 开启后会替换为 suffix batch。
                 train_batch = batch
+
                 # cache_params 是传给 Qwen forward 的 past_key_values/cache adapter。
                 cache_params = None
+
                 # prepared_cache_batch_for_release 用于 step 后释放 working KV blocks。
                 prepared_cache_batch_for_release: _QwenPreparedContinuousCacheBatch | None = None
 
@@ -497,8 +507,10 @@ def run_qwen_lora_resident_training_loop(
                     # 有非零 prefix 时，准备/复用 committed prefix cache。
                     if batch is not None and batch.continuous_prefix_lengths and int(
                             batch.continuous_prefix_lengths[0]) > 0:
+
                         # continuous_cache_prepare 阶段可能 replay prefix 或复用 reusable_prefix_state。
                         with step_profile.stage("continuous_cache_prepare"):
+
                             # prepared_cache_batch 包含 suffix batch、cache adapter 和 safe commit 边界。
                             prepared_cache_batch = _prepare_qwen_session_continuous_cache_training_batch(
                                 model=model,
@@ -514,14 +526,19 @@ def run_qwen_lora_resident_training_loop(
                                 reusable_prefix_state=reusable_prefix_state,
                                 profiler=step_profile,
                             )
+
                         # 保存引用，step 结束后需要释放 working KV blocks。
                         prepared_cache_batch_for_release = prepared_cache_batch
+
                         # train_batch 替换为 suffix-only batch，形状 [B, T_suffix]。
                         train_batch = prepared_cache_batch.suffix_batch
+
                         # cache_params 是 suffix forward 使用的 cache adapter。
                         cache_params = prepared_cache_batch.suffix_cache_build.adapter
+
                         # safe_commit 描述本 step 后可提交到 reusable prefix 的边界。
                         safe_commit = getattr(prepared_cache_batch, "safe_commit_boundary", None)
+
                         # prefix 没复用时，需要用 replay 得到的 committed state 生成新的 reusable state。
                         if not prepared_cache_batch.prefix_reused:
                             # reusable_prefix_state 记录当前 batch prefix 的 committed cache。
@@ -529,6 +546,7 @@ def run_qwen_lora_resident_training_loop(
                                 batch,
                                 prepared_cache_batch.committed_prefix_state,
                             )
+
                         # 更新 continuous cache metrics。
                         continuous_cache_metrics.update(
                             {
@@ -547,6 +565,7 @@ def run_qwen_lora_resident_training_loop(
                                 "cache_safe_commit_suffix_history_slots": 0 if safe_commit is None else safe_commit.suffix_history_count,
                             }
                         )
+
                     # 有 prefix metadata 但 prefix 长度为 0 时，不需要构建 prefix cache。
                     elif batch is not None and batch.continuous_prefix_lengths:
                         # 记录 zero_prefix 原因，仍直接训练完整 batch。
@@ -559,13 +578,16 @@ def run_qwen_lora_resident_training_loop(
                     else:
                         # 没有 continuous metadata 时，为普通 batch 分配空 base cache。
                         effective_batch_size = int(batch.input_ids.shape[0])
+
                         # effective_seq_len 是普通 batch 的训练 token 长度。
                         effective_seq_len = int(batch.input_ids.shape[1])
+
                         # 当前普通 continuous cache 路径只支持 batch size 1。
                         if effective_batch_size != 1:
                             # 避免不同样本互相看到时语义错误。
                             raise RuntimeError(
                                 "Qwen continuous cache train-step currently supports batch size 1 without continuous metadata")
+
                         # 分配空 committed cache 和 suffix working cache。
                         with step_profile.stage("continuous_cache_allocate_empty"):
                             # cache_build 包含 adapter 和 full attention working block table。
@@ -581,8 +603,10 @@ def run_qwen_lora_resident_training_loop(
                                 linear_conv_dtype=dtype,
                                 linear_recurrent_dtype=torch.float32,
                             )
+
                         # cache_params 传入训练 step。
                         cache_params = cache_build.adapter
+
                         # 记录普通 batch 的 cache 使用情况。
                         continuous_cache_metrics.update(
                             {
@@ -917,8 +941,6 @@ def train_qwen_lora_resident_schedule(
         device: torch.device | str = "cuda",
         dtype: torch.dtype = torch.bfloat16,
         learning_rate: float = 1e-4,
-        cuda_safety_margin_bytes: int = 5 * 1024 ** 3,
-        max_materialized_bytes: int | None = None,
         qat_routed_experts: bool = False,
         master_parameter_store: CpuMasterParameterStore | None = None,
         resident_training_state: dict[str, Any] | None = None,
@@ -1064,8 +1086,6 @@ def train_qwen_lora_resident_schedule(
             device=device,
             dtype=dtype,
             learning_rate=learning_rate,
-            cuda_safety_margin_bytes=cuda_safety_margin_bytes,
-            max_materialized_bytes=max_materialized_bytes,
             text_pair_cycler=text_pair_cycler,
             qat_routed_experts=qat_routed_experts,
             metrics_jsonl_path=metrics_path,
@@ -4716,6 +4736,7 @@ class CpuResidentNonBackboneOptimizer:
         parameters = self._named_parameters()
         # 任意可训练参数位于 CUDA 时，就要求梯度缓冲可 pinned。
         require_pinned = any(parameter.device.type == "cuda" for parameter in parameters.values())
+
         # dtype_fn 决定每个参数的梯度接收 dtype；CUDA 路径保持 bf16 字节宽度，CPU 测试路径用 fp32。
         def dtype_fn(name: str) -> torch.dtype:
             parameter = parameters[name]
@@ -4733,6 +4754,7 @@ class CpuResidentNonBackboneOptimizer:
         parameters = self._named_parameters()
         # CPU 测试路径不需要 H2D staging。
         require_pinned = any(parameter.device.type == "cuda" for parameter in parameters.values())
+
         # dtype_fn 只为 CUDA 参数分配 staging；CPU 测试路径直接从 master 复制。
         def dtype_fn(name: str) -> torch.dtype | None:
             parameter = parameters[name]
@@ -4761,7 +4783,8 @@ class CpuResidentNonBackboneOptimizer:
         # 按参数 store 的 bucket 顺序创建对应 buffer。
         for bucket_index in self.parameter_store.bucket_indices_for_names(self.names):
             # specs 是当前 bucket 中属于本 optimizer 的参数 view 元数据。
-            specs = tuple(spec for spec in self.parameter_store.bucket_tensor_specs(bucket_index) if spec.name in names_set)
+            specs = tuple(
+                spec for spec in self.parameter_store.bucket_tensor_specs(bucket_index) if spec.name in names_set)
             if not specs:
                 continue
             # dtypes 收集本 bucket 中实际需要分配的 dtype；None 表示该参数不需要该类 buffer。
@@ -5470,23 +5493,6 @@ def _resident_qwen_text_modules(model: GuiVLAModel) -> tuple[tuple[str, torch.nn
     )
 
 
-def _materialize_gui_resident_modules(model: GuiVLAModel, *, dtype: torch.dtype) -> None:
-    # memory_encoder/bridge 是 GUI VLA 新增模块，没有原始 Qwen safetensors 权重来源。
-    if _module_has_meta_parameters(model.memory_encoder):
-        # 在 CPU 上初始化真实参数，稍后 resident non-backbone 统一迁移到训练设备。
-        model.memory_encoder = OpenpilotLikeVisionEncoder(model.config.vision).to(device="cpu", dtype=dtype)
-    else:
-        # 非 meta 测试模型或恢复模型只需要统一 dtype。
-        model.memory_encoder.to(device="cpu", dtype=dtype)
-
-    if _module_has_meta_parameters(model.memory_bridge):
-        # bridge 同样由项目初始化；CPU master/optimizer 会在后续 prepare 阶段创建。
-        model.memory_bridge = VisualMemoryBridge(model.config.bridge).to(device="cpu", dtype=dtype)
-    else:
-        # 保持生产和测试路径一致。
-        model.memory_bridge.to(device="cpu", dtype=dtype)
-
-
 class _ResidentLoRAParameters(torch.nn.Module):
     def __init__(self, module: LoRALinear) -> None:
         # 只注册 LoRA adapter 参数，base weight/bias 继续由主干 resident manager 轮转。
@@ -5500,28 +5506,47 @@ class _ResidentLoRAParameters(torch.nn.Module):
 def _build_resident_non_backbone_modules(
         model: GuiVLAModel,
 ) -> torch.nn.ModuleDict:
+
     # modules 收集需要常驻设备的非主干模块和 LoRA adapter。
     modules: dict[str, torch.nn.Module] = {}
+
     # Qwen token embedding/final norm/lm_head 是输出 token 正确收敛所需的非主干参数。
+    # 它们不在 decoder layer 轮转主干里，必须作为 resident 训练参数常驻。
     modules.update(dict(_resident_qwen_text_modules(model)))
+
     # Qwen 文本 LoRA adapter 虽然挂在主干层路径下，但属于 resident 训练参数。
     lora_modules: dict[str, torch.nn.Module] = {}
+
+    # named_modules 允许根据 iter_lora_module_names 返回的完整路径快速取回 LoRALinear 模块对象。
     named_modules = dict(model.named_modules())
+
     for module_name in iter_lora_module_names(model):
         # ModuleDict key 不能包含点号，使用稳定替换保持 checkpoint 命名可恢复。
-        lora_modules[module_name.replace(".", "__")] = _ResidentLoRAParameters(named_modules[module_name])
+        # value 只包装 lora_a/lora_b，base weight/bias 仍由冻结主干参数 bucket 管理。
+        lora_modules[module_name.replace(".", "__")] = (
+            _ResidentLoRAParameters(named_modules[module_name]))
+
     if lora_modules:
         # qwen_text_lora 下保存全部 LoRA 参数，不进入主干 safetensors store。
+        # 外层 key 固定，内层 key 由原 module path 转换而来，便于保存和恢复 resident checkpoint。
         modules["qwen_text_lora"] = torch.nn.ModuleDict(lora_modules)
+
     # openpilot_like 历史视觉编码器和 bridge 默认参与生产训练。
+    # memory_encoder 把历史帧压缩为 memory 向量，属于 GUI VLA 自有视觉参数。
     modules["memory_encoder"] = model.memory_encoder
+
+    # memory_bridge 把 openpilot_like memory 投影到 Qwen hidden token 空间，也属于必训 resident 参数。
     modules["memory_bridge"] = model.memory_bridge
+
     # qwen_visual 是原生视觉 tower；真实 Qwen-VL 模型存在时默认参与生产训练。
     modules["qwen_visual"] = model.qwen.model.visual
+
     # 至少需要一个模块，否则配置无效。
     if not modules:
         raise ValueError("At least one resident non-backbone module must be available")
+
     # ModuleDict 方便整体 to(device/dtype) 和 state_dict。
+    # 后续 resident optimizer 直接遍历这个 ModuleDict 的参数构建 CPU master 和优化器状态。
     return torch.nn.ModuleDict(modules)
 
 
@@ -5532,41 +5557,59 @@ def _prepare_resident_non_backbone_training(
         dtype: torch.dtype,
         learning_rate: float,
 ) -> tuple[torch.nn.ModuleDict, CpuResidentNonBackboneOptimizer]:
+    # ---------------- 确认非主干参数已经加载完毕 ------------------
+
     # qwen_text_modules 保存 Qwen 文本侧非主干模块。
     qwen_text_modules = _resident_qwen_text_modules(model)
+
     # Qwen 文本非主干已是必训集合，已选择模块不能仍在 meta 上。
     for _, module in qwen_text_modules:
         # meta 参数说明 non_backbone materialize 没有完成。
         if _module_has_meta_parameters(module):
             # 不能为 meta 参数构造 CPU master 或优化器。
             raise RuntimeError("Qwen text non-backbone modules must be materialized before resident training")
+
     # openpilot_like 视觉模块属于常驻非主干训练集合，必须已经 materialize。
-    if _module_has_meta_parameters(model.memory_encoder) or _module_has_meta_parameters(model.memory_bridge):
+    if (_module_has_meta_parameters(model.memory_encoder)
+            or _module_has_meta_parameters(model.memory_bridge)):
         raise RuntimeError("GUI visual modules must be materialized before resident non-backbone training")
+
     # qwen_visual 是 Qwen 原生视觉 tower，属于必训非主干集合，必须已经 materialize。
     qwen_visual = model.qwen.model.visual
+
     if _module_has_meta_parameters(qwen_visual):
         raise RuntimeError("Qwen native visual module must be materialized before resident non-backbone training")
+
     # LoRA adapter 参数必须是已 materialize 的 resident 参数，不能留在 meta。
     for module_name in iter_lora_module_names(model):
         module = dict(model.named_modules())[module_name]
+
         if module.lora_a.is_meta or module.lora_b.is_meta:
             raise RuntimeError(f"Qwen LoRA module must be materialized before resident training: {module_name}")
+
     # 构造需要 resident 训练的模块集合。
     resident_non_backbone_modules = _build_resident_non_backbone_modules(model)
-    # 常驻非主干模块迁移到训练设备，dtype 与 Qwen embedding 保持一致。
+
+    # 常驻集合统一迁移到训练设备；已由 non_backbone loader materialize 的模块通常是 no-op。
+    # LoRA adapter 不经过 non_backbone safetensors loader，因此仍需要在这里随 ModuleDict 迁移。
     resident_non_backbone_modules.to(device=device, dtype=dtype)
-    # resident 非主干模块全部设为可训练。
-    for parameter in resident_non_backbone_modules.parameters():
-        parameter.requires_grad = True
+
+    # requires_grad 应由 set_trainability_for_lora_resident_training 和参数构造阶段提前确定。
+    # 这里只校验，不再次覆盖，避免隐藏训练参数分组错误。
+    for name, parameter in resident_non_backbone_modules.named_parameters():
+        if not parameter.requires_grad:
+            raise RuntimeError(f"Resident training parameter is frozen unexpectedly: {name}")
+
     # 使用 CPU AdamW 管理 resident 非主干参数更新。
     optimizer = CpuResidentNonBackboneOptimizer(
         resident_non_backbone_modules,
         learning_rate=learning_rate,
         master_dtype=torch.float32,
     )
+
     # 初始化后清空梯度。
     optimizer.zero_grad(set_to_none=True)
+
     # 返回模块集合和对应 CPU optimizer。
     return resident_non_backbone_modules, optimizer
 

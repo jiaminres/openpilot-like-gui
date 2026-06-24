@@ -58,10 +58,15 @@ class TinyResidentTrainableModule(torch.nn.Module):
 
 def test_resident_optimizer_allocates_bucket_aligned_cpu_buffers():
   module = TinyResidentTrainableModule()
+  store = CpuMasterParameterStore.from_model(
+    module,
+    dtype=torch.float32,
+    names=("first", "second"),
+  )
   optimizer = CpuResidentNonBackboneOptimizer(
     module,
     learning_rate=1e-3,
-    master_dtype=torch.float32,
+    parameter_store=store,
   )
 
   bucket_index = optimizer.parameter_store.bucket_indices_for_names(optimizer.names)[0]
@@ -76,11 +81,57 @@ def test_resident_optimizer_allocates_bucket_aligned_cpu_buffers():
   optimizer.cpu_optimizer.close()
 
 
+def test_resident_optimizer_reuses_provided_cpu_master_store():
+  root = torch.nn.Module()
+  root.qwen = torch.nn.Module()
+  root.qwen.lm_head = torch.nn.Linear(2, 2, bias=False)
+  resident_modules = torch.nn.ModuleDict({"qwen_lm_head": root.qwen.lm_head})
+  store = CpuMasterParameterStore.from_model(
+    root,
+    dtype=torch.float32,
+    names=("qwen.lm_head.weight",),
+  )
+
+  optimizer = CpuResidentNonBackboneOptimizer(
+    resident_modules,
+    learning_rate=1e-3,
+    parameter_store=store,
+  )
+
+  assert optimizer.names == ("qwen.lm_head.weight",)
+  assert optimizer.parameter_store.tensor("qwen.lm_head.weight").data_ptr() == store.tensor(
+    "qwen.lm_head.weight").data_ptr()
+
+  optimizer.cpu_optimizer.close()
+
+
 def patch_fake_lora_attachment(monkeypatch) -> None:
   monkeypatch.setattr(
     training_mod,
     "attach_qwen_text_qkv_lora",
     lambda model, rank: SimpleNamespace(rank=rank, module_names=(), parameter_count=0),
+  )
+
+
+def fake_resident_non_backbone_store(model: torch.nn.Module) -> SimpleNamespace:
+  resident_modules = training_mod._build_resident_non_backbone_modules(model)
+  names = tuple(
+    training_mod._resident_module_parameter_store_name(name)
+    for name, parameter in resident_modules.named_parameters()
+    if parameter.requires_grad
+  )
+  store = CpuMasterParameterStore.from_model(
+    model,
+    dtype=torch.float32,
+    names=names,
+  )
+  return SimpleNamespace(
+    stats=SimpleNamespace(
+      materialized_params=sum(int(store.tensor(name).numel()) for name in store.names),
+      tensor_count=len(store.names),
+    ),
+    store=store,
+    names=store.names,
   )
 
 
@@ -1375,11 +1426,13 @@ def test_session_batch_prefetcher_rejects_history_mismatch(monkeypatch):
 
 def test_resident_non_backbone_training_includes_native_visual_when_available():
   model = FakeGuiVLAWithNativeVisual()
+  non_backbone = fake_resident_non_backbone_store(model)
   resident_modules, optimizer = _prepare_resident_non_backbone_training(
     model,
     device=torch.device("cpu"),
     dtype=torch.float32,
     learning_rate=1e-3,
+    parameter_store=non_backbone.store,
   )
   before = model.qwen.model.visual.weight.detach().clone()
 
@@ -1415,6 +1468,7 @@ def test_resident_non_backbone_training_rejects_meta_gui_modules():
       device=torch.device("cpu"),
       dtype=torch.float32,
       learning_rate=1e-3,
+      parameter_store=fake_resident_non_backbone_store(FakeGuiVLAWithNativeVisual()).store,
     )
   except RuntimeError as exc:
     assert "GUI visual modules must be materialized" in str(exc)
@@ -1566,12 +1620,9 @@ def test_qwen_train_loop_uses_shared_master_store_for_manager_and_optimizer(monk
   def fake_from_config_on_meta(**kwargs):
     return FakeGuiVLAForResidentCheckpoint()
 
-  def fake_load_non_backbone(*args, **kwargs):
-    return SimpleNamespace(
-      stats=SimpleNamespace(materialized_params=0, tensor_count=0),
-      store=SimpleNamespace(evict_from_model=lambda *args, **kwargs: None),
-      names=(),
-    )
+  def fake_load_non_backbone(model, *args, **kwargs):
+    del args, kwargs
+    return fake_resident_non_backbone_store(model)
 
   def fake_build_manager(*args, **kwargs):
     captured["override_store"] = kwargs["override_store"]
@@ -1624,12 +1675,9 @@ def test_qwen_train_loop_can_pass_continuous_cache_adapter_to_train_step(monkeyp
     model.qwen.model.language_model.config = SimpleNamespace()
     return model
 
-  def fake_load_non_backbone(*args, **kwargs):
-    return SimpleNamespace(
-      stats=SimpleNamespace(materialized_params=0, tensor_count=0),
-      store=SimpleNamespace(evict_from_model=lambda *args, **kwargs: None),
-      names=(),
-    )
+  def fake_load_non_backbone(model, *args, **kwargs):
+    del args, kwargs
+    return fake_resident_non_backbone_store(model)
 
   def fake_build_manager(*args, **kwargs):
     return FakeClosableManager()
@@ -1684,12 +1732,9 @@ def test_qwen_train_loop_always_trains_resident_non_backbone_without_history(mon
     captured["from_config_kwargs"] = dict(kwargs)
     return FakeGuiVLAForResidentCheckpoint()
 
-  def fake_load_non_backbone(*args, **kwargs):
-    return SimpleNamespace(
-      stats=SimpleNamespace(materialized_params=0, tensor_count=0),
-      store=SimpleNamespace(evict_from_model=lambda *args, **kwargs: None),
-      names=(),
-    )
+  def fake_load_non_backbone(model, *args, **kwargs):
+    del args, kwargs
+    return fake_resident_non_backbone_store(model)
 
   def fake_train_step(*, resident_non_backbone_optimizer, **kwargs):
     captured["resident_non_backbone_optimizer_present"] = resident_non_backbone_optimizer is not None
@@ -1735,12 +1780,9 @@ def test_qwen_train_loop_prepares_nonzero_session_prefix_before_cache_train_step
     model.qwen.model.language_model.config = SimpleNamespace()
     return model
 
-  def fake_load_non_backbone(*args, **kwargs):
-    return SimpleNamespace(
-      stats=SimpleNamespace(materialized_params=0, tensor_count=0),
-      store=SimpleNamespace(evict_from_model=lambda *args, **kwargs: None),
-      names=(),
-    )
+  def fake_load_non_backbone(model, *args, **kwargs):
+    del args, kwargs
+    return fake_resident_non_backbone_store(model)
 
   class PrefixBatchCycler:
     def batch_for_step(self, step):
@@ -1852,12 +1894,9 @@ def test_qwen_train_loop_passes_qat_post_materialize_hook(monkeypatch, tmp_path)
   def fake_from_config_on_meta(**kwargs):
     return FakeGuiVLAForResidentCheckpoint()
 
-  def fake_load_non_backbone(*args, **kwargs):
-    return SimpleNamespace(
-      stats=SimpleNamespace(materialized_params=0, tensor_count=0),
-      store=SimpleNamespace(evict_from_model=lambda *args, **kwargs: None),
-      names=(),
-    )
+  def fake_load_non_backbone(model, *args, **kwargs):
+    del args, kwargs
+    return fake_resident_non_backbone_store(model)
 
   def fake_load_frozen_backbone_store(*args, **kwargs):
     source = torch.nn.Module()
@@ -1907,12 +1946,9 @@ def test_qwen_train_loop_writes_profile_metrics_when_enabled(monkeypatch, tmp_pa
   def fake_from_config_on_meta(**kwargs):
     return FakeGuiVLAForResidentCheckpoint()
 
-  def fake_load_non_backbone(*args, **kwargs):
-    return SimpleNamespace(
-      stats=SimpleNamespace(materialized_params=0, tensor_count=0),
-      store=SimpleNamespace(evict_from_model=lambda *args, **kwargs: None),
-      names=(),
-    )
+  def fake_load_non_backbone(model, *args, **kwargs):
+    del args, kwargs
+    return fake_resident_non_backbone_store(model)
 
   def fake_load_frozen_backbone_store(*args, **kwargs):
     source = torch.nn.Module()
@@ -2030,13 +2066,13 @@ class FakeGuiVLAForResidentCheckpoint(torch.nn.Module):
     self.memory_encoder = torch.nn.Linear(2, 2, bias=False)
     self.memory_bridge = torch.nn.Linear(2, 2, bias=False)
     self.qwen = torch.nn.Module()
-    self.qwen.embed_tokens = torch.nn.Embedding(4, 2)
-    self.qwen.get_input_embeddings = lambda: self.qwen.embed_tokens
     self.qwen.lm_head = torch.nn.Linear(2, 4, bias=False)
     self.qwen.model = torch.nn.Module()
     self.qwen.model.language_model = FakeQwenTextModel(layer_count=2)
+    self.qwen.model.language_model.embed_tokens = torch.nn.Embedding(4, 2)
     self.qwen.model.language_model.norm = torch.nn.LayerNorm(2)
     self.qwen.model.visual = torch.nn.Linear(2, 2, bias=False)
+    self.qwen.get_input_embeddings = lambda: self.qwen.model.language_model.embed_tokens
 
 
 class FakeGuiVLAWithNativeVisual(torch.nn.Module):
@@ -2045,13 +2081,13 @@ class FakeGuiVLAWithNativeVisual(torch.nn.Module):
     self.memory_encoder = torch.nn.Linear(2, 2, bias=False)
     self.memory_bridge = torch.nn.Linear(2, 2, bias=False)
     self.qwen = torch.nn.Module()
-    self.qwen.embed_tokens = torch.nn.Embedding(4, 2)
-    self.qwen.get_input_embeddings = lambda: self.qwen.embed_tokens
     self.qwen.lm_head = torch.nn.Linear(2, 4, bias=False)
     self.qwen.model = torch.nn.Module()
     self.qwen.model.language_model = torch.nn.Module()
+    self.qwen.model.language_model.embed_tokens = torch.nn.Embedding(4, 2)
     self.qwen.model.language_model.norm = torch.nn.LayerNorm(2)
     self.qwen.model.visual = torch.nn.Linear(2, 2, bias=False)
+    self.qwen.get_input_embeddings = lambda: self.qwen.model.language_model.embed_tokens
 
 
 class FakeBackboneParameterRoot(torch.nn.Module):

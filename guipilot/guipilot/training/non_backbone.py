@@ -11,7 +11,7 @@ from torch import nn
 
 from guipilot.models.qwen_gui_vla import DEFAULT_QWEN36_LOCAL_PATH
 from guipilot.models.qwen_weight_mapping import QwenWeightNameMapping
-from guipilot.training.layers import parameter_layer_index
+from guipilot.training.layers import is_lora_parameter_name, parameter_layer_index
 from guipilot.training.parameter_store import CpuMasterParameterStore, ParameterSpec
 from guipilot.training.safetensors_manifest import (
     SafetensorsModelManifest,
@@ -25,7 +25,7 @@ class NonBackboneLoadStats:
     # tensor_count 是实际加载到 CpuMasterParameterStore 的 tensor 数量。
     tensor_count: int
 
-    # source_params 是 safetensors 源 tensor 的参数元素数。
+    # source_params 是 resident CPU master store 中全部参数元素数，包含官方权重和本地 resident 参数。
     source_params: int
 
     # materialized_params 是按目标模型形状实际 materialize 的参数元素数。
@@ -75,6 +75,7 @@ def load_qwen_non_backbone_resident(
         include_visual: bool = True,
         model_name_prefix: str = "qwen.",
         name_mapping: QwenWeightNameMapping | None = None,
+        master_dtype: torch.dtype = torch.float32,
 ) -> NonBackboneResidentStore:
     # 从本地 Qwen safetensors index 构建 manifest。
     manifest = build_safetensors_manifest(model_path)
@@ -88,6 +89,7 @@ def load_qwen_non_backbone_resident(
         include_visual=include_visual,
         model_name_prefix=model_name_prefix,
         name_mapping=name_mapping,
+        master_dtype=master_dtype,
     )
 
 
@@ -100,6 +102,7 @@ def load_non_backbone_resident_from_manifest(
         include_visual: bool = True,
         model_name_prefix: str = "qwen.",
         name_mapping: QwenWeightNameMapping | None = None,
+        master_dtype: torch.dtype = torch.float32,
 ) -> NonBackboneResidentStore:
     # 当前模型参数名用于筛掉 manifest 中不属于本模型的 tensor。
     model_parameter_names = set(dict(model.named_parameters()))
@@ -152,10 +155,10 @@ def load_non_backbone_resident_from_manifest(
         selected_model_names.add(model_name)
 
     # GUI 自有 openpilot_like/bridge 参数若不在官方 Qwen 权重中，就本地初始化后补进同一 CPU bucket store。
-    extra_model_specs, extra_model_loaders = _missing_gui_local_non_backbone_specs_and_loaders(
+    extra_model_specs, extra_model_loaders = _missing_resident_local_training_specs_and_loaders(
         model,
         selected_model_names=selected_model_names,
-        dtype=dtype,
+        dtype=master_dtype,
     )
 
     # 解析目标设备。
@@ -168,7 +171,7 @@ def load_non_backbone_resident_from_manifest(
     store = load_cpu_master_store_from_safetensors(
         manifest,
         names=selected,
-        dtype=dtype,
+        dtype=master_dtype,
         model_name_prefix=model_name_prefix,
         name_mapping=mapping,
         model_name_overrides=model_name_overrides,
@@ -265,19 +268,19 @@ def _materialization_plan(model: nn.Module, store: CpuMasterParameterStore, dtyp
     return total_params * element_size, total_params, padded_count
 
 
-def _missing_gui_local_non_backbone_specs_and_loaders(
+def _missing_resident_local_training_specs_and_loaders(
         model: nn.Module,
         *,
         selected_model_names: set[str],
         dtype: torch.dtype,
 ) -> tuple[dict[str, ParameterSpec], dict[str, Callable[[], torch.Tensor]]]:
-    # GUI 自有 openpilot_like 模块不属于官方 Qwen safetensors，初始训练时必须补入同一 bucket store。
+    # 官方 Qwen safetensors 之外的 resident 训练参数，初始训练时必须补入同一 bucket store。
     extra_specs: dict[str, ParameterSpec] = {}
 
     # extra_loaders 延迟提供真实 tensor；这样 bucket storage 先统一分配，再逐个初始化并写入。
     extra_loaders: dict[str, Callable[[], torch.Tensor]] = {}
 
-    # 当前只有 openpilot_like 历史视觉编码器和 bridge 是项目自有非 Qwen 官方参数。
+    # openpilot_like 历史视觉编码器和 bridge 是 GUI VLA 自有参数，不属于官方 Qwen safetensors。
     for module_name in ("memory_encoder", "memory_bridge"):
 
         # 读取 GuiVLAModel 上对应子模块；测试模型或裁剪模型可能没有这些模块。
@@ -313,8 +316,31 @@ def _missing_gui_local_non_backbone_specs_and_loaders(
                 dtype=dtype,
             )
 
+    # LoRA adapter 挂在 Qwen layer 路径下，但它是 resident 训练参数，不来自官方 safetensors。
+    for model_name, parameter in model.named_parameters():
+        if not is_lora_parameter_name(model_name):
+            continue
+        if model_name in selected_model_names:
+            continue
+        extra_specs[model_name] = ParameterSpec(
+            name=model_name,
+            shape=tuple(parameter.shape),
+            dtype=dtype,
+            numel=int(parameter.numel()),
+            layer_index=parameter_layer_index(model_name),
+            pinned=False,
+        )
+        extra_loaders[model_name] = _make_direct_parameter_loader(parameter, dtype=dtype)
+
     # 返回两张同 key 的表：spec 负责布局，loader 负责生成或读取实际数值。
     return extra_specs, extra_loaders
+
+
+def _make_direct_parameter_loader(parameter: nn.Parameter, *, dtype: torch.dtype) -> Callable[[], torch.Tensor]:
+    # 已 materialize 的本地参数直接复制到 CPU master dtype；meta 参数不能走该路径。
+    if parameter.is_meta:
+        raise RuntimeError("Resident local parameter is still meta and has no initializer context")
+    return lambda: parameter.detach().to(device="cpu", dtype=dtype).clone()
 
 
 def _owned_module_parameters(module: nn.Module) -> tuple[tuple[str, nn.Module, str, nn.Parameter], ...]:

@@ -271,10 +271,13 @@ def run_qwen_lora_resident_training_loop(
         gpu_resident_chunk_layers=gpu_resident_chunk_layers,
         checkpoint_recompute_layers=checkpoint_recompute_layers,
     )
+
     if h2d_prefetch_distance_layers is None:
         h2d_prefetch_distance_layers = TrainingScheduleConfig().h2d_prefetch_distance_layers
+
     if h2d_prefetch_distance_layers < 0:
         raise ValueError("h2d_prefetch_distance_layers cannot be negative")
+
     if gradient_accumulation_steps <= 0:
         raise ValueError("gradient_accumulation_steps must be positive")
 
@@ -325,6 +328,12 @@ def run_qwen_lora_resident_training_loop(
         dtype=dtype,
     )
 
+    # 生产路径必须传入真实 CpuMasterParameterStore，resident optimizer 不再自己重建 CPU master。
+    if not isinstance(non_backbone.store, CpuMasterParameterStore):
+        raise RuntimeError("Resident non-backbone loader must return a CpuMasterParameterStore")
+
+    resident_parameter_store = non_backbone.store
+
     # 非主干模块默认训练
     resident_non_backbone_modules, resident_non_backbone_optimizer = \
         _prepare_resident_non_backbone_training(
@@ -332,6 +341,7 @@ def run_qwen_lora_resident_training_loop(
             device=resolved_device,
             dtype=dtype,
             learning_rate=learning_rate,
+            parameter_store=resident_parameter_store,
         )
 
     # 如果外部传入 resident_training_state，则恢复 resident 非主干模块和 optimizer。
@@ -875,7 +885,7 @@ def run_qwen_lora_resident_training_loop(
                 resident_non_backbone_optimizer,
                 resident_training_state,
             )
-        # 驱逐非主干常驻参数，释放 embedding/norm/lm_head 等显存。
+        # 驱逐 resident 训练参数，释放 embedding/norm/lm_head/LoRA/视觉模块等显存。
         non_backbone.store.evict_from_model(model, non_backbone.names, allow_first_dim_padding=True)
         # CUDA 路径清理 allocator 并同步。
         if resolved_device.type == "cuda":
@@ -4600,37 +4610,70 @@ class CpuResidentNonBackboneOptimizer:
             module: torch.nn.Module,
             *,
             learning_rate: float,
-            master_dtype: torch.dtype,
+            parameter_store: CpuMasterParameterStore,
     ) -> None:
         # module 是常驻 GPU 的 LoRA/非主干训练模块集合。
         self.module = module
-        # names 只包含需要训练的参数名，避免冻结参数进入 CPU AdamW。
-        self.names = tuple(name for name, parameter in module.named_parameters() if parameter.requires_grad)
-        # 没有可训练参数时，该 optimizer 没有实际意义。
-        if not self.names:
-            raise ValueError("CpuResidentNonBackboneOptimizer requires trainable parameters")
-        # parameter_store 在 CPU 保存 fp32 主参数，形状与 module 中对应参数一致。
-        # resident 训练参数也使用连续 bucket 布局，减少后续 CPU Adam/H2D reload 的碎片化访问。
-        self.parameter_store = CpuMasterParameterStore.from_model(
-            module,
-            dtype=master_dtype,
-            names=self.names,
-            pack_buckets=True,
-            bucket_max_bytes=DEFAULT_PARAMETER_BUCKET_MAX_BYTES,
+
+        # module_parameter_names 是 ModuleDict 内部参数名，可能与完整 GuiVLAModel 参数名不同。
+        self.module_parameter_names = tuple(
+            name for name, parameter in module.named_parameters()
+            if parameter.requires_grad
         )
+
+        # 没有可训练参数时，该 optimizer 没有实际意义。
+        if not self.module_parameter_names:
+            raise ValueError("CpuResidentNonBackboneOptimizer requires trainable parameters")
+
+        # store_name_by_module_name 把 ModuleDict 内部名映射到 CPU master store 使用的完整模型参数名。
+        self.store_name_by_module_name = {
+            name: _resident_module_parameter_store_name(name)
+            for name in self.module_parameter_names
+        }
+
+        # module_name_by_store_name 反向映射，后续从 CPU store 名找到当前 GPU resident Parameter。
+        self.module_name_by_store_name = {
+            store_name: module_name
+            for module_name, store_name in self.store_name_by_module_name.items()
+        }
+
+        if len(self.module_name_by_store_name) != len(self.store_name_by_module_name):
+            raise RuntimeError("Resident parameter name mapping is not one-to-one")
+
+        # names 是 CPU master store 的参数名；CPU AdamW、gradient buffer 和 reload 都按该命名空间运行。
+        self.names = tuple(self.store_name_by_module_name[name]
+                           for name in self.module_parameter_names)
+
+        # 生产路径要求加载阶段的 store 已经包含 resident 非主干和 LoRA 全部训练参数。
+        missing = [name for name in self.names if name not in parameter_store.names]
+        if missing:
+            raise KeyError(f"Resident CPU master store missing parameters: {missing}")
+
+        # 校验 CPU master store 形状与当前 resident GPU 参数一致。
+        self._validate_parameter_store_shapes(parameter_store)
+
+        # subset 共享外部 store 的 bucket view，不复制第二份 CPU master 参数。
+        self.parameter_store = parameter_store.subset(self.names)
+
         # cpu_optimizer 维护每个参数的 AdamW m/v 状态。
         self.cpu_optimizer = CpuAdamWStateStore(
             self.parameter_store,
             self.names,
             CpuAdamWConfig(learning_rate=learning_rate, weight_decay=0.0),
         )
+
         # gradient_buffers 是 CPU 侧 bf16 梯度接收区，按参数名复用，避免 D2H 时把 bf16 梯度扩成 fp32 传输。
-        self.gradient_buffers, self.gradient_bucket_storages = self._allocate_gradient_buffers()
-        # reload_staging_buffers 是 CPU 侧 bf16 H2D staging；CPU master fp32 先转 bf16，再传回 GPU resident 参数。
-        self.reload_staging_buffers, self.reload_staging_bucket_storages = self._allocate_reload_staging_buffers()
+        self.gradient_buffers, self.gradient_bucket_storages = (
+            self._allocate_gradient_buffers())
+
+        # reload_staging_buffers 是 CPU 侧 bf16 H2D staging；
+        # CPU master fp32 先转 bf16，再传回 GPU resident 参数。
+        self.reload_staging_buffers, self.reload_staging_bucket_storages = (
+            self._allocate_reload_staging_buffers())
+
         # param_groups 模拟 torch optimizer 接口，供统计参数量和 checkpoint 使用。
-        self.param_groups = [
-            {"params": [parameter for _, parameter in module.named_parameters() if parameter.requires_grad]}]
+        self.param_groups = [{"params": list(self._named_parameters().values())}]
+
         # last_update 记录最近一次 CPU AdamW 更新摘要。
         self.last_update = CpuAdamWUpdateSummary(updated_tensors=0, updated_params=0, step=0)
 
@@ -4728,12 +4771,29 @@ class CpuResidentNonBackboneOptimizer:
     def _named_parameters(self) -> dict[str, torch.nn.Parameter]:
         # params 是 module 当前全部参数名到参数对象的映射。
         params = dict(self.module.named_parameters())
-        # 只返回 optimizer 管理的可训练参数。
-        return {name: params[name] for name in self.names}
+
+        # 返回 CPU store 参数名到 GPU resident Parameter 的映射。
+        return {
+            store_name: params[module_name]
+            for store_name, module_name in self.module_name_by_store_name.items()
+        }
+
+    def _validate_parameter_store_shapes(self, parameter_store: CpuMasterParameterStore) -> None:
+        # 校验外部 CPU master store 的参数形状与当前 resident module 参数一致。
+        module_parameters = dict(self.module.named_parameters())
+        for module_name, store_name in self.store_name_by_module_name.items():
+            module_shape = tuple(module_parameters[module_name].shape)
+            store_shape = tuple(parameter_store.tensor(store_name).shape)
+            if module_shape != store_shape:
+                raise RuntimeError(
+                    f"Resident parameter shape mismatch: module={module_name} store={store_name} "
+                    f"module_shape={module_shape} store_shape={store_shape}"
+                )
 
     def _allocate_gradient_buffers(self) -> tuple[dict[str, torch.Tensor], dict[int, torch.Tensor]]:
         # CUDA 生产路径优先使用 pinned CPU 梯度缓冲，配合 foreach non_blocking D2H。
         parameters = self._named_parameters()
+
         # 任意可训练参数位于 CUDA 时，就要求梯度缓冲可 pinned。
         require_pinned = any(parameter.device.type == "cuda" for parameter in parameters.values())
 
@@ -4752,13 +4812,14 @@ class CpuResidentNonBackboneOptimizer:
     def _allocate_reload_staging_buffers(self) -> tuple[dict[str, torch.Tensor], dict[int, torch.Tensor]]:
         # CUDA 生产路径使用 CPU pinned bf16 staging，避免 fp32 master 直接 H2D 传 4 bytes/param。
         parameters = self._named_parameters()
-        # CPU 测试路径不需要 H2D staging。
+
+        # 只要常驻参数存在，就为每个参数分配一比一 reload staging；CPU 测试路径也保持同一结构。
         require_pinned = any(parameter.device.type == "cuda" for parameter in parameters.values())
 
-        # dtype_fn 只为 CUDA 参数分配 staging；CPU 测试路径直接从 master 复制。
-        def dtype_fn(name: str) -> torch.dtype | None:
+        # dtype_fn 使用目标 resident 参数 dtype，保证 CPU master -> staging -> resident 的 dtype 语义一致。
+        def dtype_fn(name: str) -> torch.dtype:
             parameter = parameters[name]
-            return parameter.dtype if parameter.device.type == "cuda" else None
+            return parameter.dtype
 
         # 按参数 bucket 生成连续 H2D reload staging storage 和参数 view。
         return self._allocate_bucket_aligned_buffers(
@@ -4770,78 +4831,117 @@ class CpuResidentNonBackboneOptimizer:
     def _allocate_bucket_aligned_buffers(
             self,
             *,
-            dtype_for_name: Callable[[str], torch.dtype | None],
+            dtype_for_name: Callable[[str], torch.dtype],
             require_pinned: bool,
             failure_message: str,
     ) -> tuple[dict[str, torch.Tensor], dict[int, torch.Tensor]]:
+        # dtype_for_name 让同一套逻辑同时服务两类 buffer。
+        # 梯度 D2H buffer 和 H2D reload staging 都必须与 CPU master bucket 一比一覆盖。
+
+
         # views 按参数名暴露 buffer view，保持现有 foreach copy 调用方式。
+        # 例如 views["qwen.lm_head.weight"] 的形状与对应参数完全一致，但底层可能共享同一个 bucket storage。
         views: dict[str, torch.Tensor] = {}
+
         # storages 按 bucket index 保存连续底层 storage，CPU AdamW 可用它做整 bucket 更新。
+        # 当前生产约束要求每个 buffer storage 都完整覆盖对应 CPU master bucket。
         storages: dict[int, torch.Tensor] = {}
+
         # names_set 用于过滤当前 optimizer 管理的参数。
+        # set 查询是 O(1)，避免每个 bucket 内反复线性查找 self.names。
         names_set = set(self.names)
+
         # 按参数 store 的 bucket 顺序创建对应 buffer。
+        # 该顺序与 CPU master store 的连续 bucket 链一致，便于后续 foreach copy 和 bucket Adam 保持稳定遍历。
         for bucket_index in self.parameter_store.bucket_indices_for_names(self.names):
             # specs 是当前 bucket 中属于本 optimizer 的参数 view 元数据。
+            # spec 记录参数名、形状和元素数；这里不复用 CPU master 的 offset，而是为当前 buffer 重新紧凑排布。
             specs = tuple(
                 spec for spec in self.parameter_store.bucket_tensor_specs(bucket_index) if spec.name in names_set)
+
             if not specs:
+                # 理论上 bucket_indices_for_names 已经过滤过，这里保留空 bucket 防御是为了兼容未来 bucket layout 变化。
                 continue
-            # dtypes 收集本 bucket 中实际需要分配的 dtype；None 表示该参数不需要该类 buffer。
+
+            # bucket_names 是 CPU master store 对该 bucket 的完整参数顺序。
+            bucket_names = tuple(self.parameter_store.bucket_names(bucket_index))
+
+            # 当前 optimizer 的 buffer 必须完整覆盖 CPU master bucket，不能只覆盖子集。
+            spec_names = tuple(spec.name for spec in specs)
+
+            if spec_names != bucket_names:
+                raise RuntimeError(
+                    f"Resident bucket buffer does not cover full CPU master bucket: "
+                    f"bucket={bucket_index} specs={spec_names} bucket_names={bucket_names}"
+                )
+
+            # dtypes 收集本 bucket 中每个参数的目标 buffer dtype。
             dtype_by_name = {spec.name: dtype_for_name(spec.name) for spec in specs}
-            active_specs = tuple(spec for spec in specs if dtype_by_name[spec.name] is not None)
-            if not active_specs:
-                continue
-            dtypes = {dtype_by_name[spec.name] for spec in active_specs}
-            # 同一 bucket 内 dtype 不一致时，退回按参数分配，避免混合 dtype storage 破坏 view 语义。
+
+            # dtype_for_name 不允许返回 None；None 等价于丢失该参数 buffer，会破坏一比一 bucket 对应关系。
+            missing_dtype_names = tuple(spec.name for spec in specs if dtype_by_name[spec.name] is None)
+            if missing_dtype_names:
+                raise RuntimeError(
+                    f"Resident bucket buffer dtype is missing: "
+                    f"bucket={bucket_index} names={missing_dtype_names}"
+                )
+
+            # dtypes 用来判断能否把当前 bucket 的全部参数放进同一个 typed storage。
+            dtypes = {dtype_by_name[spec.name] for spec in specs}
+
+            # 同一 bucket 内 dtype 不一致说明 bucket 规划不满足连续 typed storage 语义。
             if len(dtypes) != 1:
-                for spec in active_specs:
-                    dtype = dtype_by_name[spec.name]
-                    assert dtype is not None
-                    views[spec.name] = self._allocate_single_cpu_buffer(
-                        spec.name,
-                        dtype=dtype,
-                        pin_memory=require_pinned,
-                        failure_message=failure_message,
-                    )
-                continue
+                # 生产路径不允许回退到逐参数 buffer，否则会破坏整 bucket copy/update 的性能假设。
+                dtype_report = {
+                    spec.name: str(dtype_by_name[spec.name])
+                    for spec in specs
+                }
+                raise RuntimeError(
+                    f"Resident bucket contains mixed buffer dtypes: "
+                    f"bucket={bucket_index} dtypes={dtype_report}"
+                )
+
             dtype = next(iter(dtypes))
             assert dtype is not None
-            # storage_numel 按该 bucket 的参数元素顺序连续累加。
-            storage_numel = sum(int(spec.numel) for spec in active_specs)
-            try:
-                storage = torch.empty(storage_numel, dtype=dtype, device="cpu", pin_memory=require_pinned)
-            except RuntimeError as exc:
-                raise RuntimeError(failure_message) from exc
-            if require_pinned and not storage.is_pinned():
-                raise RuntimeError(f"Resident bucket buffer is not pinned: bucket={bucket_index}")
-            offset = 0
-            for spec in active_specs:
-                view = storage[offset: offset + spec.numel].view(spec.shape)
-                views[spec.name] = view
-                offset += int(spec.numel)
-            # 只有覆盖整个 store bucket 的 buffer 才登记为 bucket storage，避免整 bucket Adam 更新碰到缺口。
-            if tuple(spec.name for spec in active_specs) == tuple(self.parameter_store.bucket_names(bucket_index)):
-                storages[bucket_index] = storage
-        return views, storages
 
-    def _allocate_single_cpu_buffer(
-            self,
-            name: str,
-            *,
-            dtype: torch.dtype,
-            pin_memory: bool,
-            failure_message: str,
-    ) -> torch.Tensor:
-        # master_tensor 决定 buffer 形状。
-        master_tensor = self.parameter_store.tensor(name)
-        try:
-            buffer = torch.empty_like(master_tensor, dtype=dtype, device="cpu", pin_memory=pin_memory)
-        except RuntimeError as exc:
-            raise RuntimeError(failure_message) from exc
-        if pin_memory and not buffer.is_pinned():
-            raise RuntimeError(f"Resident buffer is not pinned: {name}")
-        return buffer
+            # storage_numel 按该 bucket 的参数元素顺序连续累加。
+            # 所有参数 dtype 一致，因此可以用元素数而不是字节数计算一维 storage 长度。
+            storage_numel = sum(int(spec.numel) for spec in specs)
+
+            try:
+                # torch.empty 不初始化内容；后续 D2H copy 或 fp32->bf16 staging copy 会完整覆盖这些位置。
+                storage = torch.empty(
+                    storage_numel,
+                    dtype=dtype,
+                    device="cpu",
+                    pin_memory=require_pinned
+                )
+
+            except RuntimeError as exc:
+                # pinned 分配失败通常说明系统可锁页内存不足，按生产约束直接抛出调用方提供的错误信息。
+                raise RuntimeError(failure_message) from exc
+
+            if require_pinned and not storage.is_pinned():
+                # 某些环境可能接受 pin_memory 参数但实际没有返回 pinned tensor，这种情况不能继续训练。
+                raise RuntimeError(f"Resident bucket buffer is not pinned: bucket={bucket_index}")
+
+            # offset 是一维 storage 中的元素偏移，不是 byte offset。
+            offset = 0
+
+            for spec in specs:
+                # view 与 storage 共享底层内存，形状恢复为参数原始 shape，供 foreach copy 按参数列表使用。
+                view = storage[offset: offset + spec.numel].view(spec.shape)
+
+                views[spec.name] = view
+
+                # 推进到下一个参数在当前 compact storage 中的起点。
+                offset += int(spec.numel)
+
+            # 校验通过后，storage 与 CPU master bucket 一比一对应，可以登记为整 bucket storage。
+            storages[bucket_index] = storage
+
+        # views 用于按参数 copy；storages 用于可整 bucket 处理的快速路径。
+        return views, storages
 
     def _copy_gradients_to_cpu_buffers(
             self,
@@ -5506,7 +5606,6 @@ class _ResidentLoRAParameters(torch.nn.Module):
 def _build_resident_non_backbone_modules(
         model: GuiVLAModel,
 ) -> torch.nn.ModuleDict:
-
     # modules 收集需要常驻设备的非主干模块和 LoRA adapter。
     modules: dict[str, torch.nn.Module] = {}
 
@@ -5546,8 +5645,36 @@ def _build_resident_non_backbone_modules(
         raise ValueError("At least one resident non-backbone module must be available")
 
     # ModuleDict 方便整体 to(device/dtype) 和 state_dict。
-    # 后续 resident optimizer 直接遍历这个 ModuleDict 的参数构建 CPU master 和优化器状态。
+    # 后续 resident optimizer 通过参数名映射，把这些参数对齐到已有 CPU master store。
     return torch.nn.ModuleDict(modules)
+
+
+def _resident_module_parameter_store_name(module_parameter_name: str) -> str:
+    # qwen_input_embeddings 是 _build_resident_non_backbone_modules 中给 embedding 取的 resident key。
+    if module_parameter_name.startswith("qwen_input_embeddings."):
+        return "qwen.model.language_model.embed_tokens." + module_parameter_name.removeprefix(
+            "qwen_input_embeddings.")
+
+    # qwen_final_norm 对应完整模型中的 qwen.model.language_model.norm。
+    if module_parameter_name.startswith("qwen_final_norm."):
+        return "qwen.model.language_model.norm." + module_parameter_name.removeprefix("qwen_final_norm.")
+
+    # qwen_lm_head 对应完整模型中的 qwen.lm_head。
+    if module_parameter_name.startswith("qwen_lm_head."):
+        return "qwen.lm_head." + module_parameter_name.removeprefix("qwen_lm_head.")
+
+    # qwen_visual 对应完整模型中的 qwen.model.visual。
+    if module_parameter_name.startswith("qwen_visual."):
+        return "qwen.model.visual." + module_parameter_name.removeprefix("qwen_visual.")
+
+    # qwen_text_lora 的内层 key 把原模块路径中的点替换成双下划线；这里恢复为完整模型参数名。
+    if module_parameter_name.startswith("qwen_text_lora."):
+        lora_name = module_parameter_name.removeprefix("qwen_text_lora.")
+        encoded_module_name, parameter_leaf = lora_name.rsplit(".", 1)
+        return f"{encoded_module_name.replace('__', '.')}.{parameter_leaf}"
+
+    # memory_encoder/memory_bridge 等 GUI 自有模块在 ModuleDict 和完整模型中使用同一参数名前缀。
+    return module_parameter_name
 
 
 def _prepare_resident_non_backbone_training(
@@ -5556,6 +5683,7 @@ def _prepare_resident_non_backbone_training(
         device: torch.device,
         dtype: torch.dtype,
         learning_rate: float,
+        parameter_store: CpuMasterParameterStore,
 ) -> tuple[torch.nn.ModuleDict, CpuResidentNonBackboneOptimizer]:
     # ---------------- 确认非主干参数已经加载完毕 ------------------
 
@@ -5587,6 +5715,8 @@ def _prepare_resident_non_backbone_training(
         if module.lora_a.is_meta or module.lora_b.is_meta:
             raise RuntimeError(f"Qwen LoRA module must be materialized before resident training: {module_name}")
 
+    # --------------------- 构造训练module --------------------------
+
     # 构造需要 resident 训练的模块集合。
     resident_non_backbone_modules = _build_resident_non_backbone_modules(model)
 
@@ -5600,11 +5730,13 @@ def _prepare_resident_non_backbone_training(
         if not parameter.requires_grad:
             raise RuntimeError(f"Resident training parameter is frozen unexpectedly: {name}")
 
+    # ------------------- 构建优化器 --------------------------------
+
     # 使用 CPU AdamW 管理 resident 非主干参数更新。
     optimizer = CpuResidentNonBackboneOptimizer(
         resident_non_backbone_modules,
         learning_rate=learning_rate,
-        master_dtype=torch.float32,
+        parameter_store=parameter_store,
     )
 
     # 初始化后清空梯度。

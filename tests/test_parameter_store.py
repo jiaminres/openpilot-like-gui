@@ -147,19 +147,21 @@ def test_cpu_master_parameter_store_can_override_materialize_dtype():
   assert loaded.dtype == torch.float32
 
 
-def test_cpu_master_parameter_store_can_pad_first_dim_for_extended_vocab():
+def test_cpu_master_parameter_store_loads_pre_padded_extended_vocab():
   source = nn.Module()
-  source.weight = nn.Parameter(torch.arange(6, dtype=torch.float32).reshape(3, 2))
+  padded_weight = torch.zeros((5, 2), dtype=torch.float32)
+  padded_weight[:3].copy_(torch.arange(6, dtype=torch.float32).reshape(3, 2))
+  source.weight = nn.Parameter(padded_weight)
   target = nn.Module()
   target.weight = nn.Parameter(torch.empty((5, 2), device="meta"))
 
   store = CpuMasterParameterStore.from_model(source, dtype=torch.float32)
-  store.load_to_model(target, ["weight"], device="cpu", allow_first_dim_padding=True)
+  store.load_to_model(target, ["weight"], device="cpu")
 
   loaded = target.weight
   assert loaded.is_meta is False
   assert tuple(loaded.shape) == (5, 2)
-  assert torch.allclose(loaded[:3], source.weight)
+  assert torch.allclose(loaded[:3], torch.arange(6, dtype=torch.float32).reshape(3, 2))
   assert torch.allclose(loaded[3:], torch.zeros(2, 2))
 
 
@@ -175,7 +177,7 @@ def test_cpu_master_parameter_store_rejects_shape_mismatch_without_padding():
   except ValueError as exc:
     assert "Shape mismatch" in str(exc)
   else:
-    raise AssertionError("Expected shape mismatch without explicit first-dim padding")
+    raise AssertionError("Expected shape mismatch because CPU master was not pre-padded")
 
 
 def test_cpu_master_parameter_store_evicts_materialized_parameter_to_meta():
@@ -201,13 +203,13 @@ def test_cpu_master_parameter_store_evicts_materialized_parameter_to_meta():
 
 def test_cpu_master_parameter_store_can_evict_first_dim_padded_parameter():
   source = nn.Module()
-  source.weight = nn.Parameter(torch.ones(3, 2))
+  source.weight = nn.Parameter(torch.ones(5, 2))
   target = nn.Module()
   target.weight = nn.Parameter(torch.empty((5, 2), device="meta"))
 
   store = CpuMasterParameterStore.from_model(source, dtype=torch.float32)
-  store.load_to_model(target, ["weight"], device="cpu", allow_first_dim_padding=True)
-  store.evict_from_model(target, ["weight"], allow_first_dim_padding=True)
+  store.load_to_model(target, ["weight"], device="cpu")
+  store.evict_from_model(target, ["weight"])
 
   assert target.weight.is_meta is True
   assert tuple(target.weight.shape) == (5, 2)
@@ -253,6 +255,27 @@ def test_cpu_master_parameter_store_uses_contiguous_byte_bucket_views():
   assert len(bucket.names) > 1
   assert parameter.untyped_storage().data_ptr() == storage.untyped_storage().data_ptr()
   assert parameter.data_ptr() == storage.data_ptr() + tensor_spec.offset_bytes
+
+
+def test_cpu_master_parameter_store_materializes_model_parameters_as_bucket_views():
+  model = FakeWrappedQwen()
+  target = FakeWrappedQwen()
+  store = CpuMasterParameterStore.from_model(model, dtype=torch.float32)
+  bucket = store.bucket_layout.buckets[0]
+  first_name, second_name = bucket.names[:2]
+
+  store.load_to_model(target, [first_name], device="cpu")
+
+  params = dict(target.named_parameters())
+  first = params[first_name]
+  second = params[second_name]
+  first_spec = store.bucket_layout.specs_by_name[first_name]
+  second_spec = store.bucket_layout.specs_by_name[second_name]
+  base_ptr = first.untyped_storage().data_ptr()
+
+  assert second.untyped_storage().data_ptr() == base_ptr
+  assert first.data_ptr() == base_ptr + first_spec.offset_bytes
+  assert second.data_ptr() == base_ptr + second_spec.offset_bytes
 
 
 def test_cpu_master_parameter_store_splits_byte_buckets_by_capacity():

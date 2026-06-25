@@ -576,16 +576,25 @@ class CpuAdamWStateStore:
     def _allocate_moment_tensors(self) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
         # 只有 fp32 CPU master 可以与参数 bucket 使用完全一致的元素布局。
         if self._can_allocate_bucket_moments():
+            # 快路径让 exp_avg/exp_avg_sq 与参数 bucket 一样按连续 storage 分配，方便整 bucket AdamW 更新。
             return self._allocate_bucket_moment_tensors()
-        # 兼容测试或非 fp32 master：仍按参数单独分配 m/v。
+
+        # 非 fp32 master：仍按参数单独分配 m/v。
+        # exp_avg 是 AdamW 的一阶矩 m，形状逐参数对齐，dtype 固定为 fp32。
         exp_avg = {
+            # zeros_like 只复用参数 shape，不复用参数 dtype；优化器状态必须保持 fp32 精度。
             name: torch.zeros_like(self._parameter_tensors[name], dtype=torch.float32, device="cpu")
             for name in self.names
         }
+
+        # exp_avg_sq 是 AdamW 的二阶矩 v，和 exp_avg 一样按参数名暴露。
         exp_avg_sq = {
+            # 非 bucket 路径下每个参数各自拥有独立 storage，不参与整 bucket fused 更新。
             name: torch.zeros_like(self._parameter_tensors[name], dtype=torch.float32, device="cpu")
             for name in self.names
         }
+
+        # 返回两个同 key 字典，后续 optimizer 按参数名同时取 m/v/state。
         return exp_avg, exp_avg_sq
 
     def _can_allocate_bucket_moments(self) -> bool:
@@ -599,28 +608,66 @@ class CpuAdamWStateStore:
     def _allocate_bucket_moment_tensors(self) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
         # exp_avg/exp_avg_sq dict 仍按参数名暴露，但每个值是连续 bucket storage 的 view。
         exp_avg: dict[str, torch.Tensor] = {}
+
+        # exp_avg_sq 与 exp_avg 使用同一套 bucket layout，但拥有独立的二阶矩 storage。
         exp_avg_sq: dict[str, torch.Tensor] = {}
+
+        # name_set 用于过滤当前 optimizer 管理的参数，避免处理同 bucket 中其它不可见参数。
         name_set = set(self.names)
+
+        # 按 CPU master bucket 顺序分配 m/v，保证 optimizer 状态与参数 bucket 一一对应。
         for bucket_index in self.parameter_store.bucket_indices_for_names(self.names):
+            # storage 是 CPU master 参数 bucket 的 uint8 底层 storage。
             storage = self.parameter_store.bucket_storage(bucket_index)
+
+            # fp32 参数 bucket 的字节数必须能整除 4，否则不能按 fp32 flat tensor 建 view。
             if storage.numel() % torch.empty((), dtype=torch.float32).element_size() != 0:
                 raise RuntimeError(f"Parameter bucket {bucket_index} is not fp32 aligned")
+
+            # bucket_numel 是当前 bucket 按 fp32 元素解释后的长度。
             bucket_numel = storage.numel() // torch.empty((), dtype=torch.float32).element_size()
+
+            # exp_avg_flat 是当前 bucket 的一阶矩连续 storage。
             exp_avg_flat = torch.zeros(bucket_numel, dtype=torch.float32, device="cpu")
+
+            # exp_avg_sq_flat 是当前 bucket 的二阶矩连续 storage。
             exp_avg_sq_flat = torch.zeros(bucket_numel, dtype=torch.float32, device="cpu")
+
+            # bucket_names 记录本 optimizer 在该 bucket 内实际管理的参数顺序。
             bucket_names: list[str] = []
+
+            # 遍历 bucket 内参数 spec，用参数 offset 在 m/v flat storage 上切 view。
             for spec in self.parameter_store.bucket_tensor_specs(bucket_index):
                 if spec.name not in name_set:
+                    # 同一 bucket 中不属于当前 optimizer 的参数不分配 moment view。
                     continue
+
                 if spec.dtype != torch.float32:
+                    # bucket moment 快路径要求参数 bucket 自身也是 fp32。
                     raise RuntimeError(f"Bucket moment layout requires fp32 parameter: {spec.name}")
+
+                # offset_bytes 转成 fp32 元素偏移，和 exp_avg_flat/exp_avg_sq_flat 对齐。
                 offset = spec.offset_bytes // torch.empty((), dtype=torch.float32).element_size()
+
+                # 一阶矩 view 与参数 shape 一致，但底层来自 exp_avg_flat。
                 exp_avg[spec.name] = exp_avg_flat[offset: offset + spec.numel].view(spec.shape)
+
+                # 二阶矩 view 与参数 shape 一致，但底层来自 exp_avg_sq_flat。
                 exp_avg_sq[spec.name] = exp_avg_sq_flat[offset: offset + spec.numel].view(spec.shape)
+
+                # 记录该参数名，后续 bucket update 可按该顺序处理。
                 bucket_names.append(spec.name)
+
+            # 保存当前 bucket 的一阶矩 flat storage，防止 view 悬空，也供整 bucket fused 更新使用。
             self._bucket_exp_avg_flat[bucket_index] = exp_avg_flat
+
+            # 保存当前 bucket 的二阶矩 flat storage。
             self._bucket_exp_avg_sq_flat[bucket_index] = exp_avg_sq_flat
+
+            # 保存当前 bucket 中受本 optimizer 管理的参数名。
             self._bucket_managed_names[bucket_index] = tuple(bucket_names)
+
+        # 返回按参数名索引的 m/v view 字典，外部逻辑无需关心底层是否 bucket 化。
         return exp_avg, exp_avg_sq
 
     def _step_scalars(self) -> _CpuAdamWStepScalars:

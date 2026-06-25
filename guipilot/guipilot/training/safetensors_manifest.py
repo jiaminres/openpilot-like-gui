@@ -407,6 +407,7 @@ def load_cpu_master_store_from_safetensors(
         model_name_prefix: str = "qwen.",
         name_mapping: QwenWeightNameMapping | None = None,
         model_name_overrides: Mapping[str, str] | None = None,
+        target_shapes_by_model_name: Mapping[str, tuple[int, ...]] | None = None,
         extra_model_specs: Mapping[str, ParameterSpec] | None = None,
         extra_model_loaders: Mapping[str, Callable[[], torch.Tensor]] | None = None,
 ) -> CpuMasterParameterStore:
@@ -438,6 +439,9 @@ def load_cpu_master_store_from_safetensors(
     # entries_by_model_name 让 bucket loader 可从模型参数名反查原始 safetensors entry。
     entries_by_model_name: dict[str, SafetensorsTensorEntry] = {}
 
+    # target_shapes_by_model_name 由模型 meta 参数提供，扩词表 padding 必须在 CPU master 创建时完成。
+    target_shapes_by_model_name = {} if target_shapes_by_model_name is None else dict(target_shapes_by_model_name)
+
     for entry in selected:
         # model_name 是 CpuMasterParameterStore 内部使用的模型参数名。
         model_name = entry.mapped_model_parameter_name(mapping)
@@ -449,12 +453,15 @@ def load_cpu_master_store_from_safetensors(
         # 保存 model_name -> entry 映射，供后面的 load_tensor 回调定位 shard 和原始 tensor 名。
         entries_by_model_name[model_name] = entry
 
+        # target_shape 是 CPU master bucket 最终采用的形状；默认沿用 safetensors 原始形状。
+        target_shape = tuple(target_shapes_by_model_name.get(model_name, entry.shape))
+
         # ParameterSpec 只描述目标连续 bucket 中的布局和 dtype，不持有真实权重数据。
         specs[model_name] = ParameterSpec(
             name=model_name,
-            shape=entry.shape,
+            shape=target_shape,
             dtype=dtype,
-            numel=entry.numel,
+            numel=_numel_from_shape(target_shape),
             layer_index=entry.layer_index,
             pinned=False,
         )
@@ -467,17 +474,18 @@ def load_cpu_master_store_from_safetensors(
 
     # spec 存在但没有 loader 时，bucket 知道布局却没有数据来源，必须报错。
     missing_loaders = sorted(set(extra_model_specs) - set(extra_model_loaders))
+
     if missing_loaders:
         raise ValueError(f"extra_model_specs missing tensor loaders: {missing_loaders}")
 
     # loader 存在但没有 spec 时，bucket 无法为该 tensor 分配连续 storage，也必须报错。
     unexpected_loaders = sorted(set(extra_model_loaders) - set(extra_model_specs))
+
     if unexpected_loaders:
         raise ValueError(f"extra_model_loaders without specs: {unexpected_loaders}")
 
     # 把额外 GUI 参数并入统一 specs，后续会和官方权重一起排序、分桶。
     for model_name, spec in extra_model_specs.items():
-
         # 额外参数不能覆盖 safetensors 已加载参数，否则说明权重来源重复。
         if model_name in specs:
             raise ValueError(f"extra_model_specs duplicates safetensors parameter: {model_name}")
@@ -498,10 +506,61 @@ def load_cpu_master_store_from_safetensors(
         # safe_open 只打开当前 tensor 所在 shard；这里才真正读取权重数据。
         with safe_open(str(manifest.model_path / entry.shard_file), framework="pt", device="cpu") as f:
             # get_tensor 会把完整 tensor 载入 CPU；to(dtype) 对齐到 CPU master store 的保存 dtype。
-            return f.get_tensor(entry.name).to(dtype=dtype)
+            source = f.get_tensor(entry.name).to(dtype=dtype)
+
+        # source 形状与 spec 一致时可直接写入 CPU master bucket。
+        target_shape = tuple(specs[model_name].shape)
+
+        if tuple(source.shape) == target_shape:
+            return source
+
+        # 扩词表等首维 padding 在这里完成，后续 load_to_model 只允许同形状 bucket copy/cast。
+        return _pad_first_dim_tensor_for_master(
+            source,
+            target_shape=target_shape,
+            model_name=model_name,
+        )
 
     # CpuMasterParameterStore 根据 specs 先分配连续 bucket，再逐个调用 load_tensor 填充。
     return CpuMasterParameterStore.from_specs_and_tensor_loader(specs, load_tensor)
+
+
+def _numel_from_shape(shape: tuple[int, ...]) -> int:
+    # 空 shape 表示标量参数，numel 按 PyTorch 语义为 1。
+    numel = 1
+    for dim in shape:
+        # 逐维相乘得到参数元素数。
+        numel *= int(dim)
+    return numel
+
+
+def _pad_first_dim_tensor_for_master(
+        source: torch.Tensor,
+        *,
+        target_shape: tuple[int, ...],
+        model_name: str,
+) -> torch.Tensor:
+    # 只有首维从 checkpoint 词表扩展到当前模型词表时允许 padding。
+    source_shape = tuple(source.shape)
+    if not _can_pad_first_dim(source_shape, target_shape):
+        raise ValueError(f"Cannot pad {model_name}: source={source_shape} target={target_shape}")
+
+    # padded 是 CPU master 真实写入 bucket 的目标形状张量。
+    padded = torch.zeros(target_shape, dtype=source.dtype, device="cpu")
+
+    # 前缀区域保留 checkpoint 原始权重，新增行保持 0 初始化。
+    padded[: source_shape[0]].copy_(source)
+    return padded
+
+
+def _can_pad_first_dim(source_shape: tuple[int, ...], target_shape: tuple[int, ...]) -> bool:
+    # 只允许维度数相同、首维变长、其余维度完全一致的扩展。
+    return (
+            len(source_shape) == len(target_shape)
+            and len(source_shape) > 0
+            and source_shape[0] <= target_shape[0]
+            and source_shape[1:] == target_shape[1:]
+    )
 
 
 def _specs_in_execution_order(specs: dict[str, ParameterSpec]) -> dict[str, ParameterSpec]:

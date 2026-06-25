@@ -136,6 +136,22 @@ def test_load_cpu_master_store_from_safetensors_uses_qwen_name_mapping(tmp_path)
   assert torch.equal(store.tensor("local_qwen.lm_head.weight"), torch.zeros(3, 4, dtype=torch.float32))
 
 
+def test_load_cpu_master_store_from_safetensors_pads_to_target_shape(tmp_path):
+  manifest = build_safetensors_manifest(write_fake_sharded_model(tmp_path))
+
+  store = load_cpu_master_store_from_safetensors(
+    manifest,
+    names=["lm_head.weight"],
+    dtype=torch.float32,
+    target_shapes_by_model_name={"qwen.lm_head.weight": (5, 4)},
+  )
+
+  tensor = store.tensor("qwen.lm_head.weight")
+  assert tuple(tensor.shape) == (5, 4)
+  assert torch.equal(tensor[:3], torch.zeros(3, 4, dtype=torch.float32))
+  assert torch.equal(tensor[3:], torch.zeros(2, 4, dtype=torch.float32))
+
+
 def test_load_cpu_master_store_from_safetensors_accepts_extra_model_specs_and_loaders(tmp_path):
   manifest = build_safetensors_manifest(write_fake_sharded_model(tmp_path))
 

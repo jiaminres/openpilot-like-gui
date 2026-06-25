@@ -104,8 +104,11 @@ def load_non_backbone_resident_from_manifest(
         name_mapping: QwenWeightNameMapping | None = None,
         master_dtype: torch.dtype = torch.float32,
 ) -> NonBackboneResidentStore:
-    # 当前模型参数名用于筛掉 manifest 中不属于本模型的 tensor。
-    model_parameter_names = set(dict(model.named_parameters()))
+    # 当前模型参数用于筛掉 manifest 中不属于本模型的 tensor，并提供目标 shape。
+    model_parameters = dict(model.named_parameters())
+
+    # model_parameter_names 用于快速判断映射后的参数是否存在于当前模型。
+    model_parameter_names = set(model_parameters)
 
     # mapping 将 safetensors 原始权重名映射到 GuiVLAModel 参数名。
     mapping = name_mapping if name_mapping is not None else QwenWeightNameMapping(model_prefix=model_name_prefix)
@@ -116,11 +119,17 @@ def load_non_backbone_resident_from_manifest(
     # selected_model_names 保存 selected 映射后的模型参数名，用来避免 GUI 本地参数重复补入。
     selected_model_names: set[str] = set()
 
+    # target_shapes_by_model_name 让 CPU master 创建阶段就按模型形状补齐扩词表参数。
+    target_shapes_by_model_name: dict[str, tuple[int, ...]] = {}
+
     # model_name_overrides 记录“manifest 原名已经等于模型参数名”的特殊映射。
     model_name_overrides: dict[str, str] = {}
 
     # skipped_tensor_count 统计 manifest 中非主干但当前模型没有对应参数的 tensor。
     skipped_tensor_count = 0
+
+    # padded_source_tensor_count 统计在 CPU master 创建阶段执行首维 padding 的官方权重数量。
+    padded_source_tensor_count = 0
 
     # 只选择非 decoder layer 参数；主干 layer 参数由 resident manager 按需加载。
     for entry in manifest.entries.values():
@@ -154,6 +163,21 @@ def load_non_backbone_resident_from_manifest(
         # selected_model_names 保存模型名，供后续判断 GUI 自有参数是否缺失。
         selected_model_names.add(model_name)
 
+        # target_shape 是当前模型参数的真实形状，例如 GUI token 扩展后的 embedding/lm_head 行数。
+        target_shape = tuple(model_parameters[model_name].shape)
+
+        # 把目标形状交给 safetensors loader，让 CPU master bucket 创建时就按模型形状分配。
+        # 后续 load_to_model 只允许同形状 bucket materialize，不再在 GPU 侧临时 padding。
+        target_shapes_by_model_name[model_name] = target_shape
+
+        if tuple(entry.shape) != target_shape:
+            # 形状不一致只允许首维从 checkpoint 行数扩展到当前模型行数；其它维度必须完全一致。
+            if not _can_pad_first_dim_at_master_creation(tuple(entry.shape), target_shape):
+                raise ValueError(f"Cannot pre-pad {model_name}: source={entry.shape} target={target_shape}")
+
+            # padded_source_tensor_count 只统计 CPU master 初始化阶段发生的预 padding tensor。
+            padded_source_tensor_count += 1
+
     # GUI 自有 openpilot_like/bridge 参数若不在官方 Qwen 权重中，就本地初始化后补进同一 CPU bucket store。
     extra_model_specs, extra_model_loaders = _missing_resident_local_training_specs_and_loaders(
         model,
@@ -175,6 +199,7 @@ def load_non_backbone_resident_from_manifest(
         model_name_prefix=model_name_prefix,
         name_mapping=mapping,
         model_name_overrides=model_name_overrides,
+        target_shapes_by_model_name=target_shapes_by_model_name,
         extra_model_specs=extra_model_specs,
         extra_model_loaders=extra_model_loaders,
     )
@@ -182,18 +207,18 @@ def load_non_backbone_resident_from_manifest(
     load_seconds = perf_counter() - load_started
 
     # 预估 materialize 到目标模型设备时的字节数和 padding 情况；这里只统计，不再做旧显存上限拦截。
-    expected_bytes, materialized_params, padded_count = (
+    expected_bytes, materialized_params, _runtime_padded_count = (
         _materialization_plan(model, store, dtype))
 
     # 把 CPU store 中的非主干参数加载到模型对象。
     materialize_started = perf_counter()
 
+    # GPU初始化常驻参数
     store.load_to_model(
         model,
         store.names,
         device=resolved_device,
         dtype=dtype,
-        allow_first_dim_padding=True,
     )
 
     # CUDA load_to_model 是异步拷贝，必须同步后再统计 materialize_seconds。
@@ -214,7 +239,7 @@ def load_non_backbone_resident_from_manifest(
         materialized_params=materialized_params,
 
         # padded_tensor_count 记录 embedding/lm_head 等首维扩展导致的 padding tensor 数。
-        padded_tensor_count=padded_count,
+        padded_tensor_count=padded_source_tensor_count,
 
         # skipped_tensor_count 保留 manifest 中被当前模型结构跳过的非主干 tensor 数。
         skipped_tensor_count=skipped_tensor_count,
@@ -256,16 +281,22 @@ def _materialization_plan(model: nn.Module, store: CpuMasterParameterStore, dtyp
 
         total_params += target_numel
 
-        # 形状不同只允许首维 padding，例如扩展 GUI token 后 embedding/lm_head 变长。
+        # CPU master 创建阶段已经完成 padding；这里不再允许 materialize 时临时补形状。
         if source_shape != target_shape:
-
-            if not _can_pad_first_dim(source_shape, target_shape):
-                raise ValueError(f"Cannot load {name}: source={source_shape} target={target_shape}")
-
-            padded_count += 1
+            raise ValueError(f"Cannot load {name}: source={source_shape} target={target_shape}")
 
     # 返回预期设备字节数、目标参数元素数和 padding tensor 数量。
     return total_params * element_size, total_params, padded_count
+
+
+def _can_pad_first_dim_at_master_creation(source_shape: tuple[int, ...], target_shape: tuple[int, ...]) -> bool:
+    # CPU master 只允许扩词表这类首维变长；其它形状差异说明模型和权重不匹配。
+    return (
+            len(source_shape) == len(target_shape)
+            and len(source_shape) > 0
+            and source_shape[0] <= target_shape[0]
+            and source_shape[1:] == target_shape[1:]
+    )
 
 
 def _missing_resident_local_training_specs_and_loaders(
@@ -468,16 +499,6 @@ def _init_norm_parameter(tensor: torch.Tensor, leaf_name: str) -> None:
         nn.init.ones_(tensor)
         return
     nn.init.zeros_(tensor)
-
-
-def _can_pad_first_dim(source_shape: tuple[int, ...], target_shape: tuple[int, ...]) -> bool:
-    # 只允许 rank 相同、首维 source<=target、其它维度完全一致的 padding。
-    return (
-            len(source_shape) == len(target_shape)
-            and len(source_shape) > 0
-            and source_shape[0] <= target_shape[0]
-            and source_shape[1:] == target_shape[1:]
-    )
 
 
 def _resolve_device(device: torch.device | str) -> torch.device:

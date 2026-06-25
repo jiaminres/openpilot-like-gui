@@ -82,16 +82,22 @@ class ParameterBucketTensorSpec:
 class ParameterBucket:
     # index 是 bucket 在完整参数链中的编号。
     index: int
+
     # names 是 bucket 内参数名，顺序等于连续 storage 中的布局顺序。
     names: tuple[str, ...]
+
     # layer_indices 是 bucket 覆盖的主干层号；非主干 bucket 为空。
     layer_indices: tuple[int, ...]
+
     # tensor_specs 描述每个参数在 bucket storage 中的 view。
     tensor_specs: tuple[ParameterBucketTensorSpec, ...]
+
     # total_bytes 是 bucket storage 的有效字节数。
     total_bytes: int
+
     # prev_bucket_index 指向执行链上的前一个 bucket。
     prev_bucket_index: int | None
+
     # next_bucket_index 指向执行链上的后一个 bucket。
     next_bucket_index: int | None
 
@@ -100,6 +106,7 @@ class ParameterBucket:
 class ParameterBucketLayout:
     # buckets 是按执行顺序排列的 bucket 链。
     buckets: tuple[ParameterBucket, ...]
+
     # specs_by_name 用参数名快速定位 bucket offset。
     specs_by_name: dict[str, ParameterBucketTensorSpec]
 
@@ -181,6 +188,10 @@ class CpuMasterParameterStore:
 
         # _bucket_storages 是连续 CPU 参数数组，每个参数都是其中一段 view。
         self._bucket_storages = bucket_storages
+
+        # _materialized_bucket_storages 持有设备侧 bucket storage 的强引用。
+        # 模型参数会被替换为这些 storage 的 typed view，保证 GPU 侧同样是 bucket 布局。
+        self._materialized_bucket_storages: dict[int, torch.Tensor] = {}
 
     @classmethod
     def from_model(
@@ -422,13 +433,16 @@ class CpuMasterParameterStore:
             # 直接失败，避免返回不完整 subset。
             raise KeyError(f"Parameter store missing tensors: {missing}")
         # 构造只共享指定张量 view 和 spec 的子 store；不重新打包，避免断开全局 master buffer。
-        return CpuMasterParameterStore(
+        subset = CpuMasterParameterStore(
             {name: self._tensors[name] for name in selected},
             {name: self._specs[name] for name in selected},
             bucket_layout=self._bucket_layout,
             bucket_storages=self._bucket_storages,
             pack_buckets=False,
         )
+        # subset 必须共享父 store 的设备侧 bucket storage，否则 optimizer 无法整 bucket reload 到 GPU。
+        subset._materialized_bucket_storages = self._materialized_bucket_storages
+        return subset
 
     def tensor(self, name: str) -> torch.Tensor:
         # 返回指定参数的 CPU master 张量，调用方可用于 H2D 或 CPU optimizer。
@@ -465,6 +479,13 @@ class CpuMasterParameterStore:
             # 非打包兼容路径没有底层连续数组。
             raise RuntimeError("Parameter store was not constructed with contiguous bucket storages")
         return self._bucket_storages[bucket_index]
+
+    def materialized_bucket_storage(self, bucket_index: int) -> torch.Tensor:
+        # 返回设备侧已 materialize 的 bucket storage；optimizer reload 会直接写入这里。
+        try:
+            return self._materialized_bucket_storages[bucket_index]
+        except KeyError as exc:
+            raise RuntimeError(f"Bucket {bucket_index} has not been materialized to model storage") from exc
 
     def bucket_tensor_specs(self, bucket_index: int) -> tuple[ParameterBucketTensorSpec, ...]:
         # 返回指定 bucket 中属于当前 store 的参数 view 元数据。
@@ -597,72 +618,300 @@ class CpuMasterParameterStore:
             device: torch.device | str | None = None,
             dtype: torch.dtype | None = None,
             non_blocking: bool = True,
-            allow_first_dim_padding: bool = False,
     ) -> None:
+        # requested_names 固定调用方请求顺序，避免 Iterable 被多次消费。
+        requested_names = tuple(names)
+
+        # load_to_model 生产路径必须拥有连续 CPU bucket storage。
+        if not self._bucket_storages:
+            raise RuntimeError("load_to_model requires contiguous CPU bucket storages")
+
+        # 连续 bucket store 走整 bucket materialize；设备侧参数也必须是 bucket storage view。
+        self._load_bucketed_to_model(
+            model,
+            requested_names,
+            device=device,
+            dtype=dtype,
+            non_blocking=non_blocking,
+        )
+
+    def _load_bucketed_to_model(
+            self,
+            model: nn.Module,
+            names: tuple[str, ...],
+            *,
+            device: torch.device | str | None,
+            dtype: torch.dtype | None,
+            non_blocking: bool,
+    ) -> None:
+        # 空请求无事可做。
+        if not names:
+            return
+
         # params 快照把模型参数名映射到 Parameter 对象。
         params = dict(model.named_parameters())
 
-        # 逐个加载请求参数名对应的 CPU master 张量。
+        # 先验证调用方请求的参数属于当前 store 和当前模型。
         for name in names:
-            # 模型必须存在目标参数，否则无法 materialize。
+            # name 必须在 CPU master store 中存在，否则无法定位 CPU bucket 和 source tensor。
+            if name not in self._tensors:
+                raise KeyError(f"Parameter store has no tensor named {name}")
+
+            # name 也必须在模型里存在，否则不能把设备侧 bucket view 绑定回模块。
             if name not in params:
-                # 参数名不匹配直接失败，避免写错模块。
                 raise KeyError(f"Model has no parameter named {name}")
 
-            # target 是模型内当前参数，可能是真实 tensor 或 meta tensor。
+        # bucket 是最小 materialize 单位；请求任一参数时加载其所在的完整可见 bucket。
+        for bucket_index in self.bucket_indices_for_names(names):
+            # bucket_names 是当前 store 可见的该 bucket 参数集合；
+            bucket_names = self.bucket_names(bucket_index)
+
+            if not bucket_names:
+                # 空 bucket 没有需要 materialize 的参数。
+                continue
+
+            # 加载当前 bucket 时，会一次性分配设备侧 flat storage 并绑定其中所有参数 view。
+            self._load_one_bucket_to_model(
+                model,
+                params,
+                bucket_index=bucket_index,
+                bucket_names=bucket_names,
+                device=device,
+                dtype=dtype,
+                non_blocking=non_blocking,
+            )
+
+    def _load_one_bucket_to_model(
+            self,
+            model: nn.Module,
+            params: dict[str, nn.Parameter],
+            *,
+            bucket_index: int,
+            bucket_names: tuple[str, ...],
+            device: torch.device | str | None,
+            dtype: torch.dtype | None,
+            non_blocking: bool,
+    ) -> None:
+        # target_specs 描述设备侧 bucket layout；shape 必须与 CPU master 一致，dtype 可以不同。
+        target_specs: list[ParameterBucketTensorSpec] = []
+
+        # target_device 需要整个 bucket 一致；第一项决定，后续项必须匹配。
+        target_device: torch.device | None = None
+
+        # offset 是设备侧 bucket 内下一个参数的 byte offset。
+        offset = 0
+
+        for name in bucket_names:
+            # bucket_names 理论上已来自 store，但仍检查模型是否含有对应参数。
+            if name not in params:
+                raise KeyError(f"Model has no parameter named {name}")
+
+            # target 是模型侧 Parameter，可能是 meta，也可能已经有真实存储。
             target = params[name]
 
-            # source 是 CPU master 中保存的参数张量。
+            # source 是 CPU master 参数 view，通常指向 CPU bucket storage 的一段。
             source = self._tensors[name]
 
-            # target_device 优先使用调用方指定设备，否则沿用模型参数设备。
-            target_device = device if device is not None else target.device
+            # source_spec 是 CPU master bucket 中该参数的布局。
+            source_spec = self.bucket_layout.specs_by_name[name]
 
-            # target_dtype 优先使用调用方指定 dtype；meta 参数没有真实 dtype 存储时用 source dtype。
-            target_dtype = dtype \
-                if dtype is not None \
-                else (source.dtype if target.is_meta else target.dtype)
+            # meta 参数未指定 device 时无法 materialize 到真实设备。
+            resolved_device = torch.device(device) if device is not None else target.device
 
-            # 参数加载不需要 autograd 记录，避免污染训练图。
-            with torch.no_grad():
-                # meta 参数没有真实存储，必须替换成新 Parameter。
+            if resolved_device.type == "meta":
+                raise RuntimeError(f"Materializing meta parameter {name} requires an explicit device")
+
+            # 第一个参数确定整个设备侧 bucket 的目标 device。
+            if target_device is None:
+                target_device = resolved_device
+
+            elif target_device != resolved_device:
+                # 同一个 bucket 不能同时落到 CPU 和 CUDA，否则无法用一块 flat storage 承载。
+                raise RuntimeError(
+                    f"Bucket {bucket_index} mixes target devices: "
+                    f"{target_device} vs {resolved_device} for {name}"
+                )
+
+            # 调用方指定 dtype 时整 bucket 统一使用该 dtype；否则 meta 参数沿用 source dtype，真实参数沿用自身 dtype。
+            target_dtype = dtype if dtype is not None else (source.dtype if target.is_meta else target.dtype)
+
+            # target_shape 是模型当前希望拥有的形状。
+            target_shape = tuple(target.shape)
+
+            if tuple(source.shape) != target_shape:
+                # 扩词表 padding 必须在 CPU master 创建阶段完成，materialize 阶段不再临时补形状。
+                raise ValueError(f"Shape mismatch for {name}: model={target_shape} store={tuple(source.shape)}")
+
+            # item_size 用于把下一个参数起点按 dtype 字节数对齐。
+            item_size = torch.empty((), dtype=target_dtype).element_size()
+
+            # offset 对齐后才可创建对应 dtype 的 typed view。
+            offset = _align_to(offset, item_size)
+
+            # target_numel 是目标形状的元素数。
+            target_numel = _numel_from_shape(target_shape)
+
+            # target_num_bytes 是该参数在设备侧 bucket 中实际占用的字节数。
+            target_num_bytes = target_numel * item_size
+
+            # target_spec 描述设备侧 bucket 内该参数的 dtype/shape/offset。
+            target_spec = ParameterBucketTensorSpec(
+                name=name,
+                shape=target_shape,
+                dtype=target_dtype,
+                numel=target_numel,
+                layer_index=source_spec.layer_index,
+                bucket_index=bucket_index,
+                offset_bytes=offset,
+                num_bytes=target_num_bytes,
+            )
+
+            target_specs.append(target_spec)
+
+            # 推进设备侧 bucket 写入位置，供下一个参数使用。
+            offset += target_num_bytes
+
+        if target_device is None:
+            # bucket_names 为空时才会到这里；上层通常已经跳过空 bucket。
+            return
+
+        # GPU侧以 uint8 flat storage 承载整个 bucket；参数只持有其中的 typed view。
+        target_storage = torch.empty(offset, dtype=torch.uint8, device=target_device)
+
+        with torch.no_grad():
+            # CPU fp32 --> CPU bf16
+            # h2d_source_storage 是与设备 bucket byte layout 对齐的 CPU byte storage。
+            h2d_source_storage = self._bucket_h2d_source_storage(
+                bucket_index,
+                target_specs=tuple(target_specs),
+                total_bytes=offset,
+                pin_memory=target_device.type == "cuda",
+            )
+
+            # CPU bf16 --> GPU bf16
+            # CPU byte bucket -> 设备 byte bucket；
+            self._copy_bucket_bytes_to_device_storage(
+                h2d_source_storage,
+                target_storage,
+                non_blocking=non_blocking,
+            )
+
+            # 避免内存泄露
+            del h2d_source_storage
+
+            # H2D 已提交后，把模型参数绑定到设备 bucket view。
+            for target_spec in target_specs:
+                # target 重新取自 params，保持 requires_grad 和 Parameter 身份处理一致。
+                target = params[target_spec.name]
+
+                # view 是 target_storage 中的一段 typed view，不独立拥有 storage。
+                view = _parameter_bucket_storage_view(target_storage, target_spec)
+
                 if target.is_meta:
-                    # loaded: source.shape -> target.shape，必要时允许第一维 padding。
-                    loaded = _prepare_loaded_tensor(
-                        source,
-                        target=target,
-                        device=target_device,
-                        dtype=target_dtype,
-                        non_blocking=non_blocking,
-                        allow_first_dim_padding=allow_first_dim_padding,  # True
+                    # meta 参数必须替换整个 Parameter 对象。
+                    _replace_parameter(
+                        model,
+                        target_spec.name,
+                        view,
+                        requires_grad=target.requires_grad
                     )
-
-                    # 用真实 tensor 替换 meta Parameter，同时保留 requires_grad。
-                    _replace_parameter(model, name, loaded, requires_grad=target.requires_grad)
-
-                # 形状、设备和 dtype 都匹配时，可以直接 copy_ 到现有参数存储。
-                elif (
-                        tuple(source.shape) == tuple(target.shape)
-                        and torch.device(target_device) == target.device
-                        and target_dtype == target.dtype
-                ):
-                    # copy_: source.shape -> target.shape，同形状原地更新参数值。
-                    target.copy_(source, non_blocking=non_blocking)
-
-                # 设备、dtype 或形状不匹配时，构造新 tensor 后替换 target.data。
                 else:
-                    # loaded: source.shape -> target.shape，按目标设备和 dtype 准备。
-                    loaded = _prepare_loaded_tensor(
-                        source,
-                        target=target,
-                        device=target_device,
-                        dtype=target_dtype,
-                        non_blocking=non_blocking,
-                        allow_first_dim_padding=allow_first_dim_padding,
-                    )
+                    # 非 meta 参数保留 Parameter 对象身份，只替换底层 data 到 bucket view。
+                    target.data = view
 
-                    # 替换 data 保持 Parameter 对象身份，兼容已有模块引用。
-                    target.data = loaded
+        # 保存设备 bucket storage 强引用；evict 时按 bucket 释放。
+        self._materialized_bucket_storages[bucket_index] = target_storage
+
+    def _bucket_h2d_source_storage(
+            self,
+            bucket_index: int,
+            *,
+            target_specs: tuple[ParameterBucketTensorSpec, ...],
+            total_bytes: int,
+            pin_memory: bool,
+    ) -> torch.Tensor:
+        # source_specs 是 CPU master bucket 中对应参数的原始 byte layout。
+        source_specs = tuple(self.bucket_layout.specs_by_name[spec.name] for spec in target_specs)
+
+        # layout 一致时可直接使用 CPU master bucket；冻结主干 bf16 -> GPU bf16 会走这条路径。
+        if all(
+                source.dtype == target.dtype
+                and source.offset_bytes == target.offset_bytes
+                and source.num_bytes == target.num_bytes
+                for source, target in zip(source_specs, target_specs)
+        ):
+            return self.bucket_storage(bucket_index)[:total_bytes]
+
+        # layout/dtype 不一致时构造临时 CPU staging bucket；这里只负责 dtype/layout，不负责 padding。
+        staging_storage = _empty_cpu_uint8_storage_strict(total_bytes, pin_memory=pin_memory)
+
+        # CPU master fp32 -> CPU staging bf16/fp16；随后再整段 H2D。
+        self._fill_bucket_staging_storage(staging_storage, target_specs=target_specs)
+
+        return staging_storage
+
+    def _copy_bucket_bytes_to_device_storage(
+            self,
+            source_storage: torch.Tensor,  # CPU
+            target_storage: torch.Tensor,  # GPU
+            *,
+            non_blocking: bool,
+    ) -> None:
+        # 两端都必须是 uint8 flat storage，才能安全执行整段 byte copy。
+        if source_storage.dtype != torch.uint8 or target_storage.dtype != torch.uint8:
+            raise RuntimeError("Bucket byte copy requires uint8 source and target storages")
+
+        if source_storage.numel() != target_storage.numel():
+            # byte 数不一致会造成尾部未写入或越界拷贝，必须直接失败。
+            raise RuntimeError(
+                f"Bucket byte copy size mismatch: source={source_storage.numel()} target={target_storage.numel()}"
+            )
+
+        # CUDA 目标遇到 pageable CPU source 时，先放进 pinned staging，再整段 H2D。
+        if (target_storage.device.type == "cuda"
+                and source_storage.device.type == "cpu"
+                and not source_storage.is_pinned()
+        ):
+            # staging 是临时 pinned byte bucket，避免 pageable CPU 直接 H2D 破坏异步传输性能。
+            staging = _empty_cpu_uint8_storage_strict(source_storage.numel(), pin_memory=True)
+
+            # pageable CPU bucket -> pinned staging。
+            staging.copy_(source_storage)
+
+            # pinned staging -> 目标设备 bucket storage。
+            target_storage.copy_(staging, non_blocking=non_blocking)
+            return
+
+        # CPU 或 pinned CPU -> CUDA 都可以直接整段 copy。
+        target_storage.copy_(source_storage, non_blocking=non_blocking)
+
+    def _fill_bucket_staging_storage(
+            self,
+            staging_storage: torch.Tensor,
+            *,
+            target_specs: tuple[ParameterBucketTensorSpec, ...],
+    ) -> None:
+        # staging_storage 是 CPU 上的目标 dtype/layout byte bucket。
+        if staging_storage.device.type != "cpu":
+            raise RuntimeError("Bucket staging storage must be on CPU")
+
+        for target_spec in target_specs:
+            # source 是 CPU master 参数，dtype/shape 可能不同于 target_spec。
+            source = self._tensors[target_spec.name]
+
+            # target_view 是 staging bucket 中该参数的目标 dtype/shape view。
+            target_view = _parameter_bucket_storage_view(staging_storage, target_spec)
+
+            if tuple(source.shape) != tuple(target_view.shape):
+                # staging 只做 dtype/layout 转换；形状不一致说明 CPU master 创建阶段没有完成 padding。
+                raise ValueError(
+                    f"Shape mismatch for {target_spec.name}: "
+                    f"target={tuple(target_view.shape)} source={tuple(source.shape)}"
+                )
+
+            # 同形状时 copy_ 同时负责 dtype 转换。
+            # fp32 --> bf16
+            target_view.copy_(source)
 
     def sync_from_model(
             self,
@@ -692,8 +941,6 @@ class CpuMasterParameterStore:
             self,
             model: nn.Module,
             names: Iterable[str],
-            *,
-            allow_first_dim_padding: bool = False,
     ) -> None:
         """用 meta 参数替换已 materialize 的模型参数。"""
         # params 快照用于按名称定位模型内 Parameter。
@@ -715,9 +962,8 @@ class CpuMasterParameterStore:
             spec = self._specs[name]
             # target_shape 保存模型当前形状，用于和 store 形状比较。
             target_shape = tuple(target.shape)
-            # 形状必须匹配；允许 padding 时只允许第一维从 store 扩大到 model。
-            if target_shape != spec.shape and not (
-                    allow_first_dim_padding and _can_pad_first_dim(spec.shape, target_shape)):
+            # 形状必须匹配；扩词表 padding 已经在 CPU master 创建阶段完成。
+            if target_shape != spec.shape:
                 # 形状不兼容时不能替换，否则下一次 load 无法恢复正确参数。
                 raise ValueError(f"Shape mismatch for {name}: model={tuple(target.shape)} store={spec.shape}")
 
@@ -727,6 +973,26 @@ class CpuMasterParameterStore:
             meta_tensor = torch.empty(target_shape, device="meta", dtype=dtype)
             # 用 meta Parameter 替换真实 Parameter，同时保留 requires_grad 状态。
             _replace_parameter(model, name, meta_tensor, requires_grad=target.requires_grad)
+
+        # 如果某个 bucket 的可见参数已经全部 evict，则释放该设备侧 bucket storage 引用。
+        self._release_materialized_bucket_storages_if_unused(model)
+
+    def _release_materialized_bucket_storages_if_unused(self, model: nn.Module) -> None:
+        # 没有设备侧 bucket storage 时无需处理。
+        if not self._materialized_bucket_storages:
+            return
+
+        # params 读取 evict 后的最新 Parameter 对象。
+        params = dict(model.named_parameters())
+
+        # 逐 bucket 检查当前 store 可见参数是否都已回到 meta。
+        for bucket_index in tuple(self._materialized_bucket_storages):
+            bucket_names = self.bucket_names(bucket_index)
+            if not bucket_names:
+                self._materialized_bucket_storages.pop(bucket_index, None)
+                continue
+            if all(name in params and params[name].is_meta for name in bucket_names):
+                self._materialized_bucket_storages.pop(bucket_index, None)
 
     def state_dict(self) -> dict[str, torch.Tensor]:
         # 返回 CPU master 张量克隆，防止调用方修改内部存储。
@@ -990,6 +1256,19 @@ def _empty_cpu_uint8_storage(size_bytes: int, *, pin_memory: bool) -> torch.Tens
     return torch.empty(size_bytes, dtype=torch.uint8, device="cpu")
 
 
+def _empty_cpu_uint8_storage_strict(size_bytes: int, *, pin_memory: bool) -> torch.Tensor:
+    # 严格分配用于生产 H2D staging；请求 pinned 时不允许回退到 pageable。
+    if size_bytes < 0:
+        raise ValueError("size_bytes cannot be negative")
+    try:
+        storage = torch.empty(size_bytes, dtype=torch.uint8, device="cpu", pin_memory=pin_memory)
+    except RuntimeError as exc:
+        raise RuntimeError("Failed to allocate CPU bucket staging storage") from exc
+    if pin_memory and not storage.is_pinned():
+        raise RuntimeError("CPU bucket staging storage is not pinned")
+    return storage
+
+
 def _parameter_bucket_storage_view(storage: torch.Tensor, spec: ParameterBucketTensorSpec) -> torch.Tensor:
     # end 是参数 view 的右开字节位置。
     end = spec.offset_bytes + spec.num_bytes
@@ -1000,6 +1279,14 @@ def _parameter_bucket_storage_view(storage: torch.Tensor, spec: ParameterBucketT
 
     # 将 uint8 storage 解释回参数 dtype/shape。
     return storage[spec.offset_bytes:end].view(spec.dtype).view(spec.shape)
+
+
+def _numel_from_shape(shape: tuple[int, ...]) -> int:
+    # 形状为空 tuple 表示标量，numel 为 1。
+    numel = 1
+    for dim in shape:
+        numel *= int(dim)
+    return numel
 
 
 def _plan_bucket_pinning_by_budget(
@@ -1120,75 +1407,24 @@ def _replace_parameter(model: nn.Module, name: str, tensor: torch.Tensor, *, req
     if "." in name:
         # module_path 是父模块路径，parameter_name 是最终参数字段名。
         module_path, parameter_name = name.rsplit(".", 1)
+
         # 逐级 getattr 走到父模块。
         for part in module_path.split("."):
             # 更新 module 指向下一层子模块。
             module = getattr(module, part)
+
     # 没有点号时，参数直接挂在根模型上。
     else:
         # 根模块直接持有该参数名。
         parameter_name = name
+
     # 目标字段必须是该模块的直接 parameter，不能误替换普通属性。
     if parameter_name not in module._parameters:
         # 直接失败，避免 setattr 把非参数字段变成 Parameter。
         raise KeyError(f"{name} is not a direct parameter of {module.__class__.__name__}")
+
     # 用新的 Parameter 替换旧参数，并保留调用方指定的 requires_grad。
     setattr(module, parameter_name, nn.Parameter(tensor, requires_grad=requires_grad))
-
-
-def _prepare_loaded_tensor(
-        source: torch.Tensor,
-        *,
-        target: torch.Tensor,
-        device: torch.device | str,
-        dtype: torch.dtype,
-        non_blocking: bool,
-        allow_first_dim_padding: bool,
-) -> torch.Tensor:
-    # target_shape 是模型参数期望形状。
-    target_shape = tuple(target.shape)
-
-    # source_shape 是 CPU master 当前保存形状。
-    source_shape = tuple(source.shape)
-
-    # loaded: source_shape，迁移到目标 device/dtype，可能仍共享 source 存储。
-    loaded = source.to(device=device, dtype=dtype, non_blocking=non_blocking)
-
-    # 形状完全一致时不需要 padding。
-    if source_shape == target_shape:
-        # 如果 to 没发生拷贝，clone 避免模型参数和 CPU master 共享同一存储。
-        if loaded.device == source.device and loaded.data_ptr() == source.data_ptr():
-            # clone: source_shape -> source_shape，断开存储共享。
-            return loaded.clone()
-        # 已经发生设备或 dtype 转换时，loaded 是独立目标张量。
-        return loaded
-
-    # 形状不一致时，只有显式允许第一维 padding 才能继续。
-    if not allow_first_dim_padding or not _can_pad_first_dim(source_shape, target_shape):
-        # 不兼容形状不能静默截断或广播。
-        raise ValueError(f"Shape mismatch: source={source_shape} target={target_shape}")
-
-    # padded: target_shape，用 0 填充扩大的第一维。
-    padded = torch.zeros(target_shape, device=device, dtype=dtype)
-
-    # row_count 是 source 第一维长度，决定写回 padded 的有效行数。
-    row_count = source_shape[0]
-
-    # padded[:row_count]: source_shape，复制原始参数到目标前缀区域。
-    padded[:row_count].copy_(loaded)
-
-    # 返回带 padding 的目标形状张量。
-    return padded
-
-
-def _can_pad_first_dim(source_shape: tuple[int, ...], target_shape: tuple[int, ...]) -> bool:
-    # 只有维度数相同、第一维可扩展且后续维度完全一致时才允许 padding。
-    return (
-            len(source_shape) == len(target_shape)
-            and len(source_shape) > 0
-            and source_shape[0] <= target_shape[0]
-            and source_shape[1:] == target_shape[1:]
-    )
 
 
 def _pinning_order(

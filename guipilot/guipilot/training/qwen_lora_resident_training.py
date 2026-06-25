@@ -354,6 +354,7 @@ def run_qwen_lora_resident_training_loop(
         )
 
     # ------------------ 主干参数 store 与 resident manager ------------------
+
     # backbone_store 必须是启动期已经加载完成的连续 CPU bucket store。
     backbone_store, backbone_resident_stats = _load_frozen_backbone_store_from_source(
         model_path=model_path,
@@ -362,7 +363,10 @@ def run_qwen_lora_resident_training_loop(
     )
 
     # resident_schedule 用 gpu_resident_chunk_layers 把运行时 H2D chunk 固定下来。
-    resident_schedule = _resident_schedule_for_chunk_layers(schedule, gpu_resident_chunk_layers)
+    resident_schedule = _resident_schedule_for_chunk_layers(
+        schedule,
+        gpu_resident_chunk_layers
+    )
 
     # qat_hook 用于 routed expert QAT materialize 后处理。
     qat_hook = _build_routed_expert_qat_post_materialize_hook() if qat_routed_experts else None
@@ -886,7 +890,7 @@ def run_qwen_lora_resident_training_loop(
                 resident_training_state,
             )
         # 驱逐 resident 训练参数，释放 embedding/norm/lm_head/LoRA/视觉模块等显存。
-        non_backbone.store.evict_from_model(model, non_backbone.names, allow_first_dim_padding=True)
+        non_backbone.store.evict_from_model(model, non_backbone.names)
         # CUDA 路径清理 allocator 并同步。
         if resolved_device.type == "cuda":
             # 释放可释放缓存。
@@ -4838,7 +4842,6 @@ class CpuResidentNonBackboneOptimizer:
         # dtype_for_name 让同一套逻辑同时服务两类 buffer。
         # 梯度 D2H buffer 和 H2D reload staging 都必须与 CPU master bucket 一比一覆盖。
 
-
         # views 按参数名暴露 buffer view，保持现有 foreach copy 调用方式。
         # 例如 views["qwen.lm_head.weight"] 的形状与对应参数完全一致，但底层可能共享同一个 bucket storage。
         views: dict[str, torch.Tensor] = {}
@@ -4967,21 +4970,48 @@ class CpuResidentNonBackboneOptimizer:
         selected = tuple(names)
         if not selected:
             return
-        # sources 是 CPU fp32 master 参数；targets 是常驻设备侧 bf16/fp32 参数。
-        sources = [self.parameter_store.tensor(name) for name in selected]
-        targets = [params[name] for name in selected]
         with torch.no_grad():
-            # CUDA 路径先把 fp32 master 转成 CPU pinned bf16 staging，再异步 H2D，减少 PCIe 传输字节数。
-            if targets and targets[0].device.type == "cuda":
-                # staging_sources 保存与目标 dtype 一致的 pinned CPU buffer。
-                staging_sources = [self.reload_staging_buffers[name] for name in selected]
-                # CPU 上执行 fp32 -> bf16/fp16 cast copy；这一步可被后续 C++ worker 化。
-                torch._foreach_copy_(staging_sources, sources)
-                # bf16/fp16 staging -> GPU resident 参数。
-                torch._foreach_copy_(targets, staging_sources, non_blocking=True)
-            else:
-                # CPU 测试路径直接复制。
-                torch._foreach_copy_(targets, sources, non_blocking=True)
+            # CUDA 路径使用 reload_staging_bucket_storages 作为真正同 dtype 的 H2D 源。
+            if params[selected[0]].device.type == "cuda":
+                self._load_updated_parameters_to_cuda_buckets(selected)
+                return
+
+            # CPU 测试路径直接复制；生产 CUDA 路径不会走这里。
+            sources = [self.parameter_store.tensor(name) for name in selected]
+            targets = [params[name] for name in selected]
+            torch._foreach_copy_(targets, sources, non_blocking=True)
+
+    def _load_updated_parameters_to_cuda_buckets(self, selected: tuple[str, ...]) -> None:
+        # 每个 selected 参数所在 bucket 都整 bucket 回灌，避免逐参数 H2D。
+        for bucket_index in self.parameter_store.bucket_indices_for_names(selected):
+            # bucket_names 是该 resident optimizer 可见的完整 bucket 参数顺序。
+            bucket_names = self.parameter_store.bucket_names(bucket_index)
+
+            # sources 是 CPU fp32 master view，仍然负责保存优化器更新后的主参数。
+            sources = [self.parameter_store.tensor(name) for name in bucket_names]
+
+            # staging_views 是 CPU pinned bf16/fp16 view，dtype 与 GPU resident 参数一致。
+            staging_views = [self.reload_staging_buffers[name] for name in bucket_names]
+
+            # CPU fp32 master -> CPU bf16/fp16 staging；这里只做 dtype cast，不跨 PCIe。
+            torch._foreach_copy_(staging_views, sources)
+
+            # staging_storage 是整 bucket typed storage；view(uint8) 后才能拷到 GPU uint8 bucket。
+            staging_storage = self.reload_staging_bucket_storages[bucket_index]
+            staging_bytes = staging_storage.view(torch.uint8)
+
+            # target_storage 是 load_to_model 时绑定到模型参数的 GPU uint8 bucket storage。
+            target_storage = self.parameter_store.materialized_bucket_storage(bucket_index)
+            if target_storage.dtype != torch.uint8:
+                raise RuntimeError(f"Resident target bucket storage must be uint8: bucket={bucket_index}")
+            if staging_bytes.numel() != target_storage.numel():
+                raise RuntimeError(
+                    f"Resident reload bucket byte size mismatch: "
+                    f"bucket={bucket_index} staging={staging_bytes.numel()} target={target_storage.numel()}"
+                )
+
+            # CPU pinned staging bucket -> GPU resident bucket；这是本轮更新后真正的整段 H2D。
+            target_storage.copy_(staging_bytes, non_blocking=True)
 
 
 CpuResidentVisualOptimizer = CpuResidentNonBackboneOptimizer

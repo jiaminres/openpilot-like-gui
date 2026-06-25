@@ -238,7 +238,6 @@ class GuiVLARuntimeModel:
     self.non_backbone.store.evict_from_model(
       self.model,
       self.non_backbone.names,
-      allow_first_dim_padding=True,
     )
 
     # 标记关闭状态，后续 __call__ 会直接报错。

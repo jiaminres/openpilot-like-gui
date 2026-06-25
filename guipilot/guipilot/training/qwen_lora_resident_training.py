@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import ctypes
 import gc
@@ -42,6 +42,7 @@ from guipilot.models.qwen_gui_vla import (
 from guipilot.models.qwen_lora import (
     DEFAULT_QWEN36_QKV_LORA_RANK,
     LoRALinear,
+    QwenQkvLoRAAttachSummary,
     attach_qwen_text_qkv_lora,
     iter_lora_module_names,
 )
@@ -61,12 +62,17 @@ from guipilot.training.continuous_batch import (
     commit_qwen_cache_adapter_working_state,
 )
 from guipilot.training.layers import (
+    TrainabilitySummary,
     parameter_layer_index,
     set_trainability_for_lora_resident_training,
 )
 from guipilot.training.losses import qwen_causal_lm_loss
 from guipilot.training.metrics import TrainingMetricsJsonlWriter, TrainingMetricsRecord
-from guipilot.training.non_backbone import NonBackboneLoadStats, load_qwen_non_backbone_resident
+from guipilot.training.non_backbone import (
+    NonBackboneLoadStats,
+    NonBackboneResidentStore,
+    load_qwen_non_backbone_resident,
+)
 from guipilot.training.operators import require_training_operator_stack
 from guipilot.training.parameter_store import CpuMasterParameterStore, DEFAULT_PARAMETER_BUCKET_MAX_BYTES
 from guipilot.training.resident_window import (
@@ -210,6 +216,194 @@ class QwenLoraResidentScheduleResult:
         return max(result.cuda_peak_allocated_gb for result in self.step_results)
 
 
+@dataclass(slots=True)
+class _QwenLoraResidentTrainingRuntime:
+    # model_path 是本次生产训练使用的 Qwen 模型目录。
+    model_path: Path
+    # resolved_device 是训练真实运行设备。
+    resolved_device: torch.device
+    # dtype 是设备侧模型参数和激活 dtype。
+    dtype: torch.dtype
+    # schedule 是整个训练任务共享的 resident bucket/checkpoint 配置。
+    schedule: TrainingScheduleConfig
+    # model 是已经挂载 LoRA 且加载 resident 非主干参数的 GUI VLA 模型。
+    model: GuiVLAModel
+    # lora_summary 记录 LoRA rank、模块路径和参数量。
+    lora_summary: QwenQkvLoRAAttachSummary
+    # trainability 记录冻结主干、训练 LoRA 和非主干参数后的参数分布。
+    trainability: TrainabilitySummary
+    # non_backbone 保存非主干 resident CPU master store 和加载统计。
+    non_backbone: NonBackboneResidentStore
+    # resident_non_backbone_modules 是需要训练并常驻设备的模块集合。
+    resident_non_backbone_modules: torch.nn.ModuleDict
+    # resident_non_backbone_optimizer 是 resident 参数对应的 CPU AdamW 优化器。
+    resident_non_backbone_optimizer: "CpuResidentNonBackboneOptimizer"
+    # backbone_store 是冻结 Qwen 主干的 CPU bucket store。
+    backbone_store: CpuMasterParameterStore
+    # backbone_resident_stats 是冻结主干 store 的加载统计。
+    backbone_resident_stats: ResidentWindowStats
+    # qat_hook 是 routed expert materialize 后处理钩子；未启用 QAT 时为 None。
+    qat_hook: "_RoutedExpertQATMaterializeHook | None"
+    # manager 负责冻结主干参数 bucket 的 H2D、prefetch 和 evict。
+    manager: MultiLayerWindowResidentManager
+    # all_layer_types 缓存每层 attention 类型，避免每个 segment 重复读取。
+    all_layer_types: tuple[str, ...]
+    # cpu_optimizer 是旧主干训练路径遗留字段；LoRA resident 生产路径保持 None。
+    cpu_optimizer: CpuAdamWStateStore | None = None
+    # _closed 防止 schedule 和异常路径重复释放资源。
+    _closed: bool = False
+
+    def store_resident_training_state(self, state: dict[str, Any] | None) -> None:
+        # 没有状态字典时无需导出 resident 权重和 optimizer。
+        if state is None:
+            return
+        # 把当前 resident 参数和 CPU optimizer 状态写入调用方字典，供 checkpoint 保存。
+        _store_resident_training_state(
+            self.resident_non_backbone_modules,
+            self.resident_non_backbone_optimizer,
+            state,
+        )
+
+    def close(self) -> None:
+        # close 需要幂等，schedule 正常结束和异常 finally 都可能调用。
+        if self._closed:
+            return
+        # manager 先释放冻结主干 active/prefetched 参数 bucket。
+        self.manager.close()
+        # 旧主干 optimizer 当前为 None；保留关闭逻辑避免未来恢复时泄漏 worker/buffer。
+        if self.cpu_optimizer is not None:
+            self.cpu_optimizer.close()
+        # 驱逐 resident 训练参数，释放 embedding/norm/lm_head/LoRA/视觉模块等显存。
+        self.non_backbone.store.evict_from_model(self.model, self.non_backbone.names)
+        # CUDA 路径清理 allocator 并同步。
+        if self.resolved_device.type == "cuda":
+            torch.cuda.empty_cache()
+            torch.cuda.synchronize(self.resolved_device)
+        # 标记已关闭。
+        self._closed = True
+
+
+def _build_qwen_lora_resident_training_runtime(
+        *,
+        model_path: str | Path,
+        schedule: TrainingScheduleConfig,
+        device: torch.device | str,
+        dtype: torch.dtype,
+        learning_rate: float,
+        qat_routed_experts: bool,
+        master_parameter_store: CpuMasterParameterStore | None,
+        resident_training_state: dict[str, Any] | None,
+        use_parameter_transfer_slots: bool,
+        lora_rank: int,
+) -> _QwenLoraResidentTrainingRuntime:
+    # schedule 必须先校验，后续 manager 和 checkpoint segment 都依赖它。
+    schedule.validate()
+
+    # model_path 标准化为 Path。
+    model_path = Path(model_path)
+
+    # resolved_device 标准化设备。
+    resolved_device = _resolve_device(device)
+
+    # CUDA 路径检查训练算子并重置显存统计；这是整个 schedule 生命周期的一次性操作。
+    if resolved_device.type == "cuda":
+        require_training_operator_stack()
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(resolved_device)
+
+    # 构造统一 meta 模型；Qwen、openpilot_like 视觉模块和 bridge 后续由加载/驻留流程整体 materialize。
+    model = GuiVLAModel.from_config_on_meta(model_path=model_path)
+
+    # 给 Qwen 文本主干的非 MoE qkv 投影挂载 resident LoRA adapter。
+    lora_summary = attach_qwen_text_qkv_lora(model, rank=lora_rank)
+
+    # 生产策略冻结 Qwen base 主干，只训练 LoRA 和非主干常驻参数。
+    trainability = set_trainability_for_lora_resident_training(model)
+
+    # 加载非主干常驻参数到训练设备。
+    non_backbone = load_qwen_non_backbone_resident(
+        model,
+        model_path=model_path,
+        device=resolved_device,
+        dtype=dtype,
+    )
+
+    # 生产路径必须返回真实 CpuMasterParameterStore，resident optimizer 不再自己重建 CPU master。
+    if not isinstance(non_backbone.store, CpuMasterParameterStore):
+        raise RuntimeError("Resident non-backbone loader must return a CpuMasterParameterStore")
+
+    # 非主干模块默认训练，并复用加载阶段创建的 CPU master store。
+    resident_non_backbone_modules, resident_non_backbone_optimizer = _prepare_resident_non_backbone_training(
+        model,
+        device=resolved_device,
+        dtype=dtype,
+        learning_rate=learning_rate,
+        parameter_store=non_backbone.store,
+    )
+
+    # resume 时只在 schedule 初始化阶段恢复一次 resident 参数和 optimizer。
+    if resident_training_state is not None:
+        _load_resident_training_state(
+            resident_non_backbone_modules,
+            resident_non_backbone_optimizer,
+            resident_training_state,
+        )
+
+    # backbone_store 必须是启动期已经加载完成的连续 CPU bucket store。
+    backbone_store, backbone_resident_stats = _load_frozen_backbone_store_from_source(
+        model_path=model_path,
+        dtype=dtype,
+        master_parameter_store=master_parameter_store,
+    )
+
+    # qat_hook 用于 routed expert QAT materialize 后处理。
+    qat_hook = _build_routed_expert_qat_post_materialize_hook() if qat_routed_experts else None
+
+    # parameter_transfer_pool 是共享 H2D 参数 staging/prefetch slot，整个 schedule 生命周期复用。
+    parameter_transfer_pool = _build_shared_parameter_transfer_pool(
+        model,
+        backbone_store,
+        schedule=schedule,
+        device=resolved_device,
+        enabled=use_parameter_transfer_slots,
+    )
+
+    # manager 负责按运行 chunk materialize/evict Qwen 层参数。
+    manager = build_qwen_safetensors_multi_resident_manager(
+        model,
+        model_path=model_path,
+        schedule=schedule,
+        device=resolved_device,
+        dtype=dtype,
+        override_store=backbone_store,
+        post_materialize=qat_hook,
+        use_parameter_transfer_slots=use_parameter_transfer_slots,
+        parameter_transfer_pool=parameter_transfer_pool,
+    )
+
+    # all_layer_types 是所有 Qwen 层类型，训练 segment 反复使用。
+    all_layer_types = qwen_layer_types(model.qwen.model.language_model)
+
+    # 返回可跨 segment 复用的训练 runtime。
+    return _QwenLoraResidentTrainingRuntime(
+        model_path=model_path,
+        resolved_device=resolved_device,
+        dtype=dtype,
+        schedule=schedule,
+        model=model,
+        lora_summary=lora_summary,
+        trainability=trainability,
+        non_backbone=non_backbone,
+        resident_non_backbone_modules=resident_non_backbone_modules,
+        resident_non_backbone_optimizer=resident_non_backbone_optimizer,
+        backbone_store=backbone_store,
+        backbone_resident_stats=backbone_resident_stats,
+        qat_hook=qat_hook,
+        manager=manager,
+        all_layer_types=all_layer_types,
+    )
+
+
 def run_qwen_lora_resident_training_loop(
         *,
         model_path: str | Path = DEFAULT_QWEN36_LOCAL_PATH,
@@ -235,6 +429,7 @@ def run_qwen_lora_resident_training_loop(
         continuous_cache_block_size_tokens: int = 128,
         initial_reusable_prefix_state: _QwenReusableContinuousPrefixState | None = None,
         lora_rank: int = DEFAULT_QWEN36_QKV_LORA_RANK,
+        runtime: _QwenLoraResidentTrainingRuntime | None = None,
 ) -> QwenLoraResidentTrainingLoopResult:
     # ------------------ 参数校验与入口配置 ------------------
     # steps 是 loop 总目标 step 数，必须为正。
@@ -276,23 +471,6 @@ def run_qwen_lora_resident_training_loop(
     if gradient_accumulation_steps <= 0:
         raise ValueError("gradient_accumulation_steps must be positive")
 
-    # model_path 标准化为 Path。
-    model_path = Path(model_path)
-
-    # resolved_device 标准化设备。
-    resolved_device = _resolve_device(device)
-
-    # CUDA 路径检查训练算子并重置显存统计。
-    if resolved_device.type == "cuda":
-        # 缺少高效训练算子时直接失败。
-        require_training_operator_stack()
-
-        # 清理旧 allocator 缓存。
-        torch.cuda.empty_cache()
-
-        # 重置 PyTorch allocator 峰值。
-        torch.cuda.reset_peak_memory_stats(resolved_device)
-
     # ------------------ 训练窗口与数据能力识别 ------------------
     # schedule 描述冻结主干 GPU resident bucket 上限、checkpoint 重算和梯度累积配置。
     schedule = TrainingScheduleConfig(
@@ -301,107 +479,52 @@ def run_qwen_lora_resident_training_loop(
         gradient_accumulation_steps=int(gradient_accumulation_steps),
     )
 
-    # ----------------- 模型骨架 ------------------------
-    # 构造统一 meta 模型；Qwen、openpilot_like 视觉模块和 bridge 后续由加载/驻留流程整体 materialize。
-    model = GuiVLAModel.from_config_on_meta(
-        model_path=model_path,
-    )
+    # owns_runtime 表示本函数是否负责创建和释放训练 runtime。
+    owns_runtime = runtime is None
 
-    # ------------------ 非主干常驻模块 ------------------
-    # 给 Qwen 文本主干的非 MoE qkv 投影挂载 resident LoRA adapter。
-    lora_summary = attach_qwen_text_qkv_lora(model, rank=lora_rank)
-
-    # 生产策略冻结 Qwen base 主干，只训练 LoRA 和非主干常驻参数。
-    trainability = set_trainability_for_lora_resident_training(model)
-
-    # 加载非主干常驻参数到训练设备。
-    non_backbone = load_qwen_non_backbone_resident(
-        model,
-        model_path=model_path,
-        device=resolved_device,
-        dtype=dtype,
-    )
-
-    # 生产路径必须传入真实 CpuMasterParameterStore，resident optimizer 不再自己重建 CPU master。
-    if not isinstance(non_backbone.store, CpuMasterParameterStore):
-        raise RuntimeError("Resident non-backbone loader must return a CpuMasterParameterStore")
-
-    resident_parameter_store = non_backbone.store
-
-    # 非主干模块默认训练
-    resident_non_backbone_modules, resident_non_backbone_optimizer = \
-        _prepare_resident_non_backbone_training(
-            model,
-            device=resolved_device,
+    # 没有外部 runtime 时，独立调用路径仍可自建一次性 runtime。
+    if runtime is None:
+        runtime = _build_qwen_lora_resident_training_runtime(
+            model_path=model_path,
+            schedule=schedule,
+            device=device,
             dtype=dtype,
             learning_rate=learning_rate,
-            parameter_store=resident_parameter_store,
+            qat_routed_experts=qat_routed_experts,
+            master_parameter_store=master_parameter_store,
+            resident_training_state=resident_training_state,
+            use_parameter_transfer_slots=use_parameter_transfer_slots,
+            lora_rank=lora_rank,
         )
 
-    # 如果外部传入 resident_training_state，则恢复 resident 非主干模块和 optimizer。
-    if resident_training_state is not None:
-        # 该状态用于 session 训练在 step segment 之间传递非主干训练进度。
-        _load_resident_training_state(
-            resident_non_backbone_modules,
-            resident_non_backbone_optimizer,
-            resident_training_state,
-        )
-
-    # ------------------ 主干参数 store 与 resident manager ------------------
-
-    # backbone_store 必须是启动期已经加载完成的连续 CPU bucket store。
-    backbone_store, backbone_resident_stats = _load_frozen_backbone_store_from_source(
-        model_path=model_path,
-        dtype=dtype,
-        master_parameter_store=master_parameter_store,
-    )
-
-    # qat_hook 用于 routed expert QAT materialize 后处理。
-    qat_hook = _build_routed_expert_qat_post_materialize_hook() if qat_routed_experts else None
-
-    # transfer_pool_source_store 是 H2D 参数 slot 的 CPU 连续 bucket 来源。
-    transfer_pool_source_store = backbone_store
-
-    # parameter_transfer_pool 是可选共享 H2D 参数 staging/prefetch slot。
-    parameter_transfer_pool = _build_shared_parameter_transfer_pool(
-        model,
-        transfer_pool_source_store,
-        schedule=schedule,
-        device=resolved_device,
-        enabled=use_parameter_transfer_slots,
-    )
-
-    # manager 负责按运行 chunk materialize/evict Qwen 层参数。
-    manager = build_qwen_safetensors_multi_resident_manager(
-        model,
-        model_path=model_path,
-        schedule=schedule,
-        device=resolved_device,
-        dtype=dtype,
-        override_store=backbone_store,
-        post_materialize=qat_hook,
-        use_parameter_transfer_slots=use_parameter_transfer_slots,
-        parameter_transfer_pool=parameter_transfer_pool,
-    )
+    # 后续训练 loop 全部使用 runtime 中的一次性初始化对象。
+    model_path = runtime.model_path
+    resolved_device = runtime.resolved_device
+    dtype = runtime.dtype
+    schedule = runtime.schedule
+    model = runtime.model
+    lora_summary = runtime.lora_summary
+    trainability = runtime.trainability
+    non_backbone = runtime.non_backbone
+    resident_non_backbone_modules = runtime.resident_non_backbone_modules
+    resident_non_backbone_optimizer = runtime.resident_non_backbone_optimizer
+    backbone_resident_stats = runtime.backbone_resident_stats
+    qat_hook = runtime.qat_hook
+    manager = runtime.manager
+    cpu_optimizer = runtime.cpu_optimizer
+    all_layer_types = runtime.all_layer_types
+    # checkpoint_recompute_layers 必须跟随 runtime.schedule，外部 runtime 可能使用不同于默认参数的重算配置。
+    checkpoint_recompute_layers = schedule.checkpoint_recompute_layers
 
     # ------------------ Loop 生命周期资源 ------------------
-    # cpu_optimizer 是旧窗口层训练的 CPU Adam；LoRA 生产路径保持 None，避免主干 m/v 分配。
-    cpu_optimizer: CpuAdamWStateStore | None = None
-
     # batch_prefetcher 延迟初始化，finally 中需要判空关闭。
     batch_prefetcher: _SessionTrainingBatchPrefetcher | None = None
 
-    # try/finally 确保 batch prefetcher、CPU optimizer 和 manager 都能关闭。
+    # try/finally 确保 batch prefetcher 能在 segment 结束或异常时关闭。
     try:
         # ------------------ Optimizer、resume 与统计容器初始化 ------------------
         # text_model 是 Qwen language_model 主干。
         text_model = model.qwen.model.language_model
-
-        # 生产路径冻结主干 base，不为 train_store 创建窗口层 CPU AdamW。
-        cpu_optimizer = None
-
-        # all_layer_types 是所有 Qwen 层类型。
-        all_layer_types = qwen_layer_types(text_model)
 
         # start_step 是本 loop 实际开始的全局 step。
         start_step = 0
@@ -867,24 +990,8 @@ def run_qwen_lora_resident_training_loop(
                     )
 
         # ------------------ 正常结束后的资源收尾 ------------------
-        # 主循环结束后主动关闭 manager，释放窗口参数引用。
-        manager.close()
         # 如果调用方传入 resident_training_state，则把 resident 非主干训练状态写回。
-        if resident_training_state is not None:
-            # 这样 schedule 在切换窗口后仍能延续 resident 非主干 optimizer 状态。
-            _store_resident_training_state(
-                resident_non_backbone_modules,
-                resident_non_backbone_optimizer,
-                resident_training_state,
-            )
-        # 驱逐 resident 训练参数，释放 embedding/norm/lm_head/LoRA/视觉模块等显存。
-        non_backbone.store.evict_from_model(model, non_backbone.names)
-        # CUDA 路径清理 allocator 并同步。
-        if resolved_device.type == "cuda":
-            # 释放可释放缓存。
-            torch.cuda.empty_cache()
-            # 等待所有工作完成。
-            torch.cuda.synchronize(resolved_device)
+        runtime.store_resident_training_state(resident_training_state)
 
         # ------------------ 返回 loop 汇总结果 ------------------
         # 返回训练 loop 汇总结果。
@@ -925,12 +1032,9 @@ def run_qwen_lora_resident_training_loop(
         if batch_prefetcher is not None:
             # 防止后台线程在函数返回后继续持有 batch。
             batch_prefetcher.close()
-        # 关闭 CPU optimizer，释放 pinned/CPU 状态引用。
-        if cpu_optimizer is not None:
-            # CpuAdamWStateStore 内部可能持有 worker/pinned buffer。
-            cpu_optimizer.close()
-        # 再次关闭 manager；close 应该幂等，保证异常路径也释放资源。
-        manager.close()
+        # 独立调用路径由本函数创建 runtime，因此也由本函数释放；schedule 路径在外层统一释放。
+        if owns_runtime and runtime is not None:
+            runtime.close()
 
 
 def train_qwen_lora_resident_schedule(
@@ -1049,126 +1153,144 @@ def train_qwen_lora_resident_schedule(
     # current_epoch_step 是当前 epoch 内位置。
     current_epoch_step = int(initial_epoch_step)
 
-    # 持续切 segment，直到 total_steps 完成。
-    while remaining > 0:
-        # 默认本 segment 最多受 remaining 限制。
-        epoch_step_remaining = remaining
+    # schedule_runtime 承载模型、参数 store、resident manager 和 optimizer，整个训练任务只初始化一次。
+    schedule_runtime = _build_qwen_lora_resident_training_runtime(
+        model_path=model_path,
+        schedule=schedule,
+        device=device,
+        dtype=dtype,
+        learning_rate=learning_rate,
+        qat_routed_experts=qat_routed_experts,
+        master_parameter_store=master_parameter_store,
+        resident_training_state=resident_training_state,
+        use_parameter_transfer_slots=use_parameter_transfer_slots,
+        lora_rank=lora_rank,
+    )
 
-        # 只有存在 epoch 回调时，segment 才需要卡在 epoch 边界；否则 epoch 只用于 metrics 进度。
-        if on_epoch_complete is not None and epoch_steps is not None:
-            # 计算当前 epoch 剩余 step。
-            epoch_step_remaining = epoch_steps - current_epoch_step if current_epoch_step else epoch_steps
+    try:
+        # 持续切 segment，直到 total_steps 完成。
+        while remaining > 0:
+            # 默认本 segment 最多受 remaining 限制。
+            epoch_step_remaining = remaining
 
-        # fixed_step_remaining 默认不限制。
-        fixed_step_remaining = remaining
+            # 只有存在 epoch 回调时，segment 才需要卡在 epoch 边界；否则 epoch 只用于 metrics 进度。
+            if on_epoch_complete is not None and epoch_steps is not None:
+                # 计算当前 epoch 剩余 step。
+                epoch_step_remaining = epoch_steps - current_epoch_step if current_epoch_step else epoch_steps
 
-        # 如果启用固定 step 保存回调，segment 不跨越保存边界。
-        if fixed_step_save_interval_steps > 0 and on_fixed_step_complete is not None:
-            # position_in_save_window 是当前绝对 step 在保存窗口内的位置。
-            position_in_save_window = (metrics_absolute_step_offset + completed_steps) % fixed_step_save_interval_steps
+            # fixed_step_remaining 默认不限制。
+            fixed_step_remaining = remaining
 
-            # fixed_step_remaining 是到下一个固定保存点的剩余 step。
-            fixed_step_remaining = (
-                fixed_step_save_interval_steps - position_in_save_window
-                if position_in_save_window
-                else fixed_step_save_interval_steps
+            # 如果启用固定 step 保存回调，segment 不跨越保存边界。
+            if fixed_step_save_interval_steps > 0 and on_fixed_step_complete is not None:
+                # position_in_save_window 是当前绝对 step 在保存窗口内的位置。
+                position_in_save_window = (metrics_absolute_step_offset + completed_steps) % fixed_step_save_interval_steps
+
+                # fixed_step_remaining 是到下一个固定保存点的剩余 step。
+                fixed_step_remaining = (
+                    fixed_step_save_interval_steps - position_in_save_window
+                    if position_in_save_window
+                    else fixed_step_save_interval_steps
+                )
+
+            # segment_steps 取剩余总步数、epoch 边界、固定保存边界的最小值。
+            segment_steps = min(remaining, epoch_step_remaining, fixed_step_remaining)
+
+            # 执行一个不跨边界的训练 segment。
+            segment_result = run_qwen_lora_resident_training_loop(
+                model_path=model_path,
+                checkpoint_recompute_layers=schedule.checkpoint_recompute_layers,
+                resident_bucket_slots=schedule.resident_bucket_slots,
+                gradient_accumulation_steps=schedule.gradient_accumulation_steps,
+                steps=segment_steps,
+                device=device,
+                dtype=dtype,
+                learning_rate=learning_rate,
+                text_pair_cycler=text_pair_cycler,
+                qat_routed_experts=qat_routed_experts,
+                metrics_jsonl_path=metrics_path,
+                metrics_run_name="qwen_lora_resident_schedule",
+                metrics_append=segment_index > 0 or metrics_absolute_step_offset > 0,
+                metrics_step_offset=metrics_absolute_step_offset + completed_steps,
+                metrics_epoch_steps=epoch_steps,
+                metrics_target_steps=metrics_target_steps,
+                resident_training_state=resident_training_state,
+                use_continuous_cache_adapter=use_continuous_cache_adapter,
+                continuous_cache_block_size_tokens=continuous_cache_block_size_tokens,
+                initial_reusable_prefix_state=reusable_prefix_state if use_continuous_cache_adapter else None,
+                lora_rank=lora_rank,
+                runtime=schedule_runtime,
             )
 
-        # segment_steps 取剩余总步数、epoch 边界、固定保存边界的最小值。
-        segment_steps = min(remaining, epoch_step_remaining, fixed_step_remaining)
-
-        # 执行一个不跨边界的训练 segment。
-        segment_result = run_qwen_lora_resident_training_loop(
-            model_path=model_path,
-            checkpoint_recompute_layers=schedule.checkpoint_recompute_layers,
-            resident_bucket_slots=schedule.resident_bucket_slots,
-            gradient_accumulation_steps=schedule.gradient_accumulation_steps,
-            steps=segment_steps,
-            device=device,
-            dtype=dtype,
-            learning_rate=learning_rate,
-            text_pair_cycler=text_pair_cycler,
-            qat_routed_experts=qat_routed_experts,
-            metrics_jsonl_path=metrics_path,
-            metrics_run_name="qwen_lora_resident_schedule",
-            metrics_append=segment_index > 0 or metrics_absolute_step_offset > 0,
-            metrics_step_offset=metrics_absolute_step_offset + completed_steps,
-            metrics_epoch_steps=epoch_steps,
-            metrics_target_steps=metrics_target_steps,
-            master_parameter_store=master_parameter_store,
-            resident_training_state=resident_training_state,
-            use_parameter_transfer_slots=use_parameter_transfer_slots,
-            use_continuous_cache_adapter=use_continuous_cache_adapter,
-            continuous_cache_block_size_tokens=continuous_cache_block_size_tokens,
-            initial_reusable_prefix_state=reusable_prefix_state if use_continuous_cache_adapter else None,
-            lora_rank=lora_rank,
-        )
-
-        # continuous cache 开启时，从 segment_result 取最新 reusable prefix state。
-        reusable_prefix_state = (
-            getattr(segment_result, "final_reusable_prefix_state", None)
-            if use_continuous_cache_adapter
-            else None
-        )
-
-        # 返回结果中不保留大型 prefix state，避免 results 持有 KV/cache 引用。
-        if isinstance(segment_result, QwenLoraResidentTrainingLoopResult):
-            # replace 只清空 final_reusable_prefix_state 字段。
-            results.append(replace(segment_result, final_reusable_prefix_state=None))
-        else:
-            # 兼容非标准结果对象。
-            results.append(segment_result)
-
-        # 扣减剩余总 step。
-        remaining -= segment_steps
-
-        # 累加本次调用内完成 step。
-        completed_steps += segment_steps
-
-        # absolute_completed_step 是包含 resume 初始偏移的绝对进度。
-        absolute_completed_step = metrics_absolute_step_offset + completed_steps
-
-        # reached_epoch_boundary 标记本 segment 是否到达 epoch 边界。
-        reached_epoch_boundary = False
-
-        # 更新 epoch 进度。
-        if epoch_steps is not None:
-            # 当前 epoch 内位置前进 segment_steps。
-            current_epoch_step += segment_steps
-
-            # 到达或跨过 epoch 边界时折算 completed_epochs。
-            if current_epoch_step >= epoch_steps:
-                # 可能一次 segment 正好完成一个 epoch。
-                current_completed_epochs += current_epoch_step // epoch_steps
-
-                # 保留下一 epoch 内剩余位置。
-                current_epoch_step = current_epoch_step % epoch_steps
-
-                # 标记到达 epoch 边界。
-                reached_epoch_boundary = True
-
-        # 到达固定 step 保存点时调用保存回调。
-        if (
-                fixed_step_save_interval_steps > 0
-                and on_fixed_step_complete is not None
-                and absolute_completed_step > 0
-                and absolute_completed_step % fixed_step_save_interval_steps == 0
-        ):
-            # 回调负责保存全量生产 checkpoint。
-            on_fixed_step_complete(
-                current_completed_epochs,
-                current_epoch_step,
-                absolute_completed_step,
-                reusable_prefix_state if use_continuous_cache_adapter else None,
+            # continuous cache 开启时，从 segment_result 取最新 reusable prefix state。
+            reusable_prefix_state = (
+                getattr(segment_result, "final_reusable_prefix_state", None)
+                if use_continuous_cache_adapter
+                else None
             )
 
-        # 到达 epoch 边界时调用 epoch 完成回调。
-        if reached_epoch_boundary and on_epoch_complete is not None:
-            # 回调负责记录 epoch 级状态。
-            on_epoch_complete(current_completed_epochs)
+            # 返回结果中不保留大型 prefix state，避免 results 持有 KV/cache 引用。
+            if isinstance(segment_result, QwenLoraResidentTrainingLoopResult):
+                # replace 只清空 final_reusable_prefix_state 字段。
+                results.append(replace(segment_result, final_reusable_prefix_state=None))
+            else:
+                # 兼容非标准结果对象。
+                results.append(segment_result)
 
-        # segment_index 递增，用于 metrics_append 判断。
-        segment_index += 1
+            # 扣减剩余总 step。
+            remaining -= segment_steps
+
+            # 累加本次调用内完成 step。
+            completed_steps += segment_steps
+
+            # absolute_completed_step 是包含 resume 初始偏移的绝对进度。
+            absolute_completed_step = metrics_absolute_step_offset + completed_steps
+
+            # reached_epoch_boundary 标记本 segment 是否到达 epoch 边界。
+            reached_epoch_boundary = False
+
+            # 更新 epoch 进度。
+            if epoch_steps is not None:
+                # 当前 epoch 内位置前进 segment_steps。
+                current_epoch_step += segment_steps
+
+                # 到达或跨过 epoch 边界时折算 completed_epochs。
+                if current_epoch_step >= epoch_steps:
+                    # 可能一次 segment 正好完成一个 epoch。
+                    current_completed_epochs += current_epoch_step // epoch_steps
+
+                    # 保留下一 epoch 内剩余位置。
+                    current_epoch_step = current_epoch_step % epoch_steps
+
+                    # 标记到达 epoch 边界。
+                    reached_epoch_boundary = True
+
+            # 到达固定 step 保存点时调用保存回调。
+            if (
+                    fixed_step_save_interval_steps > 0
+                    and on_fixed_step_complete is not None
+                    and absolute_completed_step > 0
+                    and absolute_completed_step % fixed_step_save_interval_steps == 0
+            ):
+                # 回调负责保存全量生产 checkpoint。
+                on_fixed_step_complete(
+                    current_completed_epochs,
+                    current_epoch_step,
+                    absolute_completed_step,
+                    reusable_prefix_state if use_continuous_cache_adapter else None,
+                )
+
+            # 到达 epoch 边界时调用 epoch 完成回调。
+            if reached_epoch_boundary and on_epoch_complete is not None:
+                # 回调负责记录 epoch 级状态。
+                on_epoch_complete(current_completed_epochs)
+
+            # segment_index 递增，用于 metrics_append 判断。
+            segment_index += 1
+
+    finally:
+        # 整个 schedule 生命周期结束后统一释放模型参数、manager、transfer pool 和 resident 显存。
+        schedule_runtime.close()
 
     # device_name 优先取最后一个 segment 的实际设备。
     device_name = results[-1].device if results else str(_resolve_device(device))

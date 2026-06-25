@@ -56,6 +56,23 @@ class TinyResidentTrainableModule(torch.nn.Module):
     self.second = torch.nn.Parameter(torch.tensor([[3.0, -4.0]], dtype=torch.float32))
 
 
+def install_fake_schedule_runtime(monkeypatch):
+  runtime = SimpleNamespace(closed=False)
+
+  def close():
+    runtime.closed = True
+
+  runtime.close = close
+  builds = []
+
+  def fake_build_runtime(**kwargs):
+    builds.append(kwargs)
+    return runtime
+
+  monkeypatch.setattr(training_mod, "_build_qwen_lora_resident_training_runtime", fake_build_runtime)
+  return runtime, builds
+
+
 def test_resident_optimizer_allocates_bucket_aligned_cpu_buffers():
   module = TinyResidentTrainableModule()
   store = CpuMasterParameterStore.from_model(
@@ -1473,6 +1490,7 @@ def test_qwen_schedule_runs_one_segment_without_train_windows(monkeypatch, tmp_p
   )
   master_store = CpuMasterParameterStore.from_model(FakeBackboneParameterRoot(), dtype=torch.float32)
   calls = []
+  runtime, builds = install_fake_schedule_runtime(monkeypatch)
 
   def fake_run(*args, **kwargs):
     del args
@@ -1502,7 +1520,10 @@ def test_qwen_schedule_runs_one_segment_without_train_windows(monkeypatch, tmp_p
   assert calls[0]["metrics_append"] is False
   assert calls[0]["metrics_step_offset"] == 0
   assert calls[0]["metrics_target_steps"] == 8
-  assert calls[0]["master_parameter_store"] is master_store
+  assert calls[0]["runtime"] is runtime
+  assert len(builds) == 1
+  assert builds[0]["master_parameter_store"] is master_store
+  assert runtime.closed is True
   assert result.total_steps == 8
   assert len(result.step_results) == 1
 
@@ -1518,6 +1539,7 @@ def test_qwen_schedule_splits_only_at_epoch_and_fixed_save_boundaries(monkeypatc
   fixed_saves = []
   completed_epochs = []
   states = [SimpleNamespace(name=f"state-{index}") for index in range(3)]
+  runtime, builds = install_fake_schedule_runtime(monkeypatch)
 
   def fake_run(*args, **kwargs):
     del args
@@ -1555,6 +1577,9 @@ def test_qwen_schedule_splits_only_at_epoch_and_fixed_save_boundaries(monkeypatc
   assert [call["metrics_step_offset"] for call in calls] == [7, 9, 10]
   assert [call["metrics_append"] for call in calls] == [True, True, True]
   assert [call["initial_reusable_prefix_state"] for call in calls] == [None, states[0], states[1]]
+  assert [call["runtime"] for call in calls] == [runtime, runtime, runtime]
+  assert len(builds) == 1
+  assert runtime.closed is True
   assert all("train_window_index" not in call for call in calls)
   assert fixed_saves == [(1, 4, 9, states[0])]
   assert completed_epochs == [2]
@@ -1569,6 +1594,7 @@ def test_qwen_schedule_does_not_split_at_epoch_without_epoch_callback(monkeypatc
     layer_types=("linear_attention",) * 4,
   )
   calls = []
+  runtime, builds = install_fake_schedule_runtime(monkeypatch)
 
   def fake_run(*args, **kwargs):
     del args
@@ -1595,6 +1621,9 @@ def test_qwen_schedule_does_not_split_at_epoch_without_epoch_callback(monkeypatc
   )
 
   assert [call["steps"] for call in calls] == [3]
+  assert calls[0]["runtime"] is runtime
+  assert len(builds) == 1
+  assert runtime.closed is True
   assert result.total_steps == 3
   assert len(result.step_results) == 1
 

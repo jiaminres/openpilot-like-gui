@@ -76,8 +76,10 @@ from guipilot.training.resident_window import (
 )
 from guipilot.training.schedule import (
     LayerWindow,
+    RESIDENT_COMPUTE_CHUNK_LAYERS,
     TrainingScheduleConfig,
     estimate_h2d_staging_bucket_slots,
+    estimate_prefetch_parameter_bucket_slots,
     estimate_resident_parameter_bucket_slots,
 )
 from guipilot.training.triton_runtime import ensure_triton_allocator_for_cuda
@@ -211,9 +213,8 @@ class QwenLoraResidentScheduleResult:
 def run_qwen_lora_resident_training_loop(
         *,
         model_path: str | Path = DEFAULT_QWEN36_LOCAL_PATH,
-        gpu_resident_chunk_layers: int | None = None,
         checkpoint_recompute_layers: int | None = None,
-        h2d_prefetch_distance_layers: int | None = None,
+        resident_bucket_slots: int | None = None,
         gradient_accumulation_steps: int = 1,
         steps: int = 2,
         device: torch.device | str = "cuda",
@@ -266,17 +267,11 @@ def run_qwen_lora_resident_training_loop(
         raise ValueError("lora_rank must be positive")
 
     # ------------------ Resident 与设备运行参数解析 ------------------
-    # 解析内部 resident 与 checkpoint 参数。
-    gpu_resident_chunk_layers, checkpoint_recompute_layers = _resolve_resident_and_recompute_layers(
-        gpu_resident_chunk_layers=gpu_resident_chunk_layers,
+    # 解析内部 resident bucket 与 checkpoint 参数。
+    resident_bucket_slots, checkpoint_recompute_layers = _resolve_resident_and_recompute_layers(
+        resident_bucket_slots=resident_bucket_slots,
         checkpoint_recompute_layers=checkpoint_recompute_layers,
     )
-
-    if h2d_prefetch_distance_layers is None:
-        h2d_prefetch_distance_layers = TrainingScheduleConfig().h2d_prefetch_distance_layers
-
-    if h2d_prefetch_distance_layers < 0:
-        raise ValueError("h2d_prefetch_distance_layers cannot be negative")
 
     if gradient_accumulation_steps <= 0:
         raise ValueError("gradient_accumulation_steps must be positive")
@@ -299,11 +294,10 @@ def run_qwen_lora_resident_training_loop(
         torch.cuda.reset_peak_memory_stats(resolved_device)
 
     # ------------------ 训练窗口与数据能力识别 ------------------
-    # schedule 描述主干窗口、GPU resident chunk 和 checkpoint 重算配置。
+    # schedule 描述冻结主干 GPU resident bucket 上限、checkpoint 重算和梯度累积配置。
     schedule = TrainingScheduleConfig(
-        gpu_resident_chunk_layers=gpu_resident_chunk_layers,
+        resident_bucket_slots=resident_bucket_slots,
         checkpoint_recompute_layers=checkpoint_recompute_layers,
-        h2d_prefetch_distance_layers=int(h2d_prefetch_distance_layers),
         gradient_accumulation_steps=int(gradient_accumulation_steps),
     )
 
@@ -362,12 +356,6 @@ def run_qwen_lora_resident_training_loop(
         master_parameter_store=master_parameter_store,
     )
 
-    # resident_schedule 用 gpu_resident_chunk_layers 把运行时 H2D chunk 固定下来。
-    resident_schedule = _resident_schedule_for_chunk_layers(
-        schedule,
-        gpu_resident_chunk_layers
-    )
-
     # qat_hook 用于 routed expert QAT materialize 后处理。
     qat_hook = _build_routed_expert_qat_post_materialize_hook() if qat_routed_experts else None
 
@@ -387,7 +375,7 @@ def run_qwen_lora_resident_training_loop(
     manager = build_qwen_safetensors_multi_resident_manager(
         model,
         model_path=model_path,
-        schedule=resident_schedule,
+        schedule=schedule,
         device=resolved_device,
         dtype=dtype,
         override_store=backbone_store,
@@ -531,7 +519,6 @@ def run_qwen_lora_resident_training_loop(
                                 manager=manager,
                                 schedule=schedule,
                                 batch=batch,
-                                gpu_resident_chunk_layers=gpu_resident_chunk_layers,
                                 cache_block_size_tokens=continuous_cache_block_size_tokens,
                                 cache_reserved_context_tokens=getattr(text_pair_cycler, "max_context_tokens", None),
                                 state_id=f"step-{step_index}-prefix",
@@ -668,7 +655,6 @@ def run_qwen_lora_resident_training_loop(
                         manager=manager,
                         cpu_optimizer=cpu_optimizer,
                         schedule=schedule,
-                        gpu_resident_chunk_layers=gpu_resident_chunk_layers,
                         checkpoint_recompute_layers=checkpoint_recompute_layers,
                         device=resolved_device,
                         batch=train_batch,
@@ -810,7 +796,9 @@ def run_qwen_lora_resident_training_loop(
                         "batch_source": "training_cycler",
                         "trainable_parameter_policy": "lora_qkv_plus_resident_non_backbone",
                         "frozen_backbone_layers": schedule.num_layers,
-                        "resident_chunk_layers": schedule.gpu_resident_chunk_layers,
+                        "resident_chunk_layers": RESIDENT_COMPUTE_CHUNK_LAYERS,
+                        "resident_bucket_slots": schedule.resident_bucket_slots,
+                        "prefetch_bucket_slots": estimate_prefetch_parameter_bucket_slots(schedule),
                         "resident_chunk_count": len(schedule.windows()),
                         "seq_len": step.seq_len,
                         "batch_size": step.batch_size,
@@ -918,7 +906,7 @@ def run_qwen_lora_resident_training_loop(
                 _layer_span_chunks(
                     start=0,
                     end_exclusive=schedule.num_layers,
-                    chunk_size=gpu_resident_chunk_layers,
+                    chunk_size=RESIDENT_COMPUTE_CHUNK_LAYERS,
                     layer_types=all_layer_types,
                 )
             ),
@@ -1092,9 +1080,8 @@ def train_qwen_lora_resident_schedule(
         # 执行一个不跨边界的训练 segment。
         segment_result = run_qwen_lora_resident_training_loop(
             model_path=model_path,
-            gpu_resident_chunk_layers=schedule.gpu_resident_chunk_layers,
             checkpoint_recompute_layers=schedule.checkpoint_recompute_layers,
-            h2d_prefetch_distance_layers=schedule.h2d_prefetch_distance_layers,
+            resident_bucket_slots=schedule.resident_bucket_slots,
             gradient_accumulation_steps=schedule.gradient_accumulation_steps,
             steps=segment_steps,
             device=device,
@@ -2088,44 +2075,32 @@ def _local_layer_span_chunks(*, parent: LayerWindow, chunk_size: int) -> tuple[L
 
 def _resolve_resident_and_recompute_layers(
         *,
-        gpu_resident_chunk_layers: int | None,
+        resident_bucket_slots: int | None,
         checkpoint_recompute_layers: int | None,
 ) -> tuple[int, int]:
-    # resident 使用内部派生的 gpu_resident_chunk_layers。
-    resident = gpu_resident_chunk_layers
+    # resident 使用内部派生的 GPU bucket slot 上限。
+    resident = resident_bucket_slots
 
     # recompute 使用内部派生的 checkpoint_recompute_layers。
     recompute = checkpoint_recompute_layers
 
-    # resident 默认 4 层。
-    resident = 4 if resident is None else resident
+    # resident 默认使用 TrainingScheduleConfig 中的 bucket slot 上限。
+    resident = TrainingScheduleConfig().resident_bucket_slots if resident is None else resident
 
     # checkpoint recompute 默认 4 层。
     recompute = 4 if recompute is None else recompute
 
-    # resident 必须为正。
+    # resident bucket slot 必须为正。
     if resident <= 0:
-        # 0 层 resident 无法 materialize。
-        raise ValueError("gpu_resident_chunk_layers must be positive")
+        # 0 个 slot 无法 materialize 当前计算 bucket。
+        raise ValueError("resident_bucket_slots must be positive")
 
     # recompute 必须为正。
     if recompute <= 0:
         # 0 层 checkpoint segment 无法调度。
         raise ValueError("checkpoint_recompute_layers must be positive")
-    # 返回解析后的 resident/recompute 层数。
+    # 返回解析后的 resident bucket slot 数和 recompute 层数。
     return resident, recompute
-
-
-def _resident_schedule_for_chunk_layers(schedule: TrainingScheduleConfig, chunk_layers: int) -> TrainingScheduleConfig:
-    # 构造运行时 resident schedule：只调整冻结主干 resident chunk 粒度。
-    return TrainingScheduleConfig(
-        num_layers=schedule.num_layers,
-        gpu_resident_chunk_layers=chunk_layers,
-        checkpoint_recompute_layers=schedule.checkpoint_recompute_layers,
-        h2d_prefetch_distance_layers=schedule.h2d_prefetch_distance_layers,
-        gradient_accumulation_steps=schedule.gradient_accumulation_steps,
-        layer_types=schedule.layer_types,
-    )
 
 
 def _load_frozen_backbone_store_from_source(
@@ -2688,12 +2663,12 @@ def _prefetch_future_chunks(
     if not manager.prefetch_enabled:
         # 同步 materialize 路径不做预取。
         return
-    # remaining_layers 是还能预取的层预算。
-    remaining_layers = manager.schedule.h2d_prefetch_distance_layers
+    # remaining_slots 是除当前计算 bucket 外还能用于 future prefetch 的 bucket slot 数。
+    remaining_slots = estimate_prefetch_parameter_bucket_slots(manager.schedule)
     # 从当前 chunk 之后开始看未来 chunk。
     for future in chunks[current_index + 1:]:
-        # 未来 chunk 超过预取层预算时停止。
-        if future.size > remaining_layers:
+        # 未来 chunk 超过可预取 slot 预算时停止。
+        if future.size > remaining_slots:
             # 避免预取距离过远占满 GPU slot。
             return
         # 空闲参数 slot 必须能容纳完整 future chunk，否则 block=False 路径会在中途 acquire 时阻塞。
@@ -2704,10 +2679,10 @@ def _prefetch_future_chunks(
         with _profile_stage(profiler, f"layers.{profile_scope}.prefetch_enqueue"):
             # block=False 表示只提交传输任务。
             manager.prefetch_layer_window(future, block=False)
-        # 扣减已预取层数。
-        remaining_layers -= future.size
+        # 扣减已预取 bucket slot 数。
+        remaining_slots -= future.size
         # 预算耗尽则停止。
-        if remaining_layers <= 0:
+        if remaining_slots <= 0:
             # 不再预取更远 chunk。
             return
 
@@ -3621,7 +3596,6 @@ def _prepare_qwen_session_continuous_cache_training_batch(
         manager: MultiLayerWindowResidentManager,
         schedule: TrainingScheduleConfig,
         batch: GuiTextPairBatch,
-        gpu_resident_chunk_layers: int,
         cache_block_size_tokens: int,
         cache_reserved_context_tokens: int | None = None,
         state_id: str,
@@ -3638,10 +3612,6 @@ def _prepare_qwen_session_continuous_cache_training_batch(
     if cache_reserved_context_tokens is not None and cache_reserved_context_tokens <= 0:
         # 非正预留长度无意义。
         raise ValueError("cache_reserved_context_tokens must be positive when provided")
-    # GPU resident chunk 必须为正。
-    if gpu_resident_chunk_layers <= 0:
-        # 0 层 chunk 无法运行。
-        raise ValueError("gpu_resident_chunk_layers must be positive")
     # batch 必须有 continuous prefix 元数据。
     if not batch.continuous_prefix_lengths:
         # 否则无法构造 prefix cache。
@@ -3755,7 +3725,6 @@ def _prepare_qwen_session_continuous_cache_training_batch(
         manager=manager,
         schedule=schedule,
         batch=prefix_replay_batch,
-        gpu_resident_chunk_layers=gpu_resident_chunk_layers,
         cache_block_size_tokens=cache_block_size_tokens,
         state_id=state_id,
         device=device,
@@ -4508,7 +4477,6 @@ def _run_qwen_detached_replay_to_cache(
         manager: MultiLayerWindowResidentManager,
         schedule: TrainingScheduleConfig,
         batch: GuiTextPairBatch,
-        gpu_resident_chunk_layers: int,
         cache_block_size_tokens: int,
         state_id: str,
         device: torch.device,
@@ -4519,9 +4487,6 @@ def _run_qwen_detached_replay_to_cache(
     # cache_block_size_tokens 必须能表示 full attention KV block 容量。
     if cache_block_size_tokens <= 0:
         raise ValueError("cache_block_size_tokens must be positive")
-    # replay 仍走分层 resident 流水，chunk size 不能为 0。
-    if gpu_resident_chunk_layers <= 0:
-        raise ValueError("gpu_resident_chunk_layers must be positive")
     # detached replay 用于单条历史前缀，不承担 micro-batch 训练。
     if int(batch.input_ids.shape[0]) != 1:
         raise RuntimeError("detached replay currently supports batch size 1")
@@ -4558,7 +4523,7 @@ def _run_qwen_detached_replay_to_cache(
     chunks = _layer_span_chunks(
         start=0,
         end_exclusive=schedule.num_layers,
-        chunk_size=gpu_resident_chunk_layers,
+        chunk_size=RESIDENT_COMPUTE_CHUNK_LAYERS,
         layer_types=all_layer_types,
     )
     # cache_build 为 replay suffix 建立可写 working KV/linear state。
@@ -5023,7 +4988,6 @@ def _qwen_train_step_once(
         manager: MultiLayerWindowResidentManager,
         cpu_optimizer: CpuAdamWStateStore | None,
         schedule: TrainingScheduleConfig,
-        gpu_resident_chunk_layers: int,
         checkpoint_recompute_layers: int,
         device: torch.device,
         batch: GuiTextPairBatch,
@@ -5115,7 +5079,7 @@ def _qwen_train_step_once(
             attention_mask=attention_mask,
             text_position_ids=text_position_ids,
             position_embeddings=position_embeddings,
-            resident_chunk_layers=gpu_resident_chunk_layers,
+            resident_chunk_layers=RESIDENT_COMPUTE_CHUNK_LAYERS,
             keep_resident_on_grad=False,
             cache_params=training_cache_params,
             profiler=profiler,

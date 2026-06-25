@@ -248,8 +248,7 @@ def test_prefetch_future_chunks_respects_layer_distance_budget():
     free_parameter_transfer_slots=2,
     schedule=TrainingScheduleConfig(
       num_layers=4,
-      gpu_resident_chunk_layers=1,
-      h2d_prefetch_distance_layers=2,
+      resident_bucket_slots=3,
       layer_types=("linear_attention",) * 4,
     ),
     prefetch_layer_window=lambda window, *, block: calls.append((window.index, block)),
@@ -273,8 +272,7 @@ def test_prefetch_future_chunks_skips_chunk_over_layer_distance_budget():
     free_parameter_transfer_slots=1,
     schedule=TrainingScheduleConfig(
       num_layers=6,
-      gpu_resident_chunk_layers=3,
-      h2d_prefetch_distance_layers=1,
+      resident_bucket_slots=2,
       layer_types=("linear_attention",) * 6,
     ),
     prefetch_layer_window=lambda window, *, block: calls.append((window.index, block)),
@@ -298,8 +296,7 @@ def test_prefetch_future_chunks_skips_when_parameter_ring_has_no_free_slot():
     free_parameter_transfer_slots=0,
     schedule=TrainingScheduleConfig(
       num_layers=3,
-      gpu_resident_chunk_layers=1,
-      h2d_prefetch_distance_layers=2,
+      resident_bucket_slots=3,
       layer_types=("linear_attention",) * 3,
     ),
     prefetch_layer_window=lambda window, *, block: calls.append((window.index, block)),
@@ -323,8 +320,7 @@ def test_prefetch_future_chunks_skips_when_parameter_ring_lacks_full_chunk_slots
     free_parameter_transfer_slots=2,
     schedule=TrainingScheduleConfig(
       num_layers=6,
-      gpu_resident_chunk_layers=3,
-      h2d_prefetch_distance_layers=3,
+      resident_bucket_slots=4,
       layer_types=("linear_attention",) * 6,
     ),
     prefetch_layer_window=lambda window, *, block: calls.append((window.index, block)),
@@ -724,11 +720,9 @@ def test_detached_replay_to_cache_commits_adapter_working_state(monkeypatch):
     manager=FakeClosableManager(),
     schedule=TrainingScheduleConfig(
       num_layers=2,
-      gpu_resident_chunk_layers=1,
       layer_types=("full_attention", "linear_attention"),
     ),
     batch=batch,
-    gpu_resident_chunk_layers=1,
     cache_block_size_tokens=2,
     state_id="base-1",
     device=torch.device("cpu"),
@@ -808,11 +802,9 @@ def test_prepare_session_continuous_cache_training_batch_replays_prefix_then_bui
     manager=FakeClosableManager(),
     schedule=TrainingScheduleConfig(
       num_layers=2,
-      gpu_resident_chunk_layers=1,
       layer_types=("full_attention", "linear_attention"),
     ),
     batch=batch,
-    gpu_resident_chunk_layers=1,
     cache_block_size_tokens=2,
     state_id="base-1",
     device=torch.device("cpu"),
@@ -913,11 +905,9 @@ def test_prepare_session_continuous_cache_training_batch_reports_safe_commit_bou
     manager=FakeClosableManager(),
     schedule=TrainingScheduleConfig(
       num_layers=2,
-      gpu_resident_chunk_layers=1,
       layer_types=("full_attention", "linear_attention"),
     ),
     batch=batch,
-    gpu_resident_chunk_layers=1,
     cache_block_size_tokens=2,
     state_id="base-1",
     device=torch.device("cpu"),
@@ -1004,11 +994,9 @@ def test_prepare_session_continuous_cache_training_batch_reuses_base_and_merges_
     manager=FakeClosableManager(),
     schedule=TrainingScheduleConfig(
       num_layers=2,
-      gpu_resident_chunk_layers=1,
       layer_types=("full_attention", "linear_attention"),
     ),
     batch=batch,
-    gpu_resident_chunk_layers=1,
     cache_block_size_tokens=2,
     state_id="step-1-prefix",
     device=torch.device("cpu"),
@@ -1479,7 +1467,7 @@ def test_resident_non_backbone_training_rejects_meta_gui_modules():
 def test_qwen_schedule_runs_one_segment_without_train_windows(monkeypatch, tmp_path):
   schedule = TrainingScheduleConfig(
     num_layers=4,
-    gpu_resident_chunk_layers=4,
+    resident_bucket_slots=4,
     checkpoint_recompute_layers=4,
     layer_types=("linear_attention",) * 4,
   )
@@ -1522,7 +1510,7 @@ def test_qwen_schedule_runs_one_segment_without_train_windows(monkeypatch, tmp_p
 def test_qwen_schedule_splits_only_at_epoch_and_fixed_save_boundaries(monkeypatch, tmp_path):
   schedule = TrainingScheduleConfig(
     num_layers=4,
-    gpu_resident_chunk_layers=4,
+    resident_bucket_slots=4,
     checkpoint_recompute_layers=4,
     layer_types=("linear_attention",) * 4,
   )
@@ -1576,7 +1564,7 @@ def test_qwen_schedule_splits_only_at_epoch_and_fixed_save_boundaries(monkeypatc
 def test_qwen_schedule_does_not_split_at_epoch_without_epoch_callback(monkeypatch, tmp_path):
   schedule = TrainingScheduleConfig(
     num_layers=4,
-    gpu_resident_chunk_layers=4,
+    resident_bucket_slots=4,
     checkpoint_recompute_layers=4,
     layer_types=("linear_attention",) * 4,
   )

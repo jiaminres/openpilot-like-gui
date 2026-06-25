@@ -19,9 +19,8 @@ def test_training_cli_defaults_match_confirmed_plan():
   args = build_arg_parser().parse_args(["--dry-run"])
   config = config_from_args(args)
 
-  assert config.schedule.gpu_resident_chunk_layers == 1
+  assert config.schedule.resident_bucket_slots == 2
   assert config.schedule.checkpoint_recompute_layers == 4
-  assert config.schedule.h2d_prefetch_distance_layers == 1
   assert config.schedule.gradient_accumulation_steps == 1
   assert config.sequence.max_context_tokens == 32_768
   assert config.sequence.max_target_loss_tokens == 1_024

@@ -192,8 +192,8 @@ class GuiVLARuntimeModel:
       include_visual=False,
     )
 
-    # 推理 resident schedule 只关心每次驻留的 Qwen 主干层 chunk 数。
-    schedule = TrainingScheduleConfig(gpu_resident_chunk_layers=qwen_resident_chunk_layers)
+    # 推理路径复用训练 resident manager；bucket slot 上限由 qwen_resident_chunk_layers 兼容映射。
+    schedule = TrainingScheduleConfig(resident_bucket_slots=max(1, int(qwen_resident_chunk_layers)))
 
     # resident_manager 负责 Qwen 主干 safetensors 权重的按层 materialize/evict。
     self.resident_manager = build_qwen_safetensors_resident_manager(

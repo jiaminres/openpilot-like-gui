@@ -48,7 +48,7 @@ def test_production_checkpoint_manifest_verifies_full_weight_files(tmp_path):
     training_state={
       "current_epoch_sequence_position": 0,
       "lora_rank": 1024,
-      "gpu_resident_chunk_layers": 1,
+      "resident_bucket_slots": 2,
       "checkpoint_recompute_layers": 1,
       "optimizer_state_location": "cpu",
     },

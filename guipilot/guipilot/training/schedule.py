@@ -7,6 +7,9 @@ DEFAULT_QWEN36_LAYER_TYPES: tuple[str, ...] = tuple(
     "full_attention" if index % 4 == 3 else "linear_attention" for index in range(40)
 )
 
+# 生产训练的冻结主干按单层进入计算；显存里能额外预取多少 bucket 由 resident_bucket_slots 派生。
+RESIDENT_COMPUTE_CHUNK_LAYERS = 1
+
 
 @dataclass(frozen=True, slots=True)
 class LayerWindow:
@@ -47,14 +50,11 @@ class TrainingScheduleConfig:
     # num_layers 是冻结 Qwen 文本主干总层数。
     num_layers: int = 40
 
-    # gpu_resident_chunk_layers 是一个 resident chunk 覆盖的 layer 数；当前参数 bucket 按它切分。
-    gpu_resident_chunk_layers: int = 1
+    # resident_bucket_slots 是 GPU 上最多同时保留的冻结主干参数 bucket slot 数。
+    resident_bucket_slots: int = 2
 
     # checkpoint_recompute_layers 是激活 checkpoint 重算粒度，影响反向显存峰值和计算时间。
     checkpoint_recompute_layers: int = 4
-
-    # h2d_prefetch_distance_layers 表示除当前 bucket 外，额外提前预取多少个后续 bucket。
-    h2d_prefetch_distance_layers: int = 1
 
     # gradient_accumulation_steps 是梯度累积步数；LoRA resident 训练仍保留该通用训练参数。
     gradient_accumulation_steps: int = 1
@@ -71,21 +71,13 @@ class TrainingScheduleConfig:
         if len(self.layer_types) != self.num_layers:
             raise ValueError(f"layer_types length {len(self.layer_types)} != num_layers {self.num_layers}")
 
-        # resident chunk 至少包含 1 层。
-        if self.gpu_resident_chunk_layers < 1:
-            raise ValueError("gpu_resident_chunk_layers must be positive")
-
-        # chunk 大小不能超过主干层数，否则窗口语义不成立。
-        if self.gpu_resident_chunk_layers > self.num_layers:
-            raise ValueError("gpu_resident_chunk_layers cannot exceed num_layers")
+        # resident bucket slot 至少包含当前计算 bucket。
+        if self.resident_bucket_slots < 1:
+            raise ValueError("resident_bucket_slots must be positive")
 
         # checkpoint 重算粒度至少为 1 层。
         if self.checkpoint_recompute_layers < 1:
             raise ValueError("checkpoint_recompute_layers must be positive")
-
-        # H2D 预取距离允许为 0，表示只保留当前 bucket，不提前预取。
-        if self.h2d_prefetch_distance_layers < 0:
-            raise ValueError("h2d_prefetch_distance_layers cannot be negative")
 
         # 梯度累积步数必须为正整数。
         if self.gradient_accumulation_steps <= 0:
@@ -106,7 +98,7 @@ class TrainingScheduleConfig:
 
 
 def build_layer_windows(config: TrainingScheduleConfig = TrainingScheduleConfig()) -> tuple[LayerWindow, ...]:
-    """根据 gpu_resident_chunk_layers 构造冻结主干 resident chunks。"""
+    """按固定单层计算 chunk 构造冻结主干 resident chunks。"""
 
     # 构造前校验配置，保证 layer_types 长度和 chunk 参数合法。
     config.validate()
@@ -114,9 +106,9 @@ def build_layer_windows(config: TrainingScheduleConfig = TrainingScheduleConfig(
     # windows 按 layer 顺序追加，resident manager 依赖这个顺序做预取和释放。
     windows: list[LayerWindow] = []
 
-    # 每次推进 gpu_resident_chunk_layers 层，最后一个 chunk 允许小于该大小。
-    for start in range(0, config.num_layers, config.gpu_resident_chunk_layers):
-        end = min(start + config.gpu_resident_chunk_layers, config.num_layers)
+    # 每次推进一个计算 chunk；生产训练中当前计算 bucket 固定为 1，预取范围由 resident_bucket_slots 派生。
+    for start in range(0, config.num_layers, RESIDENT_COMPUTE_CHUNK_LAYERS):
+        end = min(start + RESIDENT_COMPUTE_CHUNK_LAYERS, config.num_layers)
         windows.append(
             LayerWindow(
                 index=len(windows),
@@ -133,9 +125,17 @@ def build_layer_windows(config: TrainingScheduleConfig = TrainingScheduleConfig(
 def estimate_resident_parameter_bucket_slots(config: TrainingScheduleConfig) -> int:
     """估算运行期需要保留的 GPU 参数 bucket slot 数。"""
 
-    # 当前 bucket 占 1 个 slot，预取距离额外占 h2d_prefetch_distance_layers 个 slot。
+    # resident_bucket_slots 是显式的总 slot 上限：当前计算 bucket + 可预取 future bucket。
     config.validate()
-    return 1 + config.h2d_prefetch_distance_layers
+    return config.resident_bucket_slots
+
+
+def estimate_prefetch_parameter_bucket_slots(config: TrainingScheduleConfig) -> int:
+    """估算当前计算 bucket 之外还能预取的 future bucket slot 数。"""
+
+    # 当前计算 bucket 固定占 1 个 slot，剩余 slot 全部用于滚动预取。
+    config.validate()
+    return max(0, config.resident_bucket_slots - RESIDENT_COMPUTE_CHUNK_LAYERS)
 
 
 def estimate_resident_parameter_slot_layers(config: TrainingScheduleConfig) -> int:

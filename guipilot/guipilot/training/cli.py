@@ -64,6 +64,7 @@ from guipilot.training.safetensors_manifest import build_safetensors_manifest, l
 from guipilot.training.schedule import (
   TrainingScheduleConfig,
   estimate_h2d_staging_bucket_slots,
+  estimate_prefetch_parameter_bucket_slots,
   estimate_resident_parameter_bucket_slots,
 )
 
@@ -567,24 +568,24 @@ def _config_with_derived_schedule_for_store(
   if master_store is None:
     raise RuntimeError("production Qwen training requires a startup-loaded CPU backbone bucket store")
   max_resident_parameter_bytes = _max_resident_parameter_bytes(config)
-  # schedule Ï¸½ÚÓÉ²ÎÊı bucket ²¼¾ÖºÍ×¤ÁôÔ¤ËãÍÆµ¼¡£
+  # schedule ç»†èŠ‚ç”±å‚æ•° bucket å¸ƒå±€å’Œé©»ç•™é¢„ç®—æ¨å¯¼ã€‚
   schedule = _derive_schedule_from_resident_parameter_budget(
     config.schedule,
     master_store,
     max_resident_parameter_bytes=max_resident_parameter_bytes,
   )
-  # Êä³ö¼ò¶ÌÅÉÉú½á¹û£¬¹©ÈÕÖ¾È·ÈÏÊµ¼ÊÉú²úÅäÖÃ¡£
+  # è¾“å‡ºç®€çŸ­æ´¾ç”Ÿç»“æœï¼Œä¾›æ—¥å¿—ç¡®è®¤å®é™…ç”Ÿäº§é…ç½®ã€‚
   resident_slots = estimate_resident_parameter_bucket_slots(schedule)
   print(
     "qwen_production_derived_schedule="
     f"max_resident_parameter_bytes:{0 if max_resident_parameter_bytes is None else max_resident_parameter_bytes},"
     f"resident_bucket_slots:{resident_slots},"
-    f"current_bucket_slots:{schedule.gpu_resident_chunk_layers},"
-    f"prefetch_bucket_slots:{schedule.h2d_prefetch_distance_layers},"
+    f"current_bucket_slots:1,"
+    f"prefetch_bucket_slots:{estimate_prefetch_parameter_bucket_slots(schedule)},"
     f"checkpoint_recompute_layers:{schedule.checkpoint_recompute_layers}",
     flush=True,
   )
-  # TrainingRuntimeConfig ÊÇ frozen dataclass£¬replace ·µ»ØĞÂÅäÖÃ¡£
+  # TrainingRuntimeConfig æ˜¯ frozen dataclassï¼Œreplace è¿”å›æ–°é…ç½®ã€‚
   return replace(config, schedule=schedule)
 
 
@@ -628,16 +629,16 @@ def _derive_schedule_from_resident_parameter_budget(
   *,
   max_resident_parameter_bytes: int | None,
 ) -> TrainingScheduleConfig:
-  # parameter_bucket_bytes Ö»Í³¼ÆÖ÷¸É²ÎÊı bucket£»·ÇÖ÷¸É resident Ä£¿éÓÉ¶ÀÁ¢Â·¾¶³£×¤ÑµÁ·¡£
+  # parameter_bucket_bytes åªç»Ÿè®¡ä¸»å¹²å‚æ•° bucketï¼›éä¸»å¹² resident æ¨¡å—ç”±ç‹¬ç«‹è·¯å¾„å¸¸é©»è®­ç»ƒã€‚
   parameter_bucket_bytes = [
     master_store.bucket_storage(bucket.index).numel()
     for bucket in master_store.bucket_layout.buckets
     if bucket.layer_indices
   ]
-  # ±ØĞëÄÜ¿´µ½Ö÷¸É²ÎÊı bucket¡£
+  # å¿…é¡»èƒ½çœ‹åˆ°ä¸»å¹²å‚æ•° bucketã€‚
   if not parameter_bucket_bytes:
     raise RuntimeError("Cannot derive training schedule: master store has no backbone parameter buckets")
-  # max_bucket_bytes ÊÇµ¥¸ö bucket ×î»µ×¤Áô×Ö½Ú£¬ÓÃËüÍÆµ¼¿ÉÍ¬Ê±×¤ÁôµÄ bucket Êı¡£
+  # max_bucket_bytes æ˜¯å•ä¸ª bucket æœ€åé©»ç•™å­—èŠ‚ï¼Œç”¨å®ƒæ¨å¯¼å¯åŒæ—¶é©»ç•™çš„ bucket æ•°ã€‚
   max_bucket_bytes = max(parameter_bucket_bytes)
   max_current_layer_bytes = _max_backbone_layer_window_bytes(master_store, layer_count=1)
   if max_resident_parameter_bytes is None or max_resident_parameter_bytes <= 0:
@@ -647,28 +648,23 @@ def _derive_schedule_from_resident_parameter_budget(
       bucket_count=len(parameter_bucket_bytes),
     )
   else:
-    # µ±Ç° layer entry ÈÔ»áÒ»´Î materialize Ò»¸ö layer µÄËùÓĞ byte buckets¡£
+    # å½“å‰ layer entry ä»ä¼šä¸€æ¬¡ materialize ä¸€ä¸ª layer çš„æ‰€æœ‰ byte bucketsã€‚
     required_single_window_bytes = max(max_bucket_bytes, max_current_layer_bytes)
     if max_resident_parameter_bytes < required_single_window_bytes:
       raise RuntimeError(
         "max resident parameter budget is smaller than one resident parameter window: "
         f"budget={max_resident_parameter_bytes} required={required_single_window_bytes}"
       )
-    # ÓÃ×î´ó bucket ×ö±£ÊØ¹ÀËã£¬±£Ö¤ÈÎÒâ slot ×éºÏ²»³¬¹ıÓÃ»§Ô¤Ëã¡£
+    # ç”¨æœ€å¤§ bucket åšä¿å®ˆä¼°ç®—ï¼Œä¿è¯ä»»æ„ slot ç»„åˆä¸è¶…è¿‡ç”¨æˆ·é¢„ç®—ã€‚
     resident_slots = max(1, max_resident_parameter_bytes // max_bucket_bytes)
-  # ²ÎÊı´«ÊäÒÔ byte bucket Îªµ¥Î»£»Qwen layer entry ÈÔÓÃµ¥²ã chunk ´¥·¢ materialize¡£
-  chunk_layers = 1
-  # prefetch_distance ÊÇÊ£Óà slot ¿ÉÈİÄÉµÄ future bucket Êı¡£
-  prefetch_distance = max(0, resident_slots - chunk_layers)
   # Checkpoint segment is capped by actual bucket pressure: resident_slots must hold all buckets in the recompute segment.
   max_buckets_per_layer = _max_backbone_layer_bucket_count(master_store)
   checkpoint_slot_layers = max(1, resident_slots // max_buckets_per_layer)
   checkpoint_layers = max(1, min(base_schedule.checkpoint_recompute_layers, checkpoint_slot_layers))
   return TrainingScheduleConfig(
     num_layers=base_schedule.num_layers,
-    gpu_resident_chunk_layers=chunk_layers,
+    resident_bucket_slots=int(resident_slots),
     checkpoint_recompute_layers=checkpoint_layers,
-    h2d_prefetch_distance_layers=prefetch_distance,
     gradient_accumulation_steps=base_schedule.gradient_accumulation_steps,
     layer_types=base_schedule.layer_types,
   )
@@ -1003,7 +999,7 @@ def _save_production_session_artifact(
       "global_step": global_step,
       "continuous_cache_state": continuous_cache_state,
       "lora_rank": int(lora_rank),
-      "gpu_resident_chunk_layers": config.schedule.gpu_resident_chunk_layers,
+      "resident_bucket_slots": config.schedule.resident_bucket_slots,
       "checkpoint_recompute_layers": config.schedule.checkpoint_recompute_layers,
       "optimizer_state_location": "cpu",
       "qwen_parameter_count": master_store.summary().total_params,
@@ -1226,7 +1222,7 @@ def _gb_to_bytes(value: float) -> int:
 
 
 def _max_resident_parameter_bytes(config: TrainingRuntimeConfig) -> int | None:
-  # 0 ±íÊ¾×Ô¶¯ÍÆµ¼£¬²»ÉèÖÃÓ²ÉÏÏŞ¡£
+  # 0 è¡¨ç¤ºè‡ªåŠ¨æ¨å¯¼ï¼Œä¸è®¾ç½®ç¡¬ä¸Šé™ã€‚
   if config.max_resident_parameter_gb <= 0:
     return None
   return _gb_to_bytes(config.max_resident_parameter_gb)

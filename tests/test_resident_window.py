@@ -62,7 +62,7 @@ class FakeTwoModuleWrappedQwen(nn.Module):
 def make_schedule() -> TrainingScheduleConfig:
   return TrainingScheduleConfig(
     num_layers=3,
-    gpu_resident_chunk_layers=1,
+    resident_bucket_slots=2,
     checkpoint_recompute_layers=4,
     gradient_accumulation_steps=1,
     layer_types=("linear_attention", "linear_attention", "full_attention"),
@@ -93,7 +93,7 @@ def make_store_factory(source_model: nn.Module):
 def make_one_layer_schedule() -> TrainingScheduleConfig:
   return TrainingScheduleConfig(
     num_layers=1,
-    gpu_resident_chunk_layers=1,
+    resident_bucket_slots=2,
     checkpoint_recompute_layers=4,
     gradient_accumulation_steps=1,
     layer_types=("linear_attention",),
@@ -532,4 +532,3 @@ def test_multi_resident_manager_evict_except_keeps_train_window():
   assert tuple(stats.window_index for stats in evicted) == (0, 2)
   assert manager.active_windows == (1,)
   assert dict(target.named_parameters())["model.language_model.layers.1.weight"].is_meta is False
-

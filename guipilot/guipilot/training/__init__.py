@@ -109,10 +109,12 @@ from guipilot.training.safetensors_manifest import (
 from guipilot.training.schedule import (
   DEFAULT_QWEN36_LAYER_TYPES,
   LayerWindow,
+  RESIDENT_COMPUTE_CHUNK_LAYERS,
   TrainingScheduleConfig,
   build_layer_windows,
   estimate_h2d_staging_bucket_slots,
   estimate_h2d_staging_slot_layers,
+  estimate_prefetch_parameter_bucket_slots,
   estimate_resident_parameter_bucket_slots,
   estimate_resident_parameter_slot_layers,
 )
@@ -123,6 +125,7 @@ __all__ = [
   "FULL_EPOCH_CHECKPOINT",
   "FULL_PRODUCTION_MODEL",
   "FULL_STEP_CHECKPOINT",
+  "RESIDENT_COMPUTE_CHUNK_LAYERS",
   "PRODUCTION_CHECKPOINT_FORMAT",
   "PRODUCTION_CHECKPOINT_VERSION",
   "TRAINING_METRICS_JSONL_SCHEMA",
@@ -193,6 +196,7 @@ __all__ = [
   "ensure_triton_allocator_for_cuda",
   "estimate_h2d_staging_bucket_slots",
   "estimate_h2d_staging_slot_layers",
+  "estimate_prefetch_parameter_bucket_slots",
   "estimate_resident_parameter_bucket_slots",
   "estimate_resident_parameter_slot_layers",
   "find_latest_verified_production_checkpoint",

@@ -4,7 +4,6 @@ from guipilot.training import (
   DEFAULT_QWEN36_LAYER_TYPES,
   TrainingScheduleConfig,
   estimate_prefetch_parameter_bucket_slots,
-  estimate_h2d_staging_slot_layers,
   estimate_resident_parameter_slot_layers,
 )
 
@@ -41,7 +40,7 @@ def test_schedule_keeps_single_layer_chunks_and_checkpoint_recompute_layers():
   assert estimate_resident_parameter_slot_layers(config) == 3
 
 
-def test_schedule_resident_and_h2d_stage_capacity_use_resident_bucket_slots():
+def test_schedule_resident_capacity_uses_resident_bucket_slots():
   config = TrainingScheduleConfig(
     resident_bucket_slots=6,
     checkpoint_recompute_layers=4,
@@ -50,7 +49,6 @@ def test_schedule_resident_and_h2d_stage_capacity_use_resident_bucket_slots():
   config.validate()
 
   assert estimate_resident_parameter_slot_layers(config) == 6
-  assert estimate_h2d_staging_slot_layers(config) == 6
   assert estimate_prefetch_parameter_bucket_slots(config) == 5
 
 

@@ -88,7 +88,6 @@ from guipilot.training.schedule import (
     LayerWindow,
     RESIDENT_COMPUTE_CHUNK_LAYERS,
     TrainingScheduleConfig,
-    estimate_h2d_staging_bucket_slots,
     estimate_prefetch_parameter_bucket_slots,
     estimate_resident_parameter_bucket_slots,
 )
@@ -341,7 +340,7 @@ def _build_qwen_lora_resident_training_runtime(
         dtype=dtype,
     )
 
-    # ------------------- 构建训练参数优化器 ----------------------------------
+    # ------------------- 构建训练参数优化器(包括H2D stage 和 梯度stage) ----------------------------------
 
     # 非主干模块默认训练，并复用加载阶段创建的 CPU master store。
     resident_non_backbone_modules, resident_non_backbone_optimizer = _prepare_resident_non_backbone_training(
@@ -367,6 +366,8 @@ def _build_qwen_lora_resident_training_runtime(
         dtype=dtype,
     )
 
+    # ------------------- 设置schedule中最大常驻slot ----------------------------
+
     # 根据真实 CPU bucket 布局和用户显存预算推导 resident bucket slot 与 checkpoint 重算粒度。
     schedule = _derive_schedule_from_resident_parameter_budget(
         schedule,
@@ -390,6 +391,8 @@ def _build_qwen_lora_resident_training_runtime(
         estimate_prefetch_parameter_bucket_slots(schedule),
         schedule.checkpoint_recompute_layers,
     )
+
+    # ------------------------- pinned 主干冻结参数 -----------------------------
 
     # CUDA 训练在 runtime 内部对冻结主干 CPU bucket store 做 pinned host 参数规划。
     if resolved_device.type == "cuda":
@@ -728,7 +731,7 @@ def run_qwen_lora_resident_training_loop(
                                 "cache_delta_tokens": prepared_cache_batch.delta_token_count,
                                 "cache_train_suffix_tokens": int(train_batch.input_ids.shape[1]),
                                 "cache_base_seq_len": prepared_cache_batch.suffix_cache_build.adapter.get_seq_length(0),
-                                "cache_working_kv_blocks": len(
+                                "cache_working_kv_blocks": _qwen_working_block_count(
                                     prepared_cache_batch.suffix_cache_build.full_kv_working_block_table),
                                 "cache_safe_commit_sample_index": None if safe_commit is None else safe_commit.sample_index,
                                 "cache_safe_commit_total_tokens": 0 if safe_commit is None else safe_commit.total_token_count,
@@ -783,7 +786,8 @@ def run_qwen_lora_resident_training_loop(
                         continuous_cache_metrics.update(
                             {
                                 "cache_train_suffix_tokens": effective_seq_len,
-                                "cache_working_kv_blocks": len(cache_build.full_kv_working_block_table),
+                                "cache_working_kv_blocks": _qwen_working_block_count(
+                                    cache_build.full_kv_working_block_table),
                             }
                         )
                 # ------------------ 下一批数据预取策略 ------------------
@@ -2632,8 +2636,8 @@ def _pinned_transfer_buffer_account(
     if not bucket_sizes:
         raise RuntimeError("pinned transfer accounting requires frozen backbone parameter buckets")
 
-    # h2d_stage_slots(bucket)
-    h2d_stage_slots = estimate_h2d_staging_bucket_slots(schedule)
+    # h2d_stage_slots 与 GPU resident bucket slots 固定 1:1。
+    h2d_stage_slots = estimate_resident_parameter_bucket_slots(schedule)
 
     # h2d_stage_slots(byte)
     h2d_stage_bytes = sum(bucket_sizes[: max(1, min(h2d_stage_slots, len(bucket_sizes)))])
@@ -2705,48 +2709,34 @@ def _build_shared_parameter_transfer_pool(
         schedule: TrainingScheduleConfig,
         device: torch.device,
 ) -> LayerParameterTransferPool:
-    # max_layer_bytes 现在表示单个 Megatron 参数 bucket GPU slot/staging buffer 的最大容量。
-    max_layer_bytes = _max_parameter_bucket_bytes(parameter_store)
+    # max_bucket_bytes 表示单个 Megatron 参数 bucket GPU slot/staging buffer 的最大容量。
+    max_bucket_bytes = _max_parameter_bucket_bytes(parameter_store)
+
     # 参数 store 必须包含主干层参数。
-    if max_layer_bytes <= 0:
+    if max_bucket_bytes <= 0:
         # 没有层参数无法分配 transfer pool。
         raise RuntimeError("Cannot build parameter transfer pool: parameter store has no backbone layer tensors")
-    # 构造共享参数传输池，容量按 schedule 估算。
+
+    # resident_bucket_slots 是冻结主干参数在 GPU 上允许同时常驻的最大 bucket slot 数，单位是 slot。
+    resident_bucket_slots = estimate_resident_parameter_bucket_slots(schedule)
+
+    # 构造共享参数传输池，GPU resident slot 与 CPU H2D staging slot 都使用 resident_bucket_slots。
     return LayerParameterTransferPool(
         model,
-        capacity_layers=estimate_resident_parameter_bucket_slots(schedule),
-        max_layer_bytes=max_layer_bytes,
+        bucket_slot_count=resident_bucket_slots,
+        max_bucket_bytes=max_bucket_bytes,
         device=device,
-        staging_capacity_layers=estimate_h2d_staging_bucket_slots(schedule),
     )
 
 
-def _max_layer_parameter_bytes(parameter_store: CpuMasterParameterStore) -> int:
-    # bytes_by_layer 按层累计参数字节数。
-    bytes_by_layer: dict[int, int] = {}
-    # 遍历 store 中所有参数名。
-    for name in parameter_store.names:
-        # spec 包含参数所属 layer_index。
-        spec = parameter_store.spec(name)
-        # 跳过非主干层参数。
-        if spec.layer_index is None:
-            # transfer pool 只按主干层估算。
-            continue
-        # tensor 是 CPU 主参数。
-        tensor = parameter_store.tensor(name)
-        # 累加该层 tensor.numel * element_size。
-        bytes_by_layer[spec.layer_index] = bytes_by_layer.get(spec.layer_index,
-                                                              0) + tensor.numel() * tensor.element_size()
-    # 返回最大单层参数字节数。
-    return max(bytes_by_layer.values(), default=0)
-
-
 def _max_parameter_bucket_bytes(parameter_store: CpuMasterParameterStore) -> int:
-    # 连续 bucket store 直接用 bucket layout 估算单 slot 容量。
-    if parameter_store.bucket_storages:
-        return max((storage.numel() for storage in parameter_store.bucket_storages), default=0)
-    # 兼容非打包 store。
-    return _max_layer_parameter_bytes(parameter_store)
+    # 生产路径必须使用连续 bucket store，H2D slot 容量以 bucket storage 为单位。
+    if not parameter_store.bucket_storages:
+        # 没有 bucket storage 说明参数没有完成 Megatron 式连续分桶，不能继续训练。
+        raise RuntimeError("parameter transfer pool requires bucketed CPU parameter storage")
+
+    # bucket storage 是 uint8 flat storage，numel 即该 bucket 字节数。
+    return max((storage.numel() for storage in parameter_store.bucket_storages), default=0)
 
 
 class _CheckpointedQwenWindow:
@@ -4832,6 +4822,23 @@ def _slice_delta_suffix_history(
     return clips.contiguous(), frame_indices, dt_buckets
 
 
+def _qwen_working_block_count(
+        block_table: tuple[int, ...] | tuple[tuple[int, ...], ...],
+) -> int:
+    # 空 block table 表示当前 step 没有 full KV working blocks。
+    if not block_table:
+        # 直接返回 0。
+        return 0
+    # first 用于判断 block_table 是单样本一维表，还是 batch 多样本二维表。
+    first = block_table[0]
+    # 多样本路径形状为 [B, blocks_per_sample]，需要统计所有样本的 block 总数。
+    if isinstance(first, tuple):
+        # 逐行累加，避免 batch=2 时误报成 2。
+        return sum(len(table) for table in block_table)  # type: ignore[arg-type]
+    # 单样本路径直接返回一维 table 长度。
+    return len(block_table)  # type: ignore[arg-type]
+
+
 def _normalize_qwen_working_block_tables(
         block_table: tuple[int, ...] | tuple[tuple[int, ...], ...],
 ) -> tuple[tuple[int, ...], ...]:
@@ -4916,19 +4923,8 @@ def _commit_qwen_safe_boundary_working_state(
     block_size = int(build_result.full_kv_pool.spec.block_size_tokens)
     # committed_working_block_count 是 safe boundary 覆盖的 working block 数。
     committed_working_block_count = (int(safe_commit_boundary.suffix_token_count) + block_size - 1) // block_size
-    # working_tables 是每个样本的 working block table。
-    working_tables = _normalize_qwen_working_block_tables(build_result.full_kv_working_block_table)
     # sample_index 是要提交的样本行。
     sample_index = int(safe_commit_boundary.sample_index)
-    # sample_index 必须在 working_tables 范围内。
-    if sample_index >= len(working_tables):
-        # 否则无法找到对应 working blocks。
-        raise RuntimeError(
-            "safe commit boundary sample index exceeds working KV tables: "
-            f"sample={sample_index} tables={len(working_tables)}"
-        )
-    # keep_blocks 是提交后仍被 committed_state 引用的 working blocks。
-    keep_blocks = tuple(working_tables[sample_index][:committed_working_block_count])
     # 将指定样本 working state 提交为新的 committed state。
     committed_state = commit_qwen_cache_adapter_sample_working_state(
         build_result=build_result,
@@ -4938,6 +4934,10 @@ def _commit_qwen_safe_boundary_working_state(
         boundary_linear_cache_store=boundary_linear_cache_store,
         committed_working_block_count=committed_working_block_count,
     )
+    # base_blocks 是提交前已存在的 committed blocks。
+    base_blocks = {int(block) for block in build_result.base_full_kv_block_table}
+    # keep_blocks 只能来自新 committed state 实际新增引用的 working blocks；packing 可能让数量少于 committed_working_block_count。
+    keep_blocks = tuple(block for block in committed_state.full_kv_block_table if int(block) not in base_blocks)
     # 返回新 committed state 和需要保留的 block。
     return committed_state, keep_blocks
 

@@ -770,6 +770,49 @@ def test_commit_qwen_cache_adapter_sample_working_state_selects_one_sample():
   )
 
 
+def test_commit_qwen_cache_adapter_sample_working_state_packs_into_base_tail_block():
+  text_config = SimpleNamespace(
+    layer_types=("full_attention", "linear_attention"),
+    num_key_value_heads=1,
+    head_dim=2,
+    linear_num_key_heads=2,
+    linear_num_value_heads=3,
+    linear_key_head_dim=5,
+    linear_value_head_dim=7,
+    linear_conv_kernel_dim=4,
+  )
+  build = build_qwen_continuous_cache_adapter(
+    text_config=text_config,
+    suffix_token_count=2,
+    kv_block_size_tokens=8,
+    batch_size=2,
+    base_full_kv_token_count=6,
+    device="cpu",
+    full_kv_dtype=torch.float32,
+  )
+  key_states = torch.arange(2 * 1 * 2 * 2, dtype=torch.float32).view(2, 1, 2, 2)
+  value_states = key_states + 100
+  build.adapter.update(key_states, value_states, layer_idx=0)
+
+  committed = commit_qwen_cache_adapter_sample_working_state(
+    build_result=build,
+    state_id="packed-tail",
+    sample_index=1,
+    context_token_count=8,
+  )
+
+  assert committed.context_token_count == 8
+  assert committed.full_kv_block_table == (0,)
+  committed_keys, committed_values = committed.full_kv_pool.read_sequence(
+    layer_index=0,
+    block_table=committed.full_kv_block_table,
+    token_offset=6,
+    token_count=2,
+  )
+  assert torch.equal(committed_keys, key_states[1].permute(1, 0, 2))
+  assert torch.equal(committed_values, value_states[1].permute(1, 0, 2))
+
+
 def test_commit_qwen_cache_adapter_sample_working_state_requires_boundary_for_partial_suffix():
   text_config = SimpleNamespace(
     layer_types=("full_attention", "linear_attention"),
@@ -826,7 +869,7 @@ def test_commit_qwen_cache_adapter_sample_working_state_requires_boundary_for_pa
   )
 
   assert committed.context_token_count == 4
-  assert committed.full_kv_block_table == (0, 3, 4)
+  assert committed.full_kv_block_table == (0, 3)
   assert torch.equal(
     committed.linear_cache_store.conv_states[0, 0],
     torch.full_like(committed.linear_cache_store.conv_states[0, 0], 7.0),

@@ -1,4 +1,4 @@
-import pytest
+﻿import pytest
 import torch
 from torch import nn
 
@@ -38,7 +38,7 @@ class CountingReadyEvent:
 
 
 def test_layer_parameter_slot_pool_enforces_lifecycle_and_recycles():
-  pool = LayerParameterSlotPool(capacity_layers=1)
+  pool = LayerParameterSlotPool(bucket_slot_count=1)
 
   slot = pool.acquire_for_h2d(layer_index=3)
   assert slot.status == LayerSlotStatus.H2D_PENDING
@@ -55,7 +55,7 @@ def test_layer_parameter_slot_pool_enforces_lifecycle_and_recycles():
 
 
 def test_layer_parameter_slot_pool_rejects_invalid_transition():
-  pool = LayerParameterSlotPool(capacity_layers=1)
+  pool = LayerParameterSlotPool(bucket_slot_count=1)
   slot = pool.acquire_for_h2d(layer_index=0)
 
   with pytest.raises(RuntimeError, match="Invalid layer slot transition"):
@@ -90,8 +90,8 @@ def test_layer_parameter_transfer_pool_loads_layer_into_preallocated_slot():
   store = CpuMasterParameterStore.from_model(source, dtype=torch.float32)
   pool = LayerParameterTransferPool(
     target,
-    capacity_layers=1,
-    max_layer_bytes=64,
+    bucket_slot_count=1,
+    max_bucket_bytes=64,
     device="cpu",
   )
 
@@ -116,8 +116,8 @@ def test_layer_parameter_transfer_pool_loads_contiguous_parameter_bucket():
   bucket_index = store.bucket_indices_for_layers([1])[0]
   pool = LayerParameterTransferPool(
     target,
-    capacity_layers=1,
-    max_layer_bytes=64,
+    bucket_slot_count=1,
+    max_bucket_bytes=64,
     device="cpu",
   )
 
@@ -142,8 +142,8 @@ def test_layer_parameter_transfer_pool_can_force_staging_before_slot_copy():
   staging = PinnedTensorStagingBuffer(64, pin_memory=False)
   pool = LayerParameterTransferPool(
     target,
-    capacity_layers=1,
-    max_layer_bytes=64,
+    bucket_slot_count=1,
+    max_bucket_bytes=64,
     device="cpu",
     staging_buffer=staging,
     force_staging=True,
@@ -166,8 +166,8 @@ def test_layer_parameter_transfer_pool_uses_slot_local_staging_ring():
   staging = PinnedTensorStagingBuffer(128, pin_memory=False)
   pool = LayerParameterTransferPool(
     target,
-    capacity_layers=2,
-    max_layer_bytes=64,
+    bucket_slot_count=2,
+    max_bucket_bytes=64,
     device="cpu",
     staging_buffer=staging,
     force_staging=True,
@@ -187,8 +187,8 @@ def test_layer_parameter_transfer_pool_rejects_staging_buffer_smaller_than_slot_
   with pytest.raises(RuntimeError, match="H2D staging buffer is smaller"):
     LayerParameterTransferPool(
       FakeWrappedQwen(),
-      capacity_layers=2,
-      max_layer_bytes=64,
+      bucket_slot_count=2,
+      max_bucket_bytes=64,
       device="cpu",
       staging_buffer=PinnedTensorStagingBuffer(64, pin_memory=False),
       force_staging=True,
@@ -200,8 +200,8 @@ def test_layer_parameter_transfer_pool_rejects_layer_larger_than_slot():
   store = CpuMasterParameterStore.from_model(source, dtype=torch.float32)
   pool = LayerParameterTransferPool(
     FakeWrappedQwen(),
-    capacity_layers=1,
-    max_layer_bytes=4,
+    bucket_slot_count=1,
+    max_bucket_bytes=4,
     device="cpu",
   )
 
@@ -218,8 +218,8 @@ def test_layer_parameter_transfer_pool_waits_for_reuse_event_before_h2d():
   store = CpuMasterParameterStore.from_model(source, dtype=torch.float32)
   pool = LayerParameterTransferPool(
     target,
-    capacity_layers=1,
-    max_layer_bytes=64,
+    bucket_slot_count=1,
+    max_bucket_bytes=64,
     device="cpu",
   )
 
@@ -246,8 +246,8 @@ def test_layer_parameter_transfer_pool_uses_direct_h2d_for_pinned_host_params():
   store.pin_by_plan(pin_plan)
   pool = LayerParameterTransferPool(
     target,
-    capacity_layers=1,
-    max_layer_bytes=64,
+    bucket_slot_count=1,
+    max_bucket_bytes=64,
     device="cuda",
   )
 

@@ -180,8 +180,8 @@ def test_resident_manager_reuses_shared_parameter_transfer_slot_after_evict():
     source.model.language_model.layers[1].weight.fill_(5.0)
   transfer_pool = LayerParameterTransferPool(
     target,
-    capacity_layers=1,
-    max_layer_bytes=16,
+    bucket_slot_count=1,
+    max_bucket_bytes=16,
     device="cpu",
   )
   manager = LayerWindowResidentManager(
@@ -346,8 +346,8 @@ def test_multi_resident_manager_reuses_shared_parameter_transfer_slot_after_evic
     source.model.language_model.layers[2].weight.fill_(8.0)
   transfer_pool = LayerParameterTransferPool(
     target,
-    capacity_layers=2,
-    max_layer_bytes=16,
+    bucket_slot_count=2,
+    max_bucket_bytes=16,
     device="cpu",
   )
   manager = MultiLayerWindowResidentManager(
@@ -382,8 +382,8 @@ def test_multi_resident_manager_prefetches_and_materializes_shared_slot():
     source.model.language_model.layers[0].weight.fill_(9.0)
   transfer_pool = LayerParameterTransferPool(
     target,
-    capacity_layers=1,
-    max_layer_bytes=16,
+    bucket_slot_count=1,
+    max_bucket_bytes=16,
     device="cpu",
   )
   manager = MultiLayerWindowResidentManager(
@@ -420,8 +420,8 @@ def test_multi_resident_manager_lazy_bucket_window_rolls_forward_chain_to_slot_l
     source.model.language_model.layers[0].second.weight.fill_(3.0)
   transfer_pool = LayerParameterTransferPool(
     target,
-    capacity_layers=1,
-    max_layer_bytes=16,
+    bucket_slot_count=1,
+    max_bucket_bytes=16,
     device="cpu",
   )
   schedule = make_one_layer_schedule()
@@ -467,8 +467,8 @@ def test_multi_resident_manager_close_releases_prefetched_slot():
     source.model.language_model.layers[1].weight.fill_(5.0)
   transfer_pool = LayerParameterTransferPool(
     target,
-    capacity_layers=1,
-    max_layer_bytes=16,
+    bucket_slot_count=1,
+    max_bucket_bytes=16,
     device="cpu",
   )
   manager = MultiLayerWindowResidentManager(

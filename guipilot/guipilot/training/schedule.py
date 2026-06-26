@@ -143,17 +143,3 @@ def estimate_resident_parameter_slot_layers(config: TrainingScheduleConfig) -> i
 
     # 旧调用方使用 slot_layers 命名；这里直接转发到新的 bucket slot 语义。
     return estimate_resident_parameter_bucket_slots(config)
-
-
-def estimate_h2d_staging_bucket_slots(config: TrainingScheduleConfig) -> int:
-    """估算运行期需要保留的 pinned H2D staging bucket slot 数。"""
-
-    # H2D staging 与 GPU resident 使用同样的当前 + 预取 slot 数，保证流水线不缺 staging 槽位。
-    return estimate_resident_parameter_bucket_slots(config)
-
-
-def estimate_h2d_staging_slot_layers(config: TrainingScheduleConfig) -> int:
-    """H2D staging bucket slot 数的兼容函数名。"""
-
-    # 旧调用方使用 slot_layers 命名；这里直接转发到新的 bucket slot 语义。
-    return estimate_h2d_staging_bucket_slots(config)

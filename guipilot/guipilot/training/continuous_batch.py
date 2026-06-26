@@ -1422,6 +1422,115 @@ def commit_qwen_cache_adapter_working_state(
   return state
 
 
+def _copy_full_kv_sequence_between_tables(
+  pool: FullAttentionKVBlockPool,
+  *,
+  source_table: tuple[int, ...],
+  source_offset: int,
+  target_table: tuple[int, ...],
+  target_offset: int,
+  token_count: int,
+) -> None:
+  # token_count 为 0 时没有 KV 需要搬运。
+  if token_count <= 0:
+    # 直接返回，避免 read_sequence 处理空序列。
+    return
+  # 对每个 full attention 层复制同一段 token 的 K/V。
+  for layer_index in range(pool.spec.layer_count):
+    # read_sequence 会把跨 block 的 K/V 拼成连续临时 tensor，避免源/目标 block 重叠时覆盖未读数据。
+    key_states, value_states = pool.read_sequence(
+      layer_index=layer_index,
+      block_table=source_table,
+      token_offset=source_offset,
+      token_count=token_count,
+    )
+    # write_sequence_at 把连续 K/V 写入目标 block table 的指定偏移。
+    pool.write_sequence_at(
+      layer_index=layer_index,
+      block_table=target_table,
+      token_offset=target_offset,
+      key_states=key_states,
+      value_states=value_states,
+    )
+
+
+def _packed_committed_full_kv_block_table(
+  *,
+  pool: FullAttentionKVBlockPool,
+  base_table: tuple[int, ...],
+  base_token_count: int,
+  selected_working_table: tuple[int, ...],
+  committed_suffix_tokens: int,
+) -> tuple[int, ...]:
+  # committed_suffix_tokens 为 0 时，新 committed state 完全复用旧 base。
+  if committed_suffix_tokens == 0:
+    # 不再保留任何 working block。
+    return base_table
+  # 负数说明 context_token_count 小于 base_token_count，上层已校验，这里再次保护。
+  if committed_suffix_tokens < 0:
+    # 负提交没有合法语义。
+    raise ValueError("committed_suffix_tokens cannot be negative")
+  # block_size 是 full KV cache 的 token 粒度。
+  block_size = int(pool.spec.block_size_tokens)
+  # source_capacity 是 selected working blocks 能提供的最大 token 数。
+  source_capacity = len(selected_working_table) * block_size
+  # 要提交的 suffix token 必须落在 selected working table 内。
+  if committed_suffix_tokens > source_capacity:
+    # 否则说明 safe boundary 选择的 block 数不足。
+    raise ValueError(
+      "committed suffix exceeds selected working KV block capacity: "
+      f"suffix={committed_suffix_tokens} capacity={source_capacity}"
+    )
+  # 没有旧 base 时，working table 的前缀本身就是 packed committed table。
+  if not base_table:
+    # needed_blocks 是 suffix 自身需要保留的 block 数。
+    needed_blocks = ceil(committed_suffix_tokens / block_size)
+    # 返回 working table 前缀，未使用的 working blocks 由调用方释放。
+    return selected_working_table[:needed_blocks]
+  # base_tail_offset 是旧 base 最后一块里已经占用的 token 数。
+  base_tail_offset = base_token_count % block_size
+  # 旧 base 正好在 block 边界结束时，直接追加 working block 前缀即可。
+  if base_tail_offset == 0:
+    # needed_blocks 是 suffix 需要追加的新 block 数。
+    needed_blocks = ceil(committed_suffix_tokens / block_size)
+    # 返回旧 base + working 前缀。
+    return base_table + selected_working_table[:needed_blocks]
+  # tail_capacity 是旧 base 最后一块尚未使用的 token 空间。
+  tail_capacity = block_size - base_tail_offset
+  # tail_take 是可以直接塞进旧 base 最后一块的 suffix token 数。
+  tail_take = min(tail_capacity, committed_suffix_tokens)
+  # 把 suffix 开头 KV 填入旧 base 最后一块的空洞，消除小步提交造成的 block 碎片。
+  _copy_full_kv_sequence_between_tables(
+    pool,
+    source_table=selected_working_table,
+    source_offset=0,
+    target_table=(base_table[-1],),
+    target_offset=base_tail_offset,
+    token_count=tail_take,
+  )
+  # remaining 是填满 base 尾块后仍需保留的新 suffix token 数。
+  remaining = committed_suffix_tokens - tail_take
+  # suffix 全部塞入旧 base 尾块时，不再保留任何 working block。
+  if remaining <= 0:
+    # committed table 仍然只是旧 base table。
+    return base_table
+  # needed_new_blocks 是剩余 suffix 需要的新 committed block 数。
+  needed_new_blocks = ceil(remaining / block_size)
+  # destination_table 复用 selected working table 前缀作为新的 committed blocks。
+  destination_table = selected_working_table[:needed_new_blocks]
+  # 如果前面已经挪走 tail_take token，剩余 KV 需要左移到 destination_table 的开头。
+  _copy_full_kv_sequence_between_tables(
+    pool,
+    source_table=selected_working_table,
+    source_offset=tail_take,
+    target_table=destination_table,
+    target_offset=0,
+    token_count=remaining,
+  )
+  # 返回 packed 后的 committed table：旧 base + 真正仍需保留的新 blocks。
+  return base_table + destination_table
+
+
 def commit_qwen_cache_adapter_sample_working_state(
   *,
   build_result: QwenContinuousCacheAdapterBuildResult,
@@ -1474,20 +1583,26 @@ def commit_qwen_cache_adapter_sample_working_state(
       )
     # 只保留可提交的 working block 前缀。
     selected_working_table = selected_working_table[:committed_working_block_count]
-  # committed_table = 旧 base blocks + 当前样本可提交 suffix blocks。
-  committed_table = tuple(build_result.base_full_kv_block_table) + selected_working_table
-  # capacity 是 committed_table 可容纳 token 数。
-  capacity = len(committed_table) * build_result.full_kv_pool.spec.block_size_tokens
-  # context_token_count 不能超过 committed_table 容量。
-  if context_token_count > capacity:
-    # 超容量说明提交 block 数不足。
-    raise ValueError(
-      "committed context exceeds selected working KV block capacity: "
-      f"context={context_token_count} capacity={capacity}"
-    )
 
   # committed_suffix_tokens 是相对旧 base 新提交的 token 数。
   committed_suffix_tokens = context_token_count - base_token_count
+  # committed_table 会把新 KV 尽量 pack 到旧 base 尾块，避免每次小提交浪费整块 KV block。
+  committed_table = _packed_committed_full_kv_block_table(
+    pool=build_result.full_kv_pool,
+    base_table=tuple(build_result.base_full_kv_block_table),
+    base_token_count=base_token_count,
+    selected_working_table=selected_working_table,
+    committed_suffix_tokens=committed_suffix_tokens,
+  )
+  # capacity 是 packed 后 committed_table 可容纳 token 数。
+  capacity = len(committed_table) * build_result.full_kv_pool.spec.block_size_tokens
+  # context_token_count 不能超过 packed committed_table 容量。
+  if context_token_count > capacity:
+    # 超容量说明提交 block 数或 pack 逻辑错误。
+    raise ValueError(
+      "committed context exceeds packed KV block capacity: "
+      f"context={context_token_count} capacity={capacity}"
+    )
   # final_suffix_tokens 是 adapter 中 full attention 层记录的完整 suffix token 数。
   final_suffix_tokens = _adapter_full_attention_suffix_token_count(adapter)
   # 没有 boundary linear store 时，只能提交完整 suffix 末尾状态。

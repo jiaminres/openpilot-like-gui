@@ -1206,13 +1206,13 @@ def _load_store_with_transfer_slots(
   bucket_indices = store.visible_bucket_indices()
   # 没有外部 transfer_pool 时，为当前窗口创建临时 pool。
   if transfer_pool is None:
-    # max_layer_bytes 实际表示单个参数 bucket slot 的最大字节数，至少为 1。
-    max_layer_bytes = max(1, _max_parameter_bucket_bytes(store, bucket_indices))
+    # max_bucket_bytes 表示单个参数 bucket slot 的最大字节数，至少为 1。
+    max_bucket_bytes = max(1, _max_parameter_bucket_bytes(store, bucket_indices))
     # 临时 pool 容量等于 bucket 数，保证当前窗口所有 bucket 可同时装载。
     transfer_pool = LayerParameterTransferPool(
       model,
-      capacity_layers=max(1, len(bucket_indices)),
-      max_layer_bytes=max_layer_bytes,
+      bucket_slot_count=max(1, len(bucket_indices)),
+      max_bucket_bytes=max_bucket_bytes,
       device=device,
     )
   # results 收集每个 bucket H2D transfer 结果。
@@ -1274,23 +1274,23 @@ def _release_transfer_slots(active: ActiveResidentWindow, *, reuse_ready_event: 
     active.transfer_pool.release_loaded_slot(result.slot.slot_id, reuse_ready_event=reuse_ready_event)
 
 
-def _max_layer_bytes(store: CpuMasterParameterStore) -> int:
-  # bytes_by_layer 累计每层参数字节数。
-  bytes_by_layer: dict[int, int] = {}
+def _max_visible_parameter_bytes(store: CpuMasterParameterStore) -> int:
+  # bytes_by_group 累计每个 layer_index 参数组的字节数，仅作为非 bucket store 的容量兜底。
+  bytes_by_group: dict[int, int] = {}
   # 遍历 store 中所有参数。
   for name in store.names:
-    # spec 保存参数层号和元素数。
+    # spec 保存参数 layer_index 和元素数。
     spec = store.spec(name)
-    # 非主干或无层号参数不参与按层 transfer slot 容量估算。
+    # 非主干或无 layer_index 参数不参与容量兜底估算。
     if spec.layer_index is None:
       # 跳过无 layer_index 参数。
       continue
     # tensor 是 CPU master 参数。
     tensor = store.tensor(name)
-    # 累加该层参数字节数。
-    bytes_by_layer[spec.layer_index] = bytes_by_layer.get(spec.layer_index, 0) + tensor.numel() * tensor.element_size()
-  # 返回单层最大字节数；空 store 返回 0。
-  return max(bytes_by_layer.values(), default=0)
+    # 累加该参数组字节数。
+    bytes_by_group[spec.layer_index] = bytes_by_group.get(spec.layer_index, 0) + tensor.numel() * tensor.element_size()
+  # 返回最大参数组字节数；空 store 返回 0。
+  return max(bytes_by_group.values(), default=0)
 
 
 def _max_parameter_bucket_bytes(store: CpuMasterParameterStore, bucket_indices: Iterable[int]) -> int:
@@ -1301,4 +1301,4 @@ def _max_parameter_bucket_bytes(store: CpuMasterParameterStore, bucket_indices: 
     if not store.bucket_names(bucket_index):
       continue
     bucket_bytes.append(store.bucket_storage(bucket_index).numel())
-  return max(bucket_bytes, default=_max_layer_bytes(store))
+  return max(bucket_bytes, default=_max_visible_parameter_bytes(store))

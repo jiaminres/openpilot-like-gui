@@ -1313,7 +1313,9 @@ def _plan_bucket_pinning_by_budget(
         # 预算足够时选择整个 bucket。
         if used + bucket_bytes <= budget_bytes:
             selected.extend(bucket_names)
+
             used += bucket_bytes
+
         # 预算不足时跳过整个 bucket。
         else:
             skipped.extend(bucket_names)
@@ -1329,22 +1331,26 @@ def _plan_bucket_pinning_by_budget(
 
 
 def _pin_buckets_by_plan(store: CpuMasterParameterStore, plan: ParameterPinningPlan) -> ParameterPinningPlan:
-    # plan names 映射到唯一 bucket。
-    bucket_indices = []
+    # plan.names 是参数粒度；实际 pinning 必须提升到 bucket 粒度，避免同一连续 storage 被拆散。
+    bucket_indices: list[int] = []
+
+    # seen 避免同一个 bucket 被多个参数重复加入。
     seen: set[int] = set()
 
     for name in plan.names:
-        # 忽略当前 store 不存在的参数。
+        # subset store 可能只暴露父 store 的一部分参数；不存在的名字不参与当前 store pinning。
         if name not in store._tensors:
             continue
 
+        # bucket_index 是该参数所在连续 CPU storage 的编号。
         bucket_index = store.bucket_layout.specs_by_name[name].bucket_index
 
         if bucket_index not in seen:
+            # 第一次看到该 bucket 时，按 plan 顺序保留它。
             seen.add(bucket_index)
             bucket_indices.append(bucket_index)
 
-    # pinned_bytes 统计本次真正新增 pinned storage 字节。
+    # pinned_bytes 统计本次真正新增 pinned storage 字节；bucket storage 是 uint8，所以 numel 即字节数。
     pinned_bytes = 0
 
     # applied_names 记录实际被保持在 pinned bucket 的参数。
@@ -1355,29 +1361,46 @@ def _pin_buckets_by_plan(store: CpuMasterParameterStore, plan: ParameterPinningP
         # 当前 bucket storage。
         storage = store._bucket_storages[bucket_index]
 
-        # 未 pinned 时复制到 pinned storage。
+        # 未 pinned 时复制到 pinned storage；pin_memory 会返回新的 CPU tensor storage。
         if not storage.is_pinned():
             pinned_storage = storage.pin_memory()
+
             if not pinned_storage.is_pinned():
                 # 生产路径不能静默退回 pageable。
                 raise RuntimeError(f"Failed to pin parameter bucket {bucket_index}")
 
-            # 替换 bucket storage。
+            # tuple 不能原地替换元素，先转成 list 才能替换指定 bucket。
             storages = list(store._bucket_storages)
+
+            # 只替换当前 bucket；其它 bucket storage 继续保持原对象和原顺序。
             storages[bucket_index] = pinned_storage
+
+            # 写回 tuple，保持 CpuMasterParameterStore 内部 storage 序列的不可变使用习惯。
             store._bucket_storages = tuple(storages)
 
-            # 重新绑定当前 store 可见的参数 view。
+            # 后续 view 必须从 pinned_storage 重建，否则 _tensors 仍指向旧 pageable storage。
             storage = pinned_storage
+
+            # storage 是 uint8 bucket storage，numel 正好等于这次新增 pinned 字节数。
             pinned_bytes += storage.numel()
 
         # 更新该 bucket 内参数 view 和 pinned spec。
         for tensor_spec in store.bucket_layout.buckets[bucket_index].tensor_specs:
+            # subset store 只更新自己可见的参数 view。
             if tensor_spec.name not in store._tensors:
                 continue
+
+            # 根据 pinned bucket storage 和 tensor_spec 的 offset/shape/dtype 重建参数 view。
             store._tensors[tensor_spec.name] = _parameter_bucket_storage_view(storage, tensor_spec)
+
+            # 已标记 pinned 的 spec 不重复替换，避免无意义地生成 dataclass 副本。
             if not store._specs[tensor_spec.name].pinned:
-                store._specs[tensor_spec.name] = replace(store._specs[tensor_spec.name], pinned=True)
+                # spec 是 dataclass，不原地修改，使用 replace 生成 pinned=True 的新 spec。
+                store._specs[tensor_spec.name] = (
+                    replace(store._specs[tensor_spec.name], pinned=True)
+                )
+
+            # applied_names 记录最终处于 pinned bucket 的可见参数名。
             applied_names.append(tensor_spec.name)
 
     # 返回实际 pinning 结果。

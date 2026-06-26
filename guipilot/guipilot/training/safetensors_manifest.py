@@ -225,7 +225,7 @@ def build_safetensors_manifest(model_path: str | Path, *, read_metadata: bool = 
     # 先按 shard 分组，后续每个 shard 只打开一次。
     names_by_shard: dict[str, list[str]] = defaultdict(list)
 
-    #
+    # file_name --> [tensor列表]
     for name, shard in weight_map.items():
         # 同一个 shard 下的 tensor name 聚合到一起，减少 safe_open 次数。
         names_by_shard[shard].append(name)
@@ -417,6 +417,7 @@ def load_cpu_master_store_from_safetensors(
         raise ValueError("Specify either names or layer_indices, not both")
 
     # 根据传入条件选择要加载的 manifest 条目。
+    # 用于训练常驻参数分支
     if names is not None:
         # names 分支用于精确加载若干 safetensors 原始 tensor 名。
         selected = manifest.entries_for_names(names)

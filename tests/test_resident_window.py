@@ -1,4 +1,4 @@
-import pytest
+﻿import pytest
 import torch
 from torch import nn
 
@@ -154,7 +154,6 @@ def test_resident_manager_can_materialize_with_parameter_transfer_slots():
     make_store_factory(source),
     device="cpu",
     dtype=torch.float32,
-    use_parameter_transfer_slots=True,
   )
 
   active = manager.materialize_window(0)
@@ -191,7 +190,6 @@ def test_resident_manager_reuses_shared_parameter_transfer_slot_after_evict():
     make_store_factory(source),
     device="cpu",
     dtype=torch.float32,
-    use_parameter_transfer_slots=True,
     parameter_transfer_pool=transfer_pool,
   )
 
@@ -316,7 +314,7 @@ def test_multi_resident_manager_keeps_multiple_windows_resident():
   assert params["model.language_model.layers.1.weight"].is_meta is True
 
 
-def test_multi_resident_manager_can_use_parameter_transfer_slots():
+def test_multi_resident_manager_always_uses_parameter_transfer_slots():
   source = FakeWrappedQwen()
   target = FakeWrappedQwen()
   with torch.no_grad():
@@ -328,7 +326,6 @@ def test_multi_resident_manager_can_use_parameter_transfer_slots():
     make_store_factory(source),
     device="cpu",
     dtype=torch.float32,
-    use_parameter_transfer_slots=True,
   )
 
   first = manager.materialize_window(0)
@@ -359,7 +356,6 @@ def test_multi_resident_manager_reuses_shared_parameter_transfer_slot_after_evic
     make_store_factory(source),
     device="cpu",
     dtype=torch.float32,
-    use_parameter_transfer_slots=True,
     parameter_transfer_pool=transfer_pool,
   )
 
@@ -396,7 +392,6 @@ def test_multi_resident_manager_prefetches_and_materializes_shared_slot():
     make_store_factory(source),
     device="cpu",
     dtype=torch.float32,
-    use_parameter_transfer_slots=True,
     parameter_transfer_pool=transfer_pool,
   )
 
@@ -436,7 +431,6 @@ def test_multi_resident_manager_lazy_bucket_window_rolls_forward_chain_to_slot_l
     make_bucket_store_factory(source),
     device="cpu",
     dtype=torch.float32,
-    use_parameter_transfer_slots=True,
     parameter_transfer_pool=transfer_pool,
   )
 
@@ -483,7 +477,6 @@ def test_multi_resident_manager_close_releases_prefetched_slot():
     make_store_factory(source),
     device="cpu",
     dtype=torch.float32,
-    use_parameter_transfer_slots=True,
     parameter_transfer_pool=transfer_pool,
   )
 
@@ -509,7 +502,6 @@ def test_multi_resident_manager_prefetch_requires_shared_transfer_pool():
     make_store_factory(source),
     device="cpu",
     dtype=torch.float32,
-    use_parameter_transfer_slots=True,
   )
 
   with pytest.raises(RuntimeError, match="Layer prefetch requires"):

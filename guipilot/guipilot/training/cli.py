@@ -4,11 +4,12 @@ import argparse
 import contextlib
 import ctypes
 import json
+import logging
 import os
-import psutil
 import shutil
+import sys
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -33,44 +34,133 @@ from guipilot.models.gui_tokens import FINAL_VOCAB_SIZE
 from guipilot.models.qwen_gui_vla import DEFAULT_QWEN36_LOCAL_PATH, GuiVLAModel
 from guipilot.models.qwen_lora import DEFAULT_QWEN36_QKV_LORA_RANK
 from guipilot.models.qwen_weight_mapping import DEFAULT_QWEN_WEIGHT_NAME_MAPPING
-from guipilot.training.config import TrainingRuntimeConfig
+from guipilot.training.config import DEFAULT_PINNED_FROZEN_PARAMETER_GB, TrainingRuntimeConfig
 from guipilot.training.non_backbone import load_qwen_non_backbone_resident
 from guipilot.training.production_checkpoint import (
   FULL_EPOCH_CHECKPOINT,
-  FULL_PRODUCTION_MODEL,
   FULL_STEP_CHECKPOINT,
   ProductionCheckpointMetadata,
   find_latest_verified_production_checkpoint,
   load_production_checkpoint_manifest,
-  load_parameter_store_safetensors,
   load_tensor_state_safetensors,
   production_checkpoint_dir,
-  prune_previous_verified_epoch_checkpoints,
   prune_previous_verified_step_checkpoints,
-  prune_verified_epoch_checkpoints,
-  save_parameter_store_safetensors,
+  save_parameter_store_hf_folder,
   save_production_checkpoint_manifest,
   save_tensor_state_safetensors,
   verify_production_checkpoint_manifest,
 )
-from guipilot.training.parameter_store import CpuMasterParameterStore
+from guipilot.training.layers import parameter_layer_index
+from guipilot.training.parameter_store import CpuMasterParameterStore, ParameterSpec
 from guipilot.training.continuous_batch import QwenLinearAttentionCacheSpec
 from guipilot.training.qwen_lora_resident_training import (
   restore_qwen_reusable_prefix_state,
   snapshot_qwen_reusable_prefix_state,
   train_qwen_lora_resident_schedule,
 )
-from guipilot.training.safetensors_manifest import build_safetensors_manifest, load_cpu_master_store_from_safetensors
-from guipilot.training.schedule import (
-  TrainingScheduleConfig,
-  estimate_h2d_staging_bucket_slots,
-  estimate_prefetch_parameter_bucket_slots,
-  estimate_resident_parameter_bucket_slots,
-)
+from guipilot.training.safetensors_manifest import build_safetensors_manifest
+from guipilot.training.schedule import TrainingScheduleConfig
 
 
-DEFAULT_AUTO_PINNED_HOST_PARAM_BYTES = 60 * 1024**3
-DEFAULT_AUTO_RESIDENT_PARAMETER_BYTES = 8 * 1024**3
+LOG = logging.getLogger("guipilot.training")
+_CLI_LOG_HANDLER_MARKER = "_guipilot_training_cli_handler"
+
+
+def _configure_training_logging(*, debug: bool = False) -> None:
+  # CLI 每次启动都把 logger 绑定到当前 stdout，保证 GUI 子进程和 pytest capsys 都能捕获输出。
+  for handler in tuple(LOG.handlers):
+    if getattr(handler, _CLI_LOG_HANDLER_MARKER, False):
+      LOG.removeHandler(handler)
+      handler.close()
+  handler = logging.StreamHandler(sys.stdout)
+  setattr(handler, _CLI_LOG_HANDLER_MARKER, True)
+  handler.setFormatter(logging.Formatter("%(asctime)s | %(levelname)-5s | %(message)s", "%H:%M:%S"))
+  LOG.addHandler(handler)
+  LOG.setLevel(logging.DEBUG if debug else logging.INFO)
+  LOG.propagate = False
+
+
+def _ensure_training_logging(*, debug: bool = False) -> None:
+  # backend 可能被测试或 GUI 多次直接调用，每次都重新绑定当前 stdout。
+  _configure_training_logging(debug=debug)
+
+
+def _log_line(message: str) -> None:
+  # 保留原有 key=value 消息体，GUI 仍可按子串识别训练状态。
+  LOG.info("%s", message)
+
+
+def _log_kv(key: str, value: Any) -> None:
+  # 单项 key=value 输出用于 CLI/GUI 解析和人工阅读。
+  _log_line(f"{key}={value}")
+
+
+def _format_loss_summary(loss_segments: tuple[tuple[float, ...], ...]) -> str:
+  # 最终日志只输出 loss 摘要，避免长训练结束时把全部 step loss 列表刷到 CLI。
+  flat = [float(loss) for segment in loss_segments for loss in segment]
+  if not flat:
+    return "segments:0,steps:0"
+  return (
+    f"segments:{len(loss_segments)},"
+    f"steps:{len(flat)},"
+    f"first:{flat[0]:.6f},"
+    f"last:{flat[-1]:.6f},"
+    f"min:{min(flat):.6f},"
+    f"max:{max(flat):.6f}"
+  )
+
+
+def _format_loss_segment_summary(index: int, losses: tuple[float, ...]) -> str:
+  # 每个固定保存 segment 输出一条短摘要，方便判断保存前后 loss 走势。
+  if not losses:
+    return f"index:{index},steps:0"
+  values = [float(loss) for loss in losses]
+  return (
+    f"index:{index},"
+    f"steps:{len(values)},"
+    f"first:{values[0]:.6f},"
+    f"last:{values[-1]:.6f},"
+    f"min:{min(values):.6f},"
+    f"max:{max(values):.6f}"
+  )
+
+
+def _log_training_start_config(args: argparse.Namespace, config: TrainingRuntimeConfig) -> None:
+  # 启动摘要只打印影响训练行为的关键配置，避免面试演示时刷屏。
+  effective_continuous_cache_adapter = args.use_continuous_cache_adapter or args.qwen_mode == "production-session-train"
+  rows = (
+    ("model_path", config.model_path),
+    ("output_dir", config.output_dir),
+    ("backend", args.backend),
+    ("qwen_mode", args.qwen_mode),
+    ("device", args.device),
+    ("session_dirs", [str(path) for path in args.session_dirs]),
+    ("supervision_policy", args.supervision_policy),
+    ("target_epochs", args.target_epochs),
+    ("max_steps", args.max_steps),
+    ("max_context_tokens", config.sequence.max_context_tokens),
+    ("micro_batch_size", config.sequence.micro_batch_size),
+    ("gradient_accumulation_steps", config.schedule.gradient_accumulation_steps),
+    ("max_resident_parameter_gb", config.max_resident_parameter_gb),
+    ("pinned_frozen_parameter_gb", config.pinned_frozen_parameter_gb),
+    ("lora_rank", args.lora_rank),
+    ("learning_rate", args.learning_rate),
+    ("full_save_interval_steps", args.full_save_interval_steps),
+    ("continuous_cache_adapter", effective_continuous_cache_adapter),
+    ("continuous_cache_block_size_tokens", args.continuous_cache_block_size_tokens),
+    ("metrics_jsonl", args.metrics_jsonl),
+    ("debug_profile", args.debug_profile),
+    ("layer_profile", args.layer_profile),
+    ("resume_source", "model_path"),
+  )
+  LOG.info("GUI VLA training config")
+  for key, value in rows:
+    LOG.info("  %-38s %s", key + ":", value)
+  if args.qwen_mode == "production-session-train":
+    LOG.info("  %-38s %s", "resident_trainable_params:", "lora_qkv_plus_non_backbone")
+    LOG.info("  %-38s %s", "resident_optimizer_state_location:", "cpu")
+  else:
+    LOG.info("  %-38s %s", "use_cpu_optimizer:", args.use_cpu_optimizer)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -88,6 +178,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     default="production-session-train",
   )
   parser.add_argument("--max-resident-parameter-gb", type=float, default=0.0)
+  parser.add_argument("--pinned-frozen-parameter-gb", type=float, default=DEFAULT_PINNED_FROZEN_PARAMETER_GB)
   parser.add_argument("--max-context-tokens", type=int, default=32_768)
   parser.add_argument("--max-target-loss-tokens", type=int, default=1_024)
   parser.add_argument("--micro-batch-size", type=int, default=1)
@@ -112,7 +203,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
   parser.add_argument("--profile-steps", type=int, default=3)
   parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
   parser.add_argument("--use-cpu-optimizer", action="store_true")
-  parser.add_argument("--resume-from", type=Path, default=None)
   parser.add_argument("--dry-run", action="store_true")
   return parser
 
@@ -138,6 +228,8 @@ def config_from_args(args: argparse.Namespace) -> TrainingRuntimeConfig:
     raise ValueError("profile-steps cannot be negative")
   if args.max_resident_parameter_gb < 0:
     raise ValueError("max-resident-parameter-gb cannot be negative")
+  if args.pinned_frozen_parameter_gb < 0:
+    raise ValueError("pinned-frozen-parameter-gb cannot be negative")
   if args.lora_rank <= 0:
     raise ValueError("lora-rank must be positive")
   if args.gradient_accumulation_steps <= 0:
@@ -154,6 +246,7 @@ def config_from_args(args: argparse.Namespace) -> TrainingRuntimeConfig:
     schedule=schedule,
     sequence=sequence,
     max_resident_parameter_gb=args.max_resident_parameter_gb,
+    pinned_frozen_parameter_gb=args.pinned_frozen_parameter_gb,
     dry_run=args.dry_run,
   )
   config.validate()
@@ -164,45 +257,8 @@ def main(argv: list[str] | None = None) -> int:
   parser = build_arg_parser()
   args = parser.parse_args(argv)
   config = config_from_args(args)
-
-  print("GUI VLA training config")
-  print(f"model_path={config.model_path}")
-  print(f"backend={args.backend}")
-  print(f"qwen_mode={args.qwen_mode}")
-  print(f"output_dir={config.output_dir}")
-  print(f"max_resident_parameter_gb={config.max_resident_parameter_gb}")
-  print(f"max_context_tokens={config.sequence.max_context_tokens}")
-  print(f"max_target_loss_tokens={config.sequence.max_target_loss_tokens}")
-  print(f"micro_batch_size={config.sequence.micro_batch_size}")
-  print(f"text_pair_jsonl={args.text_pair_jsonl}")
-  print(f"gui_action_jsonl={args.gui_action_jsonl}")
-  print(f"recording_session_dir={args.recording_session_dir}")
-  print(f"session_dirs={[str(path) for path in args.session_dirs]}")
-  print(f"supervision_policy={args.supervision_policy}")
-  print(f"target_epochs={args.target_epochs}")
-  print(f"dataset_limit={args.dataset_limit}")
-  print(f"max_steps={args.max_steps}")
-  print(f"learning_rate={args.learning_rate}")
-  print(f"lora_rank={args.lora_rank}")
-  print(f"gradient_accumulation_steps={config.schedule.gradient_accumulation_steps}")
-  print(f"full_save_interval_steps={args.full_save_interval_steps}")
-  print(f"qat_routed_experts={args.qat_routed_experts}")
-  effective_continuous_cache_adapter = args.use_continuous_cache_adapter or args.qwen_mode == "production-session-train"
-  print(f"use_continuous_cache_adapter={effective_continuous_cache_adapter}")
-  print(f"continuous_cache_block_size_tokens={args.continuous_cache_block_size_tokens}")
-  print(f"metrics_jsonl={args.metrics_jsonl}")
-  print(f"debug_profile={args.debug_profile}")
-  print(f"layer_profile={args.layer_profile}")
-  print(f"profile_steps={args.profile_steps}")
-  print(f"device={args.device}")
-  if args.qwen_mode == "production-session-train":
-    print("backbone_cpu_optimizer=false")
-    print("resident_optimizer_state_location=cpu")
-    print("resident_trainable_params=lora_qkv_plus_non_backbone")
-  else:
-    print(f"use_cpu_optimizer={args.use_cpu_optimizer}")
-  print(f"resume_from={args.resume_from}")
-  print("resident_chunks=" + ",".join(f"{w.start}-{w.end_exclusive - 1}" for w in config.schedule.windows()))
+  _configure_training_logging(debug=bool(args.debug_profile or args.layer_profile))
+  _log_training_start_config(args, config)
 
   if config.dry_run:
     return 0
@@ -215,6 +271,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _run_qwen_backend(args: argparse.Namespace, config: TrainingRuntimeConfig) -> int:
+  _ensure_training_logging(debug=bool(getattr(args, "debug_profile", False) or getattr(args, "layer_profile", False)))
   if args.qwen_mode == "production-session-inspect":
     return _run_qwen_production_session_inspect_backend(args, config)
   if args.qwen_mode == "production-session-train":
@@ -241,16 +298,16 @@ def _run_qwen_production_session_inspect_backend(args: argparse.Namespace, confi
   )
   first_batch = cycler.batch_for_step(0)
 
-  print("qwen_backend_mode=production-session-inspect")
-  print(f"qwen_production_session_count={len(summary.session_dirs)}")
-  print(f"qwen_production_turn_count={summary.turn_count}")
-  print(f"qwen_production_included_turn_count={summary.included_turn_count}")
-  print(f"qwen_production_excluded_turn_count={summary.excluded_turn_count}")
-  print(f"qwen_production_keyframe_turn_count={summary.keyframe_turn_count}")
-  print(f"qwen_production_keyframe_included_turn_count={summary.keyframe_included_turn_count}")
-  print(f"qwen_production_total_duration_ms={summary.total_duration_ms}")
+  _log_line("qwen_backend_mode=production-session-inspect")
+  _log_kv("qwen_production_session_count", len(summary.session_dirs))
+  _log_kv("qwen_production_turn_count", summary.turn_count)
+  _log_kv("qwen_production_included_turn_count", summary.included_turn_count)
+  _log_kv("qwen_production_excluded_turn_count", summary.excluded_turn_count)
+  _log_kv("qwen_production_keyframe_turn_count", summary.keyframe_turn_count)
+  _log_kv("qwen_production_keyframe_included_turn_count", summary.keyframe_included_turn_count)
+  _log_kv("qwen_production_total_duration_ms", summary.total_duration_ms)
   for boundary in summary.session_boundaries:
-    print(
+    _log_line(
       "qwen_production_session_boundary="
       f"index:{boundary.session_index},"
       f"id:{boundary.session_id},"
@@ -260,18 +317,18 @@ def _run_qwen_production_session_inspect_backend(args: argparse.Namespace, confi
       f"transitions:{boundary.transition_count},"
       f"path:{boundary.session_dir}"
     )
-  print(f"qwen_production_sample_count={len(cycler.samples)}")
-  print(f"qwen_production_first_batch_input_shape={tuple(first_batch.input_ids.shape)}")
-  print(f"qwen_production_first_batch_label_shape={tuple(first_batch.labels.shape)}")
-  print(f"qwen_production_first_batch_attention_shape={tuple(first_batch.attention_mask.shape)}")
-  print(f"qwen_production_first_batch_context_lengths={first_batch.context_lengths}")
-  print(f"qwen_production_first_batch_target_lengths={first_batch.target_lengths}")
-  print(f"qwen_production_first_batch_supervised_tokens={int((first_batch.labels != config.sequence.ignore_index).sum().item())}")
-  print(f"qwen_production_first_batch_history_shape={None if first_batch.history_clips is None else tuple(first_batch.history_clips.shape)}")
-  print(f"qwen_production_first_batch_pixel_values_shape={None if first_batch.pixel_values is None else tuple(first_batch.pixel_values.shape)}")
-  print(f"qwen_production_first_batch_image_grid_thw={None if first_batch.image_grid_thw is None else tuple(tuple(row) for row in first_batch.image_grid_thw.tolist())}")
-  print(f"qwen_production_first_batch_mm_image_tokens={0 if first_batch.mm_token_type_ids is None else int((first_batch.mm_token_type_ids == 1).sum().item())}")
-  print("qwen_production_session_inspect=ok")
+  _log_kv("qwen_production_sample_count", len(cycler.samples))
+  _log_kv("qwen_production_first_batch_input_shape", tuple(first_batch.input_ids.shape))
+  _log_kv("qwen_production_first_batch_label_shape", tuple(first_batch.labels.shape))
+  _log_kv("qwen_production_first_batch_attention_shape", tuple(first_batch.attention_mask.shape))
+  _log_kv("qwen_production_first_batch_context_lengths", first_batch.context_lengths)
+  _log_kv("qwen_production_first_batch_target_lengths", first_batch.target_lengths)
+  _log_kv("qwen_production_first_batch_supervised_tokens", int((first_batch.labels != config.sequence.ignore_index).sum().item()))
+  _log_kv("qwen_production_first_batch_history_shape", None if first_batch.history_clips is None else tuple(first_batch.history_clips.shape))
+  _log_kv("qwen_production_first_batch_pixel_values_shape", None if first_batch.pixel_values is None else tuple(first_batch.pixel_values.shape))
+  _log_kv("qwen_production_first_batch_image_grid_thw", None if first_batch.image_grid_thw is None else tuple(tuple(row) for row in first_batch.image_grid_thw.tolist()))
+  _log_kv("qwen_production_first_batch_mm_image_tokens", 0 if first_batch.mm_token_type_ids is None else int((first_batch.mm_token_type_ids == 1).sum().item()))
+  _log_line("qwen_production_session_inspect=ok")
   return 0
 
 
@@ -337,6 +394,7 @@ def _process_exists(pid: int) -> bool:
 
 
 def _run_qwen_production_session_train_backend(args: argparse.Namespace, config: TrainingRuntimeConfig) -> int:
+  _ensure_training_logging(debug=bool(getattr(args, "debug_profile", False) or getattr(args, "layer_profile", False)))
   if not args.session_dirs:
     raise ValueError("production-session-train requires one or more --session-dir")
   _resolve_device(args.device)
@@ -352,19 +410,12 @@ def _run_qwen_production_session_train_backend_locked(args: argparse.Namespace, 
   profile_start = time.perf_counter()
   stage_start = profile_start
   profile_enabled = _train_profile_enabled()
-  master_store, parameter_source, resume_artifact = _load_production_backbone_master_store(
-    args,
-    config,
-    dtype=dtype,
-  )
-  config = _config_with_derived_schedule_for_store(config, master_store)
-  _print_train_profile_stage("startup.load_parameter_store", stage_start, enabled=profile_enabled)
-  stage_start = time.perf_counter()
-  pinned_host_param_budget = _resolve_pinned_host_parameter_budget_if_possible(args, config, master_store)
-  _print_train_profile_stage("startup.resolve_pinned_memory", stage_start, enabled=profile_enabled)
-  stage_start = time.perf_counter()
-  _apply_pinned_host_parameter_plan_if_possible(args, config, master_store, pinned_host_param_budget)
-  _print_train_profile_stage("startup.pin_host_params", stage_start, enabled=profile_enabled)
+  resume_artifact = _resolve_production_resume_artifact(config.model_path)
+  if resume_artifact is not None:
+    parameter_source = "model_path_production_artifact"
+  else:
+    parameter_source = "model_path_base_model"
+  _print_train_profile_stage("startup.resolve_parameter_source", stage_start, enabled=profile_enabled)
   stage_start = time.perf_counter()
   tokenizer = load_qwen_tokenizer_for_gui(config.model_path)
   build_config = SessionTrainingBuildConfig(
@@ -382,21 +433,20 @@ def _run_qwen_production_session_train_backend_locked(args: argparse.Namespace, 
   _print_train_profile_stage("startup.build_dataset_cycler", stage_start, enabled=profile_enabled)
   metrics_path = args.metrics_jsonl or config.output_dir / "qwen-production-session-metrics.jsonl"
   epoch_steps = (len(cycler.samples) + config.sequence.micro_batch_size - 1) // config.sequence.micro_batch_size
-  print(f"qwen_production_supervision_policy={args.supervision_policy}", flush=True)
-  print(f"qwen_production_sample_count={len(cycler.samples)}", flush=True)
-  print(f"qwen_production_epoch_steps={epoch_steps}", flush=True)
+  _log_kv("qwen_production_supervision_policy", args.supervision_policy)
+  _log_kv("qwen_production_sample_count", len(cycler.samples))
+  _log_kv("qwen_production_epoch_steps", epoch_steps)
   completed_epochs, resume_epoch_step = _resume_epoch_position_from_artifact(resume_artifact)
   if resume_epoch_step >= epoch_steps and epoch_steps > 0:
     original_completed_epochs = completed_epochs
     original_resume_epoch_step = resume_epoch_step
     completed_epochs += resume_epoch_step // epoch_steps
     resume_epoch_step = resume_epoch_step % epoch_steps
-    print(
+    _log_line(
       "qwen_production_resume_epoch_step_normalized=True,"
       f"completed_epochs:{original_completed_epochs}->{completed_epochs},"
       f"current_epoch_step:{original_resume_epoch_step}->{resume_epoch_step},"
-      f"epoch_steps:{epoch_steps}",
-      flush=True,
+      f"epoch_steps:{epoch_steps}"
     )
   if resume_epoch_step > 0 and hasattr(cycler, "_cursor"):
     cycler._cursor = resume_epoch_step * config.sequence.micro_batch_size
@@ -421,41 +471,16 @@ def _run_qwen_production_session_train_backend_locked(args: argparse.Namespace, 
         "this artifact cannot resume without replaying the full historical prefix"
       )
   saved_artifacts: list[ProductionCheckpointMetadata] = []
-  def on_epoch_complete(epoch: int) -> None:
-    artifact_type = FULL_PRODUCTION_MODEL if epoch >= args.target_epochs else FULL_EPOCH_CHECKPOINT
-    print(f"qwen_production_artifact_export=started,epoch:{epoch},type:{artifact_type}", flush=True)
-    metadata = _save_production_session_artifact(
-      output_dir=config.output_dir,
-      artifact_type=artifact_type,
-      completed_epochs=epoch,
-      current_epoch_step=0,
-      global_step=epoch * epoch_steps,
-      epoch_steps=epoch_steps,
-      target_epochs=args.target_epochs,
-      model_path=config.model_path,
-      master_store=master_store,
-      resident_training_state=resident_training_state,
-      tokenizer=tokenizer,
-      config=config,
-      reusable_prefix_state=None,
-      lora_rank=args.lora_rank,
-    )
-    saved_artifacts.append(metadata)
-    print(
-      "qwen_production_artifact_export="
-      f"finished,epoch:{epoch},type:{artifact_type},path:{metadata.artifact_dir},verified:{metadata.verified}",
-      flush=True,
-    )
-    if metadata.verified and artifact_type == FULL_EPOCH_CHECKPOINT:
-      prune_previous_verified_epoch_checkpoints(config.output_dir, keep=metadata)
-    if metadata.verified and artifact_type == FULL_PRODUCTION_MODEL:
-      prune_verified_epoch_checkpoints(config.output_dir)
-
-  def on_fixed_step_complete(epoch: int, epoch_step: int, global_step: int, reusable_prefix_state: object | None) -> None:
-    print(
+  def on_fixed_step_complete(
+    epoch: int,
+    epoch_step: int,
+    global_step: int,
+    reusable_prefix_state: object | None,
+    master_store: CpuMasterParameterStore,
+  ) -> None:
+    _log_line(
       "qwen_production_fixed_step_artifact=started,"
-      f"epoch:{epoch},epoch_step:{epoch_step},step:{global_step},type:{FULL_STEP_CHECKPOINT}",
-      flush=True,
+      f"epoch:{epoch},epoch_step:{epoch_step},step:{global_step},type:{FULL_STEP_CHECKPOINT}"
     )
     metadata = _save_production_session_artifact(
       output_dir=config.output_dir,
@@ -474,39 +499,37 @@ def _run_qwen_production_session_train_backend_locked(args: argparse.Namespace, 
       lora_rank=args.lora_rank,
     )
     saved_artifacts.append(metadata)
-    print(
+    _log_line(
       "qwen_production_fixed_step_artifact="
       f"finished,epoch:{epoch},epoch_step:{epoch_step},step:{global_step},"
-      f"type:{FULL_STEP_CHECKPOINT},path:{metadata.artifact_dir},verified:{metadata.verified}",
-      flush=True,
+      f"type:{FULL_STEP_CHECKPOINT},path:{metadata.artifact_dir},verified:{metadata.verified}"
     )
     if metadata.verified:
       prune_previous_verified_step_checkpoints(config.output_dir, keep=metadata)
 
   if total_steps <= 0:
-    print("qwen_backend_mode=production-session-train")
-    print(f"qwen_production_session_dirs={[str(path) for path in args.session_dirs]}")
-    print(f"qwen_production_parameter_source={parameter_source}")
-    print(f"qwen_production_resume_artifact={None if resume_artifact is None else resume_artifact.artifact_dir}")
-    print(f"qwen_production_resume_completed_epochs={completed_epochs}")
-    print(f"qwen_production_resume_epoch_step={resume_epoch_step}")
-    print(f"qwen_production_target_epochs={args.target_epochs}")
-    print(f"qwen_production_supervision_policy={args.supervision_policy}")
-    print(f"qwen_production_sample_count={len(cycler.samples)}")
-    print(f"qwen_production_epoch_steps={epoch_steps}")
-    print(f"qwen_production_full_save_interval_steps={args.full_save_interval_steps}")
-    print(f"qwen_production_lora_rank={args.lora_rank}")
-    print("qwen_production_continuous_cache_adapter=True")
-    print(f"qwen_production_continuous_cache_block_size_tokens={args.continuous_cache_block_size_tokens}")
-    print("qwen_production_requested_steps=0")
+    _log_line("qwen_backend_mode=production-session-train")
+    _log_kv("qwen_production_session_dirs", [str(path) for path in args.session_dirs])
+    _log_kv("qwen_production_parameter_source", parameter_source)
+    _log_kv("qwen_production_resume_artifact", None if resume_artifact is None else resume_artifact.artifact_dir)
+    _log_kv("qwen_production_resume_completed_epochs", completed_epochs)
+    _log_kv("qwen_production_resume_epoch_step", resume_epoch_step)
+    _log_kv("qwen_production_target_epochs", args.target_epochs)
+    _log_kv("qwen_production_supervision_policy", args.supervision_policy)
+    _log_kv("qwen_production_sample_count", len(cycler.samples))
+    _log_kv("qwen_production_epoch_steps", epoch_steps)
+    _log_kv("qwen_production_full_save_interval_steps", args.full_save_interval_steps)
+    _log_kv("qwen_production_lora_rank", args.lora_rank)
+    _log_line("qwen_production_continuous_cache_adapter=True")
+    _log_kv("qwen_production_continuous_cache_block_size_tokens", args.continuous_cache_block_size_tokens)
+    _log_line("qwen_production_requested_steps=0")
     if completed_epochs >= args.target_epochs:
-      print(
+      _log_line(
         "qwen_production_already_complete=True,"
         f"completed_epochs:{completed_epochs},target_epochs:{args.target_epochs},"
-        "hint:set a larger --target-epochs to continue",
-        flush=True,
+        "hint:set a larger --target-epochs to continue"
       )
-    print("qwen_production_session_train=noop")
+    _log_line("qwen_production_session_train=noop")
     _print_train_profile_stage("startup.total", profile_start, enabled=profile_enabled)
     return 0
   stage_start = time.perf_counter()
@@ -520,7 +543,8 @@ def _run_qwen_production_session_train_backend_locked(args: argparse.Namespace, 
     dtype=dtype,
     learning_rate=args.learning_rate,
     qat_routed_experts=args.qat_routed_experts,
-    master_parameter_store=master_store,
+    max_resident_parameter_bytes=_max_resident_parameter_bytes(config),
+    pinned_frozen_parameter_bytes=_pinned_frozen_parameter_bytes(config),
     resident_training_state=resident_training_state,
     epoch_steps=epoch_steps,
     initial_completed_epochs=completed_epochs,
@@ -530,356 +554,40 @@ def _run_qwen_production_session_train_backend_locked(args: argparse.Namespace, 
     fixed_step_save_interval_steps=args.full_save_interval_steps,
     on_fixed_step_complete=on_fixed_step_complete if args.full_save_interval_steps > 0 else None,
     initial_reusable_prefix_state=initial_reusable_prefix_state,
-    use_parameter_transfer_slots=True,
     use_continuous_cache_adapter=True,
     continuous_cache_block_size_tokens=args.continuous_cache_block_size_tokens,
     lora_rank=args.lora_rank,
   )
   _print_train_profile_stage("train_loop.total", stage_start, enabled=profile_enabled)
   _print_train_profile_stage("startup_and_train.total", profile_start, enabled=profile_enabled)
-  print("qwen_backend_mode=production-session-train")
-  print(f"qwen_production_session_dirs={[str(path) for path in args.session_dirs]}")
-  print(f"qwen_production_parameter_source={parameter_source}")
-  print(f"qwen_production_resume_artifact={None if resume_artifact is None else resume_artifact.artifact_dir}")
-  print(f"qwen_production_resume_completed_epochs={completed_epochs}")
-  print(f"qwen_production_resume_epoch_step={resume_epoch_step}")
-  print(f"qwen_production_target_epochs={args.target_epochs}")
-  print(f"qwen_production_supervision_policy={args.supervision_policy}")
-  print(f"qwen_production_sample_count={len(cycler.samples)}")
-  print(f"qwen_production_epoch_steps={epoch_steps}")
-  print(f"qwen_production_full_save_interval_steps={args.full_save_interval_steps}")
-  print(f"qwen_production_lora_rank={args.lora_rank}")
-  print("qwen_production_continuous_cache_adapter=True")
-  print(f"qwen_production_continuous_cache_block_size_tokens={args.continuous_cache_block_size_tokens}")
-  print(f"qwen_production_requested_steps={total_steps}")
-  print(f"qwen_production_step_segment_count={len(result.step_results)}")
-  print(f"qwen_production_metrics_jsonl={result.metrics_path}")
-  print(f"qwen_production_saved_artifacts={[str(item.artifact_dir) for item in saved_artifacts]}")
-  print(f"qwen_production_saved_artifacts_verified={[item.verified for item in saved_artifacts]}")
-  print(f"qwen_production_losses_by_step_segment={[list(losses) for losses in result.losses_by_step_segment]}")
-  print("qwen_production_session_train=ok")
+  _log_line("qwen_backend_mode=production-session-train")
+  _log_kv("qwen_production_session_dirs", [str(path) for path in args.session_dirs])
+  _log_kv("qwen_production_parameter_source", parameter_source)
+  _log_kv("qwen_production_resume_artifact", None if resume_artifact is None else resume_artifact.artifact_dir)
+  _log_kv("qwen_production_resume_completed_epochs", completed_epochs)
+  _log_kv("qwen_production_resume_epoch_step", resume_epoch_step)
+  _log_kv("qwen_production_target_epochs", args.target_epochs)
+  _log_kv("qwen_production_supervision_policy", args.supervision_policy)
+  _log_kv("qwen_production_sample_count", len(cycler.samples))
+  _log_kv("qwen_production_epoch_steps", epoch_steps)
+  _log_kv("qwen_production_full_save_interval_steps", args.full_save_interval_steps)
+  _log_kv("qwen_production_lora_rank", args.lora_rank)
+  _log_line("qwen_production_continuous_cache_adapter=True")
+  _log_kv("qwen_production_continuous_cache_block_size_tokens", args.continuous_cache_block_size_tokens)
+  _log_kv("qwen_production_requested_steps", total_steps)
+  _log_kv("qwen_production_step_segment_count", len(result.step_results))
+  _log_kv("qwen_production_metrics_jsonl", result.metrics_path)
+  _log_kv("qwen_production_saved_artifacts", [str(item.artifact_dir) for item in saved_artifacts])
+  _log_kv("qwen_production_saved_artifacts_verified", [item.verified for item in saved_artifacts])
+  _log_kv("qwen_production_loss_summary", _format_loss_summary(result.losses_by_step_segment))
+  for segment_index, segment_losses in enumerate(result.losses_by_step_segment):
+    _log_kv(
+      "qwen_production_loss_segment",
+      _format_loss_segment_summary(segment_index, segment_losses),
+    )
+  _log_line("qwen_production_session_train=ok")
   return 0
 
-
-def _config_with_derived_schedule_for_store(
-  config: TrainingRuntimeConfig,
-  master_store: CpuMasterParameterStore | None,
-) -> TrainingRuntimeConfig:
-  if master_store is None:
-    raise RuntimeError("production Qwen training requires a startup-loaded CPU backbone bucket store")
-  max_resident_parameter_bytes = _max_resident_parameter_bytes(config)
-  # schedule 细节由参数 bucket 布局和驻留预算推导。
-  schedule = _derive_schedule_from_resident_parameter_budget(
-    config.schedule,
-    master_store,
-    max_resident_parameter_bytes=max_resident_parameter_bytes,
-  )
-  # 输出简短派生结果，供日志确认实际生产配置。
-  resident_slots = estimate_resident_parameter_bucket_slots(schedule)
-  print(
-    "qwen_production_derived_schedule="
-    f"max_resident_parameter_bytes:{0 if max_resident_parameter_bytes is None else max_resident_parameter_bytes},"
-    f"resident_bucket_slots:{resident_slots},"
-    f"current_bucket_slots:1,"
-    f"prefetch_bucket_slots:{estimate_prefetch_parameter_bucket_slots(schedule)},"
-    f"checkpoint_recompute_layers:{schedule.checkpoint_recompute_layers}",
-    flush=True,
-  )
-  # TrainingRuntimeConfig 是 frozen dataclass，replace 返回新配置。
-  return replace(config, schedule=schedule)
-
-
-def _max_backbone_layer_window_bytes(
-  master_store: CpuMasterParameterStore,
-  *,
-  layer_count: int,
-) -> int:
-  if layer_count <= 0:
-    raise ValueError("layer_count must be positive")
-  bytes_by_layer: dict[int, int] = {}
-  for name in master_store.names:
-    spec = master_store.spec(name)
-    if spec.layer_index is None:
-      continue
-    tensor = master_store.tensor(name)
-    layer_index = int(spec.layer_index)
-    bytes_by_layer[layer_index] = bytes_by_layer.get(layer_index, 0) + tensor.numel() * tensor.element_size()
-  if not bytes_by_layer:
-    raise RuntimeError("Cannot derive resident parameter window bytes without backbone parameters")
-  max_layer = max(bytes_by_layer)
-  max_window_bytes = 0
-  for start in range(0, max_layer + 1, layer_count):
-    window_bytes = sum(bytes_by_layer.get(layer_index, 0) for layer_index in range(start, start + layer_count))
-    max_window_bytes = max(max_window_bytes, window_bytes)
-  return max_window_bytes
-
-
-
-def _max_backbone_layer_bucket_count(master_store: CpuMasterParameterStore) -> int:
-  buckets_by_layer: dict[int, int] = {}
-  for bucket in master_store.bucket_layout.buckets:
-    for layer_index in bucket.layer_indices:
-      buckets_by_layer[int(layer_index)] = buckets_by_layer.get(int(layer_index), 0) + 1
-  if not buckets_by_layer:
-    raise RuntimeError("Cannot derive resident checkpoint span without backbone buckets")
-  return max(buckets_by_layer.values())
-def _derive_schedule_from_resident_parameter_budget(
-  base_schedule: TrainingScheduleConfig,
-  master_store: CpuMasterParameterStore,
-  *,
-  max_resident_parameter_bytes: int | None,
-) -> TrainingScheduleConfig:
-  # parameter_bucket_bytes 只统计主干参数 bucket；非主干 resident 模块由独立路径常驻训练。
-  parameter_bucket_bytes = [
-    master_store.bucket_storage(bucket.index).numel()
-    for bucket in master_store.bucket_layout.buckets
-    if bucket.layer_indices
-  ]
-  # 必须能看到主干参数 bucket。
-  if not parameter_bucket_bytes:
-    raise RuntimeError("Cannot derive training schedule: master store has no backbone parameter buckets")
-  # max_bucket_bytes 是单个 bucket 最坏驻留字节，用它推导可同时驻留的 bucket 数。
-  max_bucket_bytes = max(parameter_bucket_bytes)
-  max_current_layer_bytes = _max_backbone_layer_window_bytes(master_store, layer_count=1)
-  if max_resident_parameter_bytes is None or max_resident_parameter_bytes <= 0:
-    resident_slots = _auto_resident_bucket_slots(
-      max_bucket_bytes=max_bucket_bytes,
-      max_current_layer_bytes=max_current_layer_bytes,
-      bucket_count=len(parameter_bucket_bytes),
-    )
-  else:
-    # 当前 layer entry 仍会一次 materialize 一个 layer 的所有 byte buckets。
-    required_single_window_bytes = max(max_bucket_bytes, max_current_layer_bytes)
-    if max_resident_parameter_bytes < required_single_window_bytes:
-      raise RuntimeError(
-        "max resident parameter budget is smaller than one resident parameter window: "
-        f"budget={max_resident_parameter_bytes} required={required_single_window_bytes}"
-      )
-    # 用最大 bucket 做保守估算，保证任意 slot 组合不超过用户预算。
-    resident_slots = max(1, max_resident_parameter_bytes // max_bucket_bytes)
-  # Checkpoint segment is capped by actual bucket pressure: resident_slots must hold all buckets in the recompute segment.
-  max_buckets_per_layer = _max_backbone_layer_bucket_count(master_store)
-  checkpoint_slot_layers = max(1, resident_slots // max_buckets_per_layer)
-  checkpoint_layers = max(1, min(base_schedule.checkpoint_recompute_layers, checkpoint_slot_layers))
-  return TrainingScheduleConfig(
-    num_layers=base_schedule.num_layers,
-    resident_bucket_slots=int(resident_slots),
-    checkpoint_recompute_layers=checkpoint_layers,
-    gradient_accumulation_steps=base_schedule.gradient_accumulation_steps,
-    layer_types=base_schedule.layer_types,
-  )
-
-
-def _auto_resident_bucket_slots(
-  *,
-  max_bucket_bytes: int,
-  max_current_layer_bytes: int,
-  bucket_count: int,
-) -> int:
-  if max_bucket_bytes <= 0:
-    raise ValueError("max_bucket_bytes must be positive")
-  if bucket_count <= 0:
-    raise ValueError("bucket_count must be positive")
-  slots_for_one_layer = max(1, (int(max_current_layer_bytes) + int(max_bucket_bytes) - 1) // int(max_bucket_bytes))
-  slots_for_auto_budget = max(1, int(DEFAULT_AUTO_RESIDENT_PARAMETER_BYTES) // int(max_bucket_bytes))
-  target_slots = max(slots_for_one_layer + 1, slots_for_auto_budget)
-  return max(1, min(int(bucket_count), int(target_slots)))
-
-def _resolve_pinned_host_parameter_budget_if_possible(
-  args: argparse.Namespace,
-  config: TrainingRuntimeConfig,
-  master_store: object,
-) -> int | None:
-  if not isinstance(master_store, CpuMasterParameterStore):
-    return None
-  if args.device != "cuda":
-    return None
-  transfer_buffers = _estimate_pinned_transfer_buffer_bytes(
-    master_store,
-    config.schedule,
-    lora_rank=args.lora_rank,
-  )
-  loaded_host_param_bytes = sum(
-    master_store.tensor(name).numel() * master_store.tensor(name).element_size()
-    for name in master_store.names
-  )
-  available_ram = _current_available_cpu_ram_bytes()
-  host_param_budget_target = min(
-    loaded_host_param_bytes,
-    DEFAULT_AUTO_PINNED_HOST_PARAM_BYTES,
-    max(0, available_ram - transfer_buffers - _gb_to_bytes(4.0)),
-  )
-  effective_budget = transfer_buffers + host_param_budget_target
-  pinned_runtime_margin = min(
-    max(0, available_ram - effective_budget),
-    _runtime_pinned_memory_margin_bytes(
-      effective_budget + _gb_to_bytes(4.0),
-      minimum_required_bytes=transfer_buffers,
-    ),
-  )
-  resolved_pinned_budget = effective_budget + pinned_runtime_margin
-  if effective_budget < transfer_buffers:
-    raise RuntimeError(
-      "Requested pinned memory budget is below required transfer buffers: "
-      f"requested={effective_budget} required={transfer_buffers}"
-    )
-  host_param_budget = max(0, min(host_param_budget_target, effective_budget - transfer_buffers))
-  print(
-    "pinned_memory_budget_resolved="
-    "mode:auto_capped,"
-    f"bytes:{resolved_pinned_budget},"
-    f"gib:{resolved_pinned_budget / 1024**3:.3f}"
-  )
-  if pinned_runtime_margin > 0:
-    print(
-      "pinned_memory_runtime_margin="
-      f"bytes:{pinned_runtime_margin},"
-      f"gib:{pinned_runtime_margin / 1024**3:.3f}"
-    )
-  print(
-    "pinned_transfer_buffers_estimated="
-    f"bytes:{transfer_buffers},"
-    f"gib:{transfer_buffers / 1024**3:.3f}"
-  )
-  print(
-    "pinned_host_param_budget="
-    f"bytes:{host_param_budget},"
-    f"gib:{host_param_budget / 1024**3:.3f}"
-  )
-  return host_param_budget
-
-
-def _estimate_pinned_transfer_buffer_bytes(
-  master_store: CpuMasterParameterStore,
-  schedule: TrainingScheduleConfig,
-  *,
-  lora_rank: int,
-) -> int:
-  bucket_sizes = sorted(
-    (
-      master_store.bucket_storage(bucket.index).numel()
-      for bucket in master_store.bucket_layout.buckets
-      if bucket.layer_indices
-    ),
-    reverse=True,
-  )
-  if not bucket_sizes:
-    return 512 * 1024**2
-  h2d_stage_slots = estimate_h2d_staging_bucket_slots(schedule)
-  h2d_stage_bytes = sum(bucket_sizes[: max(1, min(h2d_stage_slots, len(bucket_sizes)))])
-  resident_gradient_bytes = _estimate_resident_trainable_buffer_bytes(master_store, lora_rank=lora_rank, element_size=2)
-  resident_reload_stage_bytes = _estimate_resident_trainable_buffer_bytes(master_store, lora_rank=lora_rank, element_size=2)
-  metadata_bytes = 512 * 1024**2
-  return int(h2d_stage_bytes + resident_gradient_bytes + resident_reload_stage_bytes + metadata_bytes)
-
-
-def _estimate_resident_trainable_buffer_bytes(
-  master_store: CpuMasterParameterStore,
-  *,
-  lora_rank: int,
-  element_size: int,
-) -> int:
-  qwen_non_backbone_bytes = sum(
-    master_store.tensor(name).numel() * int(element_size)
-    for name in master_store.names
-    if _is_qwen_resident_trainable_name(str(name))
-  )
-  lora_bytes = _estimate_qwen_qkv_lora_parameter_bytes(master_store, lora_rank=lora_rank, element_size=element_size)
-  return int(qwen_non_backbone_bytes + lora_bytes)
-
-
-def _is_qwen_resident_trainable_name(name: str) -> bool:
-  return ".language_model.layers." not in name
-
-def _estimate_qwen_qkv_lora_parameter_bytes(
-  master_store: CpuMasterParameterStore,
-  *,
-  lora_rank: int,
-  element_size: int,
-) -> int:
-  if lora_rank <= 0:
-    raise ValueError("lora_rank must be positive")
-  total_elements = 0
-  suffixes = (
-    ".self_attn.q_proj.weight",
-    ".self_attn.k_proj.weight",
-    ".self_attn.v_proj.weight",
-    ".linear_attn.in_proj_qkv.weight",
-  )
-  for name in master_store.names:
-    if not str(name).endswith(suffixes):
-      continue
-    tensor = master_store.tensor(name)
-    if tensor.ndim != 2:
-      continue
-    out_features, in_features = int(tensor.shape[0]), int(tensor.shape[1])
-    total_elements += int(lora_rank) * (in_features + out_features)
-  return int(total_elements) * int(element_size)
-
-
-def _current_available_cpu_ram_bytes() -> int:
-  return int(psutil.virtual_memory().available)
-
-
-def _apply_pinned_host_parameter_plan_if_possible(
-  args: argparse.Namespace,
-  config: TrainingRuntimeConfig,
-  master_store: object,
-  pinned_host_param_budget_bytes: int | None,
-) -> None:
-  if args.device != "cuda":
-    return
-  if not isinstance(master_store, CpuMasterParameterStore):
-    return
-  if pinned_host_param_budget_bytes is None:
-    raise RuntimeError("CUDA production training requires a pinned host parameter budget")
-  host_param_budget = int(pinned_host_param_budget_bytes)
-  if host_param_budget <= 0:
-    print("pinned_host_params_applied=bytes:0,tensors:0,skipped_bytes:0,skipped_tensors:0")
-    return
-  plan = master_store.plan_pinning_by_budget(
-    host_param_budget,
-    preferred_layer_indices=_preferred_pinned_layer_order(args, config),
-  )
-  applied = master_store.pin_by_plan(plan)
-  print(
-    "pinned_host_params_applied="
-    f"bytes:{applied.pinned_bytes},"
-    f"tensors:{len(applied.names)},"
-    f"skipped_bytes:{applied.skipped_bytes},"
-    f"skipped_tensors:{len(applied.skipped_names)}"
-  )
-
-
-def _preferred_pinned_layer_order(args: argparse.Namespace, config: TrainingRuntimeConfig) -> tuple[int, ...]:
-  del args
-  num_layers = int(config.schedule.num_layers)
-  if num_layers <= 0:
-    return ()
-  return tuple(range(num_layers))
-
-
-def _load_production_backbone_master_store(
-  args: argparse.Namespace,
-  config: TrainingRuntimeConfig,
-  *,
-  dtype: torch.dtype,
-) -> tuple[CpuMasterParameterStore | None, str, ProductionCheckpointMetadata | None]:
-  resume_root = args.resume_from or config.output_dir
-  resume_artifact = _resolve_production_resume_artifact(resume_root)
-  if resume_artifact is not None:
-    return load_parameter_store_safetensors(_qwen_weight_file_from_artifact(resume_artifact), dtype=dtype), "full_artifact", resume_artifact
-
-  # LoRA production training freezes the Qwen base backbone, but forward/backward still needs those weights every step.
-  # Load the frozen backbone once into a contiguous CPU bucket store so resident manager can use bucket H2D transfer slots.
-  manifest = build_safetensors_manifest(config.model_path)
-  store = load_cpu_master_store_from_safetensors(
-    manifest,
-    layer_indices=range(config.schedule.num_layers),
-    dtype=dtype,
-    model_name_prefix="qwen.",
-  )
-  return store, "base_model_bucket_store", None
 
 def _qwen_hidden_size_from_config(model_path: Path) -> int:
   return int(_qwen_text_config(model_path).get("hidden_size", 2048))
@@ -952,23 +660,20 @@ def _save_production_session_artifact(
   reusable_prefix_state: object | None = None,
   lora_rank: int = DEFAULT_QWEN36_QKV_LORA_RANK,
 ) -> ProductionCheckpointMetadata:
-  _overlay_resident_qwen_visual_state(master_store, resident_training_state)
   artifact_dir = production_checkpoint_dir(
     output_dir,
     completed_epochs=completed_epochs,
     artifact_type=artifact_type,
     global_step=global_step if artifact_type == FULL_STEP_CHECKPOINT else None,
   )
-  qwen_weights = save_parameter_store_safetensors(artifact_dir / "qwen_model.safetensors", master_store)
-  weight_files: list[Path] = [qwen_weights]
-  module_state = resident_training_state.get("module_state")
-  has_memory_encoder = False
-  has_memory_bridge = False
-  if isinstance(module_state, dict) and module_state:
-    resident_weights = save_tensor_state_safetensors(artifact_dir / "gui_resident_modules.safetensors", module_state)
-    weight_files.append(resident_weights)
-    has_memory_encoder = any(str(name).startswith("memory_encoder.") for name in module_state)
-    has_memory_bridge = any(str(name).startswith("memory_bridge.") for name in module_state)
+  full_store = _build_full_production_parameter_store(master_store, resident_training_state)
+  weight_files: list[Path] = list(
+    save_parameter_store_hf_folder(
+      artifact_dir,
+      full_store,
+      name_mapping=DEFAULT_QWEN_WEIGHT_NAME_MAPPING,
+    )
+  )
   continuous_cache_state: dict[str, Any] | None = None
   if reusable_prefix_state is not None:
     cache_tensors, cache_metadata = snapshot_qwen_reusable_prefix_state(reusable_prefix_state)
@@ -980,8 +685,16 @@ def _save_production_session_artifact(
     }
   elif artifact_type == FULL_STEP_CHECKPOINT and current_epoch_step > 0:
     raise RuntimeError("full step checkpoint inside an unfinished epoch requires reusable_prefix_state")
-  _copy_tokenizer_files(model_path, artifact_dir / "tokenizer")
-  full_weight_coverage = _qwen_store_covers_base_manifest(model_path, master_store) and has_memory_encoder and has_memory_bridge
+  _copy_model_metadata_files(model_path, artifact_dir)
+  base_weight_coverage = _qwen_store_covers_base_manifest(model_path, full_store)
+  gui_weight_coverage = _store_has_required_gui_resident_weights(full_store)
+  full_weight_coverage = base_weight_coverage and gui_weight_coverage
+  _log_line(
+    "qwen_production_full_weight_coverage="
+    f"base:{base_weight_coverage},"
+    f"gui:{gui_weight_coverage},"
+    f"full:{full_weight_coverage}"
+  )
   manifest_path = save_production_checkpoint_manifest(
     artifact_dir,
     artifact_type=artifact_type,
@@ -1002,30 +715,83 @@ def _save_production_session_artifact(
       "resident_bucket_slots": config.schedule.resident_bucket_slots,
       "checkpoint_recompute_layers": config.schedule.checkpoint_recompute_layers,
       "optimizer_state_location": "cpu",
-      "qwen_parameter_count": master_store.summary().total_params,
+      "qwen_parameter_count": full_store.summary().total_params,
       "resident_parameter_count": int(resident_training_state.get("parameter_count", 0)),
     },
     tokenizer=_tokenizer_manifest_info(tokenizer),
     base_model_path=model_path,
     final_vocab_size=FINAL_VOCAB_SIZE,
-    embedding_rows=_store_first_dim(master_store, "qwen.model.language_model.embed_tokens.weight"),
-    lm_head_rows=_store_first_dim(master_store, "qwen.lm_head.weight"),
+    embedding_rows=_store_first_dim(full_store, "qwen.model.language_model.embed_tokens.weight"),
+    lm_head_rows=_store_first_dim(full_store, "qwen.lm_head.weight"),
   )
   return load_production_checkpoint_manifest(manifest_path)
 
 
-def _qwen_weight_file_from_artifact(artifact: ProductionCheckpointMetadata) -> Path:
-  for path in artifact.weight_files:
-    if path.name == "qwen_model.safetensors":
-      return path
-  return artifact.weight_files[0]
+def _build_full_production_parameter_store(
+  backbone_store: CpuMasterParameterStore,
+  resident_training_state: dict[str, Any],
+) -> CpuMasterParameterStore:
+  # tensors 先复制冻结主干 CPU bucket store；保存过程不能引用运行时可变 view。
+  tensors = {
+    name: backbone_store.tensor(name).detach().cpu().clone()
+    for name in backbone_store.names
+  }
+  # specs 与 tensors 同步，后续新增 resident 参数会补自己的 spec。
+  specs = {
+    name: ParameterSpec(
+      name=name,
+      shape=tuple(tensor.shape),
+      dtype=tensor.dtype,
+      numel=int(tensor.numel()),
+      layer_index=backbone_store.spec(name).layer_index,
+      pinned=False,
+    )
+    for name, tensor in tensors.items()
+  }
+  # module_state 是 resident 训练参数快照，名字来自 _build_resident_non_backbone_modules 的 ModuleDict。
+  module_state = resident_training_state.get("module_state")
+  if not isinstance(module_state, dict):
+    module_state = {}
+  # 把 resident ModuleDict 名映射回完整 GuiVLAModel 参数名，然后并入同一个 full store。
+  for module_name, tensor in module_state.items():
+    if not isinstance(tensor, torch.Tensor):
+      continue
+    store_name = _resident_module_state_store_name(str(module_name))
+    cpu_tensor = tensor.detach().cpu().clone()
+    tensors[store_name] = cpu_tensor
+    specs[store_name] = ParameterSpec(
+      name=store_name,
+      shape=tuple(cpu_tensor.shape),
+      dtype=cpu_tensor.dtype,
+      numel=int(cpu_tensor.numel()),
+      layer_index=parameter_layer_index(store_name),
+      pinned=False,
+    )
+  # 重新打包成连续 bucket，导出顺序沿用参数执行顺序。
+  return CpuMasterParameterStore(tensors, specs)
 
 
-def _resident_weight_file_from_artifact(artifact: ProductionCheckpointMetadata) -> Path | None:
-  for path in artifact.weight_files:
-    if path.name == "gui_resident_modules.safetensors":
-      return path
-  return None
+def _resident_module_state_store_name(module_parameter_name: str) -> str:
+  # qwen_input_embeddings 对应完整模型中的 qwen.model.language_model.embed_tokens。
+  if module_parameter_name.startswith("qwen_input_embeddings."):
+    return "qwen.model.language_model.embed_tokens." + module_parameter_name.removeprefix(
+      "qwen_input_embeddings.")
+  # qwen_final_norm 对应完整模型中的 qwen.model.language_model.norm。
+  if module_parameter_name.startswith("qwen_final_norm."):
+    return "qwen.model.language_model.norm." + module_parameter_name.removeprefix("qwen_final_norm.")
+  # qwen_lm_head 对应完整模型中的 qwen.lm_head。
+  if module_parameter_name.startswith("qwen_lm_head."):
+    return "qwen.lm_head." + module_parameter_name.removeprefix("qwen_lm_head.")
+  # qwen_visual 对应完整模型中的 qwen.model.visual。
+  if module_parameter_name.startswith("qwen_visual."):
+    return "qwen.model.visual." + module_parameter_name.removeprefix("qwen_visual.")
+  # qwen_text_lora 的中间层 key 用双下划线编码原模块路径，这里恢复成完整模型参数名。
+  if module_parameter_name.startswith("qwen_text_lora."):
+    lora_name = module_parameter_name.removeprefix("qwen_text_lora.")
+    encoded_module_name, parameter_leaf = lora_name.rsplit(".", 1)
+    return f"{encoded_module_name.replace('__', '.')}.{parameter_leaf}"
+  # memory_encoder/memory_bridge 等 GUI 自有模块在 ModuleDict 与完整模型中共享前缀。
+  return module_parameter_name
 
 
 def _resident_training_state_from_artifact(
@@ -1033,15 +799,10 @@ def _resident_training_state_from_artifact(
   *,
   dtype: torch.dtype,
 ) -> dict[str, Any]:
-  resident_weights = _resident_weight_file_from_artifact(artifact)
-  if resident_weights is None:
-    return {}
-  module_state = load_tensor_state_safetensors(resident_weights, dtype=dtype)
-  return {
-    "module_state": module_state,
-    "parameter_names": tuple(module_state),
-    "parameter_count": sum(tensor.numel() for tensor in module_state.values()),
-  }
+  # 生产 artifact 的模型参数全部在 model.safetensors.index.json 指向的权重分片中。
+  # 当前没有独立 optimizer 状态文件时，训练 runtime 只需要从 model_path 权重目录恢复 resident 参数。
+  del artifact, dtype
+  return {}
 
 
 def _continuous_cache_file_from_artifact(artifact: ProductionCheckpointMetadata) -> Path | None:
@@ -1107,41 +868,34 @@ def _resume_epoch_position_from_artifact(
   return completed_epochs, max(0, current_epoch_step)
 
 
-def _overlay_resident_qwen_visual_state(
-  master_store: CpuMasterParameterStore,
-  resident_training_state: dict[str, Any],
-) -> None:
-  mapping = DEFAULT_QWEN_WEIGHT_NAME_MAPPING
-  module_state = resident_training_state.get("module_state")
-  if not isinstance(module_state, dict):
-    return
-  master_names = set(master_store.names)
-  for name, tensor in module_state.items():
-    if not isinstance(tensor, torch.Tensor):
-      continue
-    if not str(name).startswith("qwen_visual."):
-      continue
-    master_name = mapping.resident_qwen_visual_name_to_model_parameter(str(name))
-    if master_name is None:
-      continue
-    if master_name not in master_names:
-      continue
-    target = master_store.tensor(master_name)
-    if tuple(target.shape) != tuple(tensor.shape):
-      continue
-    target.copy_(tensor.to(dtype=target.dtype, device="cpu"))
-
-
 def _qwen_store_covers_base_manifest(model_path: Path, store: CpuMasterParameterStore) -> bool:
   manifest = build_safetensors_manifest(model_path, read_metadata=False)
   mapping = DEFAULT_QWEN_WEIGHT_NAME_MAPPING
-  expected = {mapping.model_parameter_name(name) for name in manifest.names}
-  return expected.issubset(set(store.names))
+  store_names = set(store.names)
+  for name in manifest.names:
+    # 原生 Qwen 权重名需要映射成 qwen.*；项目自有参数在导出目录中已经是内部名。
+    mapped_name = mapping.model_parameter_name(name)
+    if mapped_name in store_names or name in store_names:
+      continue
+    return False
+  return True
 
 
-def _copy_tokenizer_files(model_path: Path, target_dir: Path) -> None:
+def _store_has_required_gui_resident_weights(store: CpuMasterParameterStore) -> bool:
+  # 完整生产目录必须包含 GUI 历史视觉编码器和 bridge，避免 resume 时重新随机初始化。
+  names = set(store.names)
+  return (
+    any(name.startswith("memory_encoder.") for name in names)
+    and any(name.startswith("memory_bridge.") for name in names)
+  )
+
+
+def _copy_model_metadata_files(model_path: Path, target_dir: Path) -> None:
+  # artifact 根目录要像 HuggingFace 模型目录一样直接包含 config/tokenizer 文件。
   target_dir.mkdir(parents=True, exist_ok=True)
   for name in (
+    "config.json",
+    "generation_config.json",
     "tokenizer.json",
     "tokenizer_config.json",
     "added_tokens.json",
@@ -1193,27 +947,27 @@ def _run_qwen_dataset_inspect_backend(args: argparse.Namespace, config: Training
     raise RuntimeError("dataset-inspect failed to build a dataset cycler")
   first_batch = cycler.batch_for_step(0)
 
-  print("qwen_backend_mode=dataset-inspect")
-  print(f"qwen_dataset_source={dataset.source}")
-  print(f"qwen_dataset_path={dataset.path}")
-  print(f"qwen_dataset_records={dataset.record_count}")
-  print(f"qwen_dataset_target_chunks={len(cycler.plan)}")
-  print(f"qwen_dataset_first_line={dataset.first_line}")
-  print(f"qwen_dataset_last_line={dataset.last_line}")
-  print(f"qwen_dataset_first_batch_input_shape={tuple(first_batch.input_ids.shape)}")
-  print(f"qwen_dataset_first_batch_label_shape={tuple(first_batch.labels.shape)}")
-  print(f"qwen_dataset_first_batch_attention_shape={tuple(first_batch.attention_mask.shape)}")
-  print(f"qwen_dataset_first_batch_context_lengths={first_batch.context_lengths}")
-  print(f"qwen_dataset_first_batch_target_lengths={first_batch.target_lengths}")
-  print(f"qwen_dataset_first_batch_target_chunk_starts={first_batch.target_chunk_starts}")
-  print(f"qwen_dataset_first_batch_history_shape={None if first_batch.history_clips is None else tuple(first_batch.history_clips.shape)}")
-  print(f"qwen_dataset_first_batch_frame_indices={None if first_batch.frame_indices is None else tuple(tuple(row) for row in first_batch.frame_indices.tolist())}")
-  print(f"qwen_dataset_first_batch_dt_buckets={None if first_batch.dt_buckets is None else tuple(tuple(row) for row in first_batch.dt_buckets.tolist())}")
-  print(f"qwen_dataset_first_batch_pixel_values_shape={None if first_batch.pixel_values is None else tuple(first_batch.pixel_values.shape)}")
-  print(f"qwen_dataset_first_batch_image_grid_thw={None if first_batch.image_grid_thw is None else tuple(tuple(row) for row in first_batch.image_grid_thw.tolist())}")
-  print(f"qwen_dataset_first_batch_mm_token_type_shape={None if first_batch.mm_token_type_ids is None else tuple(first_batch.mm_token_type_ids.shape)}")
-  print(f"qwen_dataset_first_batch_mm_image_tokens={0 if first_batch.mm_token_type_ids is None else int((first_batch.mm_token_type_ids == 1).sum().item())}")
-  print("qwen_dataset_inspect=ok")
+  _log_line("qwen_backend_mode=dataset-inspect")
+  _log_kv("qwen_dataset_source", dataset.source)
+  _log_kv("qwen_dataset_path", dataset.path)
+  _log_kv("qwen_dataset_records", dataset.record_count)
+  _log_kv("qwen_dataset_target_chunks", len(cycler.plan))
+  _log_kv("qwen_dataset_first_line", dataset.first_line)
+  _log_kv("qwen_dataset_last_line", dataset.last_line)
+  _log_kv("qwen_dataset_first_batch_input_shape", tuple(first_batch.input_ids.shape))
+  _log_kv("qwen_dataset_first_batch_label_shape", tuple(first_batch.labels.shape))
+  _log_kv("qwen_dataset_first_batch_attention_shape", tuple(first_batch.attention_mask.shape))
+  _log_kv("qwen_dataset_first_batch_context_lengths", first_batch.context_lengths)
+  _log_kv("qwen_dataset_first_batch_target_lengths", first_batch.target_lengths)
+  _log_kv("qwen_dataset_first_batch_target_chunk_starts", first_batch.target_chunk_starts)
+  _log_kv("qwen_dataset_first_batch_history_shape", None if first_batch.history_clips is None else tuple(first_batch.history_clips.shape))
+  _log_kv("qwen_dataset_first_batch_frame_indices", None if first_batch.frame_indices is None else tuple(tuple(row) for row in first_batch.frame_indices.tolist()))
+  _log_kv("qwen_dataset_first_batch_dt_buckets", None if first_batch.dt_buckets is None else tuple(tuple(row) for row in first_batch.dt_buckets.tolist()))
+  _log_kv("qwen_dataset_first_batch_pixel_values_shape", None if first_batch.pixel_values is None else tuple(first_batch.pixel_values.shape))
+  _log_kv("qwen_dataset_first_batch_image_grid_thw", None if first_batch.image_grid_thw is None else tuple(tuple(row) for row in first_batch.image_grid_thw.tolist()))
+  _log_kv("qwen_dataset_first_batch_mm_token_type_shape", None if first_batch.mm_token_type_ids is None else tuple(first_batch.mm_token_type_ids.shape))
+  _log_kv("qwen_dataset_first_batch_mm_image_tokens", 0 if first_batch.mm_token_type_ids is None else int((first_batch.mm_token_type_ids == 1).sum().item()))
+  _log_line("qwen_dataset_inspect=ok")
   return 0
 
 
@@ -1221,22 +975,18 @@ def _gb_to_bytes(value: float) -> int:
   return int(value * 1024**3)
 
 
-def _max_resident_parameter_bytes(config: TrainingRuntimeConfig) -> int | None:
-  # 0 表示自动推导，不设置硬上限。
+def _max_resident_parameter_bytes(config: TrainingRuntimeConfig) -> int:
+  # 生产训练必须显式设置冻结主干最大常驻参数容量；0/负数不再表示自动推导。
   if config.max_resident_parameter_gb <= 0:
-    return None
+    raise ValueError("max-resident-parameter-gb must be positive for production training")
   return _gb_to_bytes(config.max_resident_parameter_gb)
 
 
-def _runtime_pinned_memory_margin_bytes(
-  budget_bytes: int,
-  *,
-  minimum_required_bytes: int,
-) -> int:
-  if budget_bytes <= minimum_required_bytes:
-    return 0
-  desired = max(_gb_to_bytes(4.0), int(budget_bytes * 0.10))
-  return max(0, min(desired, budget_bytes - minimum_required_bytes))
+def _pinned_frozen_parameter_bytes(config: TrainingRuntimeConfig) -> int:
+  # pinned_frozen_parameter_gb 控制冻结主干 CPU 参数最多 pin 多少；0 表示不 pin 冻结主干参数。
+  if config.pinned_frozen_parameter_gb < 0:
+    raise ValueError("pinned-frozen-parameter-gb cannot be negative")
+  return _gb_to_bytes(config.pinned_frozen_parameter_gb)
 
 
 def _train_profile_enabled() -> bool:
@@ -1270,7 +1020,7 @@ def _temporary_training_profile_env(args: argparse.Namespace) -> Iterator[None]:
 def _print_train_profile_stage(stage: str, start: float, *, enabled: bool) -> None:
   if not enabled:
     return
-  print(f"train_profile=stage:{stage},seconds:{time.perf_counter() - start:.6f}", flush=True)
+  LOG.debug("train_profile=stage:%s,seconds:%.6f", stage, time.perf_counter() - start)
 
 
 def _build_text_pair_cycler_from_args(args: argparse.Namespace, config: TrainingRuntimeConfig) -> TextPairBatchCycler | GuiActionBatchCycler | None:

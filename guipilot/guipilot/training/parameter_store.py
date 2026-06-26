@@ -518,53 +518,16 @@ class CpuMasterParameterStore:
         if budget_bytes < 0:
             # 负预算是调用方配置错误，不能解释为 0。
             raise ValueError("budget_bytes cannot be negative")
+
+        # 生产路径必须使用连续 bucket store；逐参数 pinning 会破坏 H2D bucket 传输语义。
+        if not self._bucket_storages:
+            raise RuntimeError("pinning plan requires a bucketed parameter store")
+
         # 连续 bucket 布局下，pinning 以 bucket 为单位，避免同一 bucket 被拆散。
-        if self._bucket_storages:
-            return _plan_bucket_pinning_by_budget(
-                self,
-                budget_bytes,
-                preferred_layer_indices=preferred_layer_indices,
-            )
-        # selected 记录预算内可以 pin 或已 pinned 的参数名。
-        selected: list[str] = []
-        # skipped 记录预算不足时被保留为 pageable 的参数名。
-        skipped: list[str] = []
-        # used 只累计本计划新增选择的 pageable 参数字节。
-        used = 0
-        # skipped_bytes 累计因为预算不足跳过的参数字节。
-        skipped_bytes = 0
-        # 按偏好的 layer 顺序遍历参数，优先 pin 当前窗口附近参数。
-        for name in _pinning_order(self._specs, preferred_layer_indices=preferred_layer_indices):
-            # tensor 是当前参数的 CPU master 张量。
-            tensor = self._tensors[name]
-            # spec 保存 pinned 状态和层归属。
-            spec = self._specs[name]
-            # tensor_bytes 是该参数需要的 pinned/pageable CPU 字节数。
-            tensor_bytes = tensor.numel() * tensor.element_size()
-            # 已经 pinned 的参数直接纳入 selected，不再消耗新增预算。
-            if spec.pinned:
-                # 保留已 pinned 参数可以让 plan 反映最终 pinned 集合。
-                selected.append(name)
-                # 继续处理后续参数。
-                continue
-            # 当前参数放入预算后不超限时，加入 selected。
-            if used + tensor_bytes <= budget_bytes:
-                # 标记该参数计划 pin。
-                selected.append(name)
-                # 累计新增 pinned 参数预算。
-                used += tensor_bytes
-            # 预算不足时，当前参数保留 pageable。
-            else:
-                # 记录跳过参数，便于日志显示 pinned 覆盖缺口。
-                skipped.append(name)
-                # 累计跳过字节数。
-                skipped_bytes += tensor_bytes
-        # 返回 pinning 计划，真正 pin 操作由 pin_by_plan 执行。
-        return ParameterPinningPlan(
-            names=tuple(selected),
-            pinned_bytes=used,
-            skipped_names=tuple(skipped),
-            skipped_bytes=skipped_bytes,
+        return _plan_bucket_pinning_by_budget(
+            self,
+            budget_bytes,
+            preferred_layer_indices=preferred_layer_indices,
         )
 
     def pin_by_plan(self, plan: ParameterPinningPlan) -> ParameterPinningPlan:
@@ -574,34 +537,43 @@ class CpuMasterParameterStore:
 
         # pinned_bytes 只统计本次实际从 pageable 转为 pinned 的新增字节。
         pinned_bytes = 0
+
         # 按计划逐个参数执行 pin_memory。
         for name in plan.names:
             # 计划中的参数必须存在于当前 store。
             if name not in self._tensors:
                 # 缺失参数说明 plan 和 store 不匹配。
                 raise KeyError(f"Parameter store missing tensor {name}")
+
             # 取出当前 CPU master 张量。
             tensor = self._tensors[name]
+
             # pin_memory 只能作用在 CPU tensor 上。
             if tensor.device.type != "cpu":
                 # 非 CPU 张量进入 host 参数 store 是严重状态错误。
                 raise RuntimeError(f"Cannot pin non-CPU tensor {name}")
+
             # 已经 pinned 的张量不重复 pin。
             if not tensor.is_pinned():
                 # 将 pageable CPU tensor 转换为 pinned CPU tensor。
                 tensor = tensor.pin_memory()
+
                 # 再次检查实际结果，避免 silent failure。
                 if not tensor.is_pinned():
                     # 不能得到 pinned tensor 时，生产训练不应继续。
                     raise RuntimeError(f"Failed to pin parameter tensor {name}")
+
                 # 用 pinned tensor 替换 store 内原引用。
                 self._tensors[name] = tensor
+
             # spec 仍标记为未 pinned 时，说明本次是新增 pinned 覆盖。
             if not self._specs[name].pinned:
                 # 累计新增 pinned 字节，用于实际执行结果汇报。
                 pinned_bytes += tensor.numel() * tensor.element_size()
+
                 # 用 replace 更新 frozen spec 的 pinned 状态。
                 self._specs[name] = replace(self._specs[name], pinned=True)
+
         # 返回实际 pinning 结果，保留原计划的 skipped 信息。
         return ParameterPinningPlan(
             names=plan.names,
@@ -1297,33 +1269,47 @@ def _plan_bucket_pinning_by_budget(
 ) -> ParameterPinningPlan:
     # selected 保存预算内的 bucket 参数名。
     selected: list[str] = []
+
     # skipped 保存预算外的 bucket 参数名。
     skipped: list[str] = []
+
     # used 累计新增 pinned bucket 字节。
     used = 0
+
     # skipped_bytes 累计跳过 bucket 字节。
     skipped_bytes = 0
+
     # seen_buckets 避免同一 bucket 被多个参数重复处理。
     seen_buckets: set[int] = set()
+
     # 按原有 pinning 优先级遍历参数名。
     for name in _pinning_order(store._specs, preferred_layer_indices=preferred_layer_indices):
         # 当前 store 不含该参数时跳过。
         if name not in store._tensors:
             continue
+
         # 找到该参数所在 bucket。
         bucket = store.bucket_layout.bucket_for_name(name)
+
         # 每个 bucket 只处理一次。
         if bucket.index in seen_buckets:
             continue
+
         seen_buckets.add(bucket.index)
+
         # bucket_names 只包含当前 store 可见参数。
         bucket_names = tuple(item for item in bucket.names if item in store._tensors)
+
         # 已 pinned 的 bucket 不消耗新增预算。
         storage = store.bucket_storage(bucket.index)
+
         bucket_bytes = storage.numel()
+
+        # 已pinned
         if storage.is_pinned():
             selected.extend(bucket_names)
             continue
+
         # 预算足够时选择整个 bucket。
         if used + bucket_bytes <= budget_bytes:
             selected.extend(bucket_names)
@@ -1332,6 +1318,7 @@ def _plan_bucket_pinning_by_budget(
         else:
             skipped.extend(bucket_names)
             skipped_bytes += bucket_bytes
+
     # 返回 bucket 级 pinning 计划。
     return ParameterPinningPlan(
         names=tuple(selected),
@@ -1345,35 +1332,45 @@ def _pin_buckets_by_plan(store: CpuMasterParameterStore, plan: ParameterPinningP
     # plan names 映射到唯一 bucket。
     bucket_indices = []
     seen: set[int] = set()
+
     for name in plan.names:
         # 忽略当前 store 不存在的参数。
         if name not in store._tensors:
             continue
+
         bucket_index = store.bucket_layout.specs_by_name[name].bucket_index
+
         if bucket_index not in seen:
             seen.add(bucket_index)
             bucket_indices.append(bucket_index)
+
     # pinned_bytes 统计本次真正新增 pinned storage 字节。
     pinned_bytes = 0
+
     # applied_names 记录实际被保持在 pinned bucket 的参数。
     applied_names: list[str] = []
+
     # 逐 bucket 转 pinned。
     for bucket_index in bucket_indices:
         # 当前 bucket storage。
         storage = store._bucket_storages[bucket_index]
+
         # 未 pinned 时复制到 pinned storage。
         if not storage.is_pinned():
             pinned_storage = storage.pin_memory()
             if not pinned_storage.is_pinned():
                 # 生产路径不能静默退回 pageable。
                 raise RuntimeError(f"Failed to pin parameter bucket {bucket_index}")
+
             # 替换 bucket storage。
             storages = list(store._bucket_storages)
             storages[bucket_index] = pinned_storage
             store._bucket_storages = tuple(storages)
+
             # 重新绑定当前 store 可见的参数 view。
             storage = pinned_storage
             pinned_bytes += storage.numel()
+
         # 更新该 bucket 内参数 view 和 pinned spec。
         for tensor_spec in store.bucket_layout.buckets[bucket_index].tensor_specs:
             if tensor_spec.name not in store._tensors:
@@ -1382,6 +1379,7 @@ def _pin_buckets_by_plan(store: CpuMasterParameterStore, plan: ParameterPinningP
             if not store._specs[tensor_spec.name].pinned:
                 store._specs[tensor_spec.name] = replace(store._specs[tensor_spec.name], pinned=True)
             applied_names.append(tensor_spec.name)
+
     # 返回实际 pinning 结果。
     return ParameterPinningPlan(
         names=tuple(applied_names),
@@ -1436,8 +1434,12 @@ def _pinning_order(
     preferred_rank = (
         {}
         if preferred_layer_indices is None
-        else {int(layer_index): rank for rank, layer_index in enumerate(preferred_layer_indices)}
+        else {
+            int(layer_index): rank
+            for rank, layer_index in enumerate(preferred_layer_indices)
+        }
     )
+
     # 按 group、rank、name 排序，优先当前窗口层，再其他主干层，最后非主干。
     return tuple(
         sorted(
@@ -1456,6 +1458,7 @@ def _pinning_layer_group(spec: ParameterSpec, preferred_rank: dict[int, int]) ->
     if spec.layer_index is None:
         # group=2 表示最低优先级。
         return 2
+
     # 当前窗口或用户偏好的 layer 放在最高优先级。
     if int(spec.layer_index) in preferred_rank:
         # group=0 表示优先 pin。
@@ -1469,7 +1472,9 @@ def _pinning_layer_rank(spec: ParameterSpec, preferred_rank: dict[int, int]) -> 
     if spec.layer_index is None:
         # 非主干最终还会由 name 排序稳定输出。
         return -1
+
     # layer_index 是主干层下标。
     layer_index = int(spec.layer_index)
+
     # 偏好 layer 使用 preferred_rank，否则按自然 layer 下标排序。
     return preferred_rank.get(layer_index, layer_index)

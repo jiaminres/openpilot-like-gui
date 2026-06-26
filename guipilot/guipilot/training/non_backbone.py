@@ -10,6 +10,7 @@ import torch
 from torch import nn
 
 from guipilot.models.qwen_gui_vla import DEFAULT_QWEN36_LOCAL_PATH
+from guipilot.models.qwen_lora import LoRALinear
 from guipilot.models.qwen_weight_mapping import QwenWeightNameMapping
 from guipilot.training.layers import is_lora_parameter_name, parameter_layer_index
 from guipilot.training.parameter_store import CpuMasterParameterStore, ParameterSpec
@@ -131,10 +132,13 @@ def load_non_backbone_resident_from_manifest(
     # padded_source_tensor_count 统计在 CPU master 创建阶段执行首维 padding 的官方权重数量。
     padded_source_tensor_count = 0
 
-    # 只选择非 decoder layer 参数；主干 layer 参数由 resident manager 按需加载。
+    # 只选择非 decoder layer 参数和 LoRA 参数；base 主干 layer 参数由 resident manager 按需加载。
     for entry in manifest.entries.values():
-        # 跳过主干 decoder layer 参数，主干冻结参数由滚动 resident manager 处理。
-        if entry.layer_index is not None:
+        # LoRA 虽然挂在 layer 路径下，但属于 resident 训练参数，不能交给冻结主干 loader。
+        entry_is_lora = is_lora_parameter_name(entry.name)
+
+        # 跳过非 LoRA 的主干 decoder layer 参数，主干冻结参数由滚动 resident manager 处理。
+        if entry.layer_index is not None and not entry_is_lora:
             continue
 
         # include_visual=False 时跳过 Qwen 原生视觉塔参数。
@@ -347,12 +351,19 @@ def _missing_resident_local_training_specs_and_loaders(
                 dtype=dtype,
             )
 
+    # named_modules 用于从 lora_a/lora_b 参数名反查 LoRALinear 模块对象。
+    modules_by_name = dict(model.named_modules())
+
     # LoRA adapter 挂在 Qwen layer 路径下，但它是 resident 训练参数，不来自官方 safetensors。
     for model_name, parameter in model.named_parameters():
         if not is_lora_parameter_name(model_name):
             continue
         if model_name in selected_model_names:
             continue
+        module_name, leaf_name = model_name.rsplit(".", 1)
+        owner_module = modules_by_name[module_name]
+        if not isinstance(owner_module, LoRALinear):
+            raise RuntimeError(f"LoRA parameter owner is not LoRALinear: {model_name}")
         extra_specs[model_name] = ParameterSpec(
             name=model_name,
             shape=tuple(parameter.shape),
@@ -361,17 +372,45 @@ def _missing_resident_local_training_specs_and_loaders(
             layer_index=parameter_layer_index(model_name),
             pinned=False,
         )
-        extra_loaders[model_name] = _make_direct_parameter_loader(parameter, dtype=dtype)
+        extra_loaders[model_name] = _make_lora_parameter_loader(
+            parameter=parameter,
+            leaf_name=leaf_name,
+            dtype=dtype,
+        )
 
     # 返回两张同 key 的表：spec 负责布局，loader 负责生成或读取实际数值。
     return extra_specs, extra_loaders
 
 
-def _make_direct_parameter_loader(parameter: nn.Parameter, *, dtype: torch.dtype) -> Callable[[], torch.Tensor]:
-    # 已 materialize 的本地参数直接复制到 CPU master dtype；meta 参数不能走该路径。
-    if parameter.is_meta:
-        raise RuntimeError("Resident local parameter is still meta and has no initializer context")
-    return lambda: parameter.detach().to(device="cpu", dtype=dtype).clone()
+def _make_lora_parameter_loader(
+        *,
+        parameter: nn.Parameter,
+        leaf_name: str,
+        dtype: torch.dtype,
+) -> Callable[[], torch.Tensor]:
+    # 已 materialize 的 LoRA 参数通常来自测试或恢复路径，直接复制当前值。
+    if not parameter.is_meta:
+        return lambda: parameter.detach().to(device="cpu", dtype=dtype).clone()
+
+    # meta LoRA 参数没有 storage；在 CPU bucket 填充阶段按 LoRA 约定初始化。
+    shape = tuple(parameter.shape)
+
+    def load() -> torch.Tensor:
+        # LoRA 初始化先用 fp32，避免低精度随机初始化质量受 CPU bf16 路径影响。
+        tensor = torch.empty(shape, device="cpu", dtype=torch.float32)
+        if leaf_name == "lora_a":
+            # lora_a 使用 kaiming_uniform，匹配 LoRALinear 非 meta 构造路径。
+            nn.init.kaiming_uniform_(tensor, a=math.sqrt(5))
+        elif leaf_name == "lora_b":
+            # lora_b 置零，使初始 LoRA delta 为 0，不改变 base 模型输出。
+            nn.init.zeros_(tensor)
+        else:
+            # 出现其它 LoRA 参数名说明 LoRALinear 结构变更，需要显式补初始化规则。
+            raise RuntimeError(f"Unsupported LoRA parameter leaf: {leaf_name}")
+        return tensor.to(dtype=dtype)
+
+    # 返回延迟 loader，让 CpuMasterParameterStore 统一先分配 bucket 再填充。
+    return load
 
 
 def _owned_module_parameters(module: nn.Module) -> tuple[tuple[str, nn.Module, str, nn.Parameter], ...]:

@@ -485,6 +485,7 @@ def test_build_production_training_command_uses_production_qwen_path(tmp_path):
     target_epochs="10",
     max_context_tokens="32768",
     max_resident_parameter_gb="8",
+    pinned_frozen_parameter_gb="60",
     continuous_cache_block_size_tokens="128",
     micro_batch_size="2",
     supervision_policy="keyframes",
@@ -499,6 +500,8 @@ def test_build_production_training_command_uses_production_qwen_path(tmp_path):
   assert argv[argv.index("--continuous-cache-block-size-tokens") + 1] == "128"
   assert "--max-resident-parameter-gb" in argv
   assert argv[argv.index("--max-resident-parameter-gb") + 1] == "8"
+  assert "--pinned-frozen-parameter-gb" in argv
+  assert argv[argv.index("--pinned-frozen-parameter-gb") + 1] == "60"
   assert "--micro-batch-size" in argv
   assert argv[argv.index("--micro-batch-size") + 1] == "2"
   assert "--supervision-policy" in argv
@@ -527,6 +530,7 @@ def test_build_production_training_command_inspect_does_not_force_train_steps(tm
     target_epochs="1",
     max_context_tokens="2048",
     max_resident_parameter_gb="0",
+    pinned_frozen_parameter_gb="60",
     continuous_cache_block_size_tokens="128",
     micro_batch_size="1",
     supervision_policy="keyframes",
@@ -546,6 +550,8 @@ def test_gui_training_startup_args_include_production_initial_values(tmp_path):
       session_dirs,
       "--training-max-resident-parameter-gb",
       "8",
+      "--training-pinned-frozen-parameter-gb",
+      "60",
       "--training-full-save-interval-steps",
       "10",
       "--training-micro-batch-size",
@@ -561,6 +567,7 @@ def test_gui_training_startup_args_include_production_initial_values(tmp_path):
 
   assert args.training_session_dirs == session_dirs
   assert args.training_max_resident_parameter_gb == 8
+  assert args.training_pinned_frozen_parameter_gb == 60
   assert args.training_full_save_interval_steps == 10
   assert args.training_micro_batch_size == 2
   assert args.training_supervision_policy == "keyframes"

@@ -63,16 +63,21 @@ class LoRALinear(nn.Module):
 
         self.scaling = self.alpha / float(self.rank)
 
+        # LoRA 参数跟随 base weight 的 device；meta 构图时只注册形状，不提前分配真实 storage。
+        lora_device = linear.weight.device
+
         # lora_a: [rank, in_features]，把输入 hidden 投影到低秩空间；设备侧默认 bf16。
-        self.lora_a = nn.Parameter(torch.empty((self.rank, self.in_features), dtype=lora_dtype))
+        self.lora_a = nn.Parameter(torch.empty((self.rank, self.in_features), device=lora_device, dtype=lora_dtype))
 
         # lora_b: [out_features, rank]，把低秩空间投回原 Linear 输出维度；CPU master 另存 fp32。
-        self.lora_b = nn.Parameter(torch.empty((self.out_features, self.rank), dtype=lora_dtype))
+        self.lora_b = nn.Parameter(torch.empty((self.out_features, self.rank), device=lora_device, dtype=lora_dtype))
 
-        # A 随机、B 置零，使初始 LoRA delta 精确为 0，不改变 base 模型初始输出。
-        nn.init.kaiming_uniform_(self.lora_a, a=math.sqrt(5))
+        # 非 meta 路径直接初始化；meta 路径由 resident bucket loader 在 CPU master 创建阶段初始化。
+        if not self.lora_a.is_meta:
+            # A 随机、B 置零，使初始 LoRA delta 精确为 0，不改变 base 模型初始输出。
+            nn.init.kaiming_uniform_(self.lora_a, a=math.sqrt(5))
 
-        nn.init.zeros_(self.lora_b)
+            nn.init.zeros_(self.lora_b)
 
     def forward(self, input_tensor: torch.Tensor) -> torch.Tensor:
         # base_output: [..., in_features] -> [..., out_features]，走冻结 base 权重。

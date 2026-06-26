@@ -21,6 +21,7 @@ from guipilot.training.qwen_lora_resident_training import (
   _masked_causal_lm_loss,
   _masked_causal_lm_loss_from_hidden,
   _prefetch_future_chunks,
+  _pinned_transfer_buffer_account,
   _prepare_qwen_training_inputs_embeds,
   _prepare_resident_non_backbone_training,
   _prepare_qwen_session_continuous_cache_training_batch,
@@ -57,7 +58,7 @@ class TinyResidentTrainableModule(torch.nn.Module):
 
 
 def install_fake_schedule_runtime(monkeypatch):
-  runtime = SimpleNamespace(closed=False)
+  runtime = SimpleNamespace(closed=False, backbone_store=SimpleNamespace(name="runtime-backbone-store"))
 
   def close():
     runtime.closed = True
@@ -71,6 +72,28 @@ def install_fake_schedule_runtime(monkeypatch):
 
   monkeypatch.setattr(training_mod, "_build_qwen_lora_resident_training_runtime", fake_build_runtime)
   return runtime, builds
+
+
+def patch_fake_backbone_loader(monkeypatch, master_store: CpuMasterParameterStore) -> None:
+  def fake_load_frozen_backbone_store(*args, **kwargs):
+    del args, kwargs
+    layer_indices = tuple(
+      sorted(
+        {
+          int(master_store.spec(name).layer_index)
+          for name in master_store.names
+          if master_store.spec(name).layer_index is not None
+        }
+      )
+    )
+    stats = SimpleNamespace(
+      total_params=master_store.summary().total_params,
+      tensor_count=len(master_store.names),
+      layer_indices=layer_indices,
+    )
+    return master_store, stats
+
+  monkeypatch.setattr(training_mod, "_load_frozen_backbone_store_from_source", fake_load_frozen_backbone_store)
 
 
 def test_resident_optimizer_allocates_bucket_aligned_cpu_buffers():
@@ -1488,7 +1511,6 @@ def test_qwen_schedule_runs_one_segment_without_train_windows(monkeypatch, tmp_p
     checkpoint_recompute_layers=4,
     layer_types=("linear_attention",) * 4,
   )
-  master_store = CpuMasterParameterStore.from_model(FakeBackboneParameterRoot(), dtype=torch.float32)
   calls = []
   runtime, builds = install_fake_schedule_runtime(monkeypatch)
 
@@ -1511,7 +1533,7 @@ def test_qwen_schedule_runs_one_segment_without_train_windows(monkeypatch, tmp_p
     text_pair_cycler=object(),
     metrics_jsonl_path=tmp_path / "metrics.jsonl",
     device="cpu",
-    master_parameter_store=master_store,
+    max_resident_parameter_bytes=1024,
   )
 
   assert len(calls) == 1
@@ -1522,7 +1544,7 @@ def test_qwen_schedule_runs_one_segment_without_train_windows(monkeypatch, tmp_p
   assert calls[0]["metrics_target_steps"] == 8
   assert calls[0]["runtime"] is runtime
   assert len(builds) == 1
-  assert builds[0]["master_parameter_store"] is master_store
+  assert builds[0]["max_resident_parameter_bytes"] == 1024
   assert runtime.closed is True
   assert result.total_steps == 8
   assert len(result.step_results) == 1
@@ -1565,10 +1587,11 @@ def test_qwen_schedule_splits_only_at_epoch_and_fixed_save_boundaries(monkeypatc
     epoch_steps=5,
     initial_completed_epochs=1,
     initial_epoch_step=2,
+    max_resident_parameter_bytes=1024,
     on_epoch_complete=completed_epochs.append,
     fixed_step_save_interval_steps=3,
-    on_fixed_step_complete=lambda epoch, epoch_step, global_step, cache_state: fixed_saves.append(
-      (epoch, epoch_step, global_step, cache_state)
+    on_fixed_step_complete=lambda epoch, epoch_step, global_step, cache_state, backbone_store: fixed_saves.append(
+      (epoch, epoch_step, global_step, cache_state, backbone_store)
     ),
     use_continuous_cache_adapter=True,
   )
@@ -1581,7 +1604,7 @@ def test_qwen_schedule_splits_only_at_epoch_and_fixed_save_boundaries(monkeypatc
   assert len(builds) == 1
   assert runtime.closed is True
   assert all("train_window_index" not in call for call in calls)
-  assert fixed_saves == [(1, 4, 9, states[0])]
+  assert fixed_saves == [(1, 4, 9, states[0], runtime.backbone_store)]
   assert completed_epochs == [2]
   assert len(result.step_results) == 3
 
@@ -1617,6 +1640,7 @@ def test_qwen_schedule_does_not_split_at_epoch_without_epoch_callback(monkeypatc
     metrics_jsonl_path=tmp_path / "metrics.jsonl",
     device="cpu",
     epoch_steps=1,
+    max_resident_parameter_bytes=1024,
     on_epoch_complete=None,
   )
 
@@ -1626,6 +1650,41 @@ def test_qwen_schedule_does_not_split_at_epoch_without_epoch_callback(monkeypatc
   assert runtime.closed is True
   assert result.total_steps == 3
   assert len(result.step_results) == 1
+
+
+def test_pinned_transfer_account_uses_actual_resident_optimizer_buffers():
+  master_store = CpuMasterParameterStore.from_model(FakeBackboneParameterRoot(), dtype=torch.float32)
+  schedule = TrainingScheduleConfig(
+    num_layers=4,
+    resident_bucket_slots=2,
+    checkpoint_recompute_layers=1,
+    layer_types=("linear_attention",) * 4,
+  )
+  resident_optimizer = SimpleNamespace(
+    gradient_bucket_storages={
+      0: torch.empty(3, dtype=torch.bfloat16),
+      1: torch.empty(5, dtype=torch.bfloat16),
+    },
+    reload_staging_bucket_storages={
+      0: torch.empty(7, dtype=torch.float16),
+    },
+  )
+
+  account = _pinned_transfer_buffer_account(
+    master_store,
+    schedule,
+    resident_optimizer=resident_optimizer,
+  )
+
+  assert account.resident_gradient_bytes == (3 + 5) * 2
+  assert account.resident_reload_stage_bytes == 7 * 2
+  assert account.total_bytes == (
+    account.h2d_stage_bytes
+    + account.resident_gradient_bytes
+    + account.resident_reload_stage_bytes
+    + account.metadata_bytes
+  )
+  assert account.future_reserve_bytes == account.h2d_stage_bytes + account.metadata_bytes
 
 
 def test_qwen_train_loop_uses_shared_master_store_for_manager_and_optimizer(monkeypatch, tmp_path):
@@ -1643,7 +1702,6 @@ def test_qwen_train_loop_uses_shared_master_store_for_manager_and_optimizer(monk
 
   def fake_build_manager(*args, **kwargs):
     captured["override_store"] = kwargs["override_store"]
-    captured["use_parameter_transfer_slots"] = kwargs["use_parameter_transfer_slots"]
     captured["parameter_transfer_pool"] = kwargs["parameter_transfer_pool"]
     return FakeClosableManager()
 
@@ -1661,6 +1719,7 @@ def test_qwen_train_loop_uses_shared_master_store_for_manager_and_optimizer(monk
   monkeypatch.setattr(training_mod.GuiVLAModel, "from_config_on_meta", staticmethod(fake_from_config_on_meta))
   patch_fake_lora_attachment(monkeypatch)
   monkeypatch.setattr(training_mod, "load_qwen_non_backbone_resident", fake_load_non_backbone)
+  patch_fake_backbone_loader(monkeypatch, master_store)
   monkeypatch.setattr(training_mod, "build_qwen_safetensors_multi_resident_manager", fake_build_manager)
   monkeypatch.setattr(training_mod, "_qwen_train_step_once", fake_train_step)
 
@@ -1671,12 +1730,10 @@ def test_qwen_train_loop_uses_shared_master_store_for_manager_and_optimizer(monk
     metrics_jsonl_path=tmp_path / "metrics.jsonl",
     device="cpu",
     dtype=torch.float32,
-    master_parameter_store=master_store,
-    use_parameter_transfer_slots=True,
+    max_resident_parameter_bytes=1024,
   )
 
   assert captured["override_store"] is master_store
-  assert captured["use_parameter_transfer_slots"] is True
   assert captured["parameter_transfer_pool"] is not None
   assert captured["backbone_optimizer"] is None
   assert torch.allclose(master_store.tensor(layer0_name), before)
@@ -1717,6 +1774,7 @@ def test_qwen_train_loop_can_pass_continuous_cache_adapter_to_train_step(monkeyp
   monkeypatch.setattr(training_mod.GuiVLAModel, "from_config_on_meta", staticmethod(fake_from_config_on_meta))
   patch_fake_lora_attachment(monkeypatch)
   monkeypatch.setattr(training_mod, "load_qwen_non_backbone_resident", fake_load_non_backbone)
+  patch_fake_backbone_loader(monkeypatch, master_store)
   monkeypatch.setattr(training_mod, "build_qwen_safetensors_multi_resident_manager", fake_build_manager)
   monkeypatch.setattr(training_mod, "build_qwen_continuous_cache_adapter", fake_build_cache)
   monkeypatch.setattr(training_mod, "_qwen_train_step_once", fake_train_step)
@@ -1728,7 +1786,7 @@ def test_qwen_train_loop_can_pass_continuous_cache_adapter_to_train_step(monkeyp
     metrics_jsonl_path=tmp_path / "metrics.jsonl",
     device="cpu",
     dtype=torch.float32,
-    master_parameter_store=master_store,
+    max_resident_parameter_bytes=1024,
     use_continuous_cache_adapter=True,
     continuous_cache_block_size_tokens=16,
   )
@@ -1767,6 +1825,7 @@ def test_qwen_train_loop_always_trains_resident_non_backbone_without_history(mon
   monkeypatch.setattr(training_mod.GuiVLAModel, "from_config_on_meta", staticmethod(fake_from_config_on_meta))
   patch_fake_lora_attachment(monkeypatch)
   monkeypatch.setattr(training_mod, "load_qwen_non_backbone_resident", fake_load_non_backbone)
+  patch_fake_backbone_loader(monkeypatch, master_store)
   monkeypatch.setattr(training_mod, "build_qwen_safetensors_multi_resident_manager", lambda *args, **kwargs: FakeClosableManager())
   monkeypatch.setattr(training_mod, "_qwen_train_step_once", fake_train_step)
 
@@ -1777,7 +1836,7 @@ def test_qwen_train_loop_always_trains_resident_non_backbone_without_history(mon
     metrics_jsonl_path=tmp_path / "metrics.jsonl",
     device="cpu",
     dtype=torch.float32,
-    master_parameter_store=master_store,
+    max_resident_parameter_bytes=1024,
     resident_training_state=resident_state,
   )
 
@@ -1861,6 +1920,7 @@ def test_qwen_train_loop_prepares_nonzero_session_prefix_before_cache_train_step
   monkeypatch.setattr(training_mod.GuiVLAModel, "from_config_on_meta", staticmethod(fake_from_config_on_meta))
   patch_fake_lora_attachment(monkeypatch)
   monkeypatch.setattr(training_mod, "load_qwen_non_backbone_resident", fake_load_non_backbone)
+  patch_fake_backbone_loader(monkeypatch, master_store)
   monkeypatch.setattr(training_mod, "build_qwen_safetensors_multi_resident_manager", lambda *args, **kwargs: FakeClosableManager())
   monkeypatch.setattr(training_mod, "_prepare_qwen_session_continuous_cache_training_batch", fake_prepare_cache_batch)
   monkeypatch.setattr(training_mod, "_qwen_train_step_once", fake_train_step)
@@ -1872,8 +1932,8 @@ def test_qwen_train_loop_prepares_nonzero_session_prefix_before_cache_train_step
     metrics_jsonl_path=tmp_path / "metrics.jsonl",
     device="cpu",
     dtype=torch.float32,
-    master_parameter_store=master_store,
     text_pair_cycler=PrefixBatchCycler(),
+    max_resident_parameter_bytes=1024,
     use_continuous_cache_adapter=True,
     continuous_cache_block_size_tokens=16,
   )
@@ -1916,10 +1976,8 @@ def test_qwen_train_loop_passes_qat_post_materialize_hook(monkeypatch, tmp_path)
     return fake_resident_non_backbone_store(model)
 
   def fake_load_frozen_backbone_store(*args, **kwargs):
-    source = torch.nn.Module()
-    source.weight = torch.nn.Parameter(torch.ones(2, 2))
-    store = CpuMasterParameterStore.from_model(source, dtype=torch.float32)
-    stats = SimpleNamespace(total_params=4, tensor_count=1, layer_indices=(0, 1))
+    store = CpuMasterParameterStore.from_model(FakeBackboneParameterRoot(), dtype=torch.float32)
+    stats = SimpleNamespace(total_params=store.summary().total_params, tensor_count=len(store.names), layer_indices=(0, 1))
     return store, stats
 
   def fake_build_manager(*args, **kwargs):
@@ -1952,6 +2010,7 @@ def test_qwen_train_loop_passes_qat_post_materialize_hook(monkeypatch, tmp_path)
     metrics_jsonl_path=tmp_path / "metrics.jsonl",
     device="cpu",
     dtype=torch.float32,
+    max_resident_parameter_bytes=1024,
   )
 
   assert captured["post_materialize"] is not None
@@ -1968,10 +2027,8 @@ def test_qwen_train_loop_writes_profile_metrics_when_enabled(monkeypatch, tmp_pa
     return fake_resident_non_backbone_store(model)
 
   def fake_load_frozen_backbone_store(*args, **kwargs):
-    source = torch.nn.Module()
-    source.weight = torch.nn.Parameter(torch.ones(2, 2))
-    store = CpuMasterParameterStore.from_model(source, dtype=torch.float32)
-    stats = SimpleNamespace(total_params=4, tensor_count=1, layer_indices=(0,))
+    store = CpuMasterParameterStore.from_model(FakeBackboneParameterRoot(), dtype=torch.float32)
+    stats = SimpleNamespace(total_params=store.summary().total_params, tensor_count=len(store.names), layer_indices=(0, 1))
     return store, stats
 
   def fake_train_step(*, cpu_optimizer, **kwargs):
@@ -2014,6 +2071,7 @@ def test_qwen_train_loop_writes_profile_metrics_when_enabled(monkeypatch, tmp_pa
     metrics_jsonl_path=tmp_path / "metrics.jsonl",
     device="cpu",
     dtype=torch.float32,
+    max_resident_parameter_bytes=1024,
   )
 
   records = load_training_metrics_jsonl(tmp_path / "metrics.jsonl")

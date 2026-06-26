@@ -28,6 +28,8 @@ FULL_STEP_CHECKPOINT = "full_step_checkpoint"
 FULL_PRODUCTION_MODEL = "full_production_model"
 # 所有允许的全量 artifact 类型。
 FULL_ARTIFACT_TYPES = {FULL_EPOCH_CHECKPOINT, FULL_STEP_CHECKPOINT, FULL_PRODUCTION_MODEL}
+# 生产导出默认 safetensors shard 上限；避免把 100GB 级模型一次塞进单个文件和内存字典。
+DEFAULT_HF_SHARD_MAX_BYTES = 4 * 1024 ** 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,6 +129,100 @@ def save_parameter_store_safetensors(
   tmp_path.replace(resolved)
   # 返回最终路径。
   return resolved
+
+
+def save_parameter_store_hf_folder(
+  model_dir: str | Path,
+  store: CpuMasterParameterStore,
+  *,
+  name_mapping: QwenWeightNameMapping | None = None,
+  max_shard_bytes: int = DEFAULT_HF_SHARD_MAX_BYTES,
+) -> tuple[Path, ...]:
+  # resolved_dir 是 HuggingFace 风格模型目录，权重分片和 index 都写在这里。
+  resolved_dir = Path(model_dir)
+  # 不允许保存空 store。
+  if not store.names:
+    raise ValueError("cannot save an empty parameter store")
+  # shard 上限必须为正。
+  if max_shard_bytes <= 0:
+    raise ValueError("max_shard_bytes must be positive")
+  # 确保目录存在。
+  resolved_dir.mkdir(parents=True, exist_ok=True)
+  # mapping 为空时保持 store 内部名；生产 Qwen 导出会传 DEFAULT_QWEN_WEIGHT_NAME_MAPPING。
+  mapping = name_mapping
+  # output_names 保存 store 参数名到 safetensors/HF 权重名的映射。
+  output_names: dict[str, str] = {}
+  # seen_names 用于拒绝映射后的重名。
+  seen_names: set[str] = set()
+  # total_size 累计所有权重的原始字节数，写入 index metadata。
+  total_size = 0
+  # shards 是按 max_shard_bytes 切好的 store 参数名分组。
+  shards: list[list[str]] = []
+  # current_names 是当前 shard 内参数名。
+  current_names: list[str] = []
+  # current_bytes 是当前 shard 估计字节数。
+  current_bytes = 0
+  # 按 store 的 bucket/执行顺序遍历，保持 index 和分片内部顺序稳定。
+  for name in store.names:
+    # output_name 是最终写入 safetensors 的 key；Qwen 参数剥离 qwen.，GUI 自有参数保持原名。
+    output_name = mapping.external_name_from_model_parameter(name) if mapping is not None else name
+    # safetensors key 不允许重复。
+    if output_name in seen_names:
+      raise ValueError(f"duplicate exported parameter name: {output_name}")
+    seen_names.add(output_name)
+    output_names[name] = output_name
+    # tensor_bytes 使用 CPU master 当前 dtype 估算。
+    tensor = store.tensor(name)
+    tensor_bytes = int(tensor.numel()) * int(tensor.element_size())
+    total_size += tensor_bytes
+    # 当前 shard 非空且加入该 tensor 会超限时，先关闭当前 shard。
+    if current_names and current_bytes + tensor_bytes > max_shard_bytes:
+      shards.append(current_names)
+      current_names = []
+      current_bytes = 0
+    # 单个 tensor 超过 max_shard_bytes 时允许单独成 shard。
+    current_names.append(name)
+    current_bytes += tensor_bytes
+  # 写入最后一个 shard。
+  if current_names:
+    shards.append(current_names)
+  # shard_count 用于生成 HuggingFace 常见文件名。
+  shard_count = len(shards)
+  # weight_map 记录每个 safetensors key 属于哪个 shard 文件。
+  weight_map: dict[str, str] = {}
+  # written_paths 收集 index 和全部 shard 路径。
+  written_paths: list[Path] = []
+  # 逐 shard 保存，单次内存峰值受 max_shard_bytes 约束。
+  for shard_index, names in enumerate(shards, start=1):
+    # 单 shard 也使用分片命名，保证所有导出目录格式一致。
+    shard_name = f"model-{shard_index:05d}-of-{shard_count:05d}.safetensors"
+    shard_path = resolved_dir / shard_name
+    # tensors 是当前 shard 要写入的 CPU contiguous tensor 字典。
+    tensors = {
+      output_names[name]: store.tensor(name).detach().cpu().contiguous()
+      for name in names
+    }
+    # 更新 weight_map。
+    for output_name in tensors:
+      weight_map[output_name] = shard_name
+    # tmp_path 用于原子写入 shard。
+    tmp_path = shard_path.with_suffix(shard_path.suffix + ".tmp")
+    save_file(tensors, tmp_path, metadata={"format": "pt"})
+    tmp_path.replace(shard_path)
+    written_paths.append(shard_path)
+  # index_payload 对齐 HuggingFace safetensors index 基本格式。
+  index_payload = {
+    "metadata": {
+      "total_size": total_size,
+      "format": "pt",
+    },
+    "weight_map": dict(sorted(weight_map.items())),
+  }
+  # 写入 model.safetensors.index.json。
+  index_path = resolved_dir / "model.safetensors.index.json"
+  _atomic_json_save(index_payload, index_path)
+  # 返回 index + shard 路径，供 artifact manifest 验证目录完整性。
+  return (index_path, *written_paths)
 
 
 def save_tensor_state_safetensors(path: str | Path, state: dict[str, Any]) -> Path:

@@ -12,8 +12,8 @@ class QwenWeightNameMapping:
     model_prefix: str = "qwen."
 
     # qwen_visual_resident_prefix 是项目 resident ModuleDict/state_dict 中的视觉塔前缀。
-    # 例如 _build_resident_non_backbone_modules() 把 model.qwen.model.visual 挂成
-    # modules["qwen_visual"]，所以保存到 gui_resident_modules.safetensors 后名字是 qwen_visual.*。
+    # 例如 _build_resident_non_backbone_modules() 把 model.qwen.model.visual 挂成 modules["qwen_visual"]。
+    # resident module state 中的名字是 qwen_visual.*，导出完整模型时要映射回 Qwen 参数名。
     qwen_visual_resident_prefix: str = "qwen_visual."
 
     # qwen_visual_external_prefix 是外部/base Qwen safetensors 中同一视觉塔的原始前缀。
@@ -39,7 +39,7 @@ class QwenWeightNameMapping:
         return model_name
 
     def resident_qwen_visual_name_to_model_parameter(self, resident_name: str) -> str | None:
-        # resident_name 来自 gui_resident_modules.safetensors，例如 qwen_visual.patch_embed.proj.weight。
+        # resident_name 来自 resident module state，例如 qwen_visual.patch_embed.proj.weight。
         # 它表示“训练后的 resident 视觉塔参数”，不是 base safetensors 中的原始名字。
         resident_name = str(resident_name)
 

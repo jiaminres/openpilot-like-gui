@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
+import logging
 import os
 from pathlib import Path
 from time import perf_counter
@@ -22,6 +23,7 @@ from guipilot.training.safetensors_manifest import (
 from guipilot.training.schedule import LayerWindow, TrainingScheduleConfig
 
 
+LOG = logging.getLogger("guipilot.training")
 WindowStoreFactory = Callable[[LayerWindow], tuple[CpuMasterParameterStore, LayerWindowLoadPlan | None]]
 PostMaterializeHook = Callable[[nn.Module, LayerWindow, tuple[str, ...]], None]
 
@@ -58,8 +60,8 @@ class ActiveResidentWindow:
   plan: LayerWindowLoadPlan | None
   # stats 保存当前窗口的加载、驻留、同步和释放统计。
   stats: ResidentWindowStats
-  # transfer_pool 是 H2D 参数 slot pool；非 transfer-slot 路径为 None。
-  transfer_pool: LayerParameterTransferPool | None = None
+  # transfer_pool 是 H2D 参数 slot pool；冻结主干生产路径必须通过 slot pool 绑定参数 view。
+  transfer_pool: LayerParameterTransferPool
   # transfer_results 记录本窗口每层 H2D 的 ready event 和 slot 信息。
   transfer_results: tuple[LayerParameterTransferResult, ...] = ()
 
@@ -106,7 +108,7 @@ def _bucket_live_trace_enabled() -> bool:
 def _bucket_live_trace(message: str) -> None:
   # bucket trace 用于定位 H2D/slot/event 阻塞点。
   if _bucket_live_trace_enabled():
-    print(f"[bucket-live] {message}", flush=True)
+    LOG.debug("[bucket-live] %s", message)
 
 
 class LayerWindowResidentManager:
@@ -122,7 +124,6 @@ class LayerWindowResidentManager:
     dtype: torch.dtype = torch.bfloat16,
     non_blocking: bool = True,
     post_materialize: PostMaterializeHook | None = None,
-    use_parameter_transfer_slots: bool = False,
     parameter_transfer_pool: LayerParameterTransferPool | None = None,
   ) -> None:
     # schedule 定义窗口大小、层数和轮转策略。
@@ -137,12 +138,10 @@ class LayerWindowResidentManager:
     self.device = _resolve_device(device)
     # dtype 是 materialize 到模型设备的参数 dtype。
     self.dtype = dtype
-    # non_blocking 控制普通 load_to_model/sync_from_model 是否尝试异步 copy。
+    # non_blocking 只保留给 sync_from_model 等通用接口；冻结主干 H2D 必走 transfer pool。
     self.non_blocking = non_blocking
     # post_materialize 可在参数加载后执行 QAT 等处理。
     self.post_materialize = post_materialize
-    # use_parameter_transfer_slots 控制是否通过 H2D slot pool 加载参数。
-    self.use_parameter_transfer_slots = use_parameter_transfer_slots
     # parameter_transfer_pool 是可复用的外部 H2D slot pool。
     self.parameter_transfer_pool = parameter_transfer_pool
     # _active 保存当前唯一驻留窗口。
@@ -202,34 +201,18 @@ class LayerWindowResidentManager:
     transfer_pool: LayerParameterTransferPool | None = None
     # transfer_results 保存本窗口每层 H2D 结果。
     transfer_results: tuple[LayerParameterTransferResult, ...] = ()
-    # transfer slot 路径按层加载到 slot storage。
-    if self.use_parameter_transfer_slots:
-      # _load_store_with_transfer_slots 会绑定模型参数到 slot view。
-      transfer_pool, transfer_results = _load_store_with_transfer_slots(
-        self.model,
-        store,
-        window,
-        device=self.device,
-        transfer_pool=self.parameter_transfer_pool,
-      )
-    # 普通路径直接把 store 中所有参数 load_to_model。
-    else:
-      # store.load_to_model 会把 CPU master 复制到目标 device/dtype。
-      store.load_to_model(
-        self.model,
-        store.names,
-        device=self.device,
-        dtype=self.dtype,
-        non_blocking=self.non_blocking,
-      )
+    # _load_store_with_transfer_slots 会把冻结主干 bucket 装入 GPU/CPU slot 并绑定模型参数 view。
+    transfer_pool, transfer_results = _load_store_with_transfer_slots(
+      self.model,
+      store,
+      window,
+      device=self.device,
+      transfer_pool=self.parameter_transfer_pool,
+    )
     # post_materialize 钩子在参数进入模型设备后执行。
     if self.post_materialize is not None:
       # 钩子可对当前 window 的工作副本做量化/修补。
       self.post_materialize(self.model, window, store.names)
-    # 普通 CUDA 路径显式同步，保证统计和状态真实完成。
-    if self.device.type == "cuda" and not self.use_parameter_transfer_slots:
-      # transfer slot 路径由 ready_event 控制，不在这里全局同步。
-      torch.cuda.synchronize(self.device)
     # materialize_seconds 是 materialize 阶段耗时。
     materialize_seconds = perf_counter() - materialize_started
 
@@ -339,7 +322,6 @@ class MultiLayerWindowResidentManager:
     dtype: torch.dtype = torch.bfloat16,
     non_blocking: bool = True,
     post_materialize: PostMaterializeHook | None = None,
-    use_parameter_transfer_slots: bool = False,
     parameter_transfer_pool: LayerParameterTransferPool | None = None,
   ) -> None:
     # schedule 定义所有 layer window。
@@ -354,12 +336,10 @@ class MultiLayerWindowResidentManager:
     self.device = _resolve_device(device)
     # dtype 是 materialize 到设备时使用的参数 dtype。
     self.dtype = dtype
-    # non_blocking 控制普通 copy 是否非阻塞。
+    # non_blocking 只保留给 sync/evict 等通用接口；冻结主干 H2D 必走 transfer pool。
     self.non_blocking = non_blocking
     # post_materialize 是参数加载后的钩子。
     self.post_materialize = post_materialize
-    # use_parameter_transfer_slots 控制是否走 H2D slot pool。
-    self.use_parameter_transfer_slots = use_parameter_transfer_slots
     # parameter_transfer_pool 是共享 H2D slot pool。
     self.parameter_transfer_pool = parameter_transfer_pool
     # _active 保存已经 ready 且可参与计算的窗口。
@@ -386,12 +366,12 @@ class MultiLayerWindowResidentManager:
 
   @property
   def prefetch_enabled(self) -> bool:
-    # 只有启用 transfer slots 且提供共享 pool 时才能真正预取。
-    return self.use_parameter_transfer_slots and self.parameter_transfer_pool is not None
+    # 只有提供共享 pool 时才能跨窗口预取；没有共享 pool 时 materialize 会创建临时 slot pool。
+    return self.parameter_transfer_pool is not None
 
   @property
   def supports_lazy_parameter_buckets(self) -> bool:
-    return self.use_parameter_transfer_slots and self.parameter_transfer_pool is not None
+    return self.parameter_transfer_pool is not None
 
   def lazy_parameter_window(
     self,
@@ -403,9 +383,8 @@ class MultiLayerWindowResidentManager:
 
   @property
   def free_parameter_transfer_slots(self) -> int:
-    # 没有共享 pool 时视为 0。
+    # 没有共享 pool 时视为 0，表示不能进行跨 bucket lazy prefetch。
     if self.parameter_transfer_pool is None:
-      # 普通 materialize 路径不暴露 transfer slot 数。
       return 0
     # 返回共享 H2D 参数 slot 的空闲数。
     return self.parameter_transfer_pool.free_parameter_slots
@@ -487,35 +466,19 @@ class MultiLayerWindowResidentManager:
     transfer_pool: LayerParameterTransferPool | None = None
     # transfer_results 记录每层 transfer result。
     transfer_results: tuple[LayerParameterTransferResult, ...] = ()
-    # transfer slot 路径按层加载并等待 ready。
-    if self.use_parameter_transfer_slots:
-      # wait_for_ready=True 表示 materialize_window 返回前 H2D 已完成。
-      transfer_pool, transfer_results = _load_store_with_transfer_slots(
-        self.model,
-        store,
-        window,
-        device=self.device,
-        transfer_pool=self.parameter_transfer_pool,
-        wait_for_ready=True,
-      )
-    # 普通路径一次性 load_to_model。
-    else:
-      # 将当前窗口所有参数加载到模型设备。
-      store.load_to_model(
-        self.model,
-        store.names,
-        device=self.device,
-        dtype=self.dtype,
-        non_blocking=self.non_blocking,
-      )
+    # wait_for_ready=True 表示 materialize_window 返回前 H2D 已完成。
+    transfer_pool, transfer_results = _load_store_with_transfer_slots(
+      self.model,
+      store,
+      window,
+      device=self.device,
+      transfer_pool=self.parameter_transfer_pool,
+      wait_for_ready=True,
+    )
     # 执行 post_materialize 钩子。
     if self.post_materialize is not None:
       # 钩子可以对当前 window working copy 做 QAT 等处理。
       self.post_materialize(self.model, window, store.names)
-    # 普通 CUDA 路径同步确保 materialize 完成。
-    if self.device.type == "cuda" and not self.use_parameter_transfer_slots:
-      # transfer slot 路径由 result ready event 控制。
-      torch.cuda.synchronize(self.device)
     # materialize_seconds 是 materialize 耗时。
     materialize_seconds = perf_counter() - materialize_started
 
@@ -566,7 +529,7 @@ class MultiLayerWindowResidentManager:
     # 预取需要 shared transfer pool。
     if not self.prefetch_enabled:
       # 没有 transfer slot pool 无法异步预取。
-      raise RuntimeError("Layer prefetch requires use_parameter_transfer_slots=True and a shared transfer pool")
+      raise RuntimeError("Layer prefetch requires a shared parameter transfer pool")
 
     # 加载 CPU master store。
     load_started = perf_counter()
@@ -1066,7 +1029,6 @@ def build_qwen_safetensors_resident_manager(
   device: torch.device | str = "cuda",
   dtype: torch.dtype = torch.bfloat16,
   post_materialize: PostMaterializeHook | None = None,
-  use_parameter_transfer_slots: bool = False,
   parameter_transfer_pool: LayerParameterTransferPool | None = None,
 ) -> LayerWindowResidentManager:
   # manifest 描述 Qwen safetensors 内每个参数的文件和层归属。
@@ -1079,7 +1041,6 @@ def build_qwen_safetensors_resident_manager(
     device=device,
     dtype=dtype,
     post_materialize=post_materialize,
-    use_parameter_transfer_slots=use_parameter_transfer_slots,
     parameter_transfer_pool=parameter_transfer_pool,
   )
 
@@ -1093,7 +1054,6 @@ def build_qwen_safetensors_multi_resident_manager(
   dtype: torch.dtype = torch.bfloat16,
   override_store: CpuMasterParameterStore | None = None,
   post_materialize: PostMaterializeHook | None = None,
-  use_parameter_transfer_slots: bool = False,
   parameter_transfer_pool: LayerParameterTransferPool | None = None,
 ) -> MultiLayerWindowResidentManager:
   # manifest 描述 Qwen safetensors 参数布局。
@@ -1106,7 +1066,6 @@ def build_qwen_safetensors_multi_resident_manager(
     device=device,
     dtype=dtype,
     post_materialize=post_materialize,
-    use_parameter_transfer_slots=use_parameter_transfer_slots,
     parameter_transfer_pool=parameter_transfer_pool,
   )
 

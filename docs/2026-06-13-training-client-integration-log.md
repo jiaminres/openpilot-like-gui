@@ -13744,3 +13744,161 @@ Manual stop result:
   about `29.908GiB`.
 - After stopping, `nvidia-smi` reported about `344MiB` GPU memory used, meaning
   the training CUDA allocation was released.
+
+## 2026-06-25 transfer pool hard path and model folder checkpoint format
+
+Confirmed production constraint:
+
+- Frozen Qwen backbone parameters must use the shared parameter transfer pool.
+- The old branch that allowed disabling `parameter_transfer_pool` and falling
+  back to direct `load_to_model()` materialization is no longer a production
+  path.
+- Frozen backbone H2D is therefore always bucket/slot based, with rolling
+  transfer storage managed by the resident window runtime.
+
+Confirmed model source and resume rule:
+
+- Training accepts one `model_path` only.
+- If `model_path` points to the original Qwen3.6 folder, the run starts from the
+  base model.
+- If `model_path` points to a previous training artifact folder, the run resumes
+  from that folder.
+- The separate `backbone_weight_path` / `resume-from` style weight source is
+  removed from the production path to avoid mixed source semantics.
+
+Confirmed exported artifact format:
+
+- A saved production artifact is a complete HuggingFace-style model folder.
+- It writes `model.safetensors.index.json` plus `model-xxxxx-of-yyyyy.safetensors`
+  shards.
+- The folder contains frozen backbone weights, trained resident non-backbone
+  weights, LoRA weights, Qwen native visual weights, openpilot_like memory
+  encoder weights, and memory bridge weights.
+- The old split files `qwen_model.safetensors` and
+  `gui_resident_modules.safetensors` are no longer produced by the production
+  save path.
+- Metadata/tokenizer/config side files are copied into the artifact folder so
+  the same folder can be passed back as the next `model_path`.
+
+Validation after the change:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest `
+  tests\test_resident_window.py `
+  tests\test_qwen_lora_resident_training.py `
+  tests\test_training_cli.py `
+  tests\test_production_checkpoint.py `
+  tests\test_non_backbone.py `
+  tests\test_safetensors_manifest.py `
+  tests\test_qwen_lora.py -q
+```
+
+Result:
+
+- `117 passed`.
+- Only existing Torch JIT deprecation warnings were reported.
+
+## 2026-06-26 explicit resident parameter budget
+
+Confirmed production constraint:
+
+- Production training must explicitly provide the frozen-backbone resident
+  parameter budget.
+- `max_resident_parameter_bytes` must be positive.
+- `--max-resident-parameter-gb 0` / `None` no longer means automatic resident
+  slot derivation.
+- The old default 8GiB auto-resident branch was removed from the production
+  schedule derivation path.
+
+Implementation rule:
+
+- Resident bucket slots are derived from the user-provided maximum resident
+  parameter bytes and the actual frozen-backbone bucket layout.
+- If the configured budget cannot hold the largest single current-layer
+  execution window, startup fails immediately.
+- Tests and GUI command construction must pass an explicit positive resident
+  parameter budget for real training runs.
+
+## 2026-06-26 resident buffer accounting from optimizer storage
+
+Confirmed production constraint:
+
+- Resident trainable gradient buffer size must not be estimated from LoRA rank.
+- Resident reload staging buffer size must not be estimated from LoRA rank.
+- `CpuResidentNonBackboneOptimizer` creates both buffers before frozen-backbone
+  pinned host parameter planning.
+- Pinned planning now reads the actual allocated optimizer bucket storages:
+  `gradient_bucket_storages` and `reload_staging_bucket_storages`.
+
+Implementation rule:
+
+- Frozen-backbone H2D staging capacity is still derived from the scheduled
+  bucket slots, because that transfer pool is created after pinned host
+  parameter planning.
+- Resident optimizer buffers are already allocated at that point, so they are
+  accounted from real storage bytes and are not subtracted from available RAM a
+  second time when deciding how much frozen backbone memory can be pinned.
+- The training log line now uses `pinned_transfer_buffers_accounted` instead of
+  the old estimated wording.
+
+## 2026-06-26 production CLI logging and pinned frozen parameter budget
+
+Confirmed production constraint:
+
+- Training CLI/runtime output should use the standard `logging` module, not
+  scattered `print` calls.
+- INFO logs should stay concise for interview/demo use: startup configuration,
+  data scale, resume state, save events, derived resident schedule, pinned
+  budget, and final result.
+- Profile and bucket-live diagnostics should use DEBUG logs and only appear
+  when the corresponding debug/profile flags or environment variables are
+  enabled.
+- Stable event message bodies such as `qwen_production_session_train=ok` and
+  `qwen_production_fixed_step_artifact=...` must remain intact so the GUI can
+  continue parsing training status from subprocess output.
+
+Confirmed pinned memory rule:
+
+- `pinned_frozen_parameter_gb` is exposed as `--pinned-frozen-parameter-gb`.
+- Default value is 60GiB, matching the current machine's previously validated
+  pinned frozen-backbone parameter budget.
+- `pinned_frozen_parameter_gb=0` is allowed and means do not pin frozen
+  backbone parameters.
+- No runtime pinned margin is added. If the user configures more pinned memory
+  than Windows/CUDA can allocate, startup should fail clearly and the user
+  should lower `--pinned-frozen-parameter-gb`.
+
+Client integration:
+
+- The training tab passes `--pinned-frozen-parameter-gb` to the CLI.
+- GUI status parsing now searches for the stable event substring because log
+  lines have a timestamp/level prefix.
+- GUI default `training_max_resident_parameter_gb` is 4GiB so production
+  training does not accidentally launch with the invalid zero resident budget.
+
+Validation:
+
+- `python -m py_compile` passed for the training CLI, LoRA resident runtime,
+  resident window manager, and GUI client.
+- `pytest tests/test_training_cli.py tests/test_qwen_lora_resident_training.py
+  tests/test_gui_recorder_app.py -q` passed.
+- CLI dry-run with session1+session2 printed the structured INFO startup
+  summary and included `max_resident_parameter_gb=4` and
+  `pinned_frozen_parameter_gb=60`.
+- `production-session-inspect` confirmed:
+  - `qwen_production_session_count=2`
+  - `qwen_production_keyframe_included_turn_count=19410`
+  - first batch input/label shape `(1, 857)`
+  - first batch native Qwen visual pixel shape `(2880, 1536)`
+- A real one-step CLI smoke run completed without saving test weights:
+  - `loss=14.308409690856934`
+  - `batch_size=4`
+  - `lora_parameter_count=1297612800`
+  - `trainable_parameter_count=3070921008`
+  - `resident_bucket_slots=4`
+  - `prefetch_bucket_slots=3`
+  - `cuda_process_peak_used_bytes=31794155520`
+  - `step_seconds=81.1360594999278`
+  - `train_step_seconds=57.056789099937305`
+- The temporary one-step smoke output directory was deleted after extracting
+  metrics because it was only validation data.

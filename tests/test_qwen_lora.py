@@ -94,6 +94,19 @@ def test_attach_qwen_text_qkv_lora_targets_only_non_moe_qkv_projections():
   assert "qwen.model.language_model.layers.0.mlp.gate_proj.lora_a" not in parameter_names
 
 
+def test_attach_qwen_text_qkv_lora_keeps_lora_parameters_on_meta_device():
+  with torch.device("meta"):
+    model = _FakeGuiVlaRoot()
+
+  attach_qwen_text_qkv_lora(model, rank=2)
+
+  q_proj = model.qwen.model.language_model.layers[0].self_attn.q_proj
+  assert isinstance(q_proj, LoRALinear)
+  assert q_proj.weight.is_meta is True
+  assert q_proj.lora_a.is_meta is True
+  assert q_proj.lora_b.is_meta is True
+
+
 def test_lora_resident_trainability_freezes_base_backbone_and_trains_lora_plus_non_backbone():
   model = _FakeGuiVlaRoot()
   attach_qwen_text_qkv_lora(model, rank=2)

@@ -51,31 +51,32 @@ MOUSE_BUTTON_ORDER = {
 TRAINING_MODE_INCLUDE = "include"
 TRAINING_MODE_EXCLUDE = "exclude"
 TRAINING_MODES = {TRAINING_MODE_INCLUDE, TRAINING_MODE_EXCLUDE}
+DEFAULT_TRAINING_PINNED_FROZEN_PARAMETER_GB = 60.0
 
 
 def training_status_from_output_lines(lines: Sequence[str]) -> str | None:
-  if any(line.startswith("qwen_production_already_complete=True") for line in lines):
+  if any("qwen_production_already_complete=True" in line for line in lines):
     return "Training target already complete"
   for line in reversed(tuple(lines)):
-    if line.startswith("qwen_production_session_train=ok"):
+    if "qwen_production_session_train=ok" in line:
       return "Production session training finished"
-    if line.startswith("qwen_production_session_inspect=ok"):
+    if "qwen_production_session_inspect=ok" in line:
       return "Production session inspect finished"
-    if line.startswith("qwen_production_fixed_step_artifact=finished"):
+    if "qwen_production_fixed_step_artifact=finished" in line:
       if "verified:True" in line:
         return "Full step artifact saved and verified"
       if "verified:False" in line:
         return "Full step artifact saved but not verified"
       return "Full step artifact saved"
-    if line.startswith("qwen_production_fixed_step_artifact=started"):
+    if "qwen_production_fixed_step_artifact=started" in line:
       return "Saving full step artifact"
-    if line.startswith("qwen_production_artifact_export=finished"):
+    if "qwen_production_artifact_export=finished" in line:
       if "verified:True" in line:
         return "Production artifact export finished and verified"
       if "verified:False" in line:
         return "Production artifact export finished but not verified"
       return "Production artifact export finished"
-    if line.startswith("qwen_production_artifact_export=started"):
+    if "qwen_production_artifact_export=started" in line:
       return "Exporting production artifact"
   return None
 
@@ -228,6 +229,7 @@ def build_production_training_command(
   target_epochs: str,
   max_context_tokens: str,
   max_resident_parameter_gb: str,
+  pinned_frozen_parameter_gb: str,
   continuous_cache_block_size_tokens: str,
   micro_batch_size: str,
   supervision_policy: str,
@@ -256,6 +258,8 @@ def build_production_training_command(
     str(max_context_tokens),
     "--max-resident-parameter-gb",
     str(max_resident_parameter_gb),
+    "--pinned-frozen-parameter-gb",
+    str(pinned_frozen_parameter_gb),
     "--continuous-cache-block-size-tokens",
     str(continuous_cache_block_size_tokens),
     "--micro-batch-size",
@@ -331,7 +335,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
   parser.add_argument("--training-target-epochs", type=int, default=None)
   parser.add_argument("--training-metrics-path", type=Path, default=None)
   parser.add_argument("--training-session-dirs", type=str, default=None)
-  parser.add_argument("--training-max-resident-parameter-gb", type=float, default=0.0)
+  parser.add_argument("--training-max-resident-parameter-gb", type=float, default=4.0)
+  parser.add_argument(
+    "--training-pinned-frozen-parameter-gb",
+    type=float,
+    default=DEFAULT_TRAINING_PINNED_FROZEN_PARAMETER_GB,
+  )
   parser.add_argument("--training-full-save-interval-steps", type=int, default=None)
   parser.add_argument("--training-micro-batch-size", type=int, default=None)
   parser.add_argument("--training-gradient-accumulation-steps", type=int, default=None)
@@ -1011,7 +1020,10 @@ def run_desktop_app(args: argparse.Namespace) -> None:
       self.training_output_dir = tk.StringVar(value=str(training_output_dir))
       self.training_target_epochs = tk.StringVar(value=str(args.training_target_epochs or 5))
       self.training_max_context_tokens = tk.StringVar(value="32768")
-      self.training_max_resident_parameter_gb = tk.StringVar(value=str(args.training_max_resident_parameter_gb or 0))
+      self.training_max_resident_parameter_gb = tk.StringVar(value=str(args.training_max_resident_parameter_gb or 4))
+      self.training_pinned_frozen_parameter_gb = tk.StringVar(
+        value=str(args.training_pinned_frozen_parameter_gb or DEFAULT_TRAINING_PINNED_FROZEN_PARAMETER_GB)
+      )
       self.training_full_save_interval_steps = tk.StringVar(value=str(args.training_full_save_interval_steps or 100))
       self.training_learning_rate = tk.StringVar(value="0.00001")
       self.training_continuous_cache_block_size = tk.StringVar(value="128")
@@ -1591,6 +1603,8 @@ def run_desktop_app(args: argparse.Namespace) -> None:
       self._record_entry(advanced, self.training_learning_rate).pack(fill=tk.X, pady=(0, 6))
       self._record_label(advanced, "Max resident params (GB)")
       self._record_entry(advanced, self.training_max_resident_parameter_gb).pack(fill=tk.X, pady=(0, 6))
+      self._record_label(advanced, "Pinned frozen params (GB)")
+      self._record_entry(advanced, self.training_pinned_frozen_parameter_gb).pack(fill=tk.X, pady=(0, 6))
       self._record_label(advanced, "Cache block tokens")
       self._record_entry(advanced, self.training_continuous_cache_block_size).pack(fill=tk.X, pady=(0, 6))
       tk.Checkbutton(
@@ -2026,6 +2040,7 @@ def run_desktop_app(args: argparse.Namespace) -> None:
         target_epochs=self.training_target_epochs.get(),
         max_context_tokens=self.training_max_context_tokens.get(),
         max_resident_parameter_gb=self.training_max_resident_parameter_gb.get(),
+        pinned_frozen_parameter_gb=self.training_pinned_frozen_parameter_gb.get(),
         continuous_cache_block_size_tokens=self.training_continuous_cache_block_size.get(),
         micro_batch_size=self.training_micro_batch_size.get(),
         gradient_accumulation_steps=self.training_gradient_accumulation_steps.get(),

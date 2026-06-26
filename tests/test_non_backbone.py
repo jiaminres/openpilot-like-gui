@@ -4,6 +4,7 @@ import torch
 from safetensors.torch import save_file
 from torch import nn
 
+from guipilot.models.qwen_lora import LoRALinear
 from guipilot.models.qwen_weight_mapping import QwenWeightNameMapping
 from guipilot.training import build_safetensors_manifest, load_non_backbone_resident_from_manifest
 
@@ -126,3 +127,30 @@ def test_load_non_backbone_resident_initializes_missing_gui_local_modules(tmp_pa
   assert model.memory_bridge.weight.is_meta is False
   assert tuple(resident.store.tensor("memory_encoder.weight").shape) == (3, 2)
   assert tuple(resident.store.tensor("memory_bridge.weight").shape) == (2, 3)
+
+
+def test_load_non_backbone_resident_initializes_missing_meta_lora(tmp_path):
+  write_fake_model(tmp_path)
+  manifest = build_safetensors_manifest(tmp_path)
+  model = FakeGuiRoot()
+
+  layer = nn.Module()
+  layer.self_attn = nn.Module()
+  layer.self_attn.q_proj = LoRALinear(nn.Linear(2, 2, bias=False, device="meta"), rank=1)
+  model.qwen.model.language_model.layers = nn.ModuleList([layer])
+
+  resident = load_non_backbone_resident_from_manifest(
+    model,
+    manifest=manifest,
+    device="cpu",
+    dtype=torch.float32,
+  )
+
+  lora_a_name = "qwen.model.language_model.layers.0.self_attn.q_proj.lora_a"
+  lora_b_name = "qwen.model.language_model.layers.0.self_attn.q_proj.lora_b"
+  assert lora_a_name in resident.names
+  assert lora_b_name in resident.names
+  assert model.qwen.model.language_model.layers[0].self_attn.q_proj.lora_a.is_meta is False
+  assert model.qwen.model.language_model.layers[0].self_attn.q_proj.lora_b.is_meta is False
+  assert tuple(resident.store.tensor(lora_a_name).shape) == (1, 2)
+  assert torch.allclose(resident.store.tensor(lora_b_name), torch.zeros((2, 1)))

@@ -12,7 +12,7 @@ from guipilot.capture import GuiInputSnapshot, RecordingSessionWriter
 from guipilot.models.gui_tokens import gui_token_id
 from guipilot.training.parameter_store import CpuMasterParameterStore
 from guipilot.training.cli import build_arg_parser, config_from_args
-from guipilot.training.production_checkpoint import load_parameter_store_safetensors
+from guipilot.training.safetensors_manifest import build_safetensors_manifest, load_cpu_master_store_from_safetensors
 
 
 def test_training_cli_defaults_match_confirmed_plan():
@@ -32,6 +32,7 @@ def test_training_cli_defaults_match_confirmed_plan():
   assert args.qwen_mode == "production-session-train"
   assert args.use_cpu_optimizer is False
   assert config.max_resident_parameter_gb == 0.0
+  assert config.pinned_frozen_parameter_gb == 60.0
   assert args.metrics_jsonl is None
   assert args.debug_profile is False
   assert args.layer_profile is False
@@ -108,10 +109,19 @@ def test_training_cli_rejects_multiple_dataset_sources(tmp_path):
 
 
 def test_training_cli_configures_max_resident_parameter_budget():
-  args = build_arg_parser().parse_args(["--max-resident-parameter-gb", "12.5", "--dry-run"])
+  args = build_arg_parser().parse_args(
+    [
+      "--max-resident-parameter-gb",
+      "12.5",
+      "--pinned-frozen-parameter-gb",
+      "48",
+      "--dry-run",
+    ]
+  )
   config = config_from_args(args)
 
   assert config.max_resident_parameter_gb == 12.5
+  assert config.pinned_frozen_parameter_gb == 48.0
 
 
 def test_training_cli_rejects_cuda_when_torch_is_cpu_only(monkeypatch):
@@ -169,11 +179,6 @@ def test_production_session_train_checks_cuda_before_loading_weights(monkeypatch
   )
   config = config_from_args(args)
   monkeypatch.setattr(cli.torch.cuda, "is_available", lambda: False)
-  monkeypatch.setattr(
-    cli,
-    "_load_production_backbone_master_store",
-    lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("weights should not load")),
-  )
 
   try:
     cli._run_qwen_production_session_train_backend(args, config)
@@ -200,33 +205,21 @@ def test_qwen_production_session_train_uses_shared_master_store(monkeypatch, tmp
       str(output_dir),
       "--device",
       "cpu",
+      "--max-resident-parameter-gb",
+      "4",
       "--max-steps",
       "0",
     ]
   )
   config = config_from_args(args)
-  fake_store = object()
-  resident_path = output_dir / "epoch-000001" / "gui_resident_modules.safetensors"
-  cli.save_tensor_state_safetensors(
-    resident_path,
-    {
-      "memory_encoder.weight": torch.ones((2,), dtype=torch.float32),
-      "memory_bridge.weight": torch.ones((3,), dtype=torch.float32) * 2,
-    },
-  )
   fake_artifact = SimpleNamespace(
     artifact_dir=output_dir / "epoch-000001",
     completed_epochs=1,
-    weight_files=(resident_path,),
+    weight_files=(output_dir / "epoch-000001" / "model.safetensors.index.json",),
   )
   captured = {}
 
-  monkeypatch.setattr(
-    cli,
-    "_load_production_backbone_master_store",
-    lambda args, config, *, dtype: (fake_store, "full_artifact", fake_artifact),
-  )
-  monkeypatch.setattr(cli, "_config_with_derived_schedule_for_store", lambda config, master_store: config)
+  monkeypatch.setattr(cli, "_resolve_production_resume_artifact", lambda root: fake_artifact)
   monkeypatch.setattr(cli, "load_qwen_tokenizer_for_gui", lambda model_path: object())
   monkeypatch.setattr(
     cli,
@@ -244,7 +237,7 @@ def test_qwen_production_session_train_uses_shared_master_store(monkeypatch, tmp
 
   output = capsys.readouterr().out
   assert result == 0
-  assert captured["master_parameter_store"] is fake_store
+  assert "backbone_weight_path" not in captured
   assert captured["epoch_steps"] == 3
   assert captured["initial_completed_epochs"] == 1
   assert captured["initial_epoch_step"] == 0
@@ -254,14 +247,11 @@ def test_qwen_production_session_train_uses_shared_master_store(monkeypatch, tmp
   assert captured["fixed_step_save_interval_steps"] == 100
   assert "start_window_index" not in captured
   resident_state = captured["resident_training_state"]
-  assert isinstance(resident_state, dict)
-  assert set(resident_state["module_state"]) == {"memory_encoder.weight", "memory_bridge.weight"}
-  assert resident_state["parameter_count"] == 5
-  assert captured["use_parameter_transfer_slots"] is True
+  assert resident_state == {}
   assert captured["use_continuous_cache_adapter"] is True
   assert captured["continuous_cache_block_size_tokens"] == 128
   assert captured["total_steps"] == 3
-  assert "qwen_production_parameter_source=full_artifact" in output
+  assert "qwen_production_parameter_source=model_path_production_artifact" in output
   assert "qwen_production_resume_completed_epochs=1" in output
   assert "qwen_production_resume_epoch_step=0" in output
   assert "qwen_production_continuous_cache_adapter=True" in output
@@ -284,6 +274,8 @@ def test_qwen_production_session_train_passes_resident_parameter_limit(monkeypat
       str(output_dir),
       "--device",
       "cpu",
+      "--max-resident-parameter-gb",
+      "4",
       "--max-steps",
       "1",
     ]
@@ -306,11 +298,6 @@ def test_qwen_production_session_train_passes_resident_parameter_limit(monkeypat
   master_store = CpuMasterParameterStore.from_model(TinyRoot(), dtype=torch.float32)
   captured = {}
 
-  monkeypatch.setattr(
-    cli,
-    "_load_production_backbone_master_store",
-    lambda args, config, *, dtype: (master_store, "base_model", None),
-  )
   monkeypatch.setattr(cli, "load_qwen_tokenizer_for_gui", lambda model_path: object())
   monkeypatch.setattr(
     cli,
@@ -328,8 +315,9 @@ def test_qwen_production_session_train_passes_resident_parameter_limit(monkeypat
 
   output = capsys.readouterr().out
   assert result == 0
-  assert captured["master_parameter_store"] is master_store
-  assert "resident_bucket_slots:" in output
+  assert "backbone_weight_path" not in captured
+  assert captured["max_resident_parameter_bytes"] == 4 * 1024**3
+  assert captured["pinned_frozen_parameter_bytes"] == 60 * 1024**3
 
 
 def test_qwen_production_session_train_resumes_from_current_epoch_step(monkeypatch, tmp_path):
@@ -349,6 +337,8 @@ def test_qwen_production_session_train_resumes_from_current_epoch_step(monkeypat
       str(output_dir),
       "--device",
       "cpu",
+      "--max-resident-parameter-gb",
+      "4",
       "--max-steps",
       "0",
     ]
@@ -357,7 +347,7 @@ def test_qwen_production_session_train_resumes_from_current_epoch_step(monkeypat
   fake_artifact = SimpleNamespace(
     artifact_dir=output_dir / "step-000000100",
     completed_epochs=1,
-    weight_files=(),
+    weight_files=(output_dir / "step-000000100" / "model.safetensors.index.json",),
     training_state={"current_epoch_step": 2, "global_step": 100},
   )
 
@@ -369,12 +359,7 @@ def test_qwen_production_session_train_resumes_from_current_epoch_step(monkeypat
   fake_cycler = FakeCycler()
   captured = {}
 
-  monkeypatch.setattr(
-    cli,
-    "_load_production_backbone_master_store",
-    lambda args, config, *, dtype: (object(), "full_artifact", fake_artifact),
-  )
-  monkeypatch.setattr(cli, "_config_with_derived_schedule_for_store", lambda config, master_store: config)
+  monkeypatch.setattr(cli, "_resolve_production_resume_artifact", lambda root: fake_artifact)
   monkeypatch.setattr(cli, "_resident_training_state_from_artifact", lambda artifact, *, dtype: {})
   monkeypatch.setattr(cli, "_load_reusable_prefix_state_from_artifact", lambda *args, **kwargs: "restored-cache")
   monkeypatch.setattr(cli, "load_qwen_tokenizer_for_gui", lambda model_path: object())
@@ -414,6 +399,8 @@ def test_qwen_production_session_train_noops_when_target_epoch_already_complete(
       str(output_dir),
       "--device",
       "cpu",
+      "--max-resident-parameter-gb",
+      "4",
       "--max-steps",
       "0",
     ]
@@ -422,16 +409,11 @@ def test_qwen_production_session_train_noops_when_target_epoch_already_complete(
   fake_artifact = SimpleNamespace(
     artifact_dir=output_dir / "epoch-000002",
     completed_epochs=2,
-    weight_files=(),
+    weight_files=(output_dir / "epoch-000002" / "model.safetensors.index.json",),
     training_state={},
   )
 
-  monkeypatch.setattr(
-    cli,
-    "_load_production_backbone_master_store",
-    lambda args, config, *, dtype: (object(), "full_artifact", fake_artifact),
-  )
-  monkeypatch.setattr(cli, "_config_with_derived_schedule_for_store", lambda config, master_store: config)
+  monkeypatch.setattr(cli, "_resolve_production_resume_artifact", lambda root: fake_artifact)
   monkeypatch.setattr(cli, "_resident_training_state_from_artifact", lambda artifact, *, dtype: {})
   monkeypatch.setattr(cli, "load_qwen_tokenizer_for_gui", lambda model_path: object())
   monkeypatch.setattr(
@@ -472,6 +454,8 @@ def test_qwen_production_session_train_normalizes_resume_step_when_session_combo
       str(output_dir),
       "--device",
       "cpu",
+      "--max-resident-parameter-gb",
+      "4",
       "--max-steps",
       "0",
     ]
@@ -480,17 +464,12 @@ def test_qwen_production_session_train_normalizes_resume_step_when_session_combo
   fake_artifact = SimpleNamespace(
     artifact_dir=output_dir / "step-000000010",
     completed_epochs=0,
-    weight_files=(),
+    weight_files=(output_dir / "step-000000010" / "model.safetensors.index.json",),
     training_state={"current_epoch_step": 10, "global_step": 10},
   )
   captured = {}
 
-  monkeypatch.setattr(
-    cli,
-    "_load_production_backbone_master_store",
-    lambda args, config, *, dtype: (object(), "full_artifact", fake_artifact),
-  )
-  monkeypatch.setattr(cli, "_config_with_derived_schedule_for_store", lambda config, master_store: config)
+  monkeypatch.setattr(cli, "_resolve_production_resume_artifact", lambda root: fake_artifact)
   monkeypatch.setattr(cli, "_resident_training_state_from_artifact", lambda artifact, *, dtype: {})
   monkeypatch.setattr(cli, "load_qwen_tokenizer_for_gui", lambda model_path: object())
   monkeypatch.setattr(
@@ -532,6 +511,8 @@ def test_qwen_production_session_train_requires_cache_state_for_mid_epoch_resume
       str(output_dir),
       "--device",
       "cpu",
+      "--max-resident-parameter-gb",
+      "4",
       "--max-steps",
       "1",
     ]
@@ -540,16 +521,11 @@ def test_qwen_production_session_train_requires_cache_state_for_mid_epoch_resume
   fake_artifact = SimpleNamespace(
     artifact_dir=output_dir / "step-000000100",
     completed_epochs=1,
-    weight_files=(),
+    weight_files=(output_dir / "step-000000100" / "model.safetensors.index.json",),
     training_state={"current_epoch_step": 2, "global_step": 100},
   )
 
-  monkeypatch.setattr(
-    cli,
-    "_load_production_backbone_master_store",
-    lambda args, config, *, dtype: (object(), "full_artifact", fake_artifact),
-  )
-  monkeypatch.setattr(cli, "_config_with_derived_schedule_for_store", lambda config, master_store: config)
+  monkeypatch.setattr(cli, "_resolve_production_resume_artifact", lambda root: fake_artifact)
   monkeypatch.setattr(cli, "_resident_training_state_from_artifact", lambda artifact, *, dtype: {})
   monkeypatch.setattr(cli, "_load_reusable_prefix_state_from_artifact", lambda *args, **kwargs: None)
   monkeypatch.setattr(cli, "load_qwen_tokenizer_for_gui", lambda model_path: object())
@@ -586,6 +562,8 @@ def test_qwen_production_session_train_passes_micro_batch_size(monkeypatch, tmp_
       str(output_dir),
       "--device",
       "cpu",
+      "--max-resident-parameter-gb",
+      "4",
     ]
   )
   config = config_from_args(args)
@@ -593,12 +571,6 @@ def test_qwen_production_session_train_passes_micro_batch_size(monkeypatch, tmp_
 
   assert config.sequence.micro_batch_size == 2
 
-  monkeypatch.setattr(
-    cli,
-    "_load_production_backbone_master_store",
-    lambda args, config, *, dtype: (object(), "base_model", None),
-  )
-  monkeypatch.setattr(cli, "_config_with_derived_schedule_for_store", lambda config, master_store: config)
   monkeypatch.setattr(cli, "load_qwen_tokenizer_for_gui", lambda model_path: object())
 
   def fake_cycler(*args, **kwargs):
@@ -622,21 +594,6 @@ def test_qwen_production_session_train_passes_micro_batch_size(monkeypatch, tmp_
 
 
 def test_qwen_production_session_train_omits_static_resource_profile(monkeypatch, tmp_path, capsys):
-  class FakeLanguageModel(nn.Module):
-    def __init__(self):
-      super().__init__()
-      self.layers = nn.ModuleList([nn.Linear(2, 2, bias=False) for _ in range(2)])
-
-  class FakeRoot(nn.Module):
-    def __init__(self):
-      super().__init__()
-      self.language_model = FakeLanguageModel()
-
-  class FakeWrappedQwen(nn.Module):
-    def __init__(self):
-      super().__init__()
-      self.model = FakeRoot()
-
   session_dir = tmp_path / "session"
   output_dir = tmp_path / "out"
   args = build_arg_parser().parse_args(
@@ -653,18 +610,13 @@ def test_qwen_production_session_train_omits_static_resource_profile(monkeypatch
       str(output_dir),
       "--device",
       "cpu",
+      "--max-resident-parameter-gb",
+      "4",
       "--max-steps",
       "1",
     ]
   )
   config = config_from_args(args)
-  store = CpuMasterParameterStore.from_model(FakeWrappedQwen(), dtype=torch.bfloat16)
-
-  monkeypatch.setattr(
-    cli,
-    "_load_production_backbone_master_store",
-    lambda args, config, *, dtype: (store, "base_model", None),
-  )
   monkeypatch.setattr(cli, "load_qwen_tokenizer_for_gui", lambda model_path: object())
   monkeypatch.setattr(
     cli,
@@ -682,107 +634,11 @@ def test_qwen_production_session_train_omits_static_resource_profile(monkeypatch
   output = capsys.readouterr().out
   assert result == 0
   assert "pinned_memory_budget_resolved=" not in output
-  assert "pinned_transfer_buffers_estimated=" not in output
+  assert "pinned_transfer_buffers_accounted=" not in output
   assert "pinned_host_param_budget=" not in output
   assert "cpu_ram_estimated=" not in output
   assert "pinned_ram_allocated=" not in output
   assert "vram_estimated=" not in output
-
-
-def test_pinned_budget_resolution_prints_resolved_cuda_budget(monkeypatch, tmp_path, capsys):
-  class FakeLanguageModel(nn.Module):
-    def __init__(self):
-      super().__init__()
-      self.layers = nn.ModuleList([nn.Linear(2, 2, bias=False) for _ in range(2)])
-
-  class FakeRoot(nn.Module):
-    def __init__(self):
-      super().__init__()
-      self.language_model = FakeLanguageModel()
-
-  class FakeWrappedQwen(nn.Module):
-    def __init__(self):
-      super().__init__()
-      self.model = FakeRoot()
-
-  args = build_arg_parser().parse_args(
-    [
-      "--backend",
-      "qwen",
-      "--qwen-mode",
-      "production-session-train",
-      "--session-dir",
-      str(tmp_path / "session"),
-      "--device",
-      "cuda",
-    ]
-  )
-  config = config_from_args(args)
-  store = CpuMasterParameterStore.from_model(FakeWrappedQwen(), dtype=torch.bfloat16)
-
-  monkeypatch.setattr(cli, "_current_available_cpu_ram_bytes", lambda: 128 * 1024**2)
-
-  budget = cli._resolve_pinned_host_parameter_budget_if_possible(args, config, store)
-
-  output = capsys.readouterr().out
-  assert budget is not None
-  assert "pinned_memory_budget_resolved=mode:auto_capped" in output
-  assert "pinned_transfer_buffers_estimated=" in output
-  assert "pinned_host_param_budget=" in output
-
-
-def test_runtime_pinned_memory_margin_keeps_required_buffers_available():
-  gib = 1024**3
-
-  margin = cli._runtime_pinned_memory_margin_bytes(80 * gib, minimum_required_bytes=16 * gib)
-
-  assert margin == 8 * gib
-  assert cli._runtime_pinned_memory_margin_bytes(20 * gib, minimum_required_bytes=19 * gib) == 1 * gib
-  assert cli._runtime_pinned_memory_margin_bytes(20 * gib, minimum_required_bytes=20 * gib) == 0
-
-
-def test_preferred_pinned_layer_order_follows_backbone_order():
-  args = SimpleNamespace()
-  config = SimpleNamespace(schedule=SimpleNamespace(num_layers=10))
-
-  order = cli._preferred_pinned_layer_order(args, config)
-
-  assert order == tuple(range(10))
-
-
-def test_qwen_production_session_train_applies_pinned_host_param_plan(monkeypatch, capsys):
-  class FakeLanguageModel(nn.Module):
-    def __init__(self):
-      super().__init__()
-      self.layers = nn.ModuleList([nn.Linear(2, 2, bias=False) for _ in range(2)])
-
-  class FakeRoot(nn.Module):
-    def __init__(self):
-      super().__init__()
-      self.language_model = FakeLanguageModel()
-
-  class FakeWrappedQwen(nn.Module):
-    def __init__(self):
-      super().__init__()
-      self.model = FakeRoot()
-
-  store = CpuMasterParameterStore.from_model(FakeWrappedQwen(), dtype=torch.float32)
-  args = SimpleNamespace(device="cuda")
-  config = SimpleNamespace(schedule=SimpleNamespace(num_layers=2))
-  captured = {}
-
-  def fake_pin_by_plan(plan):
-    captured["plan"] = plan
-    return plan
-
-  monkeypatch.setattr(store, "pin_by_plan", fake_pin_by_plan)
-
-  cli._apply_pinned_host_parameter_plan_if_possible(args, config, store, 16)
-
-  output = capsys.readouterr().out
-  assert captured["plan"].pinned_bytes == 0
-  assert len(captured["plan"].names) == 0
-  assert "pinned_host_params_applied=bytes:0,tensors:0" in output
 
 
 def test_qwen_production_session_train_does_not_save_epoch_artifact(monkeypatch, tmp_path, capsys):
@@ -801,18 +657,13 @@ def test_qwen_production_session_train_does_not_save_epoch_artifact(monkeypatch,
       str(output_dir),
       "--device",
       "cpu",
+      "--max-resident-parameter-gb",
+      "4",
     ]
   )
   config = config_from_args(args)
   saved = []
-  pruned = []
 
-  monkeypatch.setattr(
-    cli,
-    "_load_production_backbone_master_store",
-    lambda args, config, *, dtype: (object(), "base_model", None),
-  )
-  monkeypatch.setattr(cli, "_config_with_derived_schedule_for_store", lambda config, master_store: config)
   monkeypatch.setattr(cli, "load_qwen_tokenizer_for_gui", lambda model_path: FakeTokenizer())
   monkeypatch.setattr(
     cli,
@@ -830,14 +681,12 @@ def test_qwen_production_session_train_does_not_save_epoch_artifact(monkeypatch,
 
   monkeypatch.setattr(cli, "train_qwen_lora_resident_schedule", fake_train)
   monkeypatch.setattr(cli, "_save_production_session_artifact", fake_save)
-  monkeypatch.setattr(cli, "prune_verified_epoch_checkpoints", lambda output_dir: pruned.append(output_dir) or ())
 
   result = cli._run_qwen_production_session_train_backend(args, config)
 
   output = capsys.readouterr().out
   assert result == 0
   assert saved == []
-  assert pruned == []
   assert "qwen_production_saved_artifacts=" in output
   assert "qwen_production_saved_artifacts_verified=[]" in output
 
@@ -858,6 +707,8 @@ def test_qwen_production_session_train_fixed_step_callback_saves_step_artifact(m
       str(output_dir),
       "--device",
       "cpu",
+      "--max-resident-parameter-gb",
+      "4",
       "--full-save-interval-steps",
       "10",
     ]
@@ -866,12 +717,6 @@ def test_qwen_production_session_train_fixed_step_callback_saves_step_artifact(m
   saved = []
   pruned = []
 
-  monkeypatch.setattr(
-    cli,
-    "_load_production_backbone_master_store",
-    lambda args, config, *, dtype: (object(), "base_model", None),
-  )
-  monkeypatch.setattr(cli, "_config_with_derived_schedule_for_store", lambda config, master_store: config)
   monkeypatch.setattr(cli, "load_qwen_tokenizer_for_gui", lambda model_path: FakeTokenizer())
   monkeypatch.setattr(
     cli,
@@ -880,7 +725,7 @@ def test_qwen_production_session_train_fixed_step_callback_saves_step_artifact(m
   )
 
   def fake_train(*args, **kwargs):
-    kwargs["on_fixed_step_complete"](0, 10, 10, "cache-state")
+    kwargs["on_fixed_step_complete"](0, 10, 10, "cache-state", "runtime-master-store")
     return FakeQwenLoraResidentScheduleResult(metrics_path=kwargs["metrics_jsonl_path"])
 
   def fake_save(**kwargs):
@@ -901,46 +746,10 @@ def test_qwen_production_session_train_fixed_step_callback_saves_step_artifact(m
   assert saved[0]["global_step"] == 10
   assert saved[0]["epoch_steps"] == 20
   assert saved[0]["reusable_prefix_state"] == "cache-state"
+  assert saved[0]["master_store"] == "runtime-master-store"
   assert pruned and pruned[0][0] == output_dir
   assert "qwen_production_fixed_step_artifact=started,epoch:0,epoch_step:10,step:10" in output
   assert "qwen_production_fixed_step_artifact=finished,epoch:0,epoch_step:10,step:10" in output
-
-
-def test_production_base_model_loads_contiguous_bucket_store_without_resume(monkeypatch, tmp_path):
-  args = build_arg_parser().parse_args(
-    [
-      "--backend",
-      "qwen",
-      "--qwen-mode",
-      "production-session-train",
-      "--session-dir",
-      str(tmp_path / "session"),
-      "--device",
-      "cpu",
-    ]
-  )
-  config = config_from_args(args)
-  loaded = {}
-
-  monkeypatch.setattr(cli, "_resolve_production_resume_artifact", lambda resume_root: None)
-
-  def fake_load(*args, **kwargs):
-    loaded["args"] = args
-    loaded["kwargs"] = kwargs
-    return "bucket-store"
-
-  monkeypatch.setattr(cli, "build_safetensors_manifest", lambda model_path: "manifest")
-  monkeypatch.setattr(cli, "load_cpu_master_store_from_safetensors", fake_load)
-
-  store, source, artifact = cli._load_production_backbone_master_store(args, config, dtype=torch.bfloat16)
-
-  assert store == "bucket-store"
-  assert source == "base_model_bucket_store"
-  assert artifact is None
-  assert loaded["args"] == ("manifest",)
-  assert loaded["kwargs"]["layer_indices"] == range(config.schedule.num_layers)
-  assert loaded["kwargs"]["dtype"] is torch.bfloat16
-  assert loaded["kwargs"]["model_name_prefix"] == "qwen."
 
 
 def test_save_production_session_artifact_writes_verified_full_files(monkeypatch, tmp_path):
@@ -976,9 +785,14 @@ def test_save_production_session_artifact_writes_verified_full_files(monkeypatch
 
   assert metadata.verified is True
   assert metadata.artifact_type == cli.FULL_EPOCH_CHECKPOINT
-  assert (metadata.artifact_dir / "qwen_model.safetensors").exists()
-  assert (metadata.artifact_dir / "gui_resident_modules.safetensors").exists()
-  restored = load_parameter_store_safetensors(metadata.artifact_dir / "qwen_model.safetensors")
+  assert (metadata.artifact_dir / "model.safetensors.index.json").exists()
+  assert not (metadata.artifact_dir / "qwen_model.safetensors").exists()
+  assert not (metadata.artifact_dir / "gui_resident_modules.safetensors").exists()
+  restored = load_cpu_master_store_from_safetensors(
+    build_safetensors_manifest(metadata.artifact_dir),
+    names=("model.visual.weight",),
+    dtype=torch.float32,
+  )
   assert not torch.allclose(before, restored.tensor(visual_name))
   assert torch.allclose(restored.tensor(visual_name), torch.ones_like(before) * 7)
 

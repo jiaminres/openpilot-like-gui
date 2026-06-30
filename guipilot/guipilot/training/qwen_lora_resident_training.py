@@ -5,10 +5,8 @@ import gc
 import logging
 import os
 import threading
-from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
-from queue import Queue
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Callable, Iterable, Protocol, Sequence
@@ -226,36 +224,52 @@ class QwenLoraResidentScheduleResult:
 class _QwenLoraResidentTrainingRuntime:
     # model_path 是本次生产训练使用的 Qwen 模型目录。
     model_path: Path
+
     # resolved_device 是训练真实运行设备。
     resolved_device: torch.device
+
     # dtype 是设备侧模型参数和激活 dtype。
     dtype: torch.dtype
+
     # schedule 是整个训练任务共享的 resident bucket/checkpoint 配置。
     schedule: TrainingScheduleConfig
+
     # model 是已经挂载 LoRA 且加载 resident 非主干参数的 GUI VLA 模型。
     model: GuiVLAModel
+
     # lora_summary 记录 LoRA rank、模块路径和参数量。
     lora_summary: QwenQkvLoRAAttachSummary
+
     # trainability 记录冻结主干、训练 LoRA 和非主干参数后的参数分布。
     trainability: TrainabilitySummary
+
     # non_backbone 保存非主干 resident CPU master store 和加载统计。
     non_backbone: NonBackboneResidentStore
+
     # resident_non_backbone_modules 是需要训练并常驻设备的模块集合。
     resident_non_backbone_modules: torch.nn.ModuleDict
+
     # resident_non_backbone_optimizer 是 resident 参数对应的 CPU AdamW 优化器。
     resident_non_backbone_optimizer: "CpuResidentNonBackboneOptimizer"
+
     # backbone_store 是冻结 Qwen 主干的 CPU bucket store。
     backbone_store: CpuMasterParameterStore
+
     # backbone_resident_stats 是冻结主干 store 的加载统计。
     backbone_resident_stats: ResidentWindowStats
+
     # qat_hook 是 routed expert materialize 后处理钩子；未启用 QAT 时为 None。
     qat_hook: "_RoutedExpertQATMaterializeHook | None"
+
     # manager 负责冻结主干参数 bucket 的 H2D、prefetch 和 evict。
     manager: MultiLayerWindowResidentManager
+
     # all_layer_types 缓存每层 attention 类型，避免每个 segment 重复读取。
     all_layer_types: tuple[str, ...]
+
     # cpu_optimizer 是旧主干训练路径遗留字段；LoRA resident 生产路径保持 None。
     cpu_optimizer: CpuAdamWStateStore | None = None
+
     # _closed 防止 schedule 和异常路径重复释放资源。
     _closed: bool = False
 
@@ -412,6 +426,8 @@ def _build_qwen_lora_resident_training_runtime(
     # qat_hook 用于 routed expert QAT materialize 后处理。
     qat_hook = _build_routed_expert_qat_post_materialize_hook() if qat_routed_experts else None
 
+    # --------------- 构建冻结参数H2D CPU stage 和 GPU slot --------------------
+
     # parameter_transfer_pool 是共享 H2D 参数 staging/prefetch slot，整个 schedule 生命周期复用。
     parameter_transfer_pool = _build_shared_parameter_transfer_pool(
         model,
@@ -457,665 +473,650 @@ def _build_qwen_lora_resident_training_runtime(
 
 def run_qwen_lora_resident_training_loop(
         *,
-        model_path: str | Path = DEFAULT_QWEN36_LOCAL_PATH,
-        checkpoint_recompute_layers: int | None = None,
-        resident_bucket_slots: int | None = None,
-        gradient_accumulation_steps: int = 1,
+        runtime: _QwenLoraResidentTrainingRuntime,
         steps: int = 2,
-        device: torch.device | str = "cuda",
-        dtype: torch.dtype = torch.bfloat16,
-        learning_rate: float = 1e-4,
         text_pair_cycler: BatchCycler | None = None,
-        qat_routed_experts: bool = False,
-        metrics_jsonl_path: str | Path | None = None,
+        metrics_jsonl_path: str | Path,
         metrics_run_name: str = "qwen_lora_resident_training_loop",
         metrics_append: bool = False,
         metrics_step_offset: int = 0,
         metrics_epoch_steps: int | None = None,
         metrics_target_steps: int | None = None,
-        max_resident_parameter_bytes: int | None = None,
-        pinned_frozen_parameter_bytes: int = DEFAULT_PINNED_FROZEN_PARAMETER_BYTES,
         resident_training_state: dict[str, Any] | None = None,
-        use_continuous_cache_adapter: bool = False,
         continuous_cache_block_size_tokens: int = 128,
         initial_reusable_prefix_state: _QwenReusableContinuousPrefixState | None = None,
-        lora_rank: int = DEFAULT_QWEN36_QKV_LORA_RANK,
-        runtime: _QwenLoraResidentTrainingRuntime | None = None,
+        profile_enabled: bool = False,
+        profile_steps: int | None = 3,
 ) -> QwenLoraResidentTrainingLoopResult:
     # ------------------ 参数校验与入口配置 ------------------
+
+    # runtime 必须由上层 schedule 在启动期构建；loop 只执行训练 step，不负责模型/优化器初始化。
+    if runtime is None:
+        # 保留运行时保护，避免调用方绕过生产生命周期约束。
+        raise ValueError("run_qwen_lora_resident_training_loop requires a prebuilt runtime")
+
     # steps 是 loop 总目标 step 数，必须为正。
     if steps <= 0:
         # 0 step 不会产生训练结果。
         raise ValueError("steps must be positive")
+
     # continuous_cache_block_size_tokens 是 KV block 粒度，必须为正。
     if continuous_cache_block_size_tokens <= 0:
         # 0 token block 无法分配 KV cache。
         raise ValueError("continuous_cache_block_size_tokens must be positive")
+
     # 生产训练必须由真实训练数据 cycler 提供 batch。
     if text_pair_cycler is None:
         # 不允许退回 synthetic batch。
         raise ValueError("run_qwen_lora_resident_training_loop requires a text_pair_cycler")
+
     # metrics_step_offset 不能为负。
     if metrics_step_offset < 0:
         # metrics step 需要单调非负。
         raise ValueError("metrics_step_offset cannot be negative")
+
     # metrics_epoch_steps 若提供必须为正。
     if metrics_epoch_steps is not None and metrics_epoch_steps <= 0:
         # epoch 进度条不能使用非正步数。
         raise ValueError("metrics_epoch_steps must be positive when provided")
+
     # metrics_target_steps 若提供必须为正。
     if metrics_target_steps is not None and metrics_target_steps <= 0:
         # 目标步数不能为 0 或负数。
         raise ValueError("metrics_target_steps must be positive when provided")
-    # lora_rank 控制 Qwen 文本 qkv adapter 宽度，生产训练必须为正。
-    if lora_rank <= 0:
-        # rank<=0 会使 LoRA 训练路径静默失效。
-        raise ValueError("lora_rank must be positive")
 
-    # ------------------ Resident 与设备运行参数解析 ------------------
-    # 解析内部 resident bucket 与 checkpoint 参数。
-    resident_bucket_slots, checkpoint_recompute_layers = _resolve_resident_and_recompute_layers(
-        resident_bucket_slots=resident_bucket_slots,
-        checkpoint_recompute_layers=checkpoint_recompute_layers,
-    )
+    # metrics_jsonl_path 是 GUI/CLI 监控训练状态的生产输出，不允许省略。
+    if metrics_jsonl_path is None:
+        # 禁止静默跳过 metrics JSONL。
+        raise ValueError("run_qwen_lora_resident_training_loop requires metrics_jsonl_path")
 
-    if gradient_accumulation_steps <= 0:
-        raise ValueError("gradient_accumulation_steps must be positive")
+    # profile_steps 限制 debug profile 覆盖的前 N 个 step，None 表示不限步数。
+    if profile_steps is not None and profile_steps < 0:
+        # 负数没有可解释的 profile 范围。
+        raise ValueError("profile_steps cannot be negative")
 
-    # ------------------ 训练窗口与数据能力识别 ------------------
-    # schedule 描述冻结主干 GPU resident bucket 上限、checkpoint 重算和梯度累积配置。
-    schedule = TrainingScheduleConfig(
-        resident_bucket_slots=resident_bucket_slots,
-        checkpoint_recompute_layers=checkpoint_recompute_layers,
-        gradient_accumulation_steps=int(gradient_accumulation_steps),
-    )
+    # ----------------------- runtime 环境属性 --------------------------------------------
 
-    # owns_runtime 表示本函数是否负责创建和释放训练 runtime。
-    owns_runtime = runtime is None
-
-    # 没有外部 runtime 时，独立调用路径仍可自建一次性 runtime。
-    if runtime is None:
-        runtime = _build_qwen_lora_resident_training_runtime(
-            model_path=model_path,
-            schedule=schedule,
-            device=device,
-            dtype=dtype,
-            learning_rate=learning_rate,
-            qat_routed_experts=qat_routed_experts,
-            max_resident_parameter_bytes=max_resident_parameter_bytes,
-            pinned_frozen_parameter_bytes=pinned_frozen_parameter_bytes,
-            resident_training_state=resident_training_state,
-            lora_rank=lora_rank,
-        )
-
-    # 后续训练 loop 全部使用 runtime 中的一次性初始化对象。
+    # model_path 是本次训练的唯一模型目录，可能是原生 Qwen 目录，也可能是项目导出的 resume 目录。
     model_path = runtime.model_path
+
+    # resolved_device 是实际训练设备，CUDA 路径会用于显存统计、cache 分配和参数 H2D。
     resolved_device = runtime.resolved_device
+
+    # dtype 是设备侧模型参数、KV cache 和主要激活使用的浮点类型，生产默认 bf16。
     dtype = runtime.dtype
+
+    # schedule 是上层已经派生完成的生产调度配置，包含 resident bucket slot、checkpoint 和梯度累积。
     schedule = runtime.schedule
+
+    # model 是统一 GUI VLA 顶层模型，已挂载 LoRA，并已 materialize resident 非主干参数。
     model = runtime.model
+
+    # lora_summary 记录本次挂载的 qkv LoRA rank、模块数量和参数量，主要用于 metrics。
     lora_summary = runtime.lora_summary
+
+    # trainability 记录冻结主干、可训练 LoRA、可训练非主干参数的数量分布，主要用于 metrics。
     trainability = runtime.trainability
+
+    # non_backbone 保存非主干 resident 参数的 CPU bucket store、GPU materialize 状态和加载统计。
     non_backbone = runtime.non_backbone
-    resident_non_backbone_modules = runtime.resident_non_backbone_modules
+
+    # resident_non_backbone_optimizer 管理 LoRA、embedding、lm_head、视觉塔等常驻训练参数的 CPU AdamW。
     resident_non_backbone_optimizer = runtime.resident_non_backbone_optimizer
+
+    # backbone_resident_stats 是冻结 Qwen decoder 主干 CPU bucket store 的加载统计，用于结果汇总。
     backbone_resident_stats = runtime.backbone_resident_stats
+
+    # qat_hook 是 routed expert 参数 materialize 后的 QAT 处理钩子；默认未启用时为 None。
     qat_hook = runtime.qat_hook
+
+    # manager 管理冻结主干参数 bucket 的滚动 H2D、prefetch、materialize 和 evict。
     manager = runtime.manager
+
+    # cpu_optimizer 是旧主干窗口训练路径的优化器占位；当前 LoRA resident 生产路径保持 None。
     cpu_optimizer = runtime.cpu_optimizer
+
+    # all_layer_types 缓存每个 Qwen decoder layer 的 attention 类型，供 cache/forward 路径复用。
     all_layer_types = runtime.all_layer_types
+
     # checkpoint_recompute_layers 必须跟随 runtime.schedule，外部 runtime 可能使用不同于默认参数的重算配置。
     checkpoint_recompute_layers = schedule.checkpoint_recompute_layers
 
-    # ------------------ Loop 生命周期资源 ------------------
-    # batch_prefetcher 延迟初始化，finally 中需要判空关闭。
-    batch_prefetcher: _SessionTrainingBatchPrefetcher | None = None
+    # ------------------ Optimizer、resume 与统计容器初始化 ------------------
+    # text_model 是 Qwen language_model 主干。
+    text_model = model.qwen.model.language_model
 
-    # try/finally 确保 batch prefetcher 能在 segment 结束或异常时关闭。
-    try:
-        # ------------------ Optimizer、resume 与统计容器初始化 ------------------
-        # text_model 是 Qwen language_model 主干。
-        text_model = model.qwen.model.language_model
+    # start_step 是本 loop 实际开始的全局 step。
+    start_step = 0
 
-        # start_step 是本 loop 实际开始的全局 step。
-        start_step = 0
+    # losses 收集本次训练片段内新增 loss。
+    losses: list[float] = []
 
-        # losses 收集本次训练片段内新增 loss。
-        losses: list[float] = []
+    # 目标 steps 必须大于已恢复 step。
+    if start_step >= steps:
+        # 否则没有剩余训练步可跑。
+        raise ValueError(f"steps must be greater than resumed global_step={start_step}")
 
-        # 目标 steps 必须大于已恢复 step。
-        if start_step >= steps:
-            # 否则没有剩余训练步可跑。
-            raise ValueError(f"steps must be greater than resumed global_step={start_step}")
+    # seq_lens 收集每步真实序列长度 T。
+    seq_lens: list[int] = []
 
-        # seq_lens 收集每步真实序列长度 T。
-        seq_lens: list[int] = []
+    # batch_sizes 收集每步真实 batch 行数 B。
+    batch_sizes: list[int] = []
 
-        # batch_sizes 收集每步真实 batch 行数 B。
-        batch_sizes: list[int] = []
+    # 主干冻结后没有主干 CPU optimizer 更新或梯度桶统计。
+    # checkpoint_paths 收集本 loop 保存的 checkpoint。
+    checkpoint_paths: list[Path] = []
 
-        # 主干冻结后没有主干 CPU optimizer 更新或梯度桶统计。
-        # checkpoint_paths 收集本 loop 保存的 checkpoint。
-        checkpoint_paths: list[Path] = []
+    # reusable_prefix_state 是跨 step 复用的 committed prefix KV/cache 状态。
+    reusable_prefix_state: _QwenReusableContinuousPrefixState | None = initial_reusable_prefix_state
 
-        # reusable_prefix_state 是跨 step 复用的 committed prefix KV/cache 状态。
-        reusable_prefix_state: _QwenReusableContinuousPrefixState | None = initial_reusable_prefix_state
+    # metrics_writer 每个 step 写一条 JSONL，供 GUI/CLI 监控 loss、耗时、cache 和显存状态。
+    metrics_writer = TrainingMetricsJsonlWriter(metrics_jsonl_path, append=metrics_append)
 
-        # batch_prefetcher 负责在 CPU 侧异步准备下一批 session batch。
-        batch_prefetcher = _SessionTrainingBatchPrefetcher()
+    # metrics 是生产训练硬要求，with 退出时会关闭文件句柄。
+    with metrics_writer as writer:
+        # ------------------ 主 step 循环 ------------------
+        # 逐 step 训练。
+        for step_index in range(start_step, steps):
+            # step_iteration_started 用于统计整个 loop iteration 耗时。
+            step_iteration_started = perf_counter()
 
-        # metrics_writer 写 JSONL。
-        metrics_writer = TrainingMetricsJsonlWriter(metrics_jsonl_path,
-                                                    append=metrics_append) if metrics_jsonl_path is not None else None
-        # writer 为 None 时使用空上下文，统一 with 结构。
-        with (metrics_writer if metrics_writer is not None else _NullContext()) as writer:
-            # ------------------ 主 step 循环 ------------------
-            # 逐 step 训练。
-            for step_index in range(start_step, steps):
-                # step_iteration_started 用于统计整个 loop iteration 耗时。
-                step_iteration_started = perf_counter()
+            # step_profile 根据显式配置决定是否记录详细阶段耗时/显存。
+            step_profile = _TrainStepProfiler(
+                enabled=_train_profile_enabled_for_loop_step(
+                    step_index,
+                    profile_enabled=profile_enabled,
+                    profile_steps=profile_steps,
+                ),
+                device=resolved_device,
+            )
 
-                # step_profile 根据环境变量决定是否记录详细阶段耗时/显存。
-                step_profile = _TrainStepProfiler(
-                    enabled=_train_profile_enabled_for_loop_step(step_index),
-                    device=resolved_device,
+            # ------------------ 获取当前训练 batch ------------------
+
+            # batch_for_step 阶段包含 prefetch 消费和必要时同步构造 batch。
+            with step_profile.stage("batch_for_step"):
+                # 构造当前 batch。
+                batch = _cycler_batch_for_training_step(
+                    text_pair_cycler,
+                    step_index,
+                    reusable_prefix_state=reusable_prefix_state,
                 )
-                # ------------------ 获取当前训练 batch ------------------
 
-                # batch_for_step 阶段包含 prefetch 消费和必要时同步构造 batch。
-                with step_profile.stage("batch_for_step"):
-                    # resident non-backbone 训练会持有视觉/梯度状态；这里直接同步构造当前 batch。
-                    batch = _cycler_batch_for_training_step(
-                        text_pair_cycler,
-                        step_index,
-                        reusable_prefix_state=reusable_prefix_state if use_continuous_cache_adapter else None,
-                    )
+            # cycler 必须返回真实 batch。
+            if batch is None:
+                # 生产路径没有 synthetic batch fallback。
+                raise RuntimeError("training batch cycler returned no batch")
 
-                # cycler 必须返回真实 batch。
-                if batch is None:
-                    # 生产路径没有 synthetic batch fallback。
-                    raise RuntimeError("training batch cycler returned no batch")
+            # batch_metrics 来自 cycler 最近一次 batch 的 session/epoch 信息。
+            batch_metrics = _cycler_metrics_for_last_batch(text_pair_cycler)
 
-                # batch_metrics 来自 cycler 最近一次 batch 的 session/epoch 信息。
-                batch_metrics = _cycler_metrics_for_last_batch(text_pair_cycler)
+            # train_batch 默认就是完整 batch；continuous cache 开启后会替换为 suffix batch。
+            train_batch = batch
 
-                # train_batch 默认就是完整 batch；continuous cache 开启后会替换为 suffix batch。
-                train_batch = batch
+            # cache_params 是传给 Qwen forward 的 past_key_values/cache adapter。
+            cache_params = None
 
-                # cache_params 是传给 Qwen forward 的 past_key_values/cache adapter。
-                cache_params = None
+            # prepared_cache_batch_for_release 用于 step 后释放 working KV blocks。
+            prepared_cache_batch_for_release: _QwenPreparedContinuousCacheBatch | None = None
 
-                # prepared_cache_batch_for_release 用于 step 后释放 working KV blocks。
-                prepared_cache_batch_for_release: _QwenPreparedContinuousCacheBatch | None = None
+            # ------------------ Continuous cache / KV prefix 准备 ------------------
+            # continuous_cache_metrics 是写入 metrics JSONL 的 cache 统计字段。
+            continuous_cache_metrics: dict[str, Any] = {
+                "continuous_cache_adapter": True,
+                "continuous_cache_block_size_tokens": continuous_cache_block_size_tokens,
+                "full_batch_seq_len": None if batch is None else int(batch.input_ids.shape[1]),
+                "full_batch_nonpad_tokens": None if batch is None else int(batch.attention_mask.sum().item()),
+                "continuous_cache_prefix_replayed": False,
+                "continuous_cache_prefix_reused": False,
+                "cache_replay_prefix_tokens": 0,
+                "cache_delta_tokens": 0,
+                "cache_train_suffix_tokens": 0,
+                "cache_base_seq_len": 0,
+                "cache_working_kv_blocks": 0,
+                "cache_safe_commit_sample_index": None,
+                "cache_safe_commit_total_tokens": 0,
+                "cache_safe_commit_suffix_tokens": 0,
+                "cache_safe_commit_history_slots": 0,
+                "cache_safe_commit_suffix_history_slots": 0,
+                "loaded_history_start_slots": 0 if batch is None or not getattr(batch,
+                                                                                "loaded_history_start_lengths",
+                                                                                ()) else max(
+                    int(value) for value in batch.loaded_history_start_lengths),
+                "loaded_history_slots": 0 if batch is None or batch.history_clips is None else int(
+                    batch.history_clips.shape[1]),
+                "cache_safe_commit_applied": False,
+                "cache_committed_base_seq_len": 0,
+                "cache_kept_working_kv_blocks": 0,
+                "cache_skipped_reason": None,
+            }
+            # 生产路径始终使用 continuous cache；有非零 prefix 时准备/复用 committed prefix cache。
+            if batch is not None and batch.continuous_prefix_lengths and int(
+                    batch.continuous_prefix_lengths[0]) > 0:
 
-                # ------------------ Continuous cache / KV prefix 准备 ------------------
-                # continuous_cache_metrics 是写入 metrics JSONL 的 cache 统计字段。
-                continuous_cache_metrics: dict[str, Any] = {
-                    "continuous_cache_adapter": bool(use_continuous_cache_adapter),
-                    "continuous_cache_block_size_tokens": continuous_cache_block_size_tokens if use_continuous_cache_adapter else None,
-                    "full_batch_seq_len": None if batch is None else int(batch.input_ids.shape[1]),
-                    "full_batch_nonpad_tokens": None if batch is None else int(batch.attention_mask.sum().item()),
-                    "continuous_cache_prefix_replayed": False,
-                    "continuous_cache_prefix_reused": False,
-                    "cache_replay_prefix_tokens": 0,
-                    "cache_delta_tokens": 0,
-                    "cache_train_suffix_tokens": 0,
-                    "cache_base_seq_len": 0,
-                    "cache_working_kv_blocks": 0,
-                    "cache_safe_commit_sample_index": None,
-                    "cache_safe_commit_total_tokens": 0,
-                    "cache_safe_commit_suffix_tokens": 0,
-                    "cache_safe_commit_history_slots": 0,
-                    "cache_safe_commit_suffix_history_slots": 0,
-                    "loaded_history_start_slots": 0 if batch is None or not getattr(batch,
-                                                                                    "loaded_history_start_lengths",
-                                                                                    ()) else max(
-                        int(value) for value in batch.loaded_history_start_lengths),
-                    "loaded_history_slots": 0 if batch is None or batch.history_clips is None else int(
-                        batch.history_clips.shape[1]),
-                    "cache_safe_commit_applied": False,
-                    "cache_committed_base_seq_len": 0,
-                    "cache_kept_working_kv_blocks": 0,
-                    "cache_skipped_reason": None,
-                }
-                # 开启 continuous cache 时，将共享 prefix 转成 cache，只训练 suffix。
-                if use_continuous_cache_adapter:
-                    # 有非零 prefix 时，准备/复用 committed prefix cache。
-                    if batch is not None and batch.continuous_prefix_lengths and int(
-                            batch.continuous_prefix_lengths[0]) > 0:
+                # continuous_cache_prepare 阶段可能 replay prefix 或复用 reusable_prefix_state。
+                with step_profile.stage("continuous_cache_prepare"):
 
-                        # continuous_cache_prepare 阶段可能 replay prefix 或复用 reusable_prefix_state。
-                        with step_profile.stage("continuous_cache_prepare"):
-
-                            # prepared_cache_batch 包含 suffix batch、cache adapter 和 safe commit 边界。
-                            prepared_cache_batch = _prepare_qwen_session_continuous_cache_training_batch(
-                                model=model,
-                                manager=manager,
-                                schedule=schedule,
-                                batch=batch,
-                                cache_block_size_tokens=continuous_cache_block_size_tokens,
-                                cache_reserved_context_tokens=getattr(text_pair_cycler, "max_context_tokens", None),
-                                state_id=f"step-{step_index}-prefix",
-                                device=resolved_device,
-                                dtype=dtype,
-                                reusable_prefix_state=reusable_prefix_state,
-                                profiler=step_profile,
-                            )
-
-                        # 保存引用，step 结束后需要释放 working KV blocks。
-                        prepared_cache_batch_for_release = prepared_cache_batch
-
-                        # train_batch 替换为 suffix-only batch，形状 [B, T_suffix]。
-                        train_batch = prepared_cache_batch.suffix_batch
-
-                        # cache_params 是 suffix forward 使用的 cache adapter。
-                        cache_params = prepared_cache_batch.suffix_cache_build.adapter
-
-                        # safe_commit 描述本 step 后可提交到 reusable prefix 的边界。
-                        safe_commit = getattr(prepared_cache_batch, "safe_commit_boundary", None)
-
-                        # prefix 没复用时，需要用 replay 得到的 committed state 生成新的 reusable state。
-                        if not prepared_cache_batch.prefix_reused:
-                            # reusable_prefix_state 记录当前 batch prefix 的 committed cache。
-                            reusable_prefix_state = _make_reusable_prefix_state(
-                                batch,
-                                prepared_cache_batch.committed_prefix_state,
-                            )
-
-                        # 更新 continuous cache metrics。
-                        continuous_cache_metrics.update(
-                            {
-                                "continuous_cache_prefix_replayed": not prepared_cache_batch.prefix_reused,
-                                "continuous_cache_prefix_reused": prepared_cache_batch.prefix_reused,
-                                "cache_replay_prefix_tokens": prepared_cache_batch.prefix_token_count,
-                                "cache_delta_tokens": prepared_cache_batch.delta_token_count,
-                                "cache_train_suffix_tokens": int(train_batch.input_ids.shape[1]),
-                                "cache_base_seq_len": prepared_cache_batch.suffix_cache_build.adapter.get_seq_length(0),
-                                "cache_working_kv_blocks": _qwen_working_block_count(
-                                    prepared_cache_batch.suffix_cache_build.full_kv_working_block_table),
-                                "cache_safe_commit_sample_index": None if safe_commit is None else safe_commit.sample_index,
-                                "cache_safe_commit_total_tokens": 0 if safe_commit is None else safe_commit.total_token_count,
-                                "cache_safe_commit_suffix_tokens": 0 if safe_commit is None else safe_commit.suffix_token_count,
-                                "cache_safe_commit_history_slots": 0 if safe_commit is None else safe_commit.history_count,
-                                "cache_safe_commit_suffix_history_slots": 0 if safe_commit is None else safe_commit.suffix_history_count,
-                            }
-                        )
-
-                    # 有 prefix metadata 但 prefix 长度为 0 时，不需要构建 prefix cache。
-                    elif batch is not None and batch.continuous_prefix_lengths:
-                        # 记录 zero_prefix 原因，仍直接训练完整 batch。
-                        continuous_cache_metrics.update(
-                            {
-                                "cache_train_suffix_tokens": int(batch.input_ids.shape[1]),
-                                "cache_skipped_reason": "zero_prefix",
-                            }
-                        )
-                    else:
-                        # 没有 continuous metadata 时，为普通 batch 分配空 base cache。
-                        effective_batch_size = int(batch.input_ids.shape[0])
-
-                        # effective_seq_len 是普通 batch 的训练 token 长度。
-                        effective_seq_len = int(batch.input_ids.shape[1])
-
-                        # 当前普通 continuous cache 路径只支持 batch size 1。
-                        if effective_batch_size != 1:
-                            # 避免不同样本互相看到时语义错误。
-                            raise RuntimeError(
-                                "Qwen continuous cache train-step currently supports batch size 1 without continuous metadata")
-
-                        # 分配空 committed cache 和 suffix working cache。
-                        with step_profile.stage("continuous_cache_allocate_empty"):
-                            # cache_build 包含 adapter 和 full attention working block table。
-                            cache_build = build_qwen_continuous_cache_adapter(
-                                text_config=text_model.config,
-                                suffix_token_count=effective_seq_len,
-                                kv_block_size_tokens=continuous_cache_block_size_tokens,
-                                batch_size=effective_batch_size,
-                                device=resolved_device,
-                                layer_types=all_layer_types,
-                                base_full_kv_token_count=0,
-                                full_kv_dtype=dtype,
-                                linear_conv_dtype=dtype,
-                                linear_recurrent_dtype=torch.float32,
-                            )
-
-                        # cache_params 传入训练 step。
-                        cache_params = cache_build.adapter
-
-                        # 记录普通 batch 的 cache 使用情况。
-                        continuous_cache_metrics.update(
-                            {
-                                "cache_train_suffix_tokens": effective_seq_len,
-                                "cache_working_kv_blocks": _qwen_working_block_count(
-                                    cache_build.full_kv_working_block_table),
-                            }
-                        )
-                # ------------------ 下一批数据预取策略 ------------------
-                # resident non-backbone 必训时，避免异步 batch 持有过多图像/显存相关状态。
-                batch_prefetcher.close()
-
-                # ------------------ 单步训练执行 ------------------
-                # train_step_started 用于统计纯训练 step 耗时。
-                train_step_started = perf_counter()
-                # step_process_memory 记录当前进程实际显存采样结果。
-                step_process_memory: _CudaProcessMemorySampleResult | None = None
-                # CUDA 路径启动当前进程显存采样器。
-                step_process_sampler = (
-                    _CudaProcessMemorySampler(resolved_device,
-                                              interval_seconds=_cuda_process_memory_sample_interval_seconds()).start()
-                    if resolved_device.type == "cuda"
-                    else None
-                )
-                # keep_working_blocks 是 safe commit 后暂时保留的 KV block。
-                keep_working_blocks: tuple[int, ...] = ()
-                # gradient_accumulation_steps 控制多少个 micro-batch 后才执行一次 CPU AdamW 更新。
-                gradient_accumulation_steps = int(max(1, schedule.gradient_accumulation_steps))
-                # accumulation_relative_step 是当前 loop 内相对步号，用于跨 resume 后从新累积窗口开始。
-                accumulation_relative_step = step_index - start_step
-                # accumulation_cycle_start 是当前累积窗口的全局 step 起点。
-                accumulation_cycle_start = step_index - (accumulation_relative_step % gradient_accumulation_steps)
-                # accumulation_cycle_end 是当前累积窗口的开区间终点，最后一个窗口允许不足 N 步。
-                accumulation_cycle_end = min(steps, accumulation_cycle_start + gradient_accumulation_steps)
-                # accumulation_scale 是本窗口真实 micro-batch 数，loss.backward 前按它缩放。
-                accumulation_scale = max(1, accumulation_cycle_end - accumulation_cycle_start)
-                # reset_resident_gradients 只在累积窗口第一步清空梯度。
-                reset_resident_gradients = step_index == accumulation_cycle_start
-                # apply_resident_optimizer 只在累积窗口最后一步执行 D2H、CPU AdamW 和 H2D reload。
-                apply_resident_optimizer = step_index + 1 >= accumulation_cycle_end
-                # 训练 step 和释放 cache block 必须成对执行。
-                try:
-                    # 执行一次 Qwen 训练 step，返回 loss、梯度桶、profile 等内部结果。
-                    step = _qwen_train_step_once(
+                    # prepared_cache_batch 包含 suffix batch、cache adapter 和 safe commit 边界。
+                    prepared_cache_batch = _prepare_qwen_session_continuous_cache_training_batch(
                         model=model,
                         manager=manager,
-                        cpu_optimizer=cpu_optimizer,
                         schedule=schedule,
-                        checkpoint_recompute_layers=checkpoint_recompute_layers,
+                        batch=batch,
+                        cache_block_size_tokens=continuous_cache_block_size_tokens,
+                        cache_reserved_context_tokens=getattr(text_pair_cycler, "max_context_tokens", None),
+                        state_id=f"step-{step_index}-prefix",
                         device=resolved_device,
-                        batch=train_batch,
-                        resident_non_backbone_optimizer=resident_non_backbone_optimizer,
-                        cache_params=cache_params,
-                        profile_enabled=step_profile.enabled,
-                        reset_resident_gradients=reset_resident_gradients,
-                        apply_resident_optimizer=apply_resident_optimizer,
-                        gradient_accumulation_scale=accumulation_scale,
+                        dtype=dtype,
+                        reusable_prefix_state=reusable_prefix_state,
+                        profiler=step_profile,
                     )
-                    # 有 prepared continuous cache 时，训练后尝试提交 safe boundary。
-                    if prepared_cache_batch_for_release is not None:
-                        # safe_commit_result 包含新 committed state 和需要保留的 working blocks。
-                        safe_commit_result = _commit_qwen_safe_boundary_working_state(
-                            prepared_cache_batch_for_release,
-                            state_id=f"step-{step_index}-safe-commit",
-                        )
-                        # None 表示本 step 没有可提交边界。
-                        if safe_commit_result is not None:
-                            # committed_safe_state 是 safe boundary 对应的新 base_state。
-                            committed_safe_state, keep_working_blocks = safe_commit_result
-                            # safe_commit_boundary 是边界元数据。
-                            safe_commit_boundary = prepared_cache_batch_for_release.safe_commit_boundary
-                            # 有结果却没有边界是内部错误。
-                            if safe_commit_boundary is None:
-                                # 这会破坏 reusable prefix cache 语义。
-                                raise RuntimeError("safe commit result missing boundary metadata")
-                            # 以 safe boundary 构造新的 reusable prefix state。
-                            reusable_prefix_state = _make_reusable_prefix_state_at_boundary(
-                                batch,
-                                committed_safe_state,
-                                history_count=int(safe_commit_boundary.history_count),
-                                sample_index=int(safe_commit_boundary.sample_index),
-                            )
-                            # 更新 metrics 中的 safe commit 信息。
-                            continuous_cache_metrics.update(
-                                {
-                                    "cache_safe_commit_applied": True,
-                                    "cache_committed_base_seq_len": int(committed_safe_state.context_token_count),
-                                    "cache_kept_working_kv_blocks": len(keep_working_blocks),
-                                }
-                            )
-                finally:
-                    # ------------------ 单步临时资源清理 ------------------
-                    # sampler_errors 收集显存采样线程异常。
-                    sampler_errors: list[BaseException] = []
-                    # 停止当前进程显存采样器。
-                    if step_process_sampler is not None:
-                        # stop 会返回 peak/end/sample_count。
-                        try:
-                            # 保存采样结果。
-                            step_process_memory = step_process_sampler.stop()
-                        except BaseException as exc:
-                            # 采样异常延后到清理后再抛。
-                            sampler_errors.append(exc)
-                    # continuous cache working blocks 需要在 step 后释放。
-                    if prepared_cache_batch_for_release is not None:
-                        # keep_blocks 会保留 safe commit 后仍被 reusable state 引用的 blocks。
-                        _release_qwen_suffix_working_blocks(
-                            prepared_cache_batch_for_release.suffix_cache_build,
-                            keep_blocks=keep_working_blocks,
-                        )
-                    # 清理 step 中产生的临时 CUDA/Python 状态。
-                    _qwen_train_step_cleanup(resolved_device)
-                    # 如果采样器异常，清理后抛出。
-                    if sampler_errors:
-                        # 保留原异常作为 cause。
-                        raise RuntimeError("CUDA memory sampler failed") from sampler_errors[0]
 
-                # ------------------ 训练结果与 profile 汇总 ------------------
-                # train_step_seconds 是纯训练 step 耗时。
-                train_step_seconds = perf_counter() - train_step_started
-                # step_seconds 是本 iteration 总耗时。
-                step_seconds = perf_counter() - step_iteration_started
-                # train_step_profile 是 _qwen_train_step_once 内部 profile。
-                train_step_profile = step.profile if isinstance(step.profile, dict) else {}
-                # train_step_stage_seconds 是训练 step 内部各阶段耗时。
-                train_step_stage_seconds = train_step_profile.get("stage_seconds", {}) if train_step_profile else {}
-                # 有 profile 时合并 loop 外层和 train_step 内层 profile。
-                if step_profile.enabled or train_step_stage_seconds:
-                    # loop_profile 是 batch/cache prepare 等外层 profile。
-                    loop_profile = step_profile.to_metrics()
-                    # combined_stage_seconds 以外层阶段为基础。
-                    combined_stage_seconds = dict(loop_profile.get("stage_seconds", {}))
-                    # 合并 train_step 内层阶段，并加 train_step. 前缀。
-                    combined_stage_seconds.update(
-                        {
-                            f"train_step.{name}": value
-                            for name, value in train_step_stage_seconds.items()
-                        }
-                    )
-                    # combined_stage_allocated 合并各阶段结束时 allocator 分配量。
-                    combined_stage_allocated = dict(loop_profile.get("stage_cuda_allocated_bytes", {}))
-                    # 合并 train_step 内层 allocator 分配量。
-                    combined_stage_allocated.update(
-                        {
-                            f"train_step.{name}": value
-                            for name, value in train_step_profile.get("stage_cuda_allocated_bytes", {}).items()
-                        }
-                    )
-                    # combined_stage_peak 合并各阶段 PyTorch allocator 峰值。
-                    combined_stage_peak = dict(loop_profile.get("stage_cuda_peak_allocated_bytes", {}))
-                    # 合并 train_step 内层峰值。
-                    combined_stage_peak.update(
-                        {
-                            f"train_step.{name}": value
-                            for name, value in train_step_profile.get("stage_cuda_peak_allocated_bytes", {}).items()
-                        }
-                    )
-                    # profile_metrics 是写入 metrics 的 profile 对象。
-                    profile_metrics = {
-                        "enabled": True,
-                        "stage_seconds": combined_stage_seconds,
-                        "stage_cuda_allocated_bytes": combined_stage_allocated,
-                        "stage_cuda_peak_allocated_bytes": combined_stage_peak,
-                        "profiled_stage_seconds_total": sum(combined_stage_seconds.values()),
-                    }
-                else:
-                    # 未启用 profile 时不写 profile 字段。
-                    profile_metrics = {}
-                # 记录本 step loss。
-                losses.append(step.loss)
-                # 记录本 step 真实序列长度。
-                seq_lens.append(step.seq_len)
-                # 记录本 step 真实 batch 行数。
-                batch_sizes.append(step.batch_size)
-                # completed_step 是 1-based 训练进度。
-                completed_step = step_index + 1
-                # checkpoint_path 仅在本 step 保存 checkpoint 时非空。
-                checkpoint_path: Path | None = None
+                # 保存引用，step 结束后需要释放 working KV blocks。
+                prepared_cache_batch_for_release = prepared_cache_batch
 
-                # ------------------ Metrics JSONL 写出 ------------------
-                # 有 metrics writer 时写一条 JSONL。
-                if writer is not None:
-                    # metric_step 加上外部 offset，便于跨窗口/epoch 汇总。
-                    metric_step = metrics_step_offset + completed_step
-                    # metric_payload 是 GUI/日志消费的指标字典。
-                    metric_payload: dict[str, Any] = {
-                        "batch_source": "training_cycler",
-                        "trainable_parameter_policy": "lora_qkv_plus_resident_non_backbone",
-                        "frozen_backbone_layers": schedule.num_layers,
-                        "resident_chunk_layers": RESIDENT_COMPUTE_CHUNK_LAYERS,
-                        "resident_bucket_slots": schedule.resident_bucket_slots,
-                        "prefetch_bucket_slots": estimate_prefetch_parameter_bucket_slots(schedule),
-                        "resident_chunk_count": len(schedule.windows()),
-                        "seq_len": step.seq_len,
-                        "batch_size": step.batch_size,
-                        "step_seconds": step_seconds,
-                        "train_step_seconds": train_step_seconds,
-                        "resident_update_params": step.resident_update_params,
-                        "resident_optimizer_step_applied": step.resident_optimizer_step_applied,
-                        "gradient_accumulation_steps": gradient_accumulation_steps,
-                        "gradient_accumulation_scale": accumulation_scale,
-                        "gradient_accumulation_position": (step_index - accumulation_cycle_start) + 1,
-                        "resident_optimizer_state_tensors": step.resident_optimizer_state_tensors,
-                        "resident_optimizer_state_numel": step.resident_optimizer_state_numel,
-                        "lora_rank": lora_summary.rank,
-                        "lora_parameter_count": lora_summary.parameter_count,
-                        "trainable_parameter_count": trainability.trainable_params,
-                        "trainable_lora_parameter_count": trainability.trainable_lora_params,
-                        "qat_routed_experts": qat_routed_experts,
-                        "qat_materialized_tensors": 0 if qat_hook is None else qat_hook.quantized_tensors,
-                        "qat_materialized_params": 0 if qat_hook is None else qat_hook.quantized_params,
-                        "checkpoint_path": checkpoint_path,
-                        "cuda_allocated_bytes": _cuda_allocated_bytes(resolved_device),
-                        "cuda_peak_allocated_bytes": _cuda_peak_allocated_bytes(resolved_device),
-                        "cuda_reserved_bytes": _cuda_reserved_bytes(resolved_device),
-                        "cuda_peak_reserved_bytes": _cuda_peak_reserved_bytes(resolved_device),
-                        "cuda_global_used_bytes": 0,
-                        "cuda_global_free_bytes": 0,
-                        "cuda_global_peak_used_bytes": 0,
-                        "cuda_global_min_free_bytes": 0,
-                        "cuda_global_total_bytes": 0,
-                        "cuda_global_sample_count": 0,
-                        "cuda_process_used_bytes": 0 if step_process_memory is None else step_process_memory.end_used_bytes,
-                        "cuda_process_peak_used_bytes": 0 if step_process_memory is None else step_process_memory.peak_used_bytes,
-                        "cuda_process_sample_count": 0 if step_process_memory is None else step_process_memory.sample_count,
-                        "loss_skipped": step.loss_skipped,
+                # train_batch 替换为 suffix-only batch，形状 [B, T_suffix]。
+                train_batch = prepared_cache_batch.suffix_batch
+
+                # cache_params 是 suffix forward 使用的 cache adapter。
+                cache_params = prepared_cache_batch.suffix_cache_build.adapter
+
+                # safe_commit 描述本 step 后可提交到 reusable prefix 的边界。
+                safe_commit = getattr(prepared_cache_batch, "safe_commit_boundary", None)
+
+                # prefix 没复用时，需要用 replay 得到的 committed state 生成新的 reusable state。
+                if not prepared_cache_batch.prefix_reused:
+                    # reusable_prefix_state 记录当前 batch prefix 的 committed cache。
+                    reusable_prefix_state = _make_reusable_prefix_state(
+                        batch,
+                        prepared_cache_batch.committed_prefix_state,
+                    )
+
+                # 更新 continuous cache metrics。
+                continuous_cache_metrics.update(
+                    {
+                        "continuous_cache_prefix_replayed": not prepared_cache_batch.prefix_reused,
+                        "continuous_cache_prefix_reused": prepared_cache_batch.prefix_reused,
+                        "cache_replay_prefix_tokens": prepared_cache_batch.prefix_token_count,
+                        "cache_delta_tokens": prepared_cache_batch.delta_token_count,
+                        "cache_train_suffix_tokens": int(train_batch.input_ids.shape[1]),
+                        "cache_base_seq_len": prepared_cache_batch.suffix_cache_build.adapter.get_seq_length(0),
+                        "cache_working_kv_blocks": _qwen_working_block_count(
+                            prepared_cache_batch.suffix_cache_build.full_kv_working_block_table),
+                        "cache_safe_commit_sample_index": None if safe_commit is None else safe_commit.sample_index,
+                        "cache_safe_commit_total_tokens": 0 if safe_commit is None else safe_commit.total_token_count,
+                        "cache_safe_commit_suffix_tokens": 0 if safe_commit is None else safe_commit.suffix_token_count,
+                        "cache_safe_commit_history_slots": 0 if safe_commit is None else safe_commit.history_count,
+                        "cache_safe_commit_suffix_history_slots": 0 if safe_commit is None else safe_commit.suffix_history_count,
                     }
-                    # 合并 cycler/session 指标。
-                    metric_payload.update(batch_metrics)
-                    # 合并 continuous cache 指标。
-                    metric_payload.update(continuous_cache_metrics)
-                    # 有 profile 时写入 profile 子对象。
-                    if profile_metrics:
-                        # profile 包含阶段耗时和显存采样信息。
-                        metric_payload["profile"] = profile_metrics
-                    # 有 epoch 步数时写入 epoch 进度。
-                    if metrics_epoch_steps is not None:
-                        # epoch 从 1 开始，epoch_position 也是 1-based。
-                        metric_payload.update(
+                )
+
+            else:
+                # 零 prefix 或无 continuous metadata 时，仍分配空 base cache，禁止无 cache fallback。
+                effective_batch_size = int(batch.input_ids.shape[0])
+
+                # effective_seq_len 是当前完整 batch 的训练 token 长度。
+                effective_seq_len = int(batch.input_ids.shape[1])
+
+                # 普通无 metadata batch 缺少样本间隔离信息，只允许单样本测试/检查路径。
+                if not batch.continuous_prefix_lengths and effective_batch_size != 1:
+                    # 避免不同样本互相看到时语义错误。
+                    raise RuntimeError(
+                        "Qwen continuous cache train-step requires continuous metadata for multi-sample batches")
+
+                # 分配空 committed cache 和 suffix working cache。
+                with step_profile.stage("continuous_cache_allocate_empty"):
+                    # cache_build 包含 adapter 和 full attention working block table。
+                    cache_build = build_qwen_continuous_cache_adapter(
+                        text_config=text_model.config,
+                        suffix_token_count=effective_seq_len,
+                        kv_block_size_tokens=continuous_cache_block_size_tokens,
+                        batch_size=effective_batch_size,
+                        device=resolved_device,
+                        layer_types=all_layer_types,
+                        base_full_kv_token_count=0,
+                        full_kv_dtype=dtype,
+                        linear_conv_dtype=dtype,
+                        linear_recurrent_dtype=torch.float32,
+                    )
+
+                # cache_params 传入训练 step。
+                cache_params = cache_build.adapter
+
+                # 记录空 base cache 使用情况。
+                continuous_cache_metrics.update(
+                    {
+                        "cache_train_suffix_tokens": effective_seq_len,
+                        "cache_working_kv_blocks": _qwen_working_block_count(
+                            cache_build.full_kv_working_block_table),
+                        "cache_skipped_reason": "zero_prefix" if batch.continuous_prefix_lengths else None,
+                    }
+                )
+            # ------------------ 单步训练执行 ------------------
+            # train_step_started 用于统计纯训练 step 耗时。
+            train_step_started = perf_counter()
+
+            # step_process_memory 记录当前进程实际显存采样结果。
+            step_process_memory: _CudaProcessMemorySampleResult | None = None
+
+            # CUDA 路径启动当前进程显存采样器。
+            step_process_sampler = (
+                _CudaProcessMemorySampler(resolved_device,
+                                          interval_seconds=_cuda_process_memory_sample_interval_seconds()).start()
+                if resolved_device.type == "cuda"
+                else None
+            )
+
+            # keep_working_blocks 是 safe commit 后暂时保留的 KV block。
+            keep_working_blocks: tuple[int, ...] = ()
+
+            # gradient_accumulation_steps 控制多少个 micro-batch 后才执行一次 CPU AdamW 更新。
+            gradient_accumulation_steps = int(max(1, schedule.gradient_accumulation_steps))
+
+            # accumulation_relative_step 是当前 loop 内相对步号，用于跨 resume 后从新累积窗口开始。
+            accumulation_relative_step = step_index - start_step
+
+            # accumulation_cycle_start 是当前累积窗口的全局 step 起点。
+            accumulation_cycle_start = step_index - (accumulation_relative_step % gradient_accumulation_steps)
+
+            # accumulation_cycle_end 是当前累积窗口的开区间终点，最后一个窗口允许不足 N 步。
+            accumulation_cycle_end = min(steps, accumulation_cycle_start + gradient_accumulation_steps)
+
+            # accumulation_scale 是本窗口真实 micro-batch 数，loss.backward 前按它缩放。
+            accumulation_scale = max(1, accumulation_cycle_end - accumulation_cycle_start)
+
+            # reset_resident_gradients 只在累积窗口第一步清空梯度。
+            reset_resident_gradients = step_index == accumulation_cycle_start
+
+            # apply_resident_optimizer 只在累积窗口最后一步执行 D2H、CPU AdamW 和 H2D reload。
+            apply_resident_optimizer = step_index + 1 >= accumulation_cycle_end
+
+            # 训练 step 和释放 cache block 必须成对执行。
+            try:
+                # 执行一次 Qwen 训练 step，返回 loss、梯度桶、profile 等内部结果。
+                step = _qwen_train_step_once(
+                    model=model,
+                    manager=manager,
+                    cpu_optimizer=cpu_optimizer,
+                    schedule=schedule,
+                    checkpoint_recompute_layers=checkpoint_recompute_layers,
+                    device=resolved_device,
+                    batch=train_batch,
+                    resident_non_backbone_optimizer=resident_non_backbone_optimizer,
+                    cache_params=cache_params,
+                    profile_enabled=step_profile.enabled,
+                    reset_resident_gradients=reset_resident_gradients,
+                    apply_resident_optimizer=apply_resident_optimizer,
+                    gradient_accumulation_scale=accumulation_scale,
+                )
+                # 有 prepared continuous cache 时，训练后尝试提交 safe boundary。
+                if prepared_cache_batch_for_release is not None:
+                    # safe_commit_result 包含新 committed state 和需要保留的 working blocks。
+                    safe_commit_result = _commit_qwen_safe_boundary_working_state(
+                        prepared_cache_batch_for_release,
+                        state_id=f"step-{step_index}-safe-commit",
+                    )
+
+                    # None 表示本 step 没有可提交边界。
+                    if safe_commit_result is not None:
+                        # committed_safe_state 是 safe boundary 对应的新 base_state。
+                        committed_safe_state, keep_working_blocks = safe_commit_result
+
+                        # safe_commit_boundary 是边界元数据。
+                        safe_commit_boundary = prepared_cache_batch_for_release.safe_commit_boundary
+
+                        # 有结果却没有边界是内部错误。
+                        if safe_commit_boundary is None:
+                            # 这会破坏 reusable prefix cache 语义。
+                            raise RuntimeError("safe commit result missing boundary metadata")
+
+                        # 以 safe boundary 构造新的 reusable prefix state。
+                        reusable_prefix_state = _make_reusable_prefix_state_at_boundary(
+                            batch,
+                            committed_safe_state,
+                            history_count=int(safe_commit_boundary.history_count),
+                            sample_index=int(safe_commit_boundary.sample_index),
+                        )
+                        # 更新 metrics 中的 safe commit 信息。
+                        continuous_cache_metrics.update(
                             {
-                                "epoch": (metric_step - 1) // metrics_epoch_steps + 1,
-                                "epoch_position": (metric_step - 1) % metrics_epoch_steps + 1,
-                                "epoch_steps": metrics_epoch_steps,
+                                "cache_safe_commit_applied": True,
+                                "cache_committed_base_seq_len": int(committed_safe_state.context_token_count),
+                                "cache_kept_working_kv_blocks": len(keep_working_blocks),
                             }
                         )
-                    # 有总目标步数时写入 target_steps。
-                    if metrics_target_steps is not None:
-                        # GUI 用它渲染总体进度。
-                        metric_payload["target_steps"] = metrics_target_steps
-                    # 写出本 step metrics JSONL。
-                    writer.write(
-                        TrainingMetricsRecord(
-                            run=metrics_run_name,
-                            step=metric_step,
-                            loss=step.loss,
-                            metrics=metric_payload,
-                        )
+            finally:
+                # ------------------ 单步临时资源清理 ------------------
+                # sampler_errors 收集显存采样线程异常。
+                sampler_errors: list[BaseException] = []
+                # 停止当前进程显存采样器。
+                if step_process_sampler is not None:
+                    # stop 会返回 peak/end/sample_count。
+                    try:
+                        # 保存采样结果。
+                        step_process_memory = step_process_sampler.stop()
+                    except BaseException as exc:
+                        # 采样异常延后到清理后再抛。
+                        sampler_errors.append(exc)
+                # continuous cache working blocks 需要在 step 后释放。
+                if prepared_cache_batch_for_release is not None:
+                    # keep_blocks 会保留 safe commit 后仍被 reusable state 引用的 blocks。
+                    _release_qwen_suffix_working_blocks(
+                        prepared_cache_batch_for_release.suffix_cache_build,
+                        keep_blocks=keep_working_blocks,
                     )
-                    # CLI 演示需要看到训练持续推进；每 step 输出一条紧凑进度日志。
-                    loss_text = "skipped" if step.loss_skipped else f"{float(step.loss):.6f}"
-                    # 这里使用进程口径峰值显存，和 GUI/metrics 的训练进程峰值定义一致。
-                    peak_gib = (
-                        0.0
-                        if step_process_memory is None
-                        else float(step_process_memory.peak_used_bytes) / 1024 ** 3
-                    )
-                    LOG.info(
-                        "qwen_train_step_progress="
-                        "step:%s,"
-                        "loss:%s,"
-                        "step_seconds:%.3f,"
-                        "train_seconds:%.3f,"
-                        "optimizer:%s,"
-                        "batch:%s,"
-                        "seq_len:%s,"
-                        "peak_gib:%.3f",
-                        metric_step,
-                        loss_text,
-                        step_seconds,
-                        train_step_seconds,
-                        bool(step.resident_optimizer_step_applied),
-                        step.batch_size,
-                        step.seq_len,
-                        peak_gib,
-                    )
+                # 清理 step 中产生的临时 CUDA/Python 状态。
+                _qwen_train_step_cleanup(resolved_device)
+                # 如果采样器异常，清理后抛出。
+                if sampler_errors:
+                    # 保留原异常作为 cause。
+                    raise RuntimeError("CUDA memory sampler failed") from sampler_errors[0]
 
-        # ------------------ 正常结束后的资源收尾 ------------------
-        # 如果调用方传入 resident_training_state，则把 resident 非主干训练状态写回。
-        LOG.info("qwen_resident_state_snapshot=started")
-        runtime.store_resident_training_state(resident_training_state)
-        LOG.info("qwen_resident_state_snapshot=finished")
-
-        # ------------------ 返回 loop 汇总结果 ------------------
-        # 返回训练 loop 汇总结果。
-        return QwenLoraResidentTrainingLoopResult(
-            model_path=model_path,
-            device=str(resolved_device),
-            dtype=str(dtype),
-            start_step=start_step,
-            end_step=steps,
-            seq_len=max(seq_lens) if seq_lens else 0,
-            batch_size=max(batch_sizes) if batch_sizes else 0,
-            steps=steps,
-            losses=tuple(losses),
-            checkpoint_paths=tuple(checkpoint_paths),
-            metrics_path=Path(metrics_jsonl_path) if metrics_jsonl_path is not None else None,
-            non_backbone=non_backbone.stats,
-            backbone_resident=backbone_resident_stats,
-            resident_chunk_count=len(
-                _layer_span_chunks(
-                    start=0,
-                    end_exclusive=schedule.num_layers,
-                    chunk_size=RESIDENT_COMPUTE_CHUNK_LAYERS,
-                    layer_types=all_layer_types,
+            # ------------------ 训练结果与 profile 汇总 ------------------
+            # train_step_seconds 是纯训练 step 耗时。
+            train_step_seconds = perf_counter() - train_step_started
+            # step_seconds 是本 iteration 总耗时。
+            step_seconds = perf_counter() - step_iteration_started
+            # train_step_profile 是 _qwen_train_step_once 内部 profile。
+            train_step_profile = step.profile if isinstance(step.profile, dict) else {}
+            # train_step_stage_seconds 是训练 step 内部各阶段耗时。
+            train_step_stage_seconds = train_step_profile.get("stage_seconds", {}) if train_step_profile else {}
+            # 有 profile 时合并 loop 外层和 train_step 内层 profile。
+            if step_profile.enabled or train_step_stage_seconds:
+                # loop_profile 是 batch/cache prepare 等外层 profile。
+                loop_profile = step_profile.to_metrics()
+                # combined_stage_seconds 以外层阶段为基础。
+                combined_stage_seconds = dict(loop_profile.get("stage_seconds", {}))
+                # 合并 train_step 内层阶段，并加 train_step. 前缀。
+                combined_stage_seconds.update(
+                    {
+                        f"train_step.{name}": value
+                        for name, value in train_step_stage_seconds.items()
+                    }
                 )
-            ),
-            resident_update_params=int(resident_non_backbone_optimizer.last_update.updated_params),
-            resident_optimizer_state_tensors=_optimizer_state_tensor_count(resident_non_backbone_optimizer),
-            resident_optimizer_state_numel=_optimizer_state_numel(resident_non_backbone_optimizer),
-            qat_materialized_tensors=0 if qat_hook is None else qat_hook.quantized_tensors,
-            qat_materialized_params=0 if qat_hook is None else qat_hook.quantized_params,
-            cuda_peak_allocated_bytes=_cuda_peak_allocated_bytes(resolved_device),
-            cuda_allocated_after_close_bytes=_cuda_allocated_bytes(resolved_device),
-            final_reusable_prefix_state=reusable_prefix_state,
-        )
-    finally:
-        # ------------------ 异常路径兜底清理 ------------------
-        # 关闭 batch prefetcher，等待/取消后台任务。
-        if batch_prefetcher is not None:
-            # 防止后台线程在函数返回后继续持有 batch。
-            batch_prefetcher.close()
-        # 独立调用路径由本函数创建 runtime，因此也由本函数释放；schedule 路径在外层统一释放。
-        if owns_runtime and runtime is not None:
-            runtime.close()
+                # combined_stage_allocated 合并各阶段结束时 allocator 分配量。
+                combined_stage_allocated = dict(loop_profile.get("stage_cuda_allocated_bytes", {}))
+                # 合并 train_step 内层 allocator 分配量。
+                combined_stage_allocated.update(
+                    {
+                        f"train_step.{name}": value
+                        for name, value in train_step_profile.get("stage_cuda_allocated_bytes", {}).items()
+                    }
+                )
+                # combined_stage_peak 合并各阶段 PyTorch allocator 峰值。
+                combined_stage_peak = dict(loop_profile.get("stage_cuda_peak_allocated_bytes", {}))
+                # 合并 train_step 内层峰值。
+                combined_stage_peak.update(
+                    {
+                        f"train_step.{name}": value
+                        for name, value in train_step_profile.get("stage_cuda_peak_allocated_bytes", {}).items()
+                    }
+                )
+                # profile_metrics 是写入 metrics 的 profile 对象。
+                profile_metrics = {
+                    "enabled": True,
+                    "stage_seconds": combined_stage_seconds,
+                    "stage_cuda_allocated_bytes": combined_stage_allocated,
+                    "stage_cuda_peak_allocated_bytes": combined_stage_peak,
+                    "profiled_stage_seconds_total": sum(combined_stage_seconds.values()),
+                }
+            else:
+                # 未启用 profile 时不写 profile 字段。
+                profile_metrics = {}
+            # 记录本 step loss。
+            losses.append(step.loss)
+            # 记录本 step 真实序列长度。
+            seq_lens.append(step.seq_len)
+            # 记录本 step 真实 batch 行数。
+            batch_sizes.append(step.batch_size)
+            # completed_step 是 1-based 训练进度。
+            completed_step = step_index + 1
+            # checkpoint_path 仅在本 step 保存 checkpoint 时非空。
+            checkpoint_path: Path | None = None
+
+            # ------------------ Metrics JSONL 写出 ------------------
+            # metric_step 加上外部 offset，便于跨窗口/epoch 汇总。
+            metric_step = metrics_step_offset + completed_step
+            # metric_payload 是 GUI/日志消费的指标字典。
+            metric_payload: dict[str, Any] = {
+                "batch_source": "training_cycler",
+                "trainable_parameter_policy": "lora_qkv_plus_resident_non_backbone",
+                "frozen_backbone_layers": schedule.num_layers,
+                "resident_chunk_layers": RESIDENT_COMPUTE_CHUNK_LAYERS,
+                "resident_bucket_slots": schedule.resident_bucket_slots,
+                "prefetch_bucket_slots": estimate_prefetch_parameter_bucket_slots(schedule),
+                "resident_chunk_count": len(schedule.windows()),
+                "seq_len": step.seq_len,
+                "batch_size": step.batch_size,
+                "step_seconds": step_seconds,
+                "train_step_seconds": train_step_seconds,
+                "resident_update_params": step.resident_update_params,
+                "resident_optimizer_step_applied": step.resident_optimizer_step_applied,
+                "gradient_accumulation_steps": gradient_accumulation_steps,
+                "gradient_accumulation_scale": accumulation_scale,
+                "gradient_accumulation_position": (step_index - accumulation_cycle_start) + 1,
+                "resident_optimizer_state_tensors": step.resident_optimizer_state_tensors,
+                "resident_optimizer_state_numel": step.resident_optimizer_state_numel,
+                "lora_rank": lora_summary.rank,
+                "lora_parameter_count": lora_summary.parameter_count,
+                "trainable_parameter_count": trainability.trainable_params,
+                "trainable_lora_parameter_count": trainability.trainable_lora_params,
+                "qat_routed_experts": qat_hook is not None,
+                "qat_materialized_tensors": 0 if qat_hook is None else qat_hook.quantized_tensors,
+                "qat_materialized_params": 0 if qat_hook is None else qat_hook.quantized_params,
+                "checkpoint_path": checkpoint_path,
+                "cuda_allocated_bytes": _cuda_allocated_bytes(resolved_device),
+                "cuda_peak_allocated_bytes": _cuda_peak_allocated_bytes(resolved_device),
+                "cuda_reserved_bytes": _cuda_reserved_bytes(resolved_device),
+                "cuda_peak_reserved_bytes": _cuda_peak_reserved_bytes(resolved_device),
+                "cuda_global_used_bytes": 0,
+                "cuda_global_free_bytes": 0,
+                "cuda_global_peak_used_bytes": 0,
+                "cuda_global_min_free_bytes": 0,
+                "cuda_global_total_bytes": 0,
+                "cuda_global_sample_count": 0,
+                "cuda_process_used_bytes": 0 if step_process_memory is None else step_process_memory.end_used_bytes,
+                "cuda_process_peak_used_bytes": 0 if step_process_memory is None else step_process_memory.peak_used_bytes,
+                "cuda_process_sample_count": 0 if step_process_memory is None else step_process_memory.sample_count,
+                "loss_skipped": step.loss_skipped,
+            }
+            # 合并 cycler/session 指标。
+            metric_payload.update(batch_metrics)
+            # 合并 continuous cache 指标。
+            metric_payload.update(continuous_cache_metrics)
+            # 有 profile 时写入 profile 子对象。
+            if profile_metrics:
+                # profile 包含阶段耗时和显存采样信息。
+                metric_payload["profile"] = profile_metrics
+            # 有 epoch 步数时写入 epoch 进度。
+            if metrics_epoch_steps is not None:
+                # epoch 从 1 开始，epoch_position 也是 1-based。
+                metric_payload.update(
+                    {
+                        "epoch": (metric_step - 1) // metrics_epoch_steps + 1,
+                        "epoch_position": (metric_step - 1) % metrics_epoch_steps + 1,
+                        "epoch_steps": metrics_epoch_steps,
+                    }
+                )
+            # 有总目标步数时写入 target_steps。
+            if metrics_target_steps is not None:
+                # GUI 用它渲染总体进度。
+                metric_payload["target_steps"] = metrics_target_steps
+            # 写出本 step metrics JSONL。
+            writer.write(
+                TrainingMetricsRecord(
+                    run=metrics_run_name,
+                    step=metric_step,
+                    loss=step.loss,
+                    metrics=metric_payload,
+                )
+            )
+            # CLI 演示需要看到训练持续推进；每 step 输出一条紧凑进度日志。
+            loss_text = "skipped" if step.loss_skipped else f"{float(step.loss):.6f}"
+            # 这里使用进程口径峰值显存，和 GUI/metrics 的训练进程峰值定义一致。
+            peak_gib = (
+                0.0
+                if step_process_memory is None
+                else float(step_process_memory.peak_used_bytes) / 1024 ** 3
+            )
+            LOG.info(
+                "qwen_train_step_progress="
+                "step:%s,"
+                "loss:%s,"
+                "step_seconds:%.3f,"
+                "train_seconds:%.3f,"
+                "optimizer:%s,"
+                "batch:%s,"
+                "seq_len:%s,"
+                "peak_gib:%.3f",
+                metric_step,
+                loss_text,
+                step_seconds,
+                train_step_seconds,
+                bool(step.resident_optimizer_step_applied),
+                step.batch_size,
+                step.seq_len,
+                peak_gib,
+            )
+
+    # ------------------ 正常结束后的资源收尾 ------------------
+    # 如果调用方传入 resident_training_state，则把 resident 非主干训练状态写回。
+    LOG.info("qwen_resident_state_snapshot=started")
+    runtime.store_resident_training_state(resident_training_state)
+    LOG.info("qwen_resident_state_snapshot=finished")
+
+    # ------------------ 返回 loop 汇总结果 ------------------
+    # 返回训练 loop 汇总结果。
+    return QwenLoraResidentTrainingLoopResult(
+        model_path=model_path,
+        device=str(resolved_device),
+        dtype=str(dtype),
+        start_step=start_step,
+        end_step=steps,
+        seq_len=max(seq_lens) if seq_lens else 0,
+        batch_size=max(batch_sizes) if batch_sizes else 0,
+        steps=steps,
+        losses=tuple(losses),
+        checkpoint_paths=tuple(checkpoint_paths),
+        metrics_path=Path(metrics_jsonl_path),
+        non_backbone=non_backbone.stats,
+        backbone_resident=backbone_resident_stats,
+        resident_chunk_count=len(
+            _layer_span_chunks(
+                start=0,
+                end_exclusive=schedule.num_layers,
+                chunk_size=RESIDENT_COMPUTE_CHUNK_LAYERS,
+                layer_types=all_layer_types,
+            )
+        ),
+        resident_update_params=int(resident_non_backbone_optimizer.last_update.updated_params),
+        resident_optimizer_state_tensors=_optimizer_state_tensor_count(resident_non_backbone_optimizer),
+        resident_optimizer_state_numel=_optimizer_state_numel(resident_non_backbone_optimizer),
+        qat_materialized_tensors=0 if qat_hook is None else qat_hook.quantized_tensors,
+        qat_materialized_params=0 if qat_hook is None else qat_hook.quantized_params,
+        cuda_peak_allocated_bytes=_cuda_peak_allocated_bytes(resolved_device),
+        cuda_allocated_after_close_bytes=_cuda_allocated_bytes(resolved_device),
+        final_reusable_prefix_state=reusable_prefix_state,
+    )
 
 
 def train_qwen_lora_resident_schedule(
@@ -1143,53 +1144,70 @@ def train_qwen_lora_resident_schedule(
                                      CpuMasterParameterStore], None
                                 ] | None = None,
         initial_reusable_prefix_state: _QwenReusableContinuousPrefixState | None = None,
-        use_continuous_cache_adapter: bool = False,
         continuous_cache_block_size_tokens: int = 128,
         lora_rank: int = DEFAULT_QWEN36_QKV_LORA_RANK,
+        profile_enabled: bool = False,
+        profile_steps: int | None = 3,
 ) -> QwenLoraResidentScheduleResult:
     # LoRA resident schedule 必须由真实 cycler 提供数据。
     if text_pair_cycler is None:
         # 不允许回退 synthetic 数据。
         raise ValueError("train_qwen_lora_resident_schedule requires a text_pair_cycler")
+
     # LoRA resident schedule 必须写 metrics。
     if metrics_jsonl_path is None:
         # GUI 依赖 metrics JSONL 渲染训练状态。
         raise ValueError("train_qwen_lora_resident_schedule requires metrics_jsonl_path")
+
     # total_steps 必须为正。
     if total_steps <= 0:
         # 0 step 没有训练意义。
         raise ValueError("total_steps must be positive")
+
     # epoch_steps 若提供必须为正。
     if epoch_steps is not None and epoch_steps <= 0:
         # epoch 长度不能为 0。
         raise ValueError("epoch_steps must be positive when provided")
+
     # initial_completed_epochs 不能为负。
     if initial_completed_epochs < 0:
         # 已完成 epoch 数不能为负。
         raise ValueError("initial_completed_epochs cannot be negative")
+
     # initial_epoch_step 不能为负。
     if initial_epoch_step < 0:
         # 当前 epoch 内 step 不能为负。
         raise ValueError("initial_epoch_step cannot be negative")
+
     # 如果给出 epoch_steps，当前 epoch 位置必须小于 epoch 长度。
     if epoch_steps is not None and initial_epoch_step >= epoch_steps:
         # 等于或超过时应折算为 completed_epochs。
         raise ValueError("initial_epoch_step must be smaller than epoch_steps")
+
     # metrics_total_target_steps 若提供必须为正。
     if metrics_total_target_steps is not None and metrics_total_target_steps <= 0:
         # 目标总步数不能为 0。
         raise ValueError("metrics_total_target_steps must be positive when provided")
+
     # fixed_step_save_interval_steps 不能为负。
     if fixed_step_save_interval_steps < 0:
         # 负保存间隔没有语义。
         raise ValueError("fixed_step_save_interval_steps cannot be negative")
+
     # continuous cache block 大小必须为正。
     if continuous_cache_block_size_tokens <= 0:
         # 0 token block 无法分配 KV cache。
         raise ValueError("continuous_cache_block_size_tokens must be positive")
+
+    # profile_steps 限制 debug profile 覆盖的前 N 个 step，None 表示不限步数。
+    if profile_steps is not None and profile_steps < 0:
+        # 负数没有可解释的 profile 范围。
+        raise ValueError("profile_steps cannot be negative")
+
     # LoRA rank 必须为正，否则 resident adapter 路径没有可训练参数。
     if lora_rank <= 0:
         raise ValueError("lora_rank must be positive")
+
     # 校验 schedule。
     schedule.validate()
 
@@ -1217,7 +1235,9 @@ def train_qwen_lora_resident_schedule(
     metrics_absolute_step_offset += initial_epoch_step
 
     # metrics_target_steps 是 GUI 总目标步数。
-    metrics_target_steps = metrics_total_target_steps or metrics_absolute_step_offset + int(total_steps)
+    metrics_target_steps = (
+            metrics_total_target_steps or metrics_absolute_step_offset + int(total_steps)
+    )
 
     # segment_index 记录已执行的 loop segment 数。
     segment_index = 0
@@ -1225,10 +1245,8 @@ def train_qwen_lora_resident_schedule(
     # results 收集每个 segment 的训练结果。
     results: list[QwenLoraResidentTrainingLoopResult] = []
 
-    # reusable_prefix_state 在 continuous cache 开启时跨 segment 传递。
-    reusable_prefix_state: _QwenReusableContinuousPrefixState | None = (
-        initial_reusable_prefix_state if use_continuous_cache_adapter else None
-    )
+    # reusable_prefix_state 在 production continuous cache 路径中跨 segment 传递。
+    reusable_prefix_state: _QwenReusableContinuousPrefixState | None = initial_reusable_prefix_state
 
     # current_completed_epochs 是训练开始时已完成 epoch 数。
     current_completed_epochs = int(initial_completed_epochs)
@@ -1283,16 +1301,9 @@ def train_qwen_lora_resident_schedule(
 
             # 执行一个不跨边界的训练 segment。
             segment_result = run_qwen_lora_resident_training_loop(
-                model_path=model_path,
-                checkpoint_recompute_layers=schedule.checkpoint_recompute_layers,
-                resident_bucket_slots=schedule.resident_bucket_slots,
-                gradient_accumulation_steps=schedule.gradient_accumulation_steps,
+                runtime=schedule_runtime,
                 steps=segment_steps,
-                device=device,
-                dtype=dtype,
-                learning_rate=learning_rate,
                 text_pair_cycler=text_pair_cycler,
-                qat_routed_experts=qat_routed_experts,
                 metrics_jsonl_path=metrics_path,
                 metrics_run_name="qwen_lora_resident_schedule",
                 metrics_append=segment_index > 0 or metrics_absolute_step_offset > 0,
@@ -1300,20 +1311,14 @@ def train_qwen_lora_resident_schedule(
                 metrics_epoch_steps=epoch_steps,
                 metrics_target_steps=metrics_target_steps,
                 resident_training_state=resident_training_state,
-                pinned_frozen_parameter_bytes=pinned_frozen_parameter_bytes,
-                use_continuous_cache_adapter=use_continuous_cache_adapter,
                 continuous_cache_block_size_tokens=continuous_cache_block_size_tokens,
-                initial_reusable_prefix_state=reusable_prefix_state if use_continuous_cache_adapter else None,
-                lora_rank=lora_rank,
-                runtime=schedule_runtime,
+                initial_reusable_prefix_state=reusable_prefix_state,
+                profile_enabled=profile_enabled,
+                profile_steps=profile_steps,
             )
 
-            # continuous cache 开启时，从 segment_result 取最新 reusable prefix state。
-            reusable_prefix_state = (
-                getattr(segment_result, "final_reusable_prefix_state", None)
-                if use_continuous_cache_adapter
-                else None
-            )
+            # 从 segment_result 取最新 reusable prefix state，供下一 segment 复用。
+            reusable_prefix_state = getattr(segment_result, "final_reusable_prefix_state", None)
 
             # 返回结果中不保留大型 prefix state，避免 results 持有 KV/cache 引用。
             if isinstance(segment_result, QwenLoraResidentTrainingLoopResult):
@@ -1363,7 +1368,7 @@ def train_qwen_lora_resident_schedule(
                     current_completed_epochs,
                     current_epoch_step,
                     absolute_completed_step,
-                    reusable_prefix_state if use_continuous_cache_adapter else None,
+                    reusable_prefix_state,
                     schedule_runtime.backbone_store,
                 )
 
@@ -1435,8 +1440,8 @@ def _run_qwen_window_layers(
     if hidden_states.device.type == "cuda":
         # hidden_states 形状 [B, T, hidden]，其 device 决定 allocator 设备。
         ensure_triton_allocator_for_cuda(hidden_states.device)
-    # 只有打开 layer profile 时才进入更细粒度的 decoder layer profile。
-    layer_profiler = profiler if profiler is not None and profiler.enabled and _train_layer_profile_enabled() else None
+    # profiler 保留给外层 step/stage profile；layer 内部始终走生产 forward。
+    del profiler, profile_scope
     # output 是逐层传递的隐藏状态，形状 [B, T, hidden]。
     output = hidden_states
     # 逐层执行窗口。
@@ -1445,153 +1450,41 @@ def _run_qwen_window_layers(
         layer = text_model.layers[layer_index]
         # layer_type 是 full_attention 或 linear_attention。
         layer_type = qwen_layer_type(text_model, layer_index)
-        # stage_prefix 用于 profile 指标命名。
-        stage_prefix = f"{profile_scope}.layer_{layer_index}.{layer_type}"
         # 先构造该层 attention mask。
-        with _profile_stage(layer_profiler, f"{stage_prefix}.mask"):
-            # layer_mask 形状按 attention 类型不同。
-            layer_mask = _qwen_layer_attention_mask(
-                text_model,
-                layer_type=layer_type,
-                hidden_states=output,
-                attention_mask=attention_mask,
+        layer_mask = _qwen_layer_attention_mask(
+            text_model,
+            layer_type=layer_type,
+            hidden_states=output,
+            attention_mask=attention_mask,
+            text_position_ids=text_position_ids,
+            past_key_values=cache_params,
+        )
+        # 执行当前层 forward。
+        if (
+                layer_type == "linear_attention"
+                and bool(getattr(cache_params, "read_only_training_cache", False))
+        ):
+            # 该路径不会把当前 suffix state 写回 cache，只读取已提交状态。
+            output = _run_qwen_linear_attention_decoder_layer_read_only_cache(
+                layer,
+                output,
+                attention_mask=layer_mask,
+                cache_params=cache_params,
+                parameter_runtime=parameter_runtime,
+            )
+        else:
+            # 原始 layer forward 中未必会触发顶层模块 hook，先确保直接参数可用。
+            _ensure_runtime_module(parameter_runtime, layer)
+            # 普通 Qwen decoder layer forward，输出形状 [B, T, hidden]。
+            output = qwen_decoder_layer_forward(
+                layer,
+                output,
+                position_embeddings=position_embeddings,
+                attention_mask=layer_mask,
                 text_position_ids=text_position_ids,
                 past_key_values=cache_params,
             )
-        # 执行当前层 forward。
-        with _profile_stage(layer_profiler, f"{stage_prefix}.forward"):
-            # 开启 layer profiler 时拆分 layer 内部子阶段。
-            if layer_profiler is not None:
-                # profiled 路径手动展开 norm/attention/mlp。
-                output = _run_qwen_decoder_layer_profiled(
-                    layer,
-                    output,
-                    layer_type=layer_type,
-                    stage_prefix=stage_prefix,
-                    attention_mask=layer_mask,
-                    text_position_ids=text_position_ids,
-                    position_embeddings=position_embeddings,
-                    cache_params=cache_params,
-                    profiler=layer_profiler,
-                    parameter_runtime=parameter_runtime,
-                )
-            else:
-                # read-only training cache 下，linear attention 需要自定义只读 cache 路径。
-                if (
-                        layer_type == "linear_attention"
-                        and bool(getattr(cache_params, "read_only_training_cache", False))
-                ):
-                    # 该路径不会把当前 suffix state 写回 cache，只读取已提交状态。
-                    output = _run_qwen_linear_attention_decoder_layer_read_only_cache(
-                        layer,
-                        output,
-                        attention_mask=layer_mask,
-                        cache_params=cache_params,
-                        parameter_runtime=parameter_runtime,
-                    )
-                else:
-                    # 原始 layer forward 中未必会触发顶层模块 hook，先确保直接参数可用。
-                    _ensure_runtime_module(parameter_runtime, layer)
-                    # 普通 Qwen decoder layer forward，输出形状 [B, T, hidden]。
-                    output = qwen_decoder_layer_forward(
-                        layer,
-                        output,
-                        position_embeddings=position_embeddings,
-                        attention_mask=layer_mask,
-                        text_position_ids=text_position_ids,
-                        past_key_values=cache_params,
-                    )
     # 返回窗口末层输出，形状 [B, T, hidden]。
-    return output
-
-
-def _run_qwen_decoder_layer_profiled(
-        layer: torch.nn.Module,
-        hidden_states: torch.Tensor,
-        *,
-        layer_type: str,
-        stage_prefix: str,
-        attention_mask: torch.Tensor | None,
-        text_position_ids: torch.Tensor | None,
-        position_embeddings: tuple[torch.Tensor, torch.Tensor],
-        cache_params: Any | None,
-        profiler: _TrainStepProfiler,
-        parameter_runtime: _ParameterBucketRuntime | None = None,
-) -> torch.Tensor:
-    # residual 保存 attention 前残差，形状 [B, T, hidden]。
-    residual = hidden_states
-    # 输入 layernorm。
-    with _profile_stage(profiler, f"{stage_prefix}.input_norm"):
-        _ensure_runtime_module(parameter_runtime, layer.input_layernorm)
-        # output 形状保持 [B, T, hidden]。
-        output = layer.input_layernorm(hidden_states)
-
-    # linear attention 层使用 gated delta net。
-    if layer_type == "linear_attention":
-        # token_mixer profile 覆盖 linear attention 主体。
-        with _profile_stage(profiler, f"{stage_prefix}.token_mixer"):
-            _ensure_runtime_module(parameter_runtime, layer.linear_attn)
-            # read-only cache 时走自定义路径，避免写回 cache。
-            if bool(getattr(cache_params, "read_only_training_cache", False)):
-                # output 形状 [B, T, hidden]。
-                output = _run_qwen_gated_delta_net_read_only_cache(
-                    layer.linear_attn,
-                    output,
-                    cache_params=cache_params,
-                    attention_mask=attention_mask,
-                    profiler=profiler,
-                    stage_prefix=stage_prefix,
-                    parameter_runtime=parameter_runtime,
-                )
-            else:
-                # 原生 linear attention forward。
-                output = layer.linear_attn(
-                    hidden_states=output,
-                    cache_params=cache_params,
-                    attention_mask=attention_mask,
-                )
-    # full attention 层使用 self_attn。
-    elif layer_type == "full_attention":
-        # token_mixer profile 覆盖 full attention。
-        with _profile_stage(profiler, f"{stage_prefix}.token_mixer"):
-            _ensure_runtime_module(parameter_runtime, layer.self_attn)
-            # self_attn 返回 (hidden_states, attn_weights/cache)。
-            output, _ = layer.self_attn(
-                hidden_states=output,
-                attention_mask=attention_mask,
-                position_ids=text_position_ids,
-                past_key_values=cache_params,
-                position_embeddings=position_embeddings,
-            )
-    else:
-        raise RuntimeError(f"Unsupported Qwen layer_type in profiled forward: {layer_type}")
-
-    # attention/linear mixer 后加残差。
-    with _profile_stage(profiler, f"{stage_prefix}.residual_after_mixer"):
-        # output 形状 [B, T, hidden]。
-        output = residual + output
-
-    # residual 更新为 MLP 前残差。
-    residual = output
-    # post attention layernorm。
-    with _profile_stage(profiler, f"{stage_prefix}.post_norm"):
-        _ensure_runtime_module(parameter_runtime, layer.post_attention_layernorm)
-        # output 形状保持 [B, T, hidden]。
-        output = layer.post_attention_layernorm(output)
-    # MLP 前向。
-    with _profile_stage(profiler, f"{stage_prefix}.mlp"):
-        _ensure_runtime_module(parameter_runtime, layer.mlp)
-        # output 可能是 tensor 或 (tensor, aux)。
-        output = layer.mlp(output)
-    # 兼容返回 tuple 的 MLP 实现。
-    if isinstance(output, tuple):
-        # 只取隐藏状态张量。
-        output, _ = output
-    # MLP 后加残差。
-    with _profile_stage(profiler, f"{stage_prefix}.residual_after_mlp"):
-        # 最终输出形状 [B, T, hidden]。
-        output = residual + output
-    # 返回 profiled decoder layer 输出。
     return output
 
 
@@ -3587,12 +3480,6 @@ class _TrainStepProfiler:
                 self.cuda_allocated_after_stage[name] = int(torch.cuda.memory_allocated(self.device))
                 # 阶段结束时 PyTorch 峰值分配字节数。
                 self.cuda_peak_after_stage[name] = int(torch.cuda.max_memory_allocated(self.device))
-            # live profile 只在显式开发环境变量下打印，避免生产训练刷屏。
-            if _train_profile_live_enabled():
-                # elapsed 是该阶段本次耗时，不是同名阶段累计耗时。
-                elapsed = perf_counter() - started
-                # 通过 DEBUG logger 输出，统一 CLI 日志格式。
-                LOG.debug("[train-profile] %s %.3fs", name, elapsed)
 
     def to_metrics(self) -> dict[str, Any]:
         # 未启用 profile 时返回空 dict。
@@ -3615,47 +3502,29 @@ class _TrainStepProfiler:
             torch.cuda.synchronize(self.device)
 
 
-def _train_profile_enabled() -> bool:
-    # 读取环境变量 GUIPILOT_TRAIN_PROFILE。
-    return _train_env_flag("GUIPILOT_TRAIN_PROFILE")
-
-
-def _train_profile_live_enabled() -> bool:
-    # GUIPILOT_TRAIN_PROFILE_LIVE 只用于 CLI 开发诊断，默认不影响 GUI/生产日志。
-    return _train_env_flag("GUIPILOT_TRAIN_PROFILE_LIVE")
-
-
-def _train_profile_step_limit() -> int | None:
-    # GUIPILOT_TRAIN_PROFILE_STEPS 限制只 profile 前 N 个 step。
-    raw = os.environ.get("GUIPILOT_TRAIN_PROFILE_STEPS", "").strip()
-    # 空值表示不限制 step 数。
-    if not raw:
-        # 返回 None 表示无限制。
-        return None
-    # value 是解析后的 step 限制。
-    value = int(raw)
-    # step 限制不能为负。
-    if value < 0:
-        # 负数无意义。
-        raise ValueError("GUIPILOT_TRAIN_PROFILE_STEPS cannot be negative")
-    # 返回限制值。
-    return value
-
-
-def _train_profile_enabled_for_loop_step(step_index: int) -> bool:
+def _train_profile_enabled_for_loop_step(
+        step_index: int,
+        *,
+        profile_enabled: bool,
+        profile_steps: int | None,
+) -> bool:
     # 总开关未开启时不 profile。
-    if not _train_profile_enabled():
+    if not profile_enabled:
         # 返回 False。
         return False
-    # limit 是可选 step 限制。
-    limit = _train_profile_step_limit()
-    # 没有限制或当前 step 小于限制时启用。
-    return limit is None or int(step_index) < limit
 
+    # profile_steps 为 None 表示不限步数。
+    if profile_steps is None:
+        # debug profile 对所有 step 生效。
+        return True
 
-def _train_layer_profile_enabled() -> bool:
-    # layer profile 是更细粒度开关，只接受 "1"。
-    return os.environ.get("GUIPILOT_TRAIN_LAYER_PROFILE") == "1"
+    # step 限制不能为负。
+    if profile_steps < 0:
+        # 负数无意义。
+        raise ValueError("profile_steps cannot be negative")
+
+    # 当前 step 小于限制时启用；profile_steps=0 表示不采样 step profile。
+    return int(step_index) < int(profile_steps)
 
 
 def _train_env_flag(name: str) -> bool:
@@ -5377,8 +5246,8 @@ class CpuResidentNonBackboneOptimizer:
         # 按参数 store 的 bucket 顺序创建对应 buffer。
         # 该顺序与 CPU master store 的连续 bucket 链一致，便于后续 foreach copy 和 bucket Adam 保持稳定遍历。
         for bucket_index in self.parameter_store.bucket_indices_for_names(self.names):
-            # specs 是当前 bucket 中属于本 optimizer 的参数 view 元数据。
-            # spec 记录参数名、形状和元素数；这里不复用 CPU master 的 offset，而是为当前 buffer 重新紧凑排布。
+            # spec 记录参数名、形状和元素数；
+            # 这里不复用 CPU master 的 offset，而是为当前 buffer 重新紧凑排布。
             specs = tuple(
                 spec for spec in self.parameter_store.bucket_tensor_specs(bucket_index) if spec.name in names_set)
 
@@ -5572,7 +5441,7 @@ def _qwen_train_step_once(
     text_model = model.qwen.model.language_model
     # profiler 控制本 step 的阶段耗时采样。
     profiler = _TrainStepProfiler(
-        enabled=_train_profile_enabled() if profile_enabled is None else bool(profile_enabled),
+        enabled=False if profile_enabled is None else bool(profile_enabled),
         device=device,
     )
     # batch_to_device 阶段只处理训练必需的一维/二维 token 张量。
@@ -5863,159 +5732,28 @@ def _cycler_metrics_for_last_batch(cycler: BatchCycler | None) -> dict[str, Any]
     return dict(metrics) if isinstance(metrics, dict) else {}
 
 
-@dataclass(frozen=True, slots=True)
-class _PrefetchedSessionBatch:
-    # raw_cursor 是提交预取任务时 cycler 的原始样本游标。
-    raw_cursor: int
-    # next_cursor 是预取 batch 消费后应推进到的游标。
-    next_cursor: int
-    # sample_indices 是本 batch 覆盖的原始样本索引。
-    sample_indices: tuple[int, ...]
-    # loaded_history_start_count 是构造 batch 时跳过的已加载历史条目数。
-    loaded_history_start_count: int | None
-    # batch 是后台线程构造出的 GuiTextPairBatch。
-    batch: GuiTextPairBatch
-
-
-class _SessionTrainingBatchPrefetcher:
-    def __init__(self) -> None:
-        # _executor 延迟创建，避免不需要预取时启动线程。
-        self._executor: ThreadPoolExecutor | None = None
-        # _future 保存当前唯一后台预取任务。
-        self._future: Future[_PrefetchedSessionBatch] | None = None
-
-    def submit_next(
-            self,
-            cycler: BatchCycler | None,
-            *,
-            loaded_history_start_count: int | None,
-    ) -> None:
-        # cycler 不满足顺序 session 预取条件时清理 pending 任务。
-        if not _can_prefetch_session_batch(cycler):
-            self._discard_pending()
-            return
-        # 通过条件检查后 cycler 一定存在。
-        assert cycler is not None
-        # raw_cursor 是当前训练数据样本游标。
-        raw_cursor = int(getattr(cycler, "_cursor"))
-        # samples 是 cycler 管理的 session 样本序列。
-        samples = tuple(getattr(cycler, "samples"))
-        # 空样本无法预取。
-        if not samples:
-            self._discard_pending()
-            return
-        # start 是当前游标在 samples 内的起点。
-        start = raw_cursor % len(samples)
-        # micro_batch_size 控制一次连续 batch 样本数。
-        micro_batch_size = max(1, int(getattr(cycler, "micro_batch_size", 1)))
-        # take 不能跨越样本末尾，避免一个预取 batch 穿过 epoch 边界。
-        take = min(micro_batch_size, len(samples) - start)
-        # sample_indices 是这次预取的样本索引范围。
-        sample_indices = tuple(range(start, start + take))
-        # 没有可取样本时清理 pending。
-        if not sample_indices:
-            self._discard_pending()
-            return
-        # normalized_history_start 记录 committed prefix 已覆盖的历史条目数。
-        normalized_history_start = None if loaded_history_start_count is None else int(loaded_history_start_count)
-        # 已有未完成任务时不重复提交。
-        if self._future is not None and not self._future.done():
-            return
-        # 首次使用时创建单线程后台预取器。
-        if self._executor is None:
-            self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gui-batch-prefetch")
-        # 提交后台 batch 构造任务。
-        self._future = self._executor.submit(
-            _build_prefetched_session_training_batch,
-            cycler,
-            raw_cursor,
-            raw_cursor + take,
-            sample_indices,
-            normalized_history_start,
-        )
-
-    def consume_if_ready(
-            self,
-            cycler: BatchCycler | None,
-            *,
-            reusable_prefix_state: _QwenReusableContinuousPrefixState | None,
-    ) -> GuiTextPairBatch | None:
-        # cycler 不再可预取时丢弃结果。
-        if not _can_prefetch_session_batch(cycler):
-            self._discard_pending()
-            return None
-        # future 是当前 pending 预取任务。
-        future = self._future
-        # 没有 pending 任务时返回空。
-        if future is None:
-            return None
-        # 通过条件检查后 cycler 一定存在。
-        assert cycler is not None
-        # expected_history_start 必须与当前 reusable prefix 覆盖范围一致。
-        expected_history_start = (
-            int(reusable_prefix_state.history_count)
-            if reusable_prefix_state is not None and reusable_prefix_state.history_count > 0
-            else None
-        )
-        # current_cursor 是消费时 cycler 的真实游标。
-        current_cursor = int(getattr(cycler, "_cursor"))
-        # 后台任务未完成时不阻塞训练主线程。
-        if not future.done():
-            return None
-        # 读取后台结果。
-        prefetched = future.result()
-        # 当前 future 已消费。
-        self._future = None
-        # 游标或 prefix 状态变化时丢弃旧预取结果。
-        if prefetched.raw_cursor != current_cursor or prefetched.loaded_history_start_count != expected_history_start:
-            return None
-        # 消费成功后推进 cycler 游标。
-        setattr(cycler, "_cursor", int(prefetched.next_cursor))
-        # 同步最近样本索引，保持 metrics 语义一致。
-        setattr(cycler, "_last_sample_indices", prefetched.sample_indices)
-        # 返回预取 batch。
-        return prefetched.batch
-
-    def close(self) -> None:
-        # 先取消 pending 任务。
-        self._discard_pending()
-        # 关闭后台线程池。
-        if self._executor is not None:
-            self._executor.shutdown(wait=False, cancel_futures=True)
-            self._executor = None
-
-    def _discard_pending(self) -> None:
-        # 未完成任务可以取消。
-        if self._future is not None and not self._future.done():
-            self._future.cancel()
-        # 丢弃 future 引用。
-        self._future = None
-
-
-def _can_prefetch_session_batch(cycler: BatchCycler | None) -> bool:
-    # 没有 cycler 不可预取。
+def _can_use_sequential_session_batch_fast_path(cycler: BatchCycler | None) -> bool:
+    # 没有 cycler 不可使用 session 快路径。
     if cycler is None:
         return False
-    # 只有顺序 cycler 能安全预取下一段。
+    # 只有顺序 cycler 能安全手动读取下一段样本并在构造成功后推进 cursor。
     if not bool(getattr(cycler, "sequential", False)):
         return False
     # 需要访问这些内部字段来复刻 batch_for_step 语义。
     return all(hasattr(cycler, name) for name in ("samples", "_cursor", "micro_batch_size", "max_context_tokens"))
 
 
-def _build_prefetched_session_training_batch(
+def _build_session_training_batch_for_indices(
         cycler: BatchCycler,
-        raw_cursor: int,
-        next_cursor: int,
         sample_indices: tuple[int, ...],
         loaded_history_start_count: int | None,
-) -> _PrefetchedSessionBatch:
+) -> GuiTextPairBatch:
     # 延迟导入避免训练入口顶层导入 session 数据构造依赖。
     from guipilot.data.session_training import build_session_training_batch
 
     # samples 是当前 cycler 的完整样本序列。
     samples = tuple(getattr(cycler, "samples"))
-    # selected_samples 是本次后台预取的连续样本。
+    # selected_samples 是本次同步构造 batch 使用的连续样本。
     selected_samples = [samples[index] for index in sample_indices]
     # loaded_history_starts 按样本重复同一个 committed prefix 历史起点。
     loaded_history_starts = (
@@ -6024,20 +5762,12 @@ def _build_prefetched_session_training_batch(
         else tuple(int(loaded_history_start_count) for _index in sample_indices)
     )
     # 构造训练 batch，张量 padding 和 loss mask 在 session_training 内完成。
-    batch = build_session_training_batch(
+    return build_session_training_batch(
         selected_samples,
         max_context_tokens=int(getattr(cycler, "max_context_tokens")),
         ignore_index=int(getattr(cycler, "ignore_index", IGNORE_INDEX)),
         pad_token_id=int(getattr(cycler, "pad_token_id", SequencePackingConfig().pad_token_id)),
         loaded_history_start_counts=loaded_history_starts,
-    )
-    # 返回 batch 和消费时校验所需的游标信息。
-    return _PrefetchedSessionBatch(
-        raw_cursor=int(raw_cursor),
-        next_cursor=int(next_cursor),
-        sample_indices=tuple(int(index) for index in sample_indices),
-        loaded_history_start_count=None if loaded_history_start_count is None else int(loaded_history_start_count),
-        batch=batch,
     )
 
 
@@ -6053,35 +5783,36 @@ def _cycler_batch_for_training_step(
     # 没有 reusable prefix 时直接按普通 step 构造 batch。
     if reusable_prefix_state is None or reusable_prefix_state.history_count <= 0:
         return cycler.batch_for_step(step)
+
     # 对生产 session cycler，先尝试用已提交 history 起点构造轻量 batch。
     # 如果 token/history 检查发现旧 reusable prefix 已因上下文截断失效，则用同一批样本重建完整历史 batch。
-    if _can_prefetch_session_batch(cycler):
+    if _can_use_sequential_session_batch_fast_path(cycler):
         # 直接访问 session cycler 的 cursor/samples，避免失败后再次调用 batch_for_step 导致 cursor 跳过样本。
         raw_cursor, sample_indices = _session_cycler_next_indices(cycler, step)
+
         # 先按 reusable history_count 跳过已经在 base_state 中的历史视觉 slot。
         try:
-            candidate = _build_prefetched_session_training_batch(
+            candidate = _build_session_training_batch_for_indices(
                 cycler,
-                raw_cursor=raw_cursor,
-                next_cursor=raw_cursor + len(sample_indices),
                 sample_indices=sample_indices,
                 loaded_history_start_count=int(reusable_prefix_state.history_count),
-            ).batch
+            )
         except ValueError:
             # 旧 state 的 history_count 可能超过当前截断后样本可用 history；这时不能跳过加载。
             candidate = None
+
         # 如果 state 可复用，candidate 可以直接进入 continuous cache prepare。
-        if candidate is not None and _usable_reusable_prefix_state(reusable_prefix_state, candidate) is not None:
+        if (candidate is not None and
+                _usable_reusable_prefix_state(reusable_prefix_state, candidate) is not None):
             _commit_session_cycler_batch(cycler, raw_cursor, sample_indices)
             return candidate
+
         # state 不可复用时，必须重新加载完整 history；否则 prefix replay 会缺少早期 memory slots。
-        rebuilt = _build_prefetched_session_training_batch(
+        rebuilt = _build_session_training_batch_for_indices(
             cycler,
-            raw_cursor=raw_cursor,
-            next_cursor=raw_cursor + len(sample_indices),
             sample_indices=sample_indices,
             loaded_history_start_count=None,
-        ).batch
+        )
         _commit_session_cycler_batch(cycler, raw_cursor, sample_indices)
         return rebuilt
     # 尝试把已加载历史条目数传给 session batch 构造器。
@@ -6098,21 +5829,27 @@ def _cycler_batch_for_training_step(
 def _session_cycler_next_indices(cycler: BatchCycler, step: int) -> tuple[int, tuple[int, ...]]:
     # samples 是完整 session 样本序列。
     samples = tuple(getattr(cycler, "samples"))
+
     # micro_batch_size 是本次最多取多少样本。
     micro_batch_size = int(getattr(cycler, "micro_batch_size"))
+
     # sequential 模式使用 cursor；非 sequential 模式使用 step 计算起点。
     if bool(getattr(cycler, "sequential", False)):
         # raw_cursor 用于稍后 commit，batch 构造前不修改 cycler。
         raw_cursor = int(getattr(cycler, "_cursor"))
+
         # start 是当前 epoch 内起点。
         start = raw_cursor % len(samples)
     else:
         # 非 sequential 模式没有持久 cursor。
         raw_cursor = (int(step) * micro_batch_size) % len(samples)
+
         # start 与 raw_cursor 一致。
         start = raw_cursor
+
     # 不在一个 micro batch 内跨 epoch wrap。
     take = min(micro_batch_size, len(samples) - start)
+
     # 返回当前 batch 样本下标。
     return raw_cursor, tuple(range(start, start + take))
 
@@ -6564,16 +6301,6 @@ def _liger_fused_linear_cross_entropy(
     loss_fn = LigerFusedLinearCrossEntropyLoss(ignore_index=ignore_index, reduction="mean", accum_dtype=torch.float32)
     # 输入 weight [vocab, hidden]、hidden_states [N, hidden]、labels [N]。
     return loss_fn(weight, hidden_states, labels)
-
-
-class _NullContext:
-    def __enter__(self):
-        # 作为无操作 context manager 兼容 with 语法。
-        return None
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        # 返回 None 表示异常不被吞掉。
-        return None
 
 
 def _resolve_device(device: torch.device | str) -> torch.device:

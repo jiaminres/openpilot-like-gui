@@ -14,12 +14,16 @@ IGNORE_INDEX = -100
 class SequencePackingConfig:
   # max_context_tokens 是每条样本保留的最大上下文 token 数。
   max_context_tokens: int = 32_768
+
   # max_target_loss_tokens 是旧文本对路径中单次监督 target 的最大 token 数。
   max_target_loss_tokens: int = 1_024
+
   # micro_batch_size 是一次构造的样本行数 B。
   micro_batch_size: int = 1
+
   # pad_token_id 是右侧 padding 使用的 token。
   pad_token_id: int = 248_044
+
   # ignore_index 是 labels 中被 loss mask 掉的位置。
   ignore_index: int = IGNORE_INDEX
 

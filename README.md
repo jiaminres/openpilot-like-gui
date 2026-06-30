@@ -30,43 +30,11 @@ only when fast linear-attention kernels are required:
 .\.venv\Scripts\python.exe scripts\preflight.py --require-fast-linear-attention
 ```
 
-## Dataset Check
+## Production Path
 
-Recorded session:
-
-```powershell
-.\.venv\Scripts\python.exe scripts\train_gui_vla.py `
-  --backend qwen `
-  --qwen-mode production-session-inspect `
-  --session-dir outputs\dnf-session `
-  --max-context-tokens 64 `
-  --micro-batch-size 1 `
-  --device cpu
-```
-
-## Schedule Preflight
-
-Run this before long training. It does not load the 35B model.
-
-```powershell
-.\.venv\Scripts\python.exe scripts\train_gui_vla.py `
-  --backend qwen `
-  --qwen-mode schedule-inspect `
-  --train-layer-window-size 6 `
-  --train-layer-window-steps 100 `
-  --train-window-index 0 `
-  --train-window-count 1 `
-  --resume-from outputs\train `
-  --device cpu
-```
-
-Actions:
-
-```text
-train           start selected window from step 0
-resume          resume selected window from latest matching checkpoint
-skip_completed  matching checkpoint has already reached the configured step target
-```
+The training CLI intentionally keeps only the production session-training path.
+All training data should enter through one or more recorded session directories
+passed with `--session-dir`.
 
 ## Qwen Production Session Training
 
@@ -78,18 +46,22 @@ saved epoch/step state.
 .\.venv\Scripts\python.exe scripts\train_gui_vla.py `
   --backend qwen `
   --qwen-mode production-session-train `
-  --session-dir outputs\dnf-session `
+  --model-path C:\Users\13642\.cache\huggingface\manual_models\Qwen3.6-35B-A3B `
+  --output-dir D:\openpilot-like-gui-train\dnf-session12-long `
+  --session-dir D:\dnf-session `
+  --session-dir D:\dnf-session2 `
   --target-epochs 1 `
   --max-steps 0 `
-  --train-layer-window-size 1 `
-  --train-layer-window-steps 100 `
-  --gradient-bucket-layers 4 `
-  --gpu-resident-chunk-layers 2 `
-  --checkpoint-recompute-layers 4 `
+  --max-context-tokens 32768 `
+  --max-resident-parameter-gb 4 `
+  --pinned-frozen-parameter-gb 60 `
+  --continuous-cache-block-size-tokens 128 `
+  --micro-batch-size 2 `
+  --gradient-accumulation-steps 4 `
+  --lora-rank 2816 `
+  --supervision-policy keyframes `
   --full-save-interval-steps 100 `
-  --resume-from D:\gui-training `
-  --output-dir D:\gui-training `
-  --metrics-jsonl D:\gui-training\qwen-production-session-metrics.jsonl `
+  --learning-rate 0.00001 `
   --device cuda
 ```
 
@@ -203,17 +175,20 @@ outputs/dnf-session/frames/frame_*.png
 outputs/dnf-session/thumbnails/frame_*.png
 ```
 
-The training path can consume a recorded session directly:
+The production training path consumes one or more recorded session directories
+directly:
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\train_gui_vla.py `
   --backend qwen `
-  --qwen-mode dataset-inspect `
-  --recording-session-dir outputs\dnf-session `
-  --max-context-tokens 64 `
-  --max-target-loss-tokens 8 `
+  --qwen-mode production-session-train `
+  --session-dir outputs\dnf-session `
+  --target-epochs 1 `
+  --max-steps 1 `
+  --max-resident-parameter-gb 4 `
+  --pinned-frozen-parameter-gb 60 `
   --micro-batch-size 1 `
-  --device cpu
+  --device cuda
 ```
 
 Low-level scripts such as `record_session.py`, `recording_viewport_client.py`,

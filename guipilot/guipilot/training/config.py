@@ -27,6 +27,10 @@ class TrainingRuntimeConfig:
   pinned_frozen_parameter_gb: float = DEFAULT_PINNED_FROZEN_PARAMETER_GB
   # dry_run 让入口只验证配置和数据路径，不执行真实反向与权重更新。
   dry_run: bool = False
+  # debug_profile 控制日志等级和训练阶段耗时 profile，False 时生产日志保持 INFO 精简输出。
+  debug_profile: bool = False
+  # profile_steps 限制 debug profile 覆盖的前 N 个训练 step，0 表示不记录 step profile。
+  profile_steps: int = 3
 
   def validate(self) -> None:
     # 先校验 layer 调度，避免后续构造窗口时生成非法 layer 范围。
@@ -41,3 +45,7 @@ class TrainingRuntimeConfig:
     if self.pinned_frozen_parameter_gb < 0:
       # 负 pinned 预算无法映射到合法 CPU 内存规划。
       raise ValueError("pinned_frozen_parameter_gb cannot be negative")
+    # profile_steps 不能为负；0 表示开启 DEBUG 日志但不采集 step 阶段耗时。
+    if self.profile_steps < 0:
+      # 负数没有可解释的 step profile 范围。
+      raise ValueError("profile_steps cannot be negative")

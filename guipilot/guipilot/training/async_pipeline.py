@@ -269,12 +269,15 @@ class PinnedTensorStagingBuffer:
         if capacity_bytes <= 0:
             # 非正容量无法分配 storage。
             raise ValueError("capacity_bytes must be positive")
+
         # pin_memory=True 时必须有 CUDA 支持。
         if pin_memory and not torch.cuda.is_available():
             # pinned memory 主要服务 CUDA H2D。
             raise RuntimeError("Pinned staging buffer requires CUDA-enabled torch")
+
         # 保存容量。
         self.capacity_bytes = int(capacity_bytes)
+
         # storage 是扁平 CPU uint8 buffer，形状 [capacity_bytes]。
         self.storage = torch.empty(
             self.capacity_bytes,
@@ -282,10 +285,12 @@ class PinnedTensorStagingBuffer:
             device="cpu",
             pin_memory=pin_memory,
         )
+
         # 要求 pinned 时验证实际分配结果。
         if pin_memory and not self.storage.is_pinned():
             # pinned 分配失败时必须暴露，不允许 silently fallback。
             raise RuntimeError("Staging buffer allocation is not pinned")
+
         # _cursor 是当前已使用字节数。
         self._cursor = 0
 
@@ -410,7 +415,8 @@ class LayerParameterTransferPool:
         self.staging_buffer = staging_buffer
 
         # 未提供 staging_buffer 且 CUDA/force_staging 需要时自动创建。
-        if self.staging_buffer is None and (self.device.type == "cuda" or self.force_staging):
+        if (self.staging_buffer is None and
+                (self.device.type == "cuda" or self.force_staging)):
             # 容量为 max_bucket_bytes * bucket_slot_count。
             self.staging_buffer = PinnedTensorStagingBuffer(
                 self.max_bucket_bytes * self.bucket_slot_count,
@@ -418,7 +424,9 @@ class LayerParameterTransferPool:
             )
 
         # CUDA H2D staging buffer 必须是 pinned。
-        if self.device.type == "cuda" and self.staging_buffer is not None and not self.staging_buffer.storage.is_pinned():
+        if (self.device.type == "cuda" and
+                self.staging_buffer is not None and
+                not self.staging_buffer.storage.is_pinned()):
             # pageable staging 无法保证异步 H2D。
             raise RuntimeError("CUDA H2D staging buffer must be pinned")
 
@@ -460,10 +468,19 @@ class LayerParameterTransferPool:
         # _slot_reuse_lock 保护 reuse event 表。
         self._slot_reuse_lock = threading.Lock()
 
-        # _slot_storage 是目标设备上的参数 bucket slot storage，形状为 bucket_slot_count 个 [max_bucket_bytes]。
+        # _slot_storage_base 是目标设备上的连续参数 bucket ring，形状 [bucket_slot_count * max_bucket_bytes]。
+        self._slot_storage_base = torch.empty(
+            self.max_bucket_bytes * self.bucket_slot_count,
+            dtype=torch.uint8,
+            device=self.device,
+        )
+
+        # _slot_storage 是从连续 ring 切出的每个 bucket slot view，形状为 bucket_slot_count 个 [max_bucket_bytes]。
         self._slot_storage = tuple(
-            torch.empty(self.max_bucket_bytes, dtype=torch.uint8, device=self.device)
-            for _ in range(bucket_slot_count)
+            self._slot_storage_base[
+                slot_id * self.max_bucket_bytes: (slot_id + 1) * self.max_bucket_bytes
+            ]
+            for slot_id in range(bucket_slot_count)
         )
 
         # _slot_specs 记录每个已加载 slot 内参数 view 的规格。

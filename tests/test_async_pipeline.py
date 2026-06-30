@@ -133,6 +133,20 @@ def test_layer_parameter_transfer_pool_loads_contiguous_parameter_bucket():
   assert parameter.detach().data_ptr() == pool.slot_view(result.slot.slot_id, spec_by_name["model.language_model.layers.1.weight"]).data_ptr()
 
 
+def test_layer_parameter_transfer_pool_uses_contiguous_device_slot_ring():
+  pool = LayerParameterTransferPool(
+    FakeWrappedQwen(),
+    bucket_slot_count=2,
+    max_bucket_bytes=64,
+    device="cpu",
+  )
+
+  first = pool.slot_storage(0)
+  second = pool.slot_storage(1)
+
+  assert second.data_ptr() - first.data_ptr() == 64
+
+
 def test_layer_parameter_transfer_pool_can_force_staging_before_slot_copy():
   source = FakeWrappedQwen()
   target = FakeWrappedQwen()

@@ -150,11 +150,11 @@ def training_profile_summary_lines_from_records(
   return tuple(lines)
 
 
-def training_profile_config_line(*, debug_profile: bool, layer_profile: bool, profile_steps: Any) -> str:
+def training_profile_config_line(*, debug_profile: bool, profile_steps: Any) -> str:
   steps = _format_int_field(profile_steps)
   if not steps:
     steps = "3"
-  return f"profile_config: debug={bool(debug_profile)} layer={bool(layer_profile)} steps={steps}"
+  return f"profile_config: debug={bool(debug_profile)} steps={steps}"
 
 
 def _metrics_payload_has_profile_stage_seconds(payload: Mapping[str, Any]) -> bool:
@@ -222,7 +222,6 @@ def _compact_training_artifact_line(line: str) -> str:
 
 def build_production_training_command(
   *,
-  qwen_mode: str,
   session_dirs: Sequence[Path],
   model_path: str,
   output_dir: Path,
@@ -237,6 +236,9 @@ def build_production_training_command(
   learning_rate: str,
   lora_rank: str = "2816",
   gradient_accumulation_steps: str = "1",
+  checkpoint_recompute_layers: str = "4",
+  debug_profile: bool = False,
+  profile_steps: str = "3",
 ) -> tuple[list[str], Path]:
   if not session_dirs:
     raise ValueError("至少选择一个 session 目录")
@@ -244,10 +246,6 @@ def build_production_training_command(
   argv = [
     sys.executable,
     str(ROOT / "scripts" / "train_gui_vla.py"),
-    "--backend",
-    "qwen",
-    "--qwen-mode",
-    qwen_mode,
     "--model-path",
     str(model_path),
     "--output-dir",
@@ -266,6 +264,8 @@ def build_production_training_command(
     str(micro_batch_size),
     "--gradient-accumulation-steps",
     str(gradient_accumulation_steps),
+    "--checkpoint-recompute-layers",
+    str(checkpoint_recompute_layers),
     "--lora-rank",
     str(lora_rank),
     "--supervision-policy",
@@ -279,8 +279,9 @@ def build_production_training_command(
     "--metrics-jsonl",
     str(metrics_path),
   ]
-  if qwen_mode == "production-session-train":
-    argv.extend(["--max-steps", "0"])
+  argv.extend(["--max-steps", "0"])
+  if debug_profile:
+    argv.extend(["--debug-profile", "--profile-steps", str(profile_steps)])
   for session_dir in session_dirs:
     argv.extend(["--session-dir", str(session_dir)])
   return argv, metrics_path
@@ -344,10 +345,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
   parser.add_argument("--training-full-save-interval-steps", type=int, default=None)
   parser.add_argument("--training-micro-batch-size", type=int, default=None)
   parser.add_argument("--training-gradient-accumulation-steps", type=int, default=None)
+  parser.add_argument("--training-checkpoint-recompute-layers", type=int, default=None)
   parser.add_argument("--training-lora-rank", type=int, default=None)
   parser.add_argument("--training-supervision-policy", choices=("all", "keyframes"), default="keyframes")
   parser.add_argument("--training-debug-profile", action="store_true")
-  parser.add_argument("--training-layer-profile", action="store_true")
   parser.add_argument("--training-profile-steps", type=int, default=3)
   return parser
 
@@ -1029,10 +1030,10 @@ def run_desktop_app(args: argparse.Namespace) -> None:
       self.training_continuous_cache_block_size = tk.StringVar(value="128")
       self.training_micro_batch_size = tk.StringVar(value=str(args.training_micro_batch_size or 4))
       self.training_gradient_accumulation_steps = tk.StringVar(value=str(args.training_gradient_accumulation_steps or 1))
+      self.training_checkpoint_recompute_layers = tk.StringVar(value=str(args.training_checkpoint_recompute_layers or 4))
       self.training_lora_rank = tk.StringVar(value=str(args.training_lora_rank or 2816))
       self.training_supervision_policy = tk.StringVar(value=str(args.training_supervision_policy or "keyframes"))
       self.training_debug_profile = tk.BooleanVar(value=bool(args.training_debug_profile))
-      self.training_layer_profile = tk.BooleanVar(value=bool(args.training_layer_profile))
       self.training_profile_steps = tk.StringVar(value=str(args.training_profile_steps if args.training_profile_steps is not None else 3))
       self.training_metrics_path = tk.StringVar(value="" if args.training_metrics_path is None else str(args.training_metrics_path))
       self.training_progress_text = tk.StringVar(value="未开始")
@@ -1581,6 +1582,7 @@ def run_desktop_app(args: argparse.Namespace) -> None:
       save_row = tk.Frame(rail_inner, background="#FFFFFF")
       save_row.pack(fill=tk.X, pady=(0, 8))
       self._record_small_entry(save_row, "Full save", self.training_full_save_interval_steps, 0)
+      self._record_small_entry(save_row, "Checkpoint", self.training_checkpoint_recompute_layers, 1)
       self._record_label(rail_inner, "LoRA rank")
       self._record_entry(rail_inner, self.training_lora_rank).pack(fill=tk.X, pady=(0, 8))
 
@@ -1617,20 +1619,9 @@ def run_desktop_app(args: argparse.Namespace) -> None:
         selectcolor="#FFFFFF",
         anchor=tk.W,
       ).pack(fill=tk.X)
-      tk.Checkbutton(
-        advanced,
-        text="Detailed layer profile",
-        variable=self.training_layer_profile,
-        background="#FFFFFF",
-        activebackground="#FFFFFF",
-        foreground="#0F172A",
-        selectcolor="#FFFFFF",
-        anchor=tk.W,
-      ).pack(fill=tk.X)
       self._record_label(advanced, "Profile steps")
       self._record_entry(advanced, self.training_profile_steps).pack(fill=tk.X, pady=(0, 6))
 
-      self._record_button(rail_inner, "检查数据", self.inspect_training_sessions, primary=False).pack(side=tk.BOTTOM, fill=tk.X, pady=(0, 10), ipady=4)
       self._record_button(rail_inner, "开始训练", self.start_training, primary=True).pack(side=tk.BOTTOM, fill=tk.X, pady=(0, 8), ipady=5)
 
       center = tk.Frame(root, background="#F4F7FB")
@@ -1992,17 +1983,9 @@ def run_desktop_app(args: argparse.Namespace) -> None:
       self.training_session_dirs.set("")
       self.render_training_timeline_canvas()
 
-    def inspect_training_sessions(self) -> None:
-      try:
-        argv = self._training_command("production-session-inspect")
-      except Exception as exc:
-        self.messagebox.showerror("训练配置错误", str(exc))
-        return
-      self._run_training_subprocess(argv, "Inspecting training sessions")
-
     def start_training(self) -> None:
       try:
-        argv = self._training_command("production-session-train")
+        argv = self._training_command()
       except Exception as exc:
         self.messagebox.showerror("训练配置错误", str(exc))
         return
@@ -2027,13 +2010,12 @@ def run_desktop_app(args: argparse.Namespace) -> None:
       raw = self.training_session_dirs.get().replace("\n", ";")
       return [Path(item.strip()) for item in raw.split(";") if item.strip()]
 
-    def _training_command(self, qwen_mode: str) -> list[str]:
+    def _training_command(self) -> list[str]:
       session_dirs = self._training_session_dir_list()
       if not session_dirs:
         raise ValueError("至少选择一个 session 目录")
       output_dir = Path(self.training_output_dir.get())
       argv, metrics_path = build_production_training_command(
-        qwen_mode=qwen_mode,
         session_dirs=session_dirs,
         model_path=self.training_model_path.get(),
         output_dir=output_dir,
@@ -2044,10 +2026,13 @@ def run_desktop_app(args: argparse.Namespace) -> None:
         continuous_cache_block_size_tokens=self.training_continuous_cache_block_size.get(),
         micro_batch_size=self.training_micro_batch_size.get(),
         gradient_accumulation_steps=self.training_gradient_accumulation_steps.get(),
+        checkpoint_recompute_layers=self.training_checkpoint_recompute_layers.get(),
         lora_rank=self.training_lora_rank.get(),
         supervision_policy=self.training_supervision_policy.get(),
         full_save_interval_steps=self.training_full_save_interval_steps.get(),
         learning_rate=self.training_learning_rate.get(),
+        debug_profile=bool(self.training_debug_profile.get()),
+        profile_steps=self.training_profile_steps.get(),
       )
       self.training_metrics_path.set(str(metrics_path))
       return argv
@@ -2068,11 +2053,6 @@ def run_desktop_app(args: argparse.Namespace) -> None:
         try:
           env = dict(os.environ)
           env["PYTHONUNBUFFERED"] = "1"
-          if bool(self.training_debug_profile.get()) or bool(self.training_layer_profile.get()):
-            env["GUIPILOT_TRAIN_PROFILE"] = "1"
-            env["GUIPILOT_TRAIN_PROFILE_STEPS"] = str(max(0, int(self.training_profile_steps.get() or "3")))
-          if bool(self.training_layer_profile.get()):
-            env["GUIPILOT_TRAIN_LAYER_PROFILE"] = "1"
           with log_path.open("a", encoding="utf-8", errors="replace") as log_file:
             log_file.write("\n" + "=" * 80 + "\n")
             log_file.write(f"command={' '.join(str(item) for item in argv)}\n")
@@ -2309,7 +2289,6 @@ def run_desktop_app(args: argparse.Namespace) -> None:
           f"full_save: {getattr(self, 'training_latest_full_save_text', '-')}",
           training_profile_config_line(
             debug_profile=bool(self.training_debug_profile.get()),
-            layer_profile=bool(self.training_layer_profile.get()),
             profile_steps=self.training_profile_steps.get(),
           ),
         ]
@@ -2343,7 +2322,6 @@ def run_desktop_app(args: argparse.Namespace) -> None:
           f"full_save: {getattr(self, 'training_latest_full_save_text', '-')}",
           training_profile_config_line(
             debug_profile=bool(self.training_debug_profile.get()),
-            layer_profile=bool(self.training_layer_profile.get()),
             profile_steps=self.training_profile_steps.get(),
           ),
         ]

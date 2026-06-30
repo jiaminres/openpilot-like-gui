@@ -468,17 +468,16 @@ def test_training_profile_summary_lines_rank_sampled_stage_records():
 
 
 def test_training_profile_config_line_defaults_and_formats_steps():
-  assert app.training_profile_config_line(debug_profile=True, layer_profile=False, profile_steps="2") == (
-    "profile_config: debug=True layer=False steps=2"
+  assert app.training_profile_config_line(debug_profile=True, profile_steps="2") == (
+    "profile_config: debug=True steps=2"
   )
-  assert app.training_profile_config_line(debug_profile=False, layer_profile=True, profile_steps="") == (
-    "profile_config: debug=False layer=True steps=3"
+  assert app.training_profile_config_line(debug_profile=False, profile_steps="") == (
+    "profile_config: debug=False steps=3"
   )
 
 
 def test_build_production_training_command_uses_production_qwen_path(tmp_path):
   argv, metrics_path = app.build_production_training_command(
-    qwen_mode="production-session-train",
     session_dirs=(tmp_path / "session1", tmp_path / "session2"),
     model_path="Qwen3.6-35B-A3B",
     output_dir=tmp_path / "train",
@@ -494,8 +493,6 @@ def test_build_production_training_command_uses_production_qwen_path(tmp_path):
   )
 
   assert metrics_path == tmp_path / "train" / "qwen-production-session-metrics.jsonl"
-  assert "--qwen-mode" in argv
-  assert argv[argv.index("--qwen-mode") + 1] == "production-session-train"
   assert "--continuous-cache-block-size-tokens" in argv
   assert argv[argv.index("--continuous-cache-block-size-tokens") + 1] == "128"
   assert "--max-resident-parameter-gb" in argv
@@ -517,29 +514,6 @@ def test_build_production_training_command_uses_production_qwen_path(tmp_path):
   assert "--max-steps" in argv
   assert argv[argv.index("--max-steps") + 1] == "0"
   assert argv.count("--session-dir") == 2
-  assert "--text-pair-jsonl" not in argv
-  assert "--gui-action-jsonl" not in argv
-
-
-def test_build_production_training_command_inspect_does_not_force_train_steps(tmp_path):
-  argv, _metrics_path = app.build_production_training_command(
-    qwen_mode="production-session-inspect",
-    session_dirs=(tmp_path / "session",),
-    model_path="Qwen3.6-35B-A3B",
-    output_dir=tmp_path / "train",
-    target_epochs="1",
-    max_context_tokens="2048",
-    max_resident_parameter_gb="0",
-    pinned_frozen_parameter_gb="60",
-    continuous_cache_block_size_tokens="128",
-    micro_batch_size="1",
-    supervision_policy="keyframes",
-    full_save_interval_steps="100",
-    learning_rate="0.00001",
-  )
-
-  assert argv[argv.index("--qwen-mode") + 1] == "production-session-inspect"
-  assert "--max-steps" not in argv
 
 
 def test_gui_training_startup_args_include_production_initial_values(tmp_path):
@@ -559,7 +533,6 @@ def test_gui_training_startup_args_include_production_initial_values(tmp_path):
       "--training-supervision-policy",
       "keyframes",
       "--training-debug-profile",
-      "--training-layer-profile",
       "--training-profile-steps",
       "2",
     ]
@@ -572,7 +545,6 @@ def test_gui_training_startup_args_include_production_initial_values(tmp_path):
   assert args.training_micro_batch_size == 2
   assert args.training_supervision_policy == "keyframes"
   assert args.training_debug_profile is True
-  assert args.training_layer_profile is True
   assert args.training_profile_steps == 2
 
 

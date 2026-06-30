@@ -1,14 +1,12 @@
-﻿import json
+import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 
-import numpy as np
 import torch
 from torch import nn
 
 import guipilot.training.cli as cli
-from guipilot.capture import GuiInputSnapshot, RecordingSessionWriter
 from guipilot.models.gui_tokens import gui_token_id
 from guipilot.training.parameter_store import CpuMasterParameterStore
 from guipilot.training.cli import build_arg_parser, config_from_args
@@ -25,31 +23,26 @@ def test_training_cli_defaults_match_confirmed_plan():
   assert config.sequence.max_context_tokens == 32_768
   assert config.sequence.max_target_loss_tokens == 1_024
   assert config.sequence.micro_batch_size == 1
-  assert args.text_pair_jsonl is None
-  assert args.gui_action_jsonl is None
-  assert args.recording_session_dir is None
-  assert args.dataset_limit == 0
-  assert args.qwen_mode == "production-session-train"
-  assert args.use_cpu_optimizer is False
   assert config.max_resident_parameter_gb == 0.0
   assert config.pinned_frozen_parameter_gb == 60.0
   assert args.metrics_jsonl is None
   assert args.debug_profile is False
-  assert args.layer_profile is False
+  assert config.debug_profile is False
   assert args.profile_steps == 3
+  assert config.profile_steps == 3
   assert args.full_save_interval_steps == 100
   assert args.qat_routed_experts is False
 
 
-def test_training_cli_rejects_negative_dataset_limit():
-  args = build_arg_parser().parse_args(["--dataset-limit", "-1"])
+def test_training_cli_requires_session_dir_for_production_train():
+  args = build_arg_parser().parse_args([])
 
   try:
     config_from_args(args)
   except ValueError as exc:
-    assert "dataset-limit cannot be negative" in str(exc)
+    assert "production training requires one or more --session-dir" in str(exc)
   else:
-    raise AssertionError("config_from_args should reject negative dataset limits")
+    raise AssertionError("config_from_args should require session-dir outside dry-run")
 
 
 def test_training_cli_rejects_negative_full_save_interval_steps():
@@ -74,38 +67,13 @@ def test_training_cli_rejects_negative_profile_steps():
     raise AssertionError("config_from_args should reject negative profile steps")
 
 
-def test_training_cli_profile_args_set_temporary_env(monkeypatch):
-  args = build_arg_parser().parse_args(["--debug-profile", "--layer-profile", "--profile-steps", "2"])
-  monkeypatch.delenv("GUIPILOT_TRAIN_PROFILE", raising=False)
-  monkeypatch.delenv("GUIPILOT_TRAIN_LAYER_PROFILE", raising=False)
-  monkeypatch.delenv("GUIPILOT_TRAIN_PROFILE_STEPS", raising=False)
+def test_training_cli_profile_args_set_runtime_config():
+  args = build_arg_parser().parse_args(["--dry-run", "--debug-profile", "--profile-steps", "2"])
 
-  with cli._temporary_training_profile_env(args):
-    assert cli.os.environ["GUIPILOT_TRAIN_PROFILE"] == "1"
-    assert cli.os.environ["GUIPILOT_TRAIN_LAYER_PROFILE"] == "1"
-    assert cli.os.environ["GUIPILOT_TRAIN_PROFILE_STEPS"] == "2"
+  config = config_from_args(args)
 
-  assert "GUIPILOT_TRAIN_PROFILE" not in cli.os.environ
-  assert "GUIPILOT_TRAIN_LAYER_PROFILE" not in cli.os.environ
-  assert "GUIPILOT_TRAIN_PROFILE_STEPS" not in cli.os.environ
-
-
-def test_training_cli_rejects_multiple_dataset_sources(tmp_path):
-  args = build_arg_parser().parse_args(
-    [
-      "--text-pair-jsonl",
-      str(tmp_path / "text.jsonl"),
-      "--gui-action-jsonl",
-      str(tmp_path / "gui.jsonl"),
-    ]
-  )
-
-  try:
-    config_from_args(args)
-  except ValueError as exc:
-    assert "Use only one dataset source" in str(exc)
-  else:
-    raise AssertionError("config_from_args should reject multiple dataset sources")
+  assert config.debug_profile is True
+  assert config.profile_steps == 2
 
 
 def test_training_cli_configures_max_resident_parameter_budget():
@@ -164,28 +132,15 @@ def test_production_training_output_lock_replaces_stale_pid(monkeypatch, tmp_pat
   assert not lock_path.exists()
 
 
-def test_production_session_train_checks_cuda_before_loading_weights(monkeypatch, tmp_path):
-  args = build_arg_parser().parse_args(
-    [
-      "--backend",
-      "qwen",
-      "--qwen-mode",
-      "production-session-train",
-      "--session-dir",
-      str(tmp_path / "session"),
-      "--device",
-      "cuda",
-    ]
-  )
-  config = config_from_args(args)
+def test_production_train_resolves_cuda_before_training(monkeypatch):
   monkeypatch.setattr(cli.torch.cuda, "is_available", lambda: False)
 
   try:
-    cli._run_qwen_production_session_train_backend(args, config)
+    cli._resolve_device("cuda")
   except RuntimeError as exc:
     assert "CPU-only torch" in str(exc)
   else:
-    raise AssertionError("production training should fail before loading weights")
+    raise AssertionError("CUDA requests must fail before training starts")
 
 
 def test_qwen_production_session_train_uses_shared_master_store(monkeypatch, tmp_path, capsys):
@@ -193,10 +148,6 @@ def test_qwen_production_session_train_uses_shared_master_store(monkeypatch, tmp
   output_dir = tmp_path / "out"
   args = build_arg_parser().parse_args(
     [
-      "--backend",
-      "qwen",
-      "--qwen-mode",
-      "production-session-train",
       "--session-dir",
       str(session_dir),
       "--target-epochs",
@@ -233,7 +184,8 @@ def test_qwen_production_session_train_uses_shared_master_store(monkeypatch, tmp
 
   monkeypatch.setattr(cli, "train_qwen_lora_resident_schedule", fake_train)
 
-  result = cli._run_qwen_production_session_train_backend(args, config)
+  cli._configure_training_logging(debug=config.debug_profile)
+  result = cli._run_qwen_production_session_train_locked(args, config)
 
   output = capsys.readouterr().out
   assert result == 0
@@ -248,13 +200,11 @@ def test_qwen_production_session_train_uses_shared_master_store(monkeypatch, tmp
   assert "start_window_index" not in captured
   resident_state = captured["resident_training_state"]
   assert resident_state == {}
-  assert captured["use_continuous_cache_adapter"] is True
   assert captured["continuous_cache_block_size_tokens"] == 128
   assert captured["total_steps"] == 3
   assert "qwen_production_parameter_source=model_path_production_artifact" in output
   assert "qwen_production_resume_completed_epochs=1" in output
   assert "qwen_production_resume_epoch_step=0" in output
-  assert "qwen_production_continuous_cache_adapter=True" in output
   assert "qwen_production_continuous_cache_block_size_tokens=128" in output
 
 
@@ -262,10 +212,6 @@ def test_qwen_production_session_train_passes_resident_parameter_limit(monkeypat
   output_dir = tmp_path / "out"
   args = build_arg_parser().parse_args(
     [
-      "--backend",
-      "qwen",
-      "--qwen-mode",
-      "production-session-train",
       "--session-dir",
       str(tmp_path / "session"),
       "--target-epochs",
@@ -311,7 +257,8 @@ def test_qwen_production_session_train_passes_resident_parameter_limit(monkeypat
 
   monkeypatch.setattr(cli, "train_qwen_lora_resident_schedule", fake_train)
 
-  result = cli._run_qwen_production_session_train_backend(args, config)
+  cli._configure_training_logging(debug=config.debug_profile)
+  result = cli._run_qwen_production_session_train_locked(args, config)
 
   output = capsys.readouterr().out
   assert result == 0
@@ -325,10 +272,6 @@ def test_qwen_production_session_train_resumes_from_current_epoch_step(monkeypat
   output_dir = tmp_path / "out"
   args = build_arg_parser().parse_args(
     [
-      "--backend",
-      "qwen",
-      "--qwen-mode",
-      "production-session-train",
       "--session-dir",
       str(session_dir),
       "--target-epochs",
@@ -371,7 +314,8 @@ def test_qwen_production_session_train_resumes_from_current_epoch_step(monkeypat
 
   monkeypatch.setattr(cli, "train_qwen_lora_resident_schedule", fake_train)
 
-  result = cli._run_qwen_production_session_train_backend(args, config)
+  cli._configure_training_logging(debug=config.debug_profile)
+  result = cli._run_qwen_production_session_train_locked(args, config)
 
   assert result == 0
   assert captured["epoch_steps"] == 12
@@ -387,10 +331,6 @@ def test_qwen_production_session_train_noops_when_target_epoch_already_complete(
   output_dir = tmp_path / "out"
   args = build_arg_parser().parse_args(
     [
-      "--backend",
-      "qwen",
-      "--qwen-mode",
-      "production-session-train",
       "--session-dir",
       str(session_dir),
       "--target-epochs",
@@ -427,7 +367,8 @@ def test_qwen_production_session_train_noops_when_target_epoch_already_complete(
     lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("train should not start")),
   )
 
-  result = cli._run_qwen_production_session_train_backend(args, config)
+  cli._configure_training_logging(debug=config.debug_profile)
+  result = cli._run_qwen_production_session_train_locked(args, config)
 
   output = capsys.readouterr().out
   assert result == 0
@@ -442,10 +383,6 @@ def test_qwen_production_session_train_normalizes_resume_step_when_session_combo
   output_dir = tmp_path / "out"
   args = build_arg_parser().parse_args(
     [
-      "--backend",
-      "qwen",
-      "--qwen-mode",
-      "production-session-train",
       "--session-dir",
       str(session_dir),
       "--target-epochs",
@@ -484,7 +421,8 @@ def test_qwen_production_session_train_normalizes_resume_step_when_session_combo
 
   monkeypatch.setattr(cli, "train_qwen_lora_resident_schedule", fake_train)
 
-  result = cli._run_qwen_production_session_train_backend(args, config)
+  cli._configure_training_logging(debug=config.debug_profile)
+  result = cli._run_qwen_production_session_train_locked(args, config)
 
   output = capsys.readouterr().out
   assert result == 0
@@ -499,10 +437,6 @@ def test_qwen_production_session_train_requires_cache_state_for_mid_epoch_resume
   output_dir = tmp_path / "out"
   args = build_arg_parser().parse_args(
     [
-      "--backend",
-      "qwen",
-      "--qwen-mode",
-      "production-session-train",
       "--session-dir",
       str(session_dir),
       "--target-epochs",
@@ -536,7 +470,7 @@ def test_qwen_production_session_train_requires_cache_state_for_mid_epoch_resume
   )
 
   try:
-    cli._run_qwen_production_session_train_backend(args, config)
+    cli._run_qwen_production_session_train_locked(args, config)
   except RuntimeError as exc:
     assert "lacks qwen continuous cache state" in str(exc)
   else:
@@ -548,10 +482,6 @@ def test_qwen_production_session_train_passes_micro_batch_size(monkeypatch, tmp_
   output_dir = tmp_path / "out"
   args = build_arg_parser().parse_args(
     [
-      "--backend",
-      "qwen",
-      "--qwen-mode",
-      "production-session-train",
       "--session-dir",
       str(session_dir),
       "--target-epochs",
@@ -584,7 +514,8 @@ def test_qwen_production_session_train_passes_micro_batch_size(monkeypatch, tmp_
   monkeypatch.setattr(cli, "build_session_training_cycler", fake_cycler)
   monkeypatch.setattr(cli, "train_qwen_lora_resident_schedule", fake_train)
 
-  result = cli._run_qwen_production_session_train_backend(args, config)
+  cli._configure_training_logging(debug=config.debug_profile)
+  result = cli._run_qwen_production_session_train_locked(args, config)
 
   assert result == 0
   assert captured["cycler_kwargs"]["micro_batch_size"] == 2
@@ -598,10 +529,6 @@ def test_qwen_production_session_train_omits_static_resource_profile(monkeypatch
   output_dir = tmp_path / "out"
   args = build_arg_parser().parse_args(
     [
-      "--backend",
-      "qwen",
-      "--qwen-mode",
-      "production-session-train",
       "--session-dir",
       str(session_dir),
       "--target-epochs",
@@ -629,7 +556,8 @@ def test_qwen_production_session_train_omits_static_resource_profile(monkeypatch
     lambda *args, **kwargs: FakeQwenLoraResidentScheduleResult(metrics_path=kwargs["metrics_jsonl_path"]),
   )
 
-  result = cli._run_qwen_production_session_train_backend(args, config)
+  cli._configure_training_logging(debug=config.debug_profile)
+  result = cli._run_qwen_production_session_train_locked(args, config)
 
   output = capsys.readouterr().out
   assert result == 0
@@ -645,10 +573,6 @@ def test_qwen_production_session_train_does_not_save_epoch_artifact(monkeypatch,
   output_dir = tmp_path / "out"
   args = build_arg_parser().parse_args(
     [
-      "--backend",
-      "qwen",
-      "--qwen-mode",
-      "production-session-train",
       "--session-dir",
       str(tmp_path / "session"),
       "--target-epochs",
@@ -682,7 +606,8 @@ def test_qwen_production_session_train_does_not_save_epoch_artifact(monkeypatch,
   monkeypatch.setattr(cli, "train_qwen_lora_resident_schedule", fake_train)
   monkeypatch.setattr(cli, "_save_production_session_artifact", fake_save)
 
-  result = cli._run_qwen_production_session_train_backend(args, config)
+  cli._configure_training_logging(debug=config.debug_profile)
+  result = cli._run_qwen_production_session_train_locked(args, config)
 
   output = capsys.readouterr().out
   assert result == 0
@@ -695,10 +620,6 @@ def test_qwen_production_session_train_fixed_step_callback_saves_step_artifact(m
   output_dir = tmp_path / "out"
   args = build_arg_parser().parse_args(
     [
-      "--backend",
-      "qwen",
-      "--qwen-mode",
-      "production-session-train",
       "--session-dir",
       str(tmp_path / "session"),
       "--target-epochs",
@@ -736,7 +657,8 @@ def test_qwen_production_session_train_fixed_step_callback_saves_step_artifact(m
   monkeypatch.setattr(cli, "_save_production_session_artifact", fake_save)
   monkeypatch.setattr(cli, "prune_previous_verified_step_checkpoints", lambda output_dir, *, keep: pruned.append((output_dir, keep)) or ())
 
-  result = cli._run_qwen_production_session_train_backend(args, config)
+  cli._configure_training_logging(debug=config.debug_profile)
+  result = cli._run_qwen_production_session_train_locked(args, config)
 
   output = capsys.readouterr().out
   assert result == 0
@@ -880,173 +802,6 @@ def test_save_production_session_artifact_requires_non_layer_qwen_weights(monkey
 
   assert metadata.full_weight_coverage is False
   assert metadata.verified is False
-
-
-def test_qwen_dataset_inspect_requires_jsonl():
-  args = build_arg_parser().parse_args(["--backend", "qwen", "--qwen-mode", "dataset-inspect", "--device", "cpu"])
-  config = config_from_args(args)
-
-  try:
-    cli._run_qwen_backend(args, config)
-  except ValueError as exc:
-    assert "requires --text-pair-jsonl, --gui-action-jsonl, or --recording-session-dir" in str(exc)
-  else:
-    raise AssertionError("dataset-inspect should require a dataset JSONL")
-
-
-def test_qwen_dataset_inspect_prints_packing_summary(tmp_path, capsys):
-  dataset_path = tmp_path / "samples.jsonl"
-  dataset_path.write_text(
-    '{"context_ids":[1,2],"target_ids":[10,11,12]}\n'
-    '{"context_ids":[3],"target_ids":[20,21]}\n',
-    encoding="utf-8",
-  )
-  args = build_arg_parser().parse_args(
-    [
-      "--backend",
-      "qwen",
-      "--qwen-mode",
-      "dataset-inspect",
-      "--text-pair-jsonl",
-      str(dataset_path),
-      "--max-context-tokens",
-      "8",
-      "--max-target-loss-tokens",
-      "2",
-      "--micro-batch-size",
-      "1",
-      "--device",
-      "cpu",
-    ]
-  )
-  config = config_from_args(args)
-
-  result = cli._run_qwen_backend(args, config)
-
-  output = capsys.readouterr().out
-  assert result == 0
-  assert "qwen_backend_mode=dataset-inspect" in output
-  assert "qwen_dataset_records=2" in output
-  assert "qwen_dataset_target_chunks=3" in output
-  assert "qwen_dataset_first_batch_input_shape=(1, 4)" in output
-  assert "qwen_dataset_first_batch_target_chunk_starts=(0,)" in output
-  assert "qwen_dataset_inspect=ok" in output
-
-
-def test_qwen_dataset_inspect_accepts_gui_action_jsonl(tmp_path, capsys):
-  dataset_path = tmp_path / "gui_actions.jsonl"
-  _write_gui_action_dataset(dataset_path)
-  args = build_arg_parser().parse_args(
-    [
-      "--backend",
-      "qwen",
-      "--qwen-mode",
-      "dataset-inspect",
-      "--gui-action-jsonl",
-      str(dataset_path),
-      "--max-context-tokens",
-      "64",
-      "--max-target-loss-tokens",
-      "8",
-      "--micro-batch-size",
-      "1",
-      "--device",
-      "cpu",
-    ]
-  )
-  config = config_from_args(args)
-
-  result = cli._run_qwen_backend(args, config)
-
-  output = capsys.readouterr().out
-  assert result == 0
-  assert "qwen_dataset_source=gui-action-jsonl" in output
-  assert "qwen_dataset_records=1" in output
-  assert "qwen_dataset_target_chunks=1" in output
-  assert "qwen_dataset_first_batch_history_shape=(1, 1, 12, 2, 4)" in output
-  assert "qwen_dataset_first_batch_frame_indices=((0,),)" in output
-  assert "qwen_dataset_first_batch_dt_buckets=((4,),)" in output
-  assert "qwen_dataset_inspect=ok" in output
-
-
-def test_qwen_dataset_inspect_accepts_recording_session_dir(tmp_path, capsys):
-  session_dir = _write_recording_session_dataset(tmp_path / "session")
-  args = build_arg_parser().parse_args(
-    [
-      "--backend",
-      "qwen",
-      "--qwen-mode",
-      "dataset-inspect",
-      "--recording-session-dir",
-      str(session_dir),
-      "--max-context-tokens",
-      "64",
-      "--max-target-loss-tokens",
-      "8",
-      "--micro-batch-size",
-      "1",
-      "--device",
-      "cpu",
-    ]
-  )
-  config = config_from_args(args)
-
-  result = cli._run_qwen_backend(args, config)
-
-  output = capsys.readouterr().out
-  assert result == 0
-  assert "qwen_dataset_source=recording-session" in output
-  assert "qwen_dataset_records=2" in output
-  assert "qwen_dataset_first_batch_pixel_values_shape=(4, 1536)" in output
-  assert "qwen_dataset_first_batch_image_grid_thw=((1, 2, 2),)" in output
-  assert "qwen_dataset_first_batch_mm_image_tokens=1" in output
-  assert "qwen_dataset_inspect=ok" in output
-
-
-def _write_gui_action_dataset(path: Path) -> None:
-  clip_dir = path.parent / "frames"
-  clip_dir.mkdir(parents=True, exist_ok=True)
-  np.save(clip_dir / "frame_0000.npy", np.zeros((12, 2, 4), dtype=np.uint8))
-  action = [
-    gui_token_id(11),
-    gui_token_id(27),
-    gui_token_id(4399),
-    gui_token_id(19),
-    gui_token_id(21),
-    gui_token_id(28),
-    gui_token_id(12),
-  ]
-  path.write_text(
-    json.dumps(
-      {
-        "task_ids": [101, 102],
-        "visual_memory": [{"dt_ms": 50, "frame_index": 0, "path": "frames/frame_0000.npy"}],
-        "action_history_ids": [],
-        "target_action_ids": action,
-      }
-    )
-    + "\n",
-    encoding="utf-8",
-  )
-
-
-def _write_recording_session_dataset(session_dir: Path) -> Path:
-  frame = np.zeros((8, 16, 3), dtype=np.uint8)
-  with RecordingSessionWriter(
-    session_dir,
-    capture_width=16,
-    capture_height=8,
-    recording_viewport={"left": 10, "top": 20, "width": 16, "height": 8},
-    overwrite=True,
-  ) as writer:
-    writer.write_step(frame, input_snapshot=GuiInputSnapshot(timestamp_s=0.0, cursor_x=10, cursor_y=20), timestamp_ms=0)
-    writer.write_step(
-      frame,
-      input_snapshot=GuiInputSnapshot(timestamp_s=0.13, cursor_x=18, cursor_y=24, keys_down=("gui_key_000",)),
-      timestamp_ms=130,
-    )
-    writer.write_step(frame, input_snapshot=GuiInputSnapshot(timestamp_s=0.26, cursor_x=20, cursor_y=25), timestamp_ms=260)
-  return session_dir
 
 
 @dataclass

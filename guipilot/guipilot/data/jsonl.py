@@ -195,16 +195,15 @@ def _parse_gui_action_jsonl_record(payload: Any, *, line_number: int, path: Path
     if not isinstance(slot_payload, dict):
       raise ValueError(f"{path}:{line_number}: visual_memory[{slot_index}] must be an object")
 
-    # dt_ms 默认 50ms；frame_index 可选。
-    dt_ms = slot_payload.get("dt_ms", 50)
+    # dt_ms 旧字段不再进入视觉 memory；历史时间跨度由 action history 的 dt token 表达。
     frame_index = slot_payload.get("frame_index", None)
 
-    # GuiVisualMemorySlot 自身会校验 dt/frame_index。
+    # GuiVisualMemorySlot 自身会校验 frame_index。
     try:
       if frame_index is None:
-        slot = GuiVisualMemorySlot(dt_ms=dt_ms)
+        slot = GuiVisualMemorySlot()
       else:
-        slot = GuiVisualMemorySlot(dt_ms=dt_ms, frame_index=frame_index)
+        slot = GuiVisualMemorySlot(frame_index=frame_index)
     except (TypeError, ValueError) as exc:
       raise ValueError(f"{path}:{line_number}: visual_memory[{slot_index}]: {exc}") from exc
     visual_memory_slots.append(slot)

@@ -21,7 +21,7 @@ def test_export_recording_session_gui_action_jsonl_builds_training_records(tmp_p
   count = export_recording_session_gui_action_jsonl(session_dir, output_jsonl, task_token_ids=(101, 102))
 
   records = load_gui_action_jsonl(output_jsonl)
-  first_parse = parse_gui_action_tokens(records[0].sample.target_action_ids, strict=True, require_commit=True)
+  first_parse = parse_gui_action_tokens(records[0].sample.target_action_ids, strict=True)
   assert count == 2
   assert len(records) == 2
   assert records[0].sample.prompt.task_range[1] - records[0].sample.prompt.task_range[0] == 2
@@ -100,7 +100,7 @@ def test_input_state_target_action_token_ids_can_emit_relative_mouse():
     action_space="relative_mouse",
   )
 
-  parsed = parse_gui_action_tokens(target_ids, strict=True, require_commit=True)
+  parsed = parse_gui_action_tokens(target_ids, strict=True)
 
   assert parsed.steps[0].mode == "relative_mouse"
   assert parsed.steps[0].dx_units == 28
@@ -120,7 +120,7 @@ def test_export_uses_session_relative_action_space(tmp_path):
   export_recording_session_gui_action_jsonl(session_dir, output_jsonl, task_token_ids=(101, 102))
 
   records = load_gui_action_jsonl(output_jsonl)
-  parsed = parse_gui_action_tokens(records[0].sample.target_action_ids, strict=True, require_commit=True)
+  parsed = parse_gui_action_tokens(records[0].sample.target_action_ids, strict=True)
   assert records[0].metadata["training_action_space"] == "relative_mouse"
   assert parsed.steps[0].mode == "relative_mouse"
   assert parsed.steps[0].dx_units == 511

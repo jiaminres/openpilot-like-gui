@@ -5,10 +5,7 @@ from dataclasses import dataclass
 from math import inf
 from typing import Any
 
-# adapter 把解析后的 action step 转成执行层控制计划。
 from guipilot.actions.adapter import GuiActionControlPlan, GuiActionTokenController
-
-# parser 中定义了 GUI action token 协议、范围和固定结构 token。
 from guipilot.actions.parser import (
   ABS_X_END,
   ABS_X_START,
@@ -19,22 +16,8 @@ from guipilot.actions.parser import (
   DX_START,
   DY_END,
   DY_START,
-  GUI_ACTION_BEGIN,
-  GUI_ACTION_END,
   GUI_ACTION_STEP_BEGIN,
   GUI_ACTION_STEP_END,
-  GUI_EXEC_CANCEL,
-  GUI_EXEC_COMMIT,
-  GUI_EXEC_PAUSE,
-  GUI_EXEC_RESUME,
-  GUI_KEYS_BEGIN,
-  GUI_KEYS_END,
-  GUI_KEYS_NONE,
-  GUI_MOUSE_BUTTONS_BEGIN,
-  GUI_MOUSE_BUTTONS_END,
-  GUI_MOUSE_BUTTONS_NONE,
-  GUI_NOOP,
-  GUI_RELEASE_ALL,
   KEY_END,
   KEY_START,
   MODE_BY_ID,
@@ -61,13 +44,10 @@ class GuiActionDecodeConfig:
   # max_keys_per_step 限制单个 step 最多采样多少个键盘按键 token。
   max_keys_per_step: int = 4
 
-  # max_mouse_buttons_per_step 限制单个 step 最多采样多少个鼠标按钮 token。
+  # max_mouse_buttons_per_step 限制单个 step 最多采样多少个鼠标按键 token。
   max_mouse_buttons_per_step: int = 2
 
-  # stop_on_cancel_or_pause=True 时，模型输出 cancel/pause 后立即结束后续 step。
-  stop_on_cancel_or_pause: bool = True
-
-  # pre_action_token_ids 放在 action_begin 前，当前通常用于 <intention></intention> 前缀。
+  # pre_action_token_ids 放在第一个 step 前，当前通常用于 <intention></intention> 前缀。
   pre_action_token_ids: tuple[int, ...] = ()
 
   def validate(self) -> None:
@@ -75,16 +55,19 @@ class GuiActionDecodeConfig:
     if self.max_steps <= 0:
       raise ValueError("max_steps must be positive")
 
-    # 键盘和鼠标按钮上限可以为 0，表示强制不生成该列表内容。
+    # 键盘和鼠标按钮上限可以为 0，表示禁止生成该类状态 token。
     if self.max_keys_per_step < 0:
       raise ValueError("max_keys_per_step cannot be negative")
     if self.max_mouse_buttons_per_step < 0:
       raise ValueError("max_mouse_buttons_per_step cannot be negative")
 
-    # pre_action 只允许普通前置 token，不允许包含 action block 自身边界。
-    pre_action = tuple(_validate_token_id(token_id, f"pre_action_token_ids[{index}]") for index, token_id in enumerate(self.pre_action_token_ids))
-    if GUI_ACTION_BEGIN in pre_action or GUI_ACTION_END in pre_action:
-      raise ValueError("pre_action_token_ids cannot contain GUI action begin/end tokens")
+    # pre_action 只允许普通前缀 token，不允许提前写入 step 边界。
+    pre_action = tuple(
+      _validate_token_id(token_id, f"pre_action_token_ids[{index}]")
+      for index, token_id in enumerate(self.pre_action_token_ids)
+    )
+    if GUI_ACTION_STEP_BEGIN in pre_action or GUI_ACTION_STEP_END in pre_action:
+      raise ValueError("pre_action_token_ids cannot contain GUI action step boundary tokens")
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,13 +107,13 @@ class GuiActionLogitsRequest:
 
 @dataclass(frozen=True, slots=True)
 class GuiActionDecodeResult:
-  # token_ids 是完整生成结果，包含 pre_action、action_begin/end 和所有 step token。
+  # token_ids 是完整生成结果，包含可选 pre_action 和 step-only action token。
   token_ids: tuple[int, ...]
 
   # traces 保存每个位置的选择记录。
   traces: tuple[GuiActionDecodeTrace, ...]
 
-  # control_plan 是把 action block 解析后得到的执行计划。
+  # control_plan 是把 step token 解析后得到的执行计划。
   control_plan: GuiActionControlPlan
 
   @property
@@ -144,7 +127,7 @@ class GuiActionDecodeResult:
 
 class GuiActionConstrainedDecoder:
   def __init__(self, config: GuiActionDecodeConfig | None = None, controller: GuiActionTokenController | None = None):
-    # config 控制最大 step 数和子块长度限制。
+    # config 控制最大 step 数和可选键鼠状态长度。
     self.config = config or GuiActionDecodeConfig()
     self.config.validate()
 
@@ -154,8 +137,6 @@ class GuiActionConstrainedDecoder:
   def decode(self, logits_by_position: Sequence[LogitLike]) -> GuiActionDecodeResult:
     # 离线模式：调用方已经准备好每个可选位置的 logits。
     cursor = _LogitCursor(logits_by_position)
-
-    # pre_action_token_ids 会在 action_begin 之前写入。
     return self._decode_with_cursor(cursor, token_ids=_pre_action_token_ids(self.config))
 
   def decode_from_provider(self, logits_provider: GuiActionLogitsProvider) -> GuiActionDecodeResult:
@@ -168,13 +149,11 @@ class GuiActionConstrainedDecoder:
     # token_ids 可以预先带 intention 等前缀；没有则从空列表开始。
     token_ids = token_ids if token_ids is not None else []
 
-    # action_begin 是结构 token，强制插入。
-    token_ids.append(GUI_ACTION_BEGIN)
-    traces: list[GuiActionDecodeTrace] = [
-      _forced_trace("action_begin", GUI_ACTION_BEGIN),
-    ]
+    # action_start 记录第一个 step 的位置，control_plan 只消费 step token，不消费 pre_action。
+    action_start = len(token_ids)
 
     # 按 step 逐段受限解码。
+    traces: list[GuiActionDecodeTrace] = []
     for step_index in range(self.config.max_steps):
       # 每个 step 以 step_begin 强制开始。
       token_ids.append(GUI_ACTION_STEP_BEGIN)
@@ -185,43 +164,11 @@ class GuiActionConstrainedDecoder:
       token_ids.append(dt_token.selected_token_id)
       traces.append(dt_token)
 
-      # 第二个可选位置可以是 mode，也可以是 noop/release_all/resume 这类不需要坐标的操作。
-      mode_or_operation = cursor.pick(
-        f"step_{step_index}.mode_or_operation",
-        tuple(MODE_BY_ID) + (GUI_NOOP, GUI_RELEASE_ALL, GUI_EXEC_RESUME),
-      )
-      token_ids.append(mode_or_operation.selected_token_id)
-      traces.append(mode_or_operation)
+      # step 内部稀疏生成：模型直接选择 mode/key/mouse button/step_end。
+      _decode_sparse_step_items(cursor, token_ids, traces, self.config, step_index)
 
-      # noop/release_all/resume 不需要 keys/mouse/motion 子块，直接选择执行控制 token。
-      if mode_or_operation.selected_token_id in (GUI_NOOP, GUI_RELEASE_ALL, GUI_EXEC_RESUME):
-        exec_token = cursor.pick(f"step_{step_index}.exec", _EXEC_TOKENS)
-        token_ids.append(exec_token.selected_token_id)
-        traces.append(exec_token)
-      else:
-        # 普通 mode 需要继续解码 keys、mouse buttons、motion 和 exec token。
-        mode = MODE_BY_ID[mode_or_operation.selected_token_id]
-        _decode_keys(cursor, token_ids, traces, self.config, step_index)
-        _decode_mouse_buttons(cursor, token_ids, traces, self.config, step_index)
-        _decode_motion(cursor, token_ids, traces, mode, step_index)
-        exec_token = cursor.pick(f"step_{step_index}.exec", _EXEC_TOKENS)
-        token_ids.append(exec_token.selected_token_id)
-        traces.append(exec_token)
-
-      # step_end 是结构 token，强制插入。
-      token_ids.append(GUI_ACTION_STEP_END)
-      traces.append(_forced_trace(f"step_{step_index}.end", GUI_ACTION_STEP_END))
-
-      # cancel/pause 后通常不应继续生成后续 step。
-      if self.config.stop_on_cancel_or_pause and exec_token.selected_token_id in (GUI_EXEC_CANCEL, GUI_EXEC_PAUSE):
-        break
-
-    # action_end 是完整 action block 的结束 token。
-    token_ids.append(GUI_ACTION_END)
-    traces.append(_forced_trace("action_end", GUI_ACTION_END))
-
-    # 只把 action_begin 之后的 block 交给 controller 解析和安全约束。
-    control_plan = self.controller.plan_tokens(_action_block_token_ids(token_ids), strict=True, require_commit=True)
+    # 控制器只解析 step-only action 片段。
+    control_plan = self.controller.plan_tokens(tuple(token_ids[action_start:]), strict=True)
 
     # 返回完整 token、trace 和执行计划。
     return GuiActionDecodeResult(token_ids=tuple(token_ids), traces=tuple(traces), control_plan=control_plan)
@@ -241,12 +188,8 @@ def decode_gui_action_from_provider(
   config: GuiActionDecodeConfig | None = None,
   controller: GuiActionTokenController | None = None,
 ) -> GuiActionDecodeResult:
-  # provider 入口：边生成边请求模型下一位置 logits。
+  # provider 入口：边生成边请求模型下一个位置 logits。
   return GuiActionConstrainedDecoder(config=config, controller=controller).decode_from_provider(logits_provider)
-
-
-# exec token 只允许提交、取消或暂停；resume 是 mode_or_operation 级别的动作。
-_EXEC_TOKENS = (GUI_EXEC_COMMIT, GUI_EXEC_CANCEL, GUI_EXEC_PAUSE)
 
 
 class _LogitCursor:
@@ -314,74 +257,80 @@ class _ProviderLogitCursor:
     )
 
 
-def _decode_keys(
+def _decode_sparse_step_items(
   cursor: _LogitCursor,
   token_ids: list[int],
   traces: list[GuiActionDecodeTrace],
   config: GuiActionDecodeConfig,
   step_index: int,
 ) -> None:
-  # 先让模型选择“无按键”还是打开 keys 子块。
-  open_or_none = cursor.pick(f"step_{step_index}.keys.open_or_none", (GUI_KEYS_NONE, GUI_KEYS_BEGIN))
-  token_ids.append(open_or_none.selected_token_id)
-  traces.append(open_or_none)
-
-  # 无按键时直接返回，不生成 keys_end。
-  if open_or_none.selected_token_id == GUI_KEYS_NONE:
-    return
-
-  # selected_keys 用于防止同一步重复采样同一个 key token。
+  # selected_keys/selected_buttons 防止同一 step 重复输出同一个保持态 token。
   selected_keys: set[int] = set()
-  for key_index in range(config.max_keys_per_step):
-    # 允许尚未选择过的 key token，或 keys_end 关闭子块。
-    allowed = tuple(token_id for token_id in range(KEY_START, KEY_END + 1) if token_id not in selected_keys) + (GUI_KEYS_END,)
-    key_token = cursor.pick(f"step_{step_index}.keys.item_{key_index}", allowed)
-    token_ids.append(key_token.selected_token_id)
-    traces.append(key_token)
-
-    # 模型选择 keys_end 时正常结束 keys 子块。
-    if key_token.selected_token_id == GUI_KEYS_END:
-      return
-    selected_keys.add(key_token.selected_token_id)
-
-  # 达到上限仍未结束时，强制插入 keys_end，保证 token 结构闭合。
-  token_ids.append(GUI_KEYS_END)
-  traces.append(_forced_trace(f"step_{step_index}.keys.forced_end", GUI_KEYS_END))
-
-
-def _decode_mouse_buttons(
-  cursor: _LogitCursor,
-  token_ids: list[int],
-  traces: list[GuiActionDecodeTrace],
-  config: GuiActionDecodeConfig,
-  step_index: int,
-) -> None:
-  # 先让模型选择“无鼠标按钮”还是打开 mouse_buttons 子块。
-  open_or_none = cursor.pick(f"step_{step_index}.mouse.open_or_none", (GUI_MOUSE_BUTTONS_NONE, GUI_MOUSE_BUTTONS_BEGIN))
-  token_ids.append(open_or_none.selected_token_id)
-  traces.append(open_or_none)
-
-  # 无鼠标按钮时直接返回。
-  if open_or_none.selected_token_id == GUI_MOUSE_BUTTONS_NONE:
-    return
-
-  # selected_buttons 用于防止同一步重复采样同一个鼠标按钮。
   selected_buttons: set[int] = set()
-  for button_index in range(config.max_mouse_buttons_per_step):
-    # 允许尚未选择过的鼠标按钮，或 mouse_buttons_end 关闭子块。
-    allowed = tuple(token_id for token_id in MOUSE_BUTTON_BY_ID if token_id not in selected_buttons) + (GUI_MOUSE_BUTTONS_END,)
-    button_token = cursor.pick(f"step_{step_index}.mouse.item_{button_index}", allowed)
-    token_ids.append(button_token.selected_token_id)
-    traces.append(button_token)
 
-    # 模型选择 mouse_buttons_end 时正常结束鼠标按钮子块。
-    if button_token.selected_token_id == GUI_MOUSE_BUTTONS_END:
+  # motion_seen 保证每个 step 最多只有一组坐标或滚轮动作。
+  motion_seen = False
+
+  # max_items 给可选内容一个硬上限；到达上限仍未选择 step_end 时由解码器强制闭合。
+  max_items = 1 + config.max_keys_per_step + config.max_mouse_buttons_per_step + 1
+  for item_index in range(max_items):
+    allowed = _allowed_sparse_step_tokens(
+      motion_seen=motion_seen,
+      selected_keys=selected_keys,
+      selected_buttons=selected_buttons,
+      config=config,
+    )
+    item = cursor.pick(f"step_{step_index}.item_{item_index}", allowed)
+    token_ids.append(item.selected_token_id)
+    traces.append(item)
+
+    # step_end 是模型选择的停止符，选择后当前 step 立即完成。
+    if item.selected_token_id == GUI_ACTION_STEP_END:
       return
-    selected_buttons.add(button_token.selected_token_id)
 
-  # 达到上限仍未结束时，强制插入 mouse_buttons_end。
-  token_ids.append(GUI_MOUSE_BUTTONS_END)
-  traces.append(_forced_trace(f"step_{step_index}.mouse.forced_end", GUI_MOUSE_BUTTONS_END))
+    if item.selected_token_id in MODE_BY_ID:
+      # mode 后必须紧跟该空间语义需要的两个坐标/滚轮 token。
+      mode = MODE_BY_ID[item.selected_token_id]
+      _decode_motion(cursor, token_ids, traces, mode, step_index)
+      motion_seen = True
+    elif KEY_START <= item.selected_token_id <= KEY_END:
+      # 记录已选 key，后续 allowed set 会排除它。
+      selected_keys.add(item.selected_token_id)
+    elif item.selected_token_id in MOUSE_BUTTON_BY_ID:
+      # 记录已选 mouse button，后续 allowed set 会排除它。
+      selected_buttons.add(item.selected_token_id)
+
+  # 达到上限仍未闭合时强制插入 step_end，保证 token 结构完整。
+  token_ids.append(GUI_ACTION_STEP_END)
+  traces.append(_forced_trace(f"step_{step_index}.forced_end", GUI_ACTION_STEP_END))
+
+
+def _allowed_sparse_step_tokens(
+  *,
+  motion_seen: bool,
+  selected_keys: set[int],
+  selected_buttons: set[int],
+  config: GuiActionDecodeConfig,
+) -> tuple[int, ...]:
+  # mode 只在当前 step 尚未出现运动 token 时允许。
+  modes = () if motion_seen else tuple(MODE_BY_ID)
+
+  # key token 直接表达当前按下状态，不再需要 keys_begin/keys_end/none。
+  keys = (
+    tuple(token_id for token_id in range(KEY_START, KEY_END + 1) if token_id not in selected_keys)
+    if len(selected_keys) < config.max_keys_per_step
+    else ()
+  )
+
+  # 鼠标按键 token 同样直接出现，不再需要 mouse_buttons_begin/end/none。
+  buttons = (
+    tuple(token_id for token_id in MOUSE_BUTTON_BY_ID if token_id not in selected_buttons)
+    if len(selected_buttons) < config.max_mouse_buttons_per_step
+    else ()
+  )
+
+  # step_end 始终允许，模型可用它表示本 step 内容已经结束。
+  return modes + keys + buttons + (GUI_ACTION_STEP_END,)
 
 
 def _decode_motion(
@@ -403,9 +352,6 @@ def _decode_motion(
   elif mode == "wheel":
     _append_pick(cursor, token_ids, traces, f"step_{step_index}.wheel_x", range(WHEEL_X_START, WHEEL_X_END + 1))
     _append_pick(cursor, token_ids, traces, f"step_{step_index}.wheel_y", range(WHEEL_Y_START, WHEEL_Y_END + 1))
-  # idle 不需要额外 motion token。
-  elif mode == "idle":
-    return
   else:
     # 未知 mode 说明 MODE_BY_ID 与解码逻辑不一致。
     raise ValueError(f"Unsupported GUI action mode: {mode}")
@@ -439,19 +385,8 @@ def _score_token(logits: LogitLike, token_id: int) -> float:
 
 
 def _pre_action_token_ids(config: GuiActionDecodeConfig) -> list[int]:
-  # 返回可变 list，后续解码会继续 append action token。
+  # 返回可变 list，后续解码会继续 append step token。
   return [int(token_id) for token_id in config.pre_action_token_ids]
-
-
-def _action_block_token_ids(token_ids: Sequence[int]) -> tuple[int, ...]:
-  # controller 只需要从 action_begin 开始的 action block。
-  try:
-    start = tuple(token_ids).index(GUI_ACTION_BEGIN)
-  except ValueError as exc:
-    raise ValueError("decoded action is missing GUI action begin token") from exc
-
-  # 返回 action_begin 到末尾的 token。
-  return tuple(int(token_id) for token_id in token_ids[start:])
 
 
 def _validate_token_id(token_id: object, name: str) -> int:

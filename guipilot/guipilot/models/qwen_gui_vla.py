@@ -209,7 +209,6 @@ class GuiVLAModel(nn.Module):
             input_ids: torch.LongTensor,
             history_clips: torch.Tensor | None = None,
             frame_indices: torch.LongTensor | None = None,
-            dt_buckets: torch.LongTensor | None = None,
     ) -> torch.Tensor:
         # input_ids: [B, T]，先走 Qwen 原生 token embedding 得到 [B, T, D_qwen]。
         inputs_embeds = self.qwen.get_input_embeddings()(input_ids)
@@ -229,8 +228,8 @@ class GuiVLAModel(nn.Module):
         if visual_memory_raw.ndim != 3:
             raise ValueError("memory_encoder must return B x M x D for history_clips")
 
-        # visual_memory_tokens: [B, M, D_qwen]，frame_indices/dt_buckets 给 bridge 提供历史时序信息。
-        visual_memory_tokens = self.memory_bridge(visual_memory_raw, frame_indices=frame_indices, dt_buckets=dt_buckets)
+        # visual_memory_tokens: [B, M, D_qwen]，frame_indices 给 bridge 提供历史帧位置语义。
+        visual_memory_tokens = self.memory_bridge(visual_memory_raw, frame_indices=frame_indices)
 
         # 把文本序列中的 GUI_FRAME_MEMORY_PAD_ID 位置替换成对应历史视觉 token。
         return self._inject_visual_memory_tokens(input_ids, inputs_embeds, visual_memory_tokens)
@@ -289,7 +288,6 @@ class GuiVLAModel(nn.Module):
             labels: torch.LongTensor | None = None,
             history_clips: torch.Tensor | None = None,
             frame_indices: torch.LongTensor | None = None,
-            dt_buckets: torch.LongTensor | None = None,
             position_ids: torch.LongTensor | None = None,
             past_key_values: Any = None,
             use_cache: bool | None = None,
@@ -321,7 +319,6 @@ class GuiVLAModel(nn.Module):
             past_key_values=past_key_values,
             history_clips=history_clips,
             frame_indices=frame_indices,
-            dt_buckets=dt_buckets,
             pixel_values=pixel_values,
             pixel_values_videos=pixel_values_videos,
             image_grid_thw=image_grid_thw,
@@ -453,7 +450,6 @@ def prepare_gui_vla_inputs_embeds(
         past_key_values: Any = None,
         history_clips: torch.Tensor | None = None,
         frame_indices: torch.LongTensor | None = None,
-        dt_buckets: torch.LongTensor | None = None,
         pixel_values: torch.Tensor | None = None,
         pixel_values_videos: torch.Tensor | None = None,
         image_grid_thw: torch.LongTensor | None = None,
@@ -466,7 +462,6 @@ def prepare_gui_vla_inputs_embeds(
         input_ids=input_ids,
         history_clips=history_clips,
         frame_indices=frame_indices,
-        dt_buckets=dt_buckets,
     )
     # qwen_model 是 Qwen wrapper 内部模型，提供 placeholder mask 和 3D position。
     qwen = model.qwen

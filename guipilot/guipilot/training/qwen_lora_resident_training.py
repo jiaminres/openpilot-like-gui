@@ -5634,7 +5634,6 @@ def _prepare_qwen_training_inputs(
     if batch.history_clips is None:
         history_clips = None
         frame_indices = None
-        dt_buckets = None
     else:
         # 历史视觉压缩需要 memory_encoder 和 memory_bridge 已经由加载/驻留流程 materialize。
         if _module_has_meta_parameters(model.memory_encoder) or _module_has_meta_parameters(model.memory_bridge):
@@ -5644,8 +5643,6 @@ def _prepare_qwen_training_inputs(
         history_clips = batch.history_clips.to(device=device)
         # frame_indices 记录每个历史视觉 token 对应的源帧序号。
         frame_indices = None if batch.frame_indices is None else batch.frame_indices.to(device=device)
-        # dt_buckets 记录历史帧之间的时间间隔 bucket。
-        dt_buckets = None if batch.dt_buckets is None else batch.dt_buckets.to(device=device)
     # 再次检查 visual memory 路径，避免 meta module 被误用。
     if batch.history_clips is not None and (
             _module_has_meta_parameters(model.memory_encoder) or _module_has_meta_parameters(model.memory_bridge)
@@ -5675,8 +5672,6 @@ def _prepare_qwen_training_inputs(
         history_clips=history_clips,
         # 历史帧序号，可能为空。
         frame_indices=frame_indices,
-        # 历史帧间隔 bucket，可能为空。
-        dt_buckets=dt_buckets,
         # 当前 Qwen 原生图像像素，形状由 processor 决定。
         pixel_values=None if getattr(batch, "pixel_values", None) is None else batch.pixel_values.to(device=device,
                                                                                                      dtype=target_dtype),

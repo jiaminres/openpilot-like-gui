@@ -22,7 +22,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
   parser.add_argument("--token-id", type=int, action="append", default=[])
   parser.add_argument("--token-offset", type=int, action="append", default=[])
   parser.add_argument("--token-file", type=Path, default=None)
-  parser.add_argument("--allow-uncommitted", action="store_true")
   parser.add_argument("--nonstrict", action="store_true")
   parser.add_argument("--max-mouse-delta", type=int, default=80)
   parser.add_argument("--max-scroll", type=int, default=8)
@@ -52,7 +51,6 @@ def main(argv: list[str] | None = None) -> int:
   plan = controller.plan_tokens(
     token_ids,
     strict=not args.nonstrict,
-    require_commit=not args.allow_uncommitted,
   )
   executor = build_keyboard_mouse_executor(
     args.executor,
@@ -71,7 +69,6 @@ def main(argv: list[str] | None = None) -> int:
           "ok": True,
           "token_count": len(token_ids),
           "control_count": len(plan.controls),
-          "stopped_by_action_end": plan.parse.stopped_by_action_end,
           "warnings": list(plan.parse.warnings),
           "executor": args.executor,
           "controls": [_control_to_dict(control) for control in plan.controls],
@@ -85,7 +82,6 @@ def main(argv: list[str] | None = None) -> int:
     print("GUI action token replay")
     print(f"token_count={len(token_ids)}")
     print(f"control_count={len(plan.controls)}")
-    print(f"stopped_by_action_end={plan.parse.stopped_by_action_end}")
     print(f"warnings={list(plan.parse.warnings)}")
     print(f"executor={args.executor}")
     for index, control in enumerate(plan.controls):

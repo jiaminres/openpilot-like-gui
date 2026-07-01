@@ -61,12 +61,8 @@ class GuiActionSupervisedSample:
     # target 必须全部是 GUI token，并且可以被严格解析。
     target = _validate_gui_action_token_ids(target_action_ids, field_name="target_action_ids")
 
-    # strict=True 让错误标注在构造样本时立即失败。
-    parsed = parse_gui_action_tokens(target, strict=True)
-
-    # 监督 target 必须包含 action_end，否则训练样本没有明确结束边界。
-    if not parsed.stopped_by_action_end:
-      raise ValueError("target_action_ids must include <|gui_action_end|>")
+    # strict=True 让错误标注在构造样本时立即失败；step_end 是唯一动作停止边界。
+    parse_gui_action_tokens(target, strict=True)
 
     # visual_memory_paths 为空表示没有历史视觉文件；非空时必须和 prompt slot 数一致。
     if len(visual_memory_paths) not in (0, len(visual_memory_slots)):
@@ -220,9 +216,8 @@ class GuiActionBatchCycler:
     # clips_by_sample 保存每个样本的 M 个历史 clip。
     clips_by_sample: list[np.ndarray] = []
 
-    # frame_indices/dt_buckets 来自 prompt slot metadata，供 bridge 加时序 embedding。
+    # frame_indices 来自 prompt slot metadata，供 bridge 加帧序号 embedding。
     frame_indices: list[tuple[int, ...]] = []
-    dt_buckets: list[tuple[int, ...]] = []
     for sample in selected_samples:
       # 路径数量必须与 prompt 中的 visual memory pad 数一致。
       if len(sample.visual_memory_paths) != sample.prompt.visual_memory_count:
@@ -232,18 +227,17 @@ class GuiActionBatchCycler:
       clips = [_load_recorded_clip(self.root / path) for path in sample.visual_memory_paths]
       clips_by_sample.append(np.stack(clips, axis=0))
       frame_indices.append(sample.prompt.frame_indices)
-      dt_buckets.append(sample.prompt.dt_bucket_indices)
 
     # micro batch 内所有历史 clip 形状必须一致。
     shapes = {tuple(clips.shape) for clips in clips_by_sample}
     if len(shapes) != 1:
       raise ValueError(f"selected GUI action samples must have matching visual clip shapes, got {sorted(shapes)}")
 
-    # 输出 history_clips=[B, M, 12, H, W]，frame_indices/dt_buckets=[B, M]。
+    # 输出 history_clips=[B, M, 12, H, W]，frame_indices=[B, M]；视觉 memory 不再携带 dt_buckets。
     return (
       torch.from_numpy(np.stack(clips_by_sample, axis=0)),
       torch.tensor(frame_indices, dtype=torch.long),
-      torch.tensor(dt_buckets, dtype=torch.long),
+      None,
     )
 
   def _build_native_current_image_tensors(

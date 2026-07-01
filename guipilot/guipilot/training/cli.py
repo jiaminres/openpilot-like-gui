@@ -32,7 +32,7 @@ from guipilot.training.production_checkpoint import (
     FULL_EPOCH_CHECKPOINT,
     FULL_STEP_CHECKPOINT,
     ProductionCheckpointMetadata,
-    find_latest_verified_production_checkpoint,
+    is_production_checkpoint_metadata_verified,
     load_production_checkpoint_manifest,
     load_tensor_state_safetensors,
     production_checkpoint_dir,
@@ -40,7 +40,6 @@ from guipilot.training.production_checkpoint import (
     save_parameter_store_hf_folder,
     save_production_checkpoint_manifest,
     save_tensor_state_safetensors,
-    verify_production_checkpoint_manifest,
 )
 from guipilot.training.layers import parameter_layer_index
 from guipilot.training.parameter_store import CpuMasterParameterStore, ParameterSpec
@@ -235,6 +234,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def config_from_args(args: argparse.Namespace) -> TrainingRuntimeConfig:
+    # model_path 只接受模型/artifact 目录；直接传 manifest 文件会让 resume 语义混乱。
+    _validate_model_path_directory_arg(args.model_path)
+
     # full_save_interval_steps 小于 0 会破坏保存边界计算。
     if args.full_save_interval_steps < 0:
         raise ValueError("full-save-interval-steps cannot be negative")
@@ -306,6 +308,15 @@ def config_from_args(args: argparse.Namespace) -> TrainingRuntimeConfig:
 
     # 返回标准化配置给 main 使用。
     return config
+
+
+def _validate_model_path_directory_arg(path: str | Path) -> None:
+    # resolved 是 CLI 传入的原生 Qwen 模型目录或项目导出的生产 artifact 目录。
+    resolved = Path(path)
+
+    # 生产训练只接受目录参数，不接受 guipilot_production_manifest.json 文件本身。
+    if resolved.name == "guipilot_production_manifest.json" or (resolved.exists() and not resolved.is_dir()):
+        raise ValueError("model-path must be a model or production artifact directory")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -435,24 +446,20 @@ def _run_qwen_production_session_train_locked(args: argparse.Namespace, config: 
 
     # profile_start 记录启动到训练结束的总耗时起点。
     profile_start = time.perf_counter()
-
+  
     # stage_start 记录当前启动阶段的耗时起点。
     stage_start = profile_start
 
     # profile_enabled 决定是否输出启动阶段耗时。
     profile_enabled = config.debug_profile
 
-    # resume_artifact 若存在，说明 model_path 指向项目导出的可恢复目录。
+    # resume_artifact 若存在，说明 model_path 目录包含项目训练状态。
     resume_artifact = _resolve_production_resume_artifact(config.model_path)
 
-    # parameter_source 标记训练参数来自项目 artifact 还是原生 base model。
-    if resume_artifact is not None:
-        parameter_source = "model_path_production_artifact"
-    else:
-        parameter_source = "model_path_base_model"
-
-    # 输出模型来源解析耗时。
-    _print_train_profile_stage("startup.resolve_parameter_source", stage_start, enabled=profile_enabled)
+    # debug profile 开启时直接输出训练状态识别耗时。
+    if profile_enabled:
+        LOG.debug("train_profile=stage:%s,seconds:%.6f", "startup.resolve_resume_state",
+                  time.perf_counter() - stage_start)
 
     # 重置阶段计时，后续统计 tokenizer 和 dataset 构造。
     stage_start = time.perf_counter()
@@ -476,8 +483,10 @@ def _run_qwen_production_session_train_locked(args: argparse.Namespace, config: 
         micro_batch_size=config.sequence.micro_batch_size,
     )
 
-    # 输出数据 cycler 构造耗时，便于区分启动慢还是训练慢。
-    _print_train_profile_stage("startup.build_dataset_cycler", stage_start, enabled=profile_enabled)
+    # debug profile 开启时直接输出数据 cycler 构造耗时，便于区分启动慢还是训练慢。
+    if profile_enabled:
+        LOG.debug("train_profile=stage:%s,seconds:%.6f", "startup.build_dataset_cycler",
+                  time.perf_counter() - stage_start)
 
     # metrics_path 是 GUI/CLI 读取训练过程指标的 JSONL 文件。
     metrics_path = args.metrics_jsonl or config.output_dir / "qwen-production-session-metrics.jsonl"
@@ -604,8 +613,6 @@ def _run_qwen_production_session_train_locked(args: argparse.Namespace, config: 
     if total_steps <= 0:
         # 输出 session 目录，确认本次 noop 对应的数据源。
         LOG.info("%s", f"qwen_production_session_dirs={[str(path) for path in args.session_dirs]}")
-        # 输出参数来源，区分 base model 和 resume artifact。
-        LOG.info("%s", f"qwen_production_parameter_source={parameter_source}")
         # 输出 resume artifact 路径，没有 resume 时为 None。
         LOG.info("%s",
                  f"qwen_production_resume_artifact={None if resume_artifact is None else resume_artifact.artifact_dir}")
@@ -639,8 +646,9 @@ def _run_qwen_production_session_train_locked(args: argparse.Namespace, config: 
             )
         # 输出 noop 结束状态。
         LOG.info("%s", "qwen_production_session_train=noop")
-        # profile 模式下输出启动总耗时。
-        _print_train_profile_stage("startup.total", profile_start, enabled=profile_enabled)
+        # debug profile 开启时直接输出启动总耗时。
+        if profile_enabled:
+            LOG.debug("train_profile=stage:%s,seconds:%.6f", "startup.total", time.perf_counter() - profile_start)
         # noop 是正常完成，返回 0。
         return 0
     # 训练阶段计时从真正进入 schedule 前开始。
@@ -672,14 +680,14 @@ def _run_qwen_production_session_train_locked(args: argparse.Namespace, config: 
         profile_enabled=config.debug_profile,
         profile_steps=config.profile_steps,
     )
-    # 输出纯训练 loop 耗时。
-    _print_train_profile_stage("train_loop.total", stage_start, enabled=profile_enabled)
-    # 输出启动加训练总耗时。
-    _print_train_profile_stage("startup_and_train.total", profile_start, enabled=profile_enabled)
+    # debug profile 开启时直接输出纯训练 loop 耗时。
+    if profile_enabled:
+        LOG.debug("train_profile=stage:%s,seconds:%.6f", "train_loop.total", time.perf_counter() - stage_start)
+    # debug profile 开启时直接输出启动加训练总耗时。
+    if profile_enabled:
+        LOG.debug("train_profile=stage:%s,seconds:%.6f", "startup_and_train.total", time.perf_counter() - profile_start)
     # 输出实际参与训练的 session 目录。
     LOG.info("%s", f"qwen_production_session_dirs={[str(path) for path in args.session_dirs]}")
-    # 输出本次参数来源。
-    LOG.info("%s", f"qwen_production_parameter_source={parameter_source}")
     # 输出 resume artifact 路径。
     LOG.info("%s",
              f"qwen_production_resume_artifact={None if resume_artifact is None else resume_artifact.artifact_dir}")
@@ -809,7 +817,7 @@ def _save_production_session_artifact(
         embedding_rows=_store_first_dim(full_store, "qwen.model.language_model.embed_tokens.weight"),
         lm_head_rows=_store_first_dim(full_store, "qwen.lm_head.weight"),
     )
-    return load_production_checkpoint_manifest(manifest_path)
+    return load_production_checkpoint_manifest(manifest_path.parent)
 
 
 def _build_full_production_parameter_store(
@@ -1003,6 +1011,31 @@ def _copy_model_metadata_files(model_path: Path, target_dir: Path) -> None:
         if source.exists() and source.is_file():
             # copy2 保留时间戳等元信息，便于比对导出目录。
             shutil.copy2(source, target_dir / name)
+    # 项目扩展了 GUI token，导出权重的 embedding/lm_head 行数必须和 config 词表大小同步。
+    _sync_exported_config_vocab_size(target_dir, final_vocab_size=FINAL_VOCAB_SIZE)
+
+
+def _sync_exported_config_vocab_size(target_dir: Path, *, final_vocab_size: int) -> None:
+    # config_path 是 HF 风格模型目录中的主配置文件。
+    config_path = target_dir / "config.json"
+
+    # 某些测试小目录可能没有 config.json，此时没有可同步对象。
+    if not config_path.exists():
+        return
+
+    # 读取 JSON 配置；存在但损坏的 config 不能静默导出。
+    payload = json.loads(config_path.read_text(encoding="utf-8"))
+
+    # 顶层 vocab_size 对齐扩展后的 embedding/lm_head 行数。
+    payload["vocab_size"] = int(final_vocab_size)
+
+    # Qwen MoE 配置把文本主干字段放在 text_config 内，也必须同步。
+    text_config = payload.get("text_config")
+    if isinstance(text_config, dict):
+        text_config["vocab_size"] = int(final_vocab_size)
+
+    # 写回 config.json，保持 HF 标准文件名，只修改与权重 shape 相关的字段。
+    config_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def _tokenizer_manifest_info(tokenizer: object) -> dict[str, Any]:
@@ -1031,18 +1064,27 @@ def _store_first_dim(store: CpuMasterParameterStore, name: str) -> int | None:
 
 
 def _resolve_production_resume_artifact(path: str | Path | None) -> ProductionCheckpointMetadata | None:
-    # path 为空表示没有显式 resume 目录。
+    # path 为空表示没有模型目录，也就没有可恢复训练状态。
     if path is None:
         return None
-    # resolved 是用户传入的模型目录或 manifest 文件路径。
+
+    # resolved 是用户传入的 HF 兼容模型目录；参数类型已在 config_from_args 中校验为目录语义。
     resolved = Path(path)
-    # manifest_path 兼容直接传 manifest 文件和传 artifact 目录两种形式。
-    manifest_path = resolved if resolved.name == "guipilot_production_manifest.json" else resolved / "guipilot_production_manifest.json"
-    # 当前路径就是可验证 artifact 时直接加载。
-    if manifest_path.exists() and verify_production_checkpoint_manifest(manifest_path):
-        return load_production_checkpoint_manifest(manifest_path)
-    # 否则在目录下查找最新通过校验的生产 checkpoint。
-    return find_latest_verified_production_checkpoint(resolved)
+
+    # 训练状态只由目录根部的项目 manifest 标识；没有该文件就按从 0 训练处理。
+    manifest_path = resolved / "guipilot_production_manifest.json"
+    if not manifest_path.exists():
+        return None
+
+    # manifest 存在时只加载一次，后续校验直接基于 metadata。
+    metadata = load_production_checkpoint_manifest(resolved)
+
+    # 有 manifest 却校验失败表示目录损坏，不能静默退回从 0 训练。
+    if not is_production_checkpoint_metadata_verified(metadata):
+        raise RuntimeError(f"production training state manifest is not verified: {manifest_path}")
+
+    # manifest 验证通过时，返回训练进度和 cache/权重文件元数据用于 resume。
+    return metadata
 
 
 def _gb_to_bytes(value: float) -> int:
@@ -1064,14 +1106,6 @@ def _pinned_frozen_parameter_bytes(config: TrainingRuntimeConfig) -> int:
         raise ValueError("pinned-frozen-parameter-gb cannot be negative")
     # 返回字节数给 CPU master store pinning 计划使用。
     return _gb_to_bytes(config.pinned_frozen_parameter_gb)
-
-
-def _print_train_profile_stage(stage: str, start: float, *, enabled: bool) -> None:
-    # profile 未开启时不输出阶段耗时，保持生产日志简洁。
-    if not enabled:
-        return
-    # 输出从 start 到当前时刻的阶段耗时。
-    LOG.debug("train_profile=stage:%s,seconds:%.6f", stage, time.perf_counter() - start)
 
 
 def _resolve_device(device: str) -> torch.device:

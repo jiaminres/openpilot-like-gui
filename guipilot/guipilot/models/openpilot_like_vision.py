@@ -60,8 +60,6 @@ class VisualMemoryBridgeConfig:
     bridge_hidden_dim: int = 4096
     # max_memory_slots 是 frame_index_embedding 可表达的最大历史 memory slot 数。
     max_memory_slots: int = 4096
-    # dt_bucket_count 是历史帧间隔离散 bucket 的数量。
-    dt_bucket_count: int = 11
 
 
 class LayerNorm2d(nn.Module):
@@ -465,11 +463,8 @@ class VisualMemoryBridge(nn.Module):
         # type_embedding 标识“这是压缩历史视觉 token”，区别于普通文本 embedding。
         self.type_embedding = nn.Parameter(torch.zeros(config.qwen_hidden_dim))
 
-        # frame_index_embedding 编码历史槽位/帧序号，frame_dt_embedding 编码相邻历史帧时间间隔 bucket。
+        # frame_index_embedding 编码历史槽位/帧序号。
         self.frame_index_embedding = nn.Embedding(config.max_memory_slots, config.qwen_hidden_dim)
-
-        # frame_dt_embedding 为每个离散时间间隔 bucket 提供一个 [D_qwen] 向量。
-        self.frame_dt_embedding = nn.Embedding(config.dt_bucket_count, config.qwen_hidden_dim)
 
     def reset_parameters(self) -> None:
         # type_embedding 是 bridge 自己持有的裸 Parameter，初始为 0 表示不扰动投影输出。
@@ -480,7 +475,6 @@ class VisualMemoryBridge(nn.Module):
             self,
             visual_memory_raw: torch.Tensor,
             frame_indices: torch.Tensor | None = None,
-            dt_buckets: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # visual_memory_raw: [B, M, D_mem]，M 是历史视觉槽位数。
         if visual_memory_raw.ndim != 3:
@@ -497,15 +491,8 @@ class VisualMemoryBridge(nn.Module):
             # arange 得到 [M]；unsqueeze(0) 变成 [1, M]；expand 复用同一行视图得到 [B, M]。
             frame_indices = torch.arange(memory, device=device).unsqueeze(0).expand(batch, memory)
 
-        if dt_buckets is None:
-            # 默认时间间隔 bucket 为 0；真实训练/推理应传入离散化后的 dt_buckets。
-            dt_buckets = torch.zeros((batch, memory), dtype=torch.long, device=device)
-
         if frame_indices.shape != (batch, memory):
             raise ValueError(f"frame_indices shape {tuple(frame_indices.shape)} != {(batch, memory)}")
-
-        if dt_buckets.shape != (batch, memory):
-            raise ValueError(f"dt_buckets shape {tuple(dt_buckets.shape)} != {(batch, memory)}")
 
         # norm 保持 [B, M, D_mem]。
         v = self.norm(visual_memory_raw)
@@ -520,18 +507,13 @@ class VisualMemoryBridge(nn.Module):
         # out_norm 保持 [B, M, D_qwen]。
         v = self.out_norm(v)
 
-        # type/frame/dt embedding 都 broadcast 到 [B, M, D_qwen] 后相加。
+        # type/frame embedding 都 broadcast 到 [B, M, D_qwen] 后相加。
         # type_embedding 原始形状 [D_qwen]，会沿 B/M 两维自动 broadcast。
         v = v + self.type_embedding.to(device=device, dtype=v.dtype)
 
         # frame_indices 先 clamp 到 embedding 表范围，再查表得到 [B, M, D_qwen]。
         v = v + self.frame_index_embedding(
             frame_indices.clamp(0, self.config.max_memory_slots - 1)
-        ).to(dtype=v.dtype)
-
-        # dt_buckets 同样 clamp 后查表，为 memory token 加入时间间隔信息。
-        v = v + self.frame_dt_embedding(
-            dt_buckets.clamp(0, self.config.dt_bucket_count - 1)
         ).to(dtype=v.dtype)
 
         # 输出 [B, M, D_qwen]，可直接写入 GUI memory pad token 的 embedding 位置。

@@ -1,4 +1,4 @@
-import numpy as np
+﻿import numpy as np
 import pytest
 import torch
 
@@ -18,7 +18,7 @@ def test_gui_action_batch_cycler_loads_visual_memory_tensors(tmp_path):
     np.zeros((4, 8, 3), dtype=np.uint8),
     np.full((4, 8, 3), 64, dtype=np.uint8),
   ]
-  sample = _write_gui_action_sample(output_dir, frames=frames, dt_ms=[50, 100], frame_indices=[5, 6])
+  sample = _write_gui_action_sample(output_dir, frames=frames, frame_indices=[5, 6])
   cycler = GuiActionBatchCycler.from_samples(
     [sample],
     root=output_dir,
@@ -31,7 +31,7 @@ def test_gui_action_batch_cycler_loads_visual_memory_tensors(tmp_path):
   assert batch.history_clips.shape == (1, 2, 12, 2, 4)
   assert batch.history_clips.dtype == torch.uint8
   assert batch.frame_indices.tolist() == [[5, 6]]
-  assert batch.dt_buckets.tolist() == [[4, 6]]
+  assert batch.dt_buckets is None
   assert batch.pixel_values is not None
   assert batch.pixel_values.shape == (4, 1536)
   assert batch.pixel_values.dtype == torch.float32
@@ -73,13 +73,9 @@ def test_gui_action_batch_cycler_rejects_mixed_memory_counts(tmp_path):
 
 def _noop_action_ids():
   return [
-    gui_token_id(11),
-    gui_token_id(27),
-    gui_token_id(4399),
-    gui_token_id(19),
-    gui_token_id(21),
-    gui_token_id(28),
-    gui_token_id(12),
+    gui_token_id(4),
+    gui_token_id(4373),
+    gui_token_id(5),
   ]
 
 
@@ -87,7 +83,6 @@ def _write_gui_action_sample(
   output_dir,
   *,
   frames,
-  dt_ms=None,
   frame_indices=None,
 ) -> GuiActionSupervisedSample:
   output_dir.mkdir(parents=True, exist_ok=True)
@@ -96,7 +91,6 @@ def _write_gui_action_sample(
   clips_dir.mkdir(parents=True, exist_ok=True)
   native_dir.mkdir(parents=True, exist_ok=True)
 
-  dt_values = list(dt_ms or [50] * len(frames))
   frame_values = list(frame_indices or range(len(frames)))
   clips = rgb_frames_to_yuv420_history_clips(frames)
   visual_paths = []
@@ -117,7 +111,7 @@ def _write_gui_action_sample(
   return GuiActionSupervisedSample.from_sequences(
     task_token_ids=[101],
     visual_memory_slots=[
-      GuiVisualMemorySlot(dt_ms=dt_values[index], frame_index=frame_values[index])
+      GuiVisualMemorySlot(frame_index=frame_values[index])
       for index in range(len(frames))
     ],
     visual_memory_paths=visual_paths,

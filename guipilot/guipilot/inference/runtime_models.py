@@ -17,7 +17,7 @@ from guipilot.training import (
 
 
 # SCRIPTED_ACTION_OFFSETS 是测试/演示模型循环输出的 GUI token offset 序列。
-SCRIPTED_ACTION_OFFSETS: tuple[int, ...] = (4399, 34, 15, 18, 2217 + 520, 3241 + 512, 21)
+SCRIPTED_ACTION_OFFSETS: tuple[int, ...] = (4373, 5)
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,7 +119,7 @@ class ScriptedRuntimeModel:
     # call_index 正好等于模型已经被调用的次数。
     return self.call_index
 
-  def __call__(self, *, input_ids, attention_mask, logits_to_keep, history_clips, frame_indices, dt_buckets):
+  def __call__(self, *, input_ids, attention_mask, logits_to_keep, history_clips, frame_indices):
     # 解码器每步只需要最后一个 token 的 logits。
     if logits_to_keep != 1:
       raise ValueError("ScriptedRuntimeModel expects logits_to_keep=1")
@@ -131,7 +131,7 @@ class ScriptedRuntimeModel:
     # 记录传入的视觉历史和 side metadata，供测试断言。
     self.last_history_shape = list(history_clips.shape)
     self.last_frame_indices = frame_indices.detach().cpu().tolist()
-    self.last_dt_buckets = dt_buckets.detach().cpu().tolist()
+    self.last_dt_buckets = None
 
     # logits 形状为 [B=1, logits_to_keep=1, vocab]，默认全低分。
     logits = torch.full((1, 1, FINAL_VOCAB_SIZE), -1000.0, dtype=torch.float32, device=input_ids.device)

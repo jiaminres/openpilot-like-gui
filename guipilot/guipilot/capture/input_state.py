@@ -10,21 +10,19 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from guipilot.actions.parser import (
-  GUI_ACTION_BEGIN,
-  GUI_ACTION_END,
   GUI_ACTION_STEP_BEGIN,
   GUI_ACTION_STEP_END,
-  GUI_EXEC_COMMIT,
-  GUI_KEYS_BEGIN,
-  GUI_KEYS_END,
-  GUI_KEYS_NONE,
-  GUI_MOUSE_BUTTONS_BEGIN,
-  GUI_MOUSE_BUTTONS_END,
-  GUI_MOUSE_BUTTONS_NONE,
-  GUI_NOOP,
 )
 from guipilot.executor.keymap import GUI_KEY_WINDOWS_VK
-from guipilot.models.gui_tokens import gui_token_id
+from guipilot.models.gui_tokens import (
+  GUI_DT_OFFSET_START,
+  GUI_DX_OFFSET_START,
+  GUI_DY_OFFSET_START,
+  GUI_KEY_OFFSET_START,
+  GUI_MODE_OFFSET_START,
+  GUI_MOUSE_BUTTON_OFFSET_START,
+  gui_token_id,
+)
 
 
 # Windows 鼠标按钮名称到 Virtual-Key code 的映射，用于 GetAsyncKeyState 轮询路径。
@@ -70,26 +68,26 @@ _SW_SHOWNORMAL = 1
 
 # MOUSE_BUTTON_TOKEN_OFFSET 是鼠标按钮 GUI token 在扩展词表中的 offset。
 MOUSE_BUTTON_TOKEN_OFFSET: dict[str, int] = {
-  "left": 164,
-  "right": 165,
-  "middle": 166,
-  "x1": 167,
-  "x2": 168,
+  "left": GUI_MOUSE_BUTTON_OFFSET_START,
+  "right": GUI_MOUSE_BUTTON_OFFSET_START + 1,
+  "middle": GUI_MOUSE_BUTTON_OFFSET_START + 2,
+  "x1": GUI_MOUSE_BUTTON_OFFSET_START + 3,
+  "x2": GUI_MOUSE_BUTTON_OFFSET_START + 4,
 }
 
 # DT_TOKEN_BY_MS 是动作 step 里的时间间隔 token 离散表。
 DT_TOKEN_BY_MS: tuple[tuple[int, int], ...] = (
-  (8, gui_token_id(4395)),
-  (16, gui_token_id(4396)),
-  (25, gui_token_id(4397)),
-  (33, gui_token_id(4398)),
-  (50, gui_token_id(4399)),
-  (67, gui_token_id(4400)),
-  (100, gui_token_id(4401)),
-  (150, gui_token_id(4402)),
-  (200, gui_token_id(4403)),
-  (300, gui_token_id(4404)),
-  (500, gui_token_id(4405)),
+  (8, gui_token_id(GUI_DT_OFFSET_START)),
+  (16, gui_token_id(GUI_DT_OFFSET_START + 1)),
+  (25, gui_token_id(GUI_DT_OFFSET_START + 2)),
+  (33, gui_token_id(GUI_DT_OFFSET_START + 3)),
+  (50, gui_token_id(GUI_DT_OFFSET_START + 4)),
+  (67, gui_token_id(GUI_DT_OFFSET_START + 5)),
+  (100, gui_token_id(GUI_DT_OFFSET_START + 6)),
+  (150, gui_token_id(GUI_DT_OFFSET_START + 7)),
+  (200, gui_token_id(GUI_DT_OFFSET_START + 8)),
+  (300, gui_token_id(GUI_DT_OFFSET_START + 9)),
+  (500, gui_token_id(GUI_DT_OFFSET_START + 10)),
 )
 
 
@@ -801,28 +799,21 @@ def gui_action_tokens_from_input_snapshots(
   # buttons 按 WINDOWS_MOUSE_BUTTON_VK 定义顺序输出。
   buttons = tuple(button for button in WINDOWS_MOUSE_BUTTON_VK if button in set(current.mouse_buttons_down))
 
-  # 每个动作序列以 action/step begin 和 dt token 开头。
-  token_ids: list[int] = [GUI_ACTION_BEGIN, GUI_ACTION_STEP_BEGIN, nearest_dt_token_id(resolved_dt_ms)]
+  # 每个动作序列只以 step begin 和 dt token 开头；没有额外 action block。
+  token_ids: list[int] = [GUI_ACTION_STEP_BEGIN, nearest_dt_token_id(resolved_dt_ms)]
 
-  # 没有移动、按键、鼠标按钮时输出 noop。
-  if dx == 0 and dy == 0 and not keys and not buttons:
-    token_ids.extend([GUI_NOOP, GUI_EXEC_COMMIT, GUI_ACTION_STEP_END, GUI_ACTION_END])
-    return tuple(token_ids)
+  # 有鼠标移动时输出 relative mode 和 dx/dy；没有移动则不输出 mode。
+  if dx or dy:
+    token_ids.append(gui_token_id(GUI_MODE_OFFSET_START + 1))
+    token_ids.append(gui_token_id(GUI_DX_OFFSET_START + dx + 512))
+    token_ids.append(gui_token_id(GUI_DY_OFFSET_START + dy + 512))
 
-  # offset 34 表示带鼠标移动的操作；offset 32 表示只有键盘/鼠标按钮状态。
-  token_ids.append(gui_token_id(34 if dx or dy else 32))
-
-  # 写入键盘保持态 block 和鼠标按钮保持态 block。
+  # 键盘和鼠标按钮保持态直接追加 token，无 begin/end/none 包裹。
   token_ids.extend(_key_block_tokens(keys))
   token_ids.extend(_mouse_button_block_tokens(buttons))
 
-  # 鼠标移动 token 分别编码 dx/dy，中心偏移 512。
-  if dx or dy:
-    token_ids.append(gui_token_id(2217 + dx + 512))
-    token_ids.append(gui_token_id(3241 + dy + 512))
-
-  # commit 表示该 step 的动作可以执行。
-  token_ids.extend([GUI_EXEC_COMMIT, GUI_ACTION_STEP_END, GUI_ACTION_END])
+  # step_end 是唯一停止符；没有操作时序列就是 step_begin + dt + step_end。
+  token_ids.append(GUI_ACTION_STEP_END)
   return tuple(token_ids)
 
 
@@ -856,25 +847,13 @@ def _clamp_delta(value: int) -> int:
 
 
 def _key_block_tokens(keys: tuple[str, ...]) -> tuple[int, ...]:
-  # 无按键时使用 GUI_KEYS_NONE，而不是空 block。
-  if not keys:
-    return (GUI_KEYS_NONE,)
-
-  # 非空按键 block：begin + 每个 gui_key token + end。
-  return (GUI_KEYS_BEGIN,) + tuple(gui_token_id(36 + _key_index(key)) for key in keys) + (GUI_KEYS_END,)
+  # 无按键时直接不输出 token；有按键时输出每个 gui_key token。
+  return tuple(gui_token_id(GUI_KEY_OFFSET_START + _key_index(key)) for key in keys)
 
 
 def _mouse_button_block_tokens(buttons: tuple[str, ...]) -> tuple[int, ...]:
-  # 无鼠标按钮时使用 GUI_MOUSE_BUTTONS_NONE。
-  if not buttons:
-    return (GUI_MOUSE_BUTTONS_NONE,)
-
-  # 非空按钮 block：begin + 每个按钮 token + end。
-  return (
-    (GUI_MOUSE_BUTTONS_BEGIN,)
-    + tuple(gui_token_id(MOUSE_BUTTON_TOKEN_OFFSET[button]) for button in buttons)
-    + (GUI_MOUSE_BUTTONS_END,)
-  )
+  # 无鼠标按钮时直接不输出 token；有按钮时按固定顺序输出按钮 token。
+  return tuple(gui_token_id(MOUSE_BUTTON_TOKEN_OFFSET[button]) for button in buttons)
 
 
 def _key_index(key: str) -> int:

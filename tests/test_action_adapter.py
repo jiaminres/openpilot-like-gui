@@ -1,4 +1,4 @@
-from guipilot.actions import GuiActionTokenController
+﻿from guipilot.actions import GuiActionTokenController
 from guipilot.controls.safety import SafetyLimits
 from guipilot.executor import DryRunKeyboardMouseExecutor
 from guipilot.models.gui_tokens import gui_token_id
@@ -9,69 +9,48 @@ def test_action_token_controller_plans_safe_relative_mouse_control():
 
   plan = controller.plan_tokens(
     [
-      gui_token_id(11),
-      gui_token_id(27),
-      gui_token_id(4399),
-      gui_token_id(34),
-      gui_token_id(13),
-      gui_token_id(36 + 7),
-      gui_token_id(36 + 26),
-      gui_token_id(14),
-      gui_token_id(16),
-      gui_token_id(164),
-      gui_token_id(17),
-      gui_token_id(2217 + 540),
-      gui_token_id(3241 + 490),
-      gui_token_id(4330 + 40),
-      gui_token_id(21),
-      gui_token_id(28),
-      gui_token_id(12),
+      gui_token_id(4),
+      gui_token_id(4373),
+      gui_token_id(8),
+      gui_token_id(2191 + 540),
+      gui_token_id(3215 + 490),
+      gui_token_id(10 + 7),
+      gui_token_id(10 + 26),
+      gui_token_id(138),
+      gui_token_id(5),
     ]
   )
 
-  assert plan.parse.stopped_by_action_end is True
   assert len(plan.controls) == 1
   control = plan.controls[0]
   assert control.mouse_dx == 20
   assert control.mouse_dy == -20
-  assert control.scroll_y == 3
   assert control.duration_ms == 50
   assert control.keys_down == ["gui_key_007", "gui_key_026"]
   assert control.mouse_buttons_down == ["left"]
   assert control.reason == "action_token"
 
 
-def test_dry_run_executor_applies_hold_state_and_release_all():
+def test_dry_run_executor_applies_hold_state_and_empty_state_release():
   controller = GuiActionTokenController()
   executor = DryRunKeyboardMouseExecutor()
   hold = controller.plan_tokens(
     [
-      gui_token_id(11),
-      gui_token_id(27),
-      gui_token_id(4399),
-      gui_token_id(34),
-      gui_token_id(13),
-      gui_token_id(36 + 7),
-      gui_token_id(14),
-      gui_token_id(16),
-      gui_token_id(164),
-      gui_token_id(17),
-      gui_token_id(2217 + 520),
-      gui_token_id(3241 + 512),
-      gui_token_id(21),
-      gui_token_id(28),
-      gui_token_id(12),
+      gui_token_id(4),
+      gui_token_id(4373),
+      gui_token_id(8),
+      gui_token_id(2191 + 520),
+      gui_token_id(3215 + 512),
+      gui_token_id(10 + 7),
+      gui_token_id(138),
+      gui_token_id(5),
     ]
   ).controls[0]
   release = controller.plan_tokens(
     [
-      gui_token_id(11),
-      gui_token_id(27),
-      gui_token_id(4399),
-      gui_token_id(20),
-      gui_token_id(21),
-      gui_token_id(28),
-      gui_token_id(12),
+      gui_token_id(4),
+      gui_token_id(4373),
+      gui_token_id(5),
     ]
   ).controls[0]
 
@@ -84,44 +63,40 @@ def test_dry_run_executor_applies_hold_state_and_release_all():
     "MOUSE_DOWN left",
     "KEY_UP gui_key_007",
     "MOUSE_UP left",
-    "RELEASE_ALL",
   ]
 
 
-def test_action_token_cancel_becomes_stop_control():
+def test_action_token_wheel_uses_scroll_fields():
   controller = GuiActionTokenController()
   executor = DryRunKeyboardMouseExecutor()
   control = controller.plan_tokens(
     [
-      gui_token_id(11),
-      gui_token_id(27),
-      gui_token_id(4399),
-      gui_token_id(22),
-      gui_token_id(28),
-      gui_token_id(12),
+      gui_token_id(4),
+      gui_token_id(4373),
+      gui_token_id(9),
+      gui_token_id(4239 + 32),
+      gui_token_id(4304 + 40),
+      gui_token_id(5),
     ]
   ).controls[0]
 
   executor.execute(control)
 
-  assert control.safety_stop is True
-  assert control.reason == "action_cancel"
-  assert executor.drain() == ["STOP"]
+  assert control.scroll_x == 0
+  assert control.scroll_y == 8
+  assert executor.drain() == ["SCROLL x=0 y=8"]
 
 
 def test_action_token_absolute_pointer_uses_normalized_coordinates():
   controller = GuiActionTokenController()
   control = controller.plan_tokens(
     [
-      gui_token_id(11),
-      gui_token_id(27),
-      gui_token_id(4399),
-      gui_token_id(33),
-      gui_token_id(169 + 1023),
-      gui_token_id(1193 + 0),
-      gui_token_id(21),
-      gui_token_id(28),
-      gui_token_id(12),
+      gui_token_id(4),
+      gui_token_id(4373),
+      gui_token_id(7),
+      gui_token_id(143 + 1023),
+      gui_token_id(1167 + 0),
+      gui_token_id(5),
     ]
   ).controls[0]
 

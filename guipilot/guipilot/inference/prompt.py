@@ -3,37 +3,39 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from guipilot.models.gui_tokens import GUI_BASE_TOKEN_ID, GUI_TOKEN_COUNT, gui_token_id
+from guipilot.models.gui_tokens import (
+  GUI_BASE_TOKEN_ID,
+  GUI_DT_OFFSET_START,
+  GUI_FRAME_MEMORY_PAD_OFFSET,
+  GUI_TASK_BEGIN_OFFSET,
+  GUI_TASK_END_OFFSET,
+  GUI_TOKEN_COUNT,
+  GUI_VISUAL_MEMORY_BEGIN_OFFSET,
+  GUI_VISUAL_MEMORY_END_OFFSET,
+  gui_token_id,
+)
 
 
-# DT_BUCKETS_MS 是历史帧间隔的离散桶，prompt 里用专用 GUI token 表达近似时间差。
+# DT_BUCKETS_MS 是 action step 的执行间隔离散桶；视觉 memory 不再使用 dt token 表达历史跨度。
 DT_BUCKETS_MS: tuple[int, ...] = (8, 16, 25, 33, 50, 67, 100, 150, 200, 300, 500)
 
 # DT_TOKEN_OFFSET_START 是时间间隔 token 在 GUI 扩展词表内的起始 offset。
-DT_TOKEN_OFFSET_START = 4395
+DT_TOKEN_OFFSET_START = GUI_DT_OFFSET_START
+
+# Qwen 原生视觉 token 直接包裹当前图像，不再额外加 GUI current-image 边界。
+QWEN_VISION_START_TOKEN_ID = 248_053
+QWEN_VISION_END_TOKEN_ID = 248_055
 
 # 以下常量是 prompt 结构 token，全部通过 GUI token offset 映射到最终 Qwen 词表 id。
-GUI_CONTEXT_BEGIN = gui_token_id(0)
-GUI_CONTEXT_END = gui_token_id(1)
-GUI_TASK_BEGIN = gui_token_id(2)
-GUI_TASK_END = gui_token_id(3)
-GUI_VISUAL_MEMORY_BEGIN = gui_token_id(4)
-GUI_VISUAL_MEMORY_END = gui_token_id(5)
-GUI_FRAME_HIDDEN = gui_token_id(6)
-GUI_FRAME_DT = gui_token_id(7)
-GUI_ACTION_HISTORY_BEGIN = gui_token_id(9)
-GUI_ACTION_HISTORY_END = gui_token_id(10)
-GUI_CURRENT_IMAGE_BEGIN = gui_token_id(25)
-GUI_CURRENT_IMAGE_END = gui_token_id(26)
-GUI_FRAME_MEMORY_PAD = gui_token_id(29)
-GUI_FRAME_SEP = gui_token_id(30)
+GUI_TASK_BEGIN = gui_token_id(GUI_TASK_BEGIN_OFFSET)
+GUI_TASK_END = gui_token_id(GUI_TASK_END_OFFSET)
+GUI_VISUAL_MEMORY_BEGIN = gui_token_id(GUI_VISUAL_MEMORY_BEGIN_OFFSET)
+GUI_VISUAL_MEMORY_END = gui_token_id(GUI_VISUAL_MEMORY_END_OFFSET)
+GUI_FRAME_MEMORY_PAD = gui_token_id(GUI_FRAME_MEMORY_PAD_OFFSET)
 
 
 @dataclass(frozen=True, slots=True)
 class GuiVisualMemorySlot:
-  # dt_ms 表示该历史视觉槽位相对相邻帧或当前帧的时间间隔。
-  dt_ms: int = 50
-
   # frame_index 是原始视频/推理流中的帧序号；None 时按槽位顺序自动填充。
   frame_index: int | None = None
 
@@ -48,12 +50,6 @@ class GuiPrompt:
 
   # frame_indices 与 visual_memory_pad_positions 一一对应，传给 VisualMemoryBridge 做帧位置编码。
   frame_indices: tuple[int, ...]
-
-  # dt_bucket_indices 是 dt_ms 离散化后的 bucket 下标，传给 VisualMemoryBridge 做时间间隔编码。
-  dt_bucket_indices: tuple[int, ...]
-
-  # dt_token_ids 是写进文本 token 序列的时间间隔 GUI token。
-  dt_token_ids: tuple[int, ...]
 
   # task_range 是任务文本 token 在 token_ids 中的左闭右开范围。
   task_range: tuple[int, int]
@@ -109,8 +105,8 @@ def build_gui_prompt(
     allow_empty=True,
   )
 
-  # prompt 结构从 context/task 块开始：[context_begin, task_begin, task..., task_end, visual_memory_begin, ...]。
-  tokens: list[int] = [GUI_CONTEXT_BEGIN, GUI_TASK_BEGIN]
+  # prompt 结构从 task 块开始；Qwen message 边界已经提供外层上下文边界。
+  tokens: list[int] = [GUI_TASK_BEGIN]
 
   # task_start/task_end 记录任务 token 的范围，不包含边界特殊 token。
   task_start = len(tokens)
@@ -121,49 +117,34 @@ def build_gui_prompt(
   # 这些 side metadata 与 visual memory pad 位置一一对应。
   memory_pad_positions: list[int] = []
   frame_indices: list[int] = []
-  dt_bucket_indices: list[int] = []
-  dt_token_ids: list[int] = []
-
-  # 每个历史视觉槽位写成：frame_hidden, frame_dt, dt_token, frame_memory_pad, frame_sep。
+  # 每个历史视觉槽位只写一个 frame_memory_pad；历史时间跨度由交替 action step 的 dt token 表达。
   for ordinal, slot in enumerate(visual_memory_slots):
     # 未显式传 frame_index 时，使用当前槽位序号作为稳定默认位置。
     frame_index = ordinal if slot.frame_index is None else _validate_non_negative_int(slot.frame_index, "frame_index")
 
-    # dt_ms 同时进入文本 token 和 bridge 的 side metadata。
-    dt_bucket = gui_dt_bucket_index_for_ms(slot.dt_ms)
-    dt_token = gui_token_id(DT_TOKEN_OFFSET_START + dt_bucket)
-
-    tokens.extend([GUI_FRAME_HIDDEN, GUI_FRAME_DT, dt_token])
     # pad 位置会在模型 forward 中替换成 VisualMemoryBridge 输出的 embedding。
     memory_pad_positions.append(len(tokens))
     tokens.append(GUI_FRAME_MEMORY_PAD)
-    tokens.append(GUI_FRAME_SEP)
     frame_indices.append(frame_index)
-    dt_bucket_indices.append(dt_bucket)
-    dt_token_ids.append(dt_token)
 
   tokens.append(GUI_VISUAL_MEMORY_END)
 
-  # 当前图像块用于 Qwen 原生视觉路径；只有显式要求或存在 current_image token 时才写入。
-  if include_current_image_block or current_image:
-    tokens.append(GUI_CURRENT_IMAGE_BEGIN)
+  # 当前图像块直接使用 Qwen 原生 vision_start/image_pad/vision_end。
+  if current_image:
+    tokens.append(QWEN_VISION_START_TOKEN_ID)
     tokens.extend(current_image)
-    tokens.append(GUI_CURRENT_IMAGE_END)
+    tokens.append(QWEN_VISION_END_TOKEN_ID)
 
   # 动作历史位于视觉上下文之后，表示此前 assistant 已输出过的 GUI action token。
-  tokens.append(GUI_ACTION_HISTORY_BEGIN)
   action_history_start = len(tokens)
   tokens.extend(action_history)
   action_history_end = len(tokens)
-  tokens.extend([GUI_ACTION_HISTORY_END, GUI_CONTEXT_END])
 
   # 返回 token 序列和所有需要模型侧对齐的范围/side metadata。
   return GuiPrompt(
     token_ids=tuple(tokens),
     visual_memory_pad_positions=tuple(memory_pad_positions),
     frame_indices=tuple(frame_indices),
-    dt_bucket_indices=tuple(dt_bucket_indices),
-    dt_token_ids=tuple(dt_token_ids),
     task_range=(task_start, task_end),
     action_history_range=(action_history_start, action_history_end),
   )

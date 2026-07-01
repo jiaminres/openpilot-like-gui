@@ -4,7 +4,7 @@ from dataclasses import replace
 import numpy as np
 
 from guipilot.capture import GuiInputSnapshot, RecordingSessionWriter, load_recording_session
-from guipilot.actions.parser import GUI_ACTION_BEGIN, GUI_ACTION_END
+from guipilot.actions.parser import GUI_ACTION_STEP_BEGIN, GUI_ACTION_STEP_END
 from guipilot.data import (
   DeterministicTextTokenizer,
   QWEN_IM_END_TOKEN_ID,
@@ -22,7 +22,7 @@ from guipilot.data import (
   inspect_session_training_sequence,
 )
 from guipilot.capture import QWEN_NATIVE_IMAGE_TOKEN_ID
-from guipilot.inference.prompt import GUI_CURRENT_IMAGE_BEGIN, GUI_CURRENT_IMAGE_END, GUI_FRAME_MEMORY_PAD
+from guipilot.inference.prompt import GUI_FRAME_MEMORY_PAD
 from guipilot.models.gui_tokens import INTENTION_BEGIN_TOKEN_ID, INTENTION_END_TOKEN_ID
 
 
@@ -76,7 +76,7 @@ def test_session_training_reader_concatenates_sessions_and_masks_excluded_loss(t
   assert included_batch.history_clips.shape[0:3] == (1, 1, 12)
   assert included_batch.history_clips.shape[-2:] == (384, 672)
   assert included_batch.frame_indices is not None
-  assert included_batch.dt_buckets is not None
+  assert included_batch.dt_buckets is None
   assert included_batch.pixel_values is not None
   assert included_batch.image_grid_thw is not None
   assert included_batch.mm_token_type_ids is not None
@@ -226,15 +226,13 @@ def test_session_training_sequence_uses_qwen_roles_and_native_current_image_bloc
   assert _subsequence(
     sample.context_ids,
     (
-      GUI_CURRENT_IMAGE_BEGIN,
       QWEN_VISION_START_TOKEN_ID,
       *((QWEN_NATIVE_IMAGE_TOKEN_ID,) * sample.turn.current_image_token_count),
       QWEN_VISION_END_TOKEN_ID,
-      GUI_CURRENT_IMAGE_END,
     ),
   )
-  assert "<|gui_action_begin|>" in marker_names
-  assert "<|gui_action_end|>" in marker_names
+  assert "<|gui_action_step_begin|>" in marker_names
+  assert "<|gui_action_step_end|>" in marker_names
 
 
 def test_session_training_wraps_intent_text_before_action_tokens(tmp_path):
@@ -252,12 +250,12 @@ def test_session_training_wraps_intent_text_before_action_tokens(tmp_path):
 
   intention_begin = target.index(INTENTION_BEGIN_TOKEN_ID)
   intention_end = target.index(INTENTION_END_TOKEN_ID)
-  action_begin = target.index(GUI_ACTION_BEGIN)
-  action_end = target.index(GUI_ACTION_END)
+  action_begin = target.index(GUI_ACTION_STEP_BEGIN)
+  action_end = target.index(GUI_ACTION_STEP_END)
 
   assert intention_begin == 0
   assert intention_begin < intention_end < action_begin < action_end
-  assert target[action_begin - 1] != GUI_ACTION_BEGIN
+  assert target[action_begin - 1] != GUI_ACTION_STEP_BEGIN
   assert target[action_end + 1] == QWEN_IM_END_TOKEN_ID
 
 
@@ -272,7 +270,7 @@ def test_session_training_omits_intention_tags_for_empty_intent(tmp_path):
 
   assert INTENTION_BEGIN_TOKEN_ID not in sample.target_ids
   assert INTENTION_END_TOKEN_ID not in sample.target_ids
-  assert sample.target_ids[0] == GUI_ACTION_BEGIN
+  assert sample.target_ids[0] == GUI_ACTION_STEP_BEGIN
 
 
 def test_session_training_history_is_interleaved_before_current_observation(tmp_path):
@@ -290,7 +288,7 @@ def test_session_training_history_is_interleaved_before_current_observation(tmp_
   assert sample.continuous_prefix_token_count + sample.current_context_suffix_token_count == len(sample.context_ids)
   assert sample.continuous_suffix_token_count == sample.current_context_suffix_token_count + len(sample.target_ids)
   assert context.count(GUI_FRAME_MEMORY_PAD) == len(sample.history_frame_pairs)
-  assert context.index(GUI_FRAME_MEMORY_PAD) < context.index(GUI_CURRENT_IMAGE_BEGIN)
+  assert context.index(GUI_FRAME_MEMORY_PAD) < context.index(QWEN_VISION_START_TOKEN_ID)
   for token_id in samples[0].target_ids:
     assert token_id in context
 
@@ -409,7 +407,6 @@ def test_session_training_batch_shortens_shared_prefix_after_context_diverges(tm
     continuous_prefix_token_count=max(shared_len + 5, samples[1].continuous_prefix_token_count),
     history_frame_pairs=(),
     history_frame_indices=(),
-    history_dt_bucket_indices=(),
   )
 
   batch = build_session_training_batch(
@@ -436,7 +433,6 @@ def test_session_training_cycler_drops_stale_loaded_history_after_context_diverg
     context_ids=tuple(samples[0].context_ids[:shared_len]) + (999999,) + tuple(samples[1].context_ids[shared_len + 1 :]),
     history_frame_pairs=(),
     history_frame_indices=(),
-    history_dt_bucket_indices=(),
   )
   cycler = SessionTrainingBatchCycler.from_samples(
     [samples[0], changed],

@@ -18,14 +18,14 @@ def test_run_gui_agent_live_synthetic_json(capsys):
   assert payload["model"] == "scripted"
   assert payload["target_size"] == [16, 8]
   assert payload["region_bbox"] is None
-  assert payload["model_call_count"] == 14
+  assert payload["model_call_count"] == 4
   assert payload["last_history_shape"] == [1, 2, 12, 4, 8]
   assert payload["last_frame_indices"] == [[0, 1]]
   assert len(payload["steps"]) == 2
   assert payload["steps"][0]["frame_shape"] == [8, 16, 3]
-  assert payload["steps"][0]["events"] == ["MOVE dx=4 dy=0 duration=50ms"]
+  assert payload["steps"][0]["events"] == []
   assert payload["steps"][0]["action_history_before"] == 0
-  assert payload["steps"][1]["action_history_before"] == 13
+  assert payload["steps"][1]["action_history_before"] == 5
 
 
 def test_run_gui_agent_live_synthetic_text(capsys):
@@ -51,7 +51,7 @@ def test_run_gui_agent_live_gui_vla_synthetic_option(monkeypatch, capsys):
     captured.update(kwargs)
     return RuntimeModelHandle(
       name="gui-vla",
-      model=ScriptedRuntimeModel([4399, 19, 21, 28, 12]),
+      model=ScriptedRuntimeModel([4373, 5]),
       device="cpu",
       expected_rgb_width=1344,
       expected_rgb_height=768,

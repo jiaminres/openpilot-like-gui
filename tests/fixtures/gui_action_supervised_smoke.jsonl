@@ -1,1 +1,1 @@
-{"task_ids":[101,102],"visual_memory":[{"dt_ms":50,"frame_index":0,"path":"frames/frame_0000.npy"}],"action_history_ids":[],"target_action_ids":[248331,248347,252719,248339,248341,248348,248332],"metadata":{"task":"noop_commit"}}
+﻿{"task_ids":[101,102],"visual_memory":[{"dt_ms":50,"frame_index":0,"path":"frames/frame_0000.npy"}],"action_history_ids":[],"target_action_ids":[248324,252693,248325],"metadata":{"task":"wait_step"}}

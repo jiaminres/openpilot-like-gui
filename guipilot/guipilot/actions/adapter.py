@@ -44,10 +44,9 @@ class GuiActionTokenController:
     token_ids: Iterable[int],
     *,
     strict: bool = True,
-    require_commit: bool = True,
   ) -> GuiActionControlPlan:
     # 先把 token 序列解析成 action steps。
-    parsed = parse_gui_action_tokens(token_ids, strict=strict, require_commit=require_commit)
+    parsed = parse_gui_action_tokens(token_ids, strict=strict)
 
     # 每个 step 独立转换成 GuiControl。
     controls = tuple(self.plan_step(step) for step in parsed.steps)
@@ -59,7 +58,7 @@ class GuiActionTokenController:
     # 从单个 action step 构造执行控制。
     control = control_from_action_step(step)
 
-    # cancel/pause 等 safety_stop 控制不需要再做动作幅度裁剪。
+    # 当前精简 action 协议不再生成 safety_stop；保留检查以兼容执行层控制结构。
     if control.safety_stop:
       return control
 
@@ -71,18 +70,8 @@ def control_from_action_step(step: GuiActionStep) -> GuiControl:
   # 未显式给 dt 时使用 50ms 默认停留时间。
   duration_ms = step.dt_ms if step.dt_ms is not None else 50
 
-  # cancel/pause 转成 safety_stop，让执行循环停止或暂停。
-  if step.cancel:
-    return GuiControl(duration_ms=duration_ms, safety_stop=True, reason="action_cancel")
-  if step.pause:
-    return GuiControl(duration_ms=duration_ms, safety_stop=True, reason="action_pause")
-
-  # release_all 转成释放所有键鼠状态的控制。
-  if step.release_all:
-    return GuiControl(duration_ms=duration_ms, release_all=True, reason="action_release_all")
-
   # 普通 step 映射到 GuiControl；坐标、位移、滚轮和按键都来自 parser 还原后的字段。
-  control = GuiControl(
+  return GuiControl(
     abs_x_norm=step.abs_x_norm,
     abs_y_norm=step.abs_y_norm,
     mouse_dx=step.dx_units or 0,
@@ -96,34 +85,18 @@ def control_from_action_step(step: GuiActionStep) -> GuiControl:
     reason=_control_reason(step),
   )
 
-  # noop/resume 不应携带位移或滚轮动作，强制清零。
-  if step.noop or step.resume:
-    control.mouse_dx = 0
-    control.mouse_dy = 0
-    control.scroll_x = 0
-    control.scroll_y = 0
-  return control
-
 
 def _control_mode(step: GuiActionStep) -> ActionMode:
-  # noop 和 idle 都映射为 NOOP，不移动鼠标也不滚轮。
-  if step.noop or step.mode == "idle":
-    return ActionMode.NOOP
-
   # 当前指针、相对鼠标和滚轮都归为 POINT 执行动作。
   if step.mode in ("absolute_pointer", "relative_mouse", "wheel"):
     return ActionMode.POINT
 
-  # 未知/缺失 mode 默认不执行动作。
+  # 缺失 mode 表示没有坐标/滚轮变化，但仍可能携带键鼠保持态。
   return ActionMode.NOOP
 
 
 def _control_reason(step: GuiActionStep) -> str:
   # reason 用于执行日志和安全调试。
-  if step.noop:
-    return "action_noop"
-  if step.resume:
-    return "action_resume"
   return "action_token"
 
 

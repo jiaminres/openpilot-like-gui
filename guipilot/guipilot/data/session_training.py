@@ -15,24 +15,15 @@ from guipilot.capture.preprocess import (
     qwen_smart_resize,
     rgb_pair_to_yuv420_12ch,
 )
-from guipilot.actions.parser import GUI_ACTION_BEGIN, GUI_ACTION_END
+from guipilot.actions.parser import GUI_ACTION_STEP_BEGIN, GUI_ACTION_STEP_END
 from guipilot.data.recording_session import input_state_target_action_token_ids
 from guipilot.data.text_pair import GuiTextPairBatch, IGNORE_INDEX
 from guipilot.inference.prompt import (
-    GUI_CURRENT_IMAGE_BEGIN,
-    GUI_CURRENT_IMAGE_END,
-    GUI_CONTEXT_BEGIN,
-    GUI_CONTEXT_END,
-    GUI_FRAME_DT,
-    GUI_FRAME_HIDDEN,
     GUI_FRAME_MEMORY_PAD,
-    GUI_FRAME_SEP,
     GUI_TASK_BEGIN,
     GUI_TASK_END,
     GUI_VISUAL_MEMORY_BEGIN,
     GUI_VISUAL_MEMORY_END,
-    gui_dt_bucket_index_for_ms,
-    gui_dt_token_id_for_ms,
 )
 from guipilot.models.gui_tokens import INTENTION_BEGIN_TOKEN_ID, INTENTION_END_TOKEN_ID
 
@@ -62,22 +53,15 @@ _SEQUENCE_MARKER_NAMES = {
     QWEN_VISION_START_TOKEN_ID: "<|vision_start|>",
     QWEN_VISION_END_TOKEN_ID: "<|vision_end|>",
     QWEN_NATIVE_IMAGE_TOKEN_ID: "<|image_pad|>",
-    GUI_CONTEXT_BEGIN: "<|gui_context_begin|>",
-    GUI_CONTEXT_END: "<|gui_context_end|>",
     GUI_TASK_BEGIN: "<|gui_task_begin|>",
     GUI_TASK_END: "<|gui_task_end|>",
     GUI_VISUAL_MEMORY_BEGIN: "<|gui_visual_memory_begin|>",
     GUI_VISUAL_MEMORY_END: "<|gui_visual_memory_end|>",
-    GUI_FRAME_HIDDEN: "<|gui_frame_hidden|>",
-    GUI_FRAME_DT: "<|gui_frame_dt|>",
     GUI_FRAME_MEMORY_PAD: "<|gui_frame_memory_pad|>",
-    GUI_FRAME_SEP: "<|gui_frame_sep|>",
-    GUI_CURRENT_IMAGE_BEGIN: "<|gui_current_image_begin|>",
-    GUI_CURRENT_IMAGE_END: "<|gui_current_image_end|>",
     INTENTION_BEGIN_TOKEN_ID: "<intention>",
     INTENTION_END_TOKEN_ID: "</intention>",
-    GUI_ACTION_BEGIN: "<|gui_action_begin|>",
-    GUI_ACTION_END: "<|gui_action_end|>",
+    GUI_ACTION_STEP_BEGIN: "<|gui_action_step_begin|>",
+    GUI_ACTION_STEP_END: "<|gui_action_step_end|>",
 }
 
 # tokenizer encode 以 tokenizer 对象 id、strip/raw 模式和文本为 key 做进程内缓存。
@@ -189,8 +173,6 @@ class SessionTrainingSample:
     history_frame_pairs: tuple[tuple[str, str], ...]
     # history_frame_indices 保存历史帧对应的 source_step 序号。
     history_frame_indices: tuple[int, ...]
-    # history_dt_bucket_indices 保存历史帧时间间隔 bucket。
-    history_dt_bucket_indices: tuple[int, ...]
     # current_image_path 是当前 Qwen native 图像帧路径。
     current_image_path: str
     # history_frame_height 是历史帧 resize 后输入 openpilot_like 的高度。
@@ -243,7 +225,6 @@ class SessionTrainingBuildConfig:
 
     # include_history_visual_memory 控制历史 observation 是否带 openpilot_like 视觉 memory。
     include_history_visual_memory: bool = True
-
 
     # supervision_policy 控制 all 或 keyframes 两种样本生成策略。
     supervision_policy: str = SUPERVISION_POLICY_ALL
@@ -465,8 +446,10 @@ def load_qwen_tokenizer_for_gui(model_path: str | Path) -> TextTokenizer:
 
     # local_files_only=True 保证训练只读取本地模型目录，不在运行时联网。
     tokenizer = AutoTokenizer.from_pretrained(str(model_path), local_files_only=True)
+
     # 向 tokenizer 注册 GUI/action/intention 等新增特殊 token。
     extend_tokenizer_for_gui(tokenizer)
+
     # 返回满足 TextTokenizer 协议的 tokenizer。
     return tokenizer
 
@@ -493,8 +476,6 @@ class _HistoryContextEntry:
     frame_pair: tuple[str, str]
     # frame_index 是该历史条目对应的 source_step。
     frame_index: int
-    # dt_bucket_index 是该历史条目的时间间隔离散 bucket。
-    dt_bucket_index: int
 
 
 def inspect_session_training_sequence(session_dirs: Sequence[str | Path]) -> SessionTrainingSummary:
@@ -639,8 +620,6 @@ def build_session_training_samples(
             retained_pairs = tuple(entry.frame_pair for entry in retained_entries)
             # retained_indices 保存保留历史对应的 source_step。
             retained_indices = tuple(entry.frame_index for entry in retained_entries)
-            # retained_dt 保存保留历史对应的 dt bucket。
-            retained_dt = tuple(entry.dt_bucket_index for entry in retained_entries)
             # current_context_suffix_token_count 是当前 Qwen native observation + assistant start 长度。
             current_context_suffix_token_count = len(current_suffix_ids)
             # continuous_prefix_token_count 是已经可提交到 base_state 的上下文长度。
@@ -659,7 +638,6 @@ def build_session_training_samples(
                     continuous_suffix_token_count=continuous_suffix_token_count,
                     history_frame_pairs=retained_pairs if config.include_history_visual_memory else (),
                     history_frame_indices=retained_indices if config.include_history_visual_memory else (),
-                    history_dt_bucket_indices=retained_dt if config.include_history_visual_memory else (),
                     current_image_path=turn.current_frame_path,
                     history_frame_height=config.history_frame_height,
                     history_frame_width=config.history_frame_width,
@@ -674,13 +652,12 @@ def build_session_training_samples(
                     ids=_message_ids(
                         text_tokenizer,
                         QWEN_OBSERVATION_ROLE,
-                        _history_observation_content_ids(turn.dt_ms),
+                        _history_observation_content_ids(),
                     )
                         + _message_start_ids(text_tokenizer, "assistant")
                         + target_ids,
                     frame_pair=(turn.previous_frame_path, turn.current_frame_path),
                     frame_index=turn.source_step,
-                    dt_bucket_index=gui_dt_bucket_index_for_ms(max(1, turn.dt_ms)),
                 )
             )
         # 关闭历史视觉时仍保留 assistant target 文本，保证操作历史进入上下文。
@@ -691,7 +668,6 @@ def build_session_training_samples(
                     ids=_message_start_ids(text_tokenizer, "assistant") + target_ids,
                     frame_pair=("", ""),
                     frame_index=turn.source_step,
-                    dt_bucket_index=gui_dt_bucket_index_for_ms(max(1, turn.dt_ms)),
                 )
             )
 
@@ -860,17 +836,15 @@ def _common_token_prefix_length(rows: Sequence[Sequence[int]]) -> int:
 def _common_history_prefix_length(samples: Sequence[SessionTrainingSample]) -> int:
     # history_cap 是所有样本历史槽位的最短长度。
     history_cap = min(len(sample.history_frame_pairs) for sample in samples)
-    # 逐 history slot 比较 frame pair、frame index 和 dt bucket。
+    # 逐 history slot 比较 frame pair 和 frame index。
     for offset in range(history_cap):
         # 第 0 行作为基准。
         expected_pair = samples[0].history_frame_pairs[offset]
         expected_index = samples[0].history_frame_indices[offset]
-        expected_dt = samples[0].history_dt_bucket_indices[offset]
         # 任一元数据不同则停止。
         if any(
                 sample.history_frame_pairs[offset] != expected_pair
                 or sample.history_frame_indices[offset] != expected_index
-                or sample.history_dt_bucket_indices[offset] != expected_dt
                 for sample in samples[1:]
         ):
             # 返回第一个不一致历史槽位。
@@ -1079,7 +1053,7 @@ def resolve_task_text(session: Mapping[str, Any], step_index: int) -> str:
     segment = _segment_for_step(session.get("task_segments", ()), step_index)
     # 没有 task segment 时返回空任务文本。
     if segment is None:
-        # 空任务仍会被 GUI_CONTEXT/TASK token 包裹，保持结构稳定。
+        # 空任务仍会被 GUI_TASK token 包裹，保持结构稳定。
         return ""
     # user_instruction 是当前模型需要执行的用户任务。
     return str(segment.get("user_instruction", "")).strip()
@@ -1391,8 +1365,8 @@ def _message_ids(tokenizer: TextTokenizer, role: str, content_ids: Sequence[int]
 
 
 def _task_content_ids(tokenizer: TextTokenizer, task_text: str) -> tuple[int, ...]:
-    # task 内容用 GUI_CONTEXT 和 GUI_TASK 包裹，便于模型区分任务说明。
-    return (GUI_CONTEXT_BEGIN, GUI_TASK_BEGIN) + _encode_text(tokenizer, task_text) + (GUI_TASK_END, GUI_CONTEXT_END)
+    # task 内容只用 GUI_TASK 包裹；Qwen message 本身已经提供外层上下文边界。
+    return (GUI_TASK_BEGIN,) + _encode_text(tokenizer, task_text) + (GUI_TASK_END,)
 
 
 def _current_observation_content_ids(image_token_count: int) -> tuple[int, ...]:
@@ -1400,21 +1374,17 @@ def _current_observation_content_ids(image_token_count: int) -> tuple[int, ...]:
     if image_token_count <= 0:
         # 非正 token 数说明 frame 尺寸或 Qwen grid 计算异常。
         raise ValueError("image_token_count must be positive")
-    # 当前 observation 包含 GUI 当前图像边界和 Qwen vision_start/image_pad/vision_end。
+    # 当前 observation 直接使用 Qwen 原生 vision_start/image_pad/vision_end。
     return (
-        GUI_CONTEXT_BEGIN,
-        GUI_CURRENT_IMAGE_BEGIN,
         QWEN_VISION_START_TOKEN_ID,
         *((QWEN_NATIVE_IMAGE_TOKEN_ID,) * int(image_token_count)),
         QWEN_VISION_END_TOKEN_ID,
-        GUI_CURRENT_IMAGE_END,
-        GUI_CONTEXT_END,
     )
 
 
-def _history_observation_content_ids(dt_ms: int) -> tuple[int, ...]:
-    # 历史 observation 用 GUI_CONTEXT 包裹 openpilot_like 视觉 memory 占位。
-    return (GUI_CONTEXT_BEGIN,) + _history_observation_ids(dt_ms) + (GUI_CONTEXT_END,)
+def _history_observation_content_ids() -> tuple[int, ...]:
+    # 历史 observation 直接写 openpilot_like 视觉 memory 占位。
+    return _history_observation_ids()
 
 
 def _assistant_target_ids(tokenizer: TextTokenizer, intent_text: str, action_token_ids: Sequence[int]) -> tuple[
@@ -1433,15 +1403,11 @@ def _assistant_target_ids(tokenizer: TextTokenizer, intent_text: str, action_tok
     return intention_ids + _encode_raw_text(tokenizer, "\n") + action_ids + _message_end_ids(tokenizer)
 
 
-def _history_observation_ids(dt_ms: int) -> tuple[int, ...]:
-    # 历史视觉以 memory begin/end 包裹，内部只有压缩视觉占位和 dt token。
+def _history_observation_ids() -> tuple[int, ...]:
+    # 历史视觉以 memory begin/end 包裹；每个槽位只保留 memory pad。
     return (
         GUI_VISUAL_MEMORY_BEGIN,
-        GUI_FRAME_HIDDEN,
-        GUI_FRAME_DT,
-        gui_dt_token_id_for_ms(max(1, int(dt_ms))),
         GUI_FRAME_MEMORY_PAD,
-        GUI_FRAME_SEP,
         GUI_VISUAL_MEMORY_END,
     )
 
@@ -1542,11 +1508,11 @@ def _build_history_tensors(
         )
         # rgb_pair_to_yuv420_12ch 把两帧打包为 [12, H/2, W/2]，供 openpilot_like encoder 使用。
         clips.append(rgb_pair_to_yuv420_12ch(previous, current))
-    # 返回 clips=[1, M, 12, H/2, W/2]、frame_indices=[1, M]、dt_buckets=[1, M]。
+    # 返回 clips=[1, M, 12, H/2, W/2]、frame_indices=[1, M]；dt_buckets 不再用于视觉 memory。
     return (
         torch.from_numpy(np.stack(clips, axis=0)).unsqueeze(0),
         torch.tensor([sample.history_frame_indices], dtype=torch.long),
-        torch.tensor([sample.history_dt_bucket_indices], dtype=torch.long),
+        None,
     )
 
 
@@ -1584,8 +1550,6 @@ def _validate_shared_continuous_prefix(
     history_pairs = tuple(first.history_frame_pairs[:prefix_history_count])
     # history_indices 是共享历史帧位置编号，长度为 prefix_history_count。
     history_indices = tuple(first.history_frame_indices[:prefix_history_count])
-    # history_dt 是共享历史帧间隔 bucket，长度为 prefix_history_count。
-    history_dt = tuple(first.history_dt_bucket_indices[:prefix_history_count])
     # continuous batch 目前要求来自同一 session 轨迹，避免跨轨迹错误共享 KV prefix。
     session_dir = first.turn.session_dir
     # 逐个样本检查 token 前缀、视觉前缀和 session 轨迹一致性。
@@ -1614,11 +1578,6 @@ def _validate_shared_continuous_prefix(
         if tuple(sample.history_frame_indices[:prefix_history_count]) != history_indices:
             # 序号不同会让相同 memory token 表示不同时间点。
             raise ValueError("continuous batch samples must share identical prefix history frame indices")
-        # 历史帧 dt bucket 必须一致，保证时间间隔编码语义一致。
-        if tuple(sample.history_dt_bucket_indices[:prefix_history_count]) != history_dt:
-            # 时间 bucket 不同会让共享视觉 token 的时序含义错误。
-            raise ValueError("continuous batch samples must share identical prefix history dt buckets")
-
 
 def _build_history_batch_tensors(
         samples: Sequence[SessionTrainingSample],
@@ -1648,8 +1607,6 @@ def _build_history_batch_tensors(
     batch_clips = np.zeros((len(samples), *sample_shape), dtype=np.uint8)
     # frame_indices 是每个 history slot 的源 step 序号，形状 [B, M]。
     frame_indices = np.zeros((len(samples), max_slots), dtype=np.int64)
-    # dt_buckets 是每个 history slot 的时间间隔 bucket，形状 [B, M]。
-    dt_buckets = np.zeros((len(samples), max_slots), dtype=np.int64)
     # 逐样本填充私有 history suffix。
     for batch_index, sample in enumerate(samples):
         # loaded_start 是该样本已由共享 prefix 覆盖的历史帧数量。
@@ -1674,21 +1631,15 @@ def _build_history_batch_tensors(
             batch_clips[batch_index, slot_index] = rgb_pair_to_yuv420_12ch(previous, current)
         # loaded_frame_indices 是与 loaded_pairs 对齐的源 step 序号列表。
         loaded_frame_indices = sample.history_frame_indices[loaded_start:]
-        # loaded_dt_buckets 是与 loaded_pairs 对齐的时间间隔 bucket 列表。
-        loaded_dt_buckets = sample.history_dt_bucket_indices[loaded_start:]
         # 有实际 history suffix 时才写入 frame_indices。
         if loaded_frame_indices:
             # 写入 [B, M] 的前 len(loaded_frame_indices) 个槽位，尾部保持 padding 0。
             frame_indices[batch_index, : len(loaded_frame_indices)] = np.asarray(loaded_frame_indices, dtype=np.int64)
-        # 有实际 history suffix 时才写入 dt_buckets。
-        if loaded_dt_buckets:
-            # 写入 [B, M] 的前 len(loaded_dt_buckets) 个槽位，尾部保持 padding 0。
-            dt_buckets[batch_index, : len(loaded_dt_buckets)] = np.asarray(loaded_dt_buckets, dtype=np.int64)
-    # 返回 clips=[B, M, 12, H/2, W/2]、frame_indices=[B, M]、dt_buckets=[B, M]。
+    # 返回 clips=[B, M, 12, H/2, W/2]、frame_indices=[B, M]；dt_buckets 不再用于视觉 memory。
     return (
         torch.from_numpy(batch_clips),
         torch.from_numpy(frame_indices).to(dtype=torch.long),
-        torch.from_numpy(dt_buckets).to(dtype=torch.long),
+        None,
     )
 
 

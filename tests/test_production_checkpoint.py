@@ -67,7 +67,7 @@ def test_production_checkpoint_manifest_verifies_full_weight_files(tmp_path):
   assert payload["completed_epochs"] == 1
   assert payload["global_step"] == 0
   assert payload["verified"] is True
-  assert verify_production_checkpoint_manifest(manifest) is True
+  assert verify_production_checkpoint_manifest(manifest.parent) is True
   restored = load_parameter_store_safetensors(weights)
   assert restored.names == store.names
   assert torch.equal(restored.tensor(store.names[0]), store.tensor(store.names[0]))
@@ -112,7 +112,7 @@ def test_production_checkpoint_manifest_normalizes_relative_weight_paths(monkeyp
   payload = json.loads(manifest.read_text(encoding="utf-8"))
   assert payload["weight_files"] == ["model.safetensors"]
   assert payload["verified"] is True
-  assert verify_production_checkpoint_manifest(manifest) is True
+  assert verify_production_checkpoint_manifest(manifest.parent) is True
   restored = load_parameter_store_safetensors(weights)
   assert restored.names == store.names
 
@@ -159,8 +159,19 @@ def test_production_checkpoint_manifest_rejects_missing_or_partial_weights(tmp_p
     tokenizer={},
   )
 
-  assert verify_production_checkpoint_manifest(missing_manifest) is False
-  assert verify_production_checkpoint_manifest(partial_manifest) is False
+  assert verify_production_checkpoint_manifest(missing_manifest.parent) is False
+  assert verify_production_checkpoint_manifest(partial_manifest.parent) is False
+
+
+def test_production_checkpoint_manifest_requires_artifact_directory(tmp_path):
+  manifest = _write_verified_artifact(tmp_path, completed_epochs=1, artifact_type=FULL_EPOCH_CHECKPOINT)
+
+  try:
+    verify_production_checkpoint_manifest(manifest)
+  except ValueError as exc:
+    assert "artifact directory" in str(exc)
+  else:
+    raise AssertionError("manifest file path should be rejected")
 
 
 def test_find_latest_verified_production_checkpoint_and_prune_epochs(tmp_path):

@@ -77,7 +77,6 @@ def main(argv: list[str] | None = None) -> int:
     config=GuiAgentRuntimeConfig.from_sequences(
       task_token_ids=[101, 102, 103],
       visual_memory_slots=args.memory_slots,
-      dt_ms=50,
       device=handle.device,
     ),
   )

@@ -8,7 +8,7 @@ import numpy as np
 import torch
 
 from guipilot.actions import GuiActionDecodeConfig, GuiActionTokenController
-from guipilot.actions.parser import GUI_ACTION_BEGIN
+from guipilot.actions.parser import GUI_ACTION_STEP_BEGIN
 from guipilot.data import GuiActionJsonlRecord, load_gui_action_jsonl
 from guipilot.inference import generate_gui_action_from_prompt
 
@@ -146,7 +146,7 @@ def _evaluate_record(
   )
 
   # 目标 token 用同一个 controller 解析，确保比较的是执行语义。
-  target_plan = controller.plan_tokens(sample.target_action_ids, strict=True, require_commit=True)
+  target_plan = controller.plan_tokens(sample.target_action_ids, strict=True)
 
   # 预测 token 可能包含 prompt prefix，这里只取 action block。
   predicted_action_ids = _action_block_ids(predicted.token_ids)
@@ -177,10 +177,10 @@ def _offsets(token_ids: tuple[int, ...]) -> tuple[int, ...]:
 
 def _action_block_ids(token_ids: tuple[int, ...]) -> tuple[int, ...]:
   try:
-    # 找到 GUI_ACTION_BEGIN 后只保留 action block。
-    start = token_ids.index(GUI_ACTION_BEGIN)
+    # 找到第一个 step_begin 后只保留 action step 序列。
+    start = token_ids.index(GUI_ACTION_STEP_BEGIN)
   except ValueError:
-    # 没找到 begin 时返回原 token 序列，让 mismatch 暴露出来。
+    # 没找到 step_begin 时返回原 token 序列，让 mismatch 暴露出来。
     return tuple(token_ids)
   return tuple(token_ids[start:])
 

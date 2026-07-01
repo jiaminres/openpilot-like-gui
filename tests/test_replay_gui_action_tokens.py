@@ -1,4 +1,4 @@
-import json
+﻿import json
 
 import pytest
 
@@ -12,35 +12,21 @@ def test_replay_gui_action_tokens_from_offsets_json(capsys):
       "--max-mouse-delta",
       "20",
       "--token-offset",
-      "11",
+      "4",
       "--token-offset",
-      "27",
+      "4373",
       "--token-offset",
-      "4399",
+      "8",
       "--token-offset",
-      "34",
+      str(2191 + 540),
       "--token-offset",
-      "13",
+      str(3215 + 512),
       "--token-offset",
-      str(36 + 7),
+      str(10 + 7),
       "--token-offset",
-      "14",
+      "138",
       "--token-offset",
-      "16",
-      "--token-offset",
-      "164",
-      "--token-offset",
-      "17",
-      "--token-offset",
-      str(2217 + 540),
-      "--token-offset",
-      str(3241 + 512),
-      "--token-offset",
-      "21",
-      "--token-offset",
-      "28",
-      "--token-offset",
-      "12",
+      "5",
     ]
   )
 
@@ -59,7 +45,7 @@ def test_replay_gui_action_tokens_from_offsets_json(capsys):
 
 def test_replay_gui_action_tokens_from_file_text(tmp_path, capsys):
   token_file = tmp_path / "tokens.txt"
-  token_file.write_text("248331,248347,252719,248341,248348,248332", encoding="utf-8")
+  token_file.write_text("248324,252693,248325", encoding="utf-8")
 
   result = replay.main(["--token-file", str(token_file)])
 
@@ -77,18 +63,10 @@ def test_replay_gui_action_tokens_native_executor_requires_arming():
         "--executor",
         "native",
         "--token-offset",
-        "11",
+        "4",
         "--token-offset",
-        "27",
+        "4373",
         "--token-offset",
-        "4399",
-        "--token-offset",
-        "19",
-        "--token-offset",
-        "21",
-        "--token-offset",
-        "28",
-        "--token-offset",
-        "12",
+        "5",
       ]
     )

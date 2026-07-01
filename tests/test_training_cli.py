@@ -45,6 +45,18 @@ def test_training_cli_requires_session_dir_for_production_train():
     raise AssertionError("config_from_args should require session-dir outside dry-run")
 
 
+def test_training_cli_rejects_manifest_file_model_path(tmp_path):
+  manifest_path = tmp_path / "guipilot_production_manifest.json"
+  args = build_arg_parser().parse_args(["--dry-run", "--model-path", str(manifest_path)])
+
+  try:
+    config_from_args(args)
+  except ValueError as exc:
+    assert "model-path must be a model or production artifact directory" in str(exc)
+  else:
+    raise AssertionError("config_from_args should reject manifest file model-path")
+
+
 def test_training_cli_rejects_negative_full_save_interval_steps():
   args = build_arg_parser().parse_args(["--full-save-interval-steps", "-1"])
 
@@ -74,6 +86,60 @@ def test_training_cli_profile_args_set_runtime_config():
 
   assert config.debug_profile is True
   assert config.profile_steps == 2
+
+
+def test_resolve_production_resume_artifact_uses_manifest_presence(tmp_path):
+  base_model_dir = tmp_path / "base-model"
+  base_model_dir.mkdir()
+
+  assert cli._resolve_production_resume_artifact(base_model_dir) is None
+
+  artifact_dir = tmp_path / "artifact"
+  artifact_dir.mkdir()
+  weight_file = artifact_dir / "model.safetensors.index.json"
+  weight_file.write_text("{}", encoding="utf-8")
+
+  cli.save_production_checkpoint_manifest(
+    artifact_dir,
+    artifact_type=cli.FULL_EPOCH_CHECKPOINT,
+    completed_epochs=1,
+    target_epochs=2,
+    weight_files=[weight_file],
+    full_weight_coverage=True,
+    training_state={"current_epoch_step": 0},
+    tokenizer={},
+  )
+
+  metadata = cli._resolve_production_resume_artifact(artifact_dir)
+
+  assert metadata is not None
+  assert metadata.artifact_dir == artifact_dir
+  assert metadata.completed_epochs == 1
+
+
+def test_resolve_production_resume_artifact_rejects_unverified_manifest(tmp_path):
+  artifact_dir = tmp_path / "artifact"
+  artifact_dir.mkdir()
+  weight_file = artifact_dir / "model.safetensors.index.json"
+  weight_file.write_text("{}", encoding="utf-8")
+
+  cli.save_production_checkpoint_manifest(
+    artifact_dir,
+    artifact_type=cli.FULL_EPOCH_CHECKPOINT,
+    completed_epochs=1,
+    target_epochs=2,
+    weight_files=[weight_file],
+    full_weight_coverage=False,
+    training_state={},
+    tokenizer={},
+  )
+
+  try:
+    cli._resolve_production_resume_artifact(artifact_dir)
+  except RuntimeError as exc:
+    assert "manifest is not verified" in str(exc)
+  else:
+    raise AssertionError("unverified training manifest should not silently start from zero")
 
 
 def test_training_cli_configures_max_resident_parameter_budget():
@@ -202,7 +268,6 @@ def test_qwen_production_session_train_uses_shared_master_store(monkeypatch, tmp
   assert resident_state == {}
   assert captured["continuous_cache_block_size_tokens"] == 128
   assert captured["total_steps"] == 3
-  assert "qwen_production_parameter_source=model_path_production_artifact" in output
   assert "qwen_production_resume_completed_epochs=1" in output
   assert "qwen_production_resume_epoch_step=0" in output
   assert "qwen_production_continuous_cache_block_size_tokens=128" in output
@@ -677,6 +742,12 @@ def test_qwen_production_session_train_fixed_step_callback_saves_step_artifact(m
 def test_save_production_session_artifact_writes_verified_full_files(monkeypatch, tmp_path):
   model = FakeFullQwenStoreRoot()
   store = CpuMasterParameterStore.from_model(model, dtype=torch.float32)
+  base_model_dir = tmp_path / "base"
+  base_model_dir.mkdir()
+  (base_model_dir / "config.json").write_text(
+    json.dumps({"vocab_size": 8, "text_config": {"vocab_size": 8}, "model_type": "qwen3_5_moe"}),
+    encoding="utf-8",
+  )
   visual_name = "qwen.model.visual.weight"
   before = store.tensor(visual_name).clone()
   resident_state = {
@@ -698,7 +769,7 @@ def test_save_production_session_artifact_writes_verified_full_files(monkeypatch
     artifact_type=cli.FULL_EPOCH_CHECKPOINT,
     completed_epochs=1,
     target_epochs=2,
-    model_path=tmp_path / "base",
+    model_path=base_model_dir,
     master_store=store,
     resident_training_state=resident_state,
     tokenizer=FakeTokenizer(),
@@ -708,6 +779,9 @@ def test_save_production_session_artifact_writes_verified_full_files(monkeypatch
   assert metadata.verified is True
   assert metadata.artifact_type == cli.FULL_EPOCH_CHECKPOINT
   assert (metadata.artifact_dir / "model.safetensors.index.json").exists()
+  exported_config = json.loads((metadata.artifact_dir / "config.json").read_text(encoding="utf-8"))
+  assert exported_config["vocab_size"] == cli.FINAL_VOCAB_SIZE
+  assert exported_config["text_config"]["vocab_size"] == cli.FINAL_VOCAB_SIZE
   assert not (metadata.artifact_dir / "qwen_model.safetensors").exists()
   assert not (metadata.artifact_dir / "gui_resident_modules.safetensors").exists()
   restored = load_cpu_master_store_from_safetensors(

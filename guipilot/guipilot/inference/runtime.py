@@ -22,9 +22,6 @@ class GuiAgentRuntimeConfig:
   # visual_memory_slots 是 openpilot_like 历史视觉槽位数量。
   visual_memory_slots: int = 2
 
-  # dt_ms 是相邻历史帧默认时间间隔，用于 prompt token 和 bridge side metadata。
-  dt_ms: int = 50
-
   # max_action_history_tokens 限制历史 action token 长度，避免上下文无限增长。
   max_action_history_tokens: int = 512
 
@@ -43,7 +40,6 @@ class GuiAgentRuntimeConfig:
     *,
     task_token_ids: Sequence[int],
     visual_memory_slots: int = 2,
-    dt_ms: int = 50,
     max_action_history_tokens: int = 512,
     include_current_image_block: bool = True,
     device: str | torch.device = "cpu",
@@ -57,9 +53,6 @@ class GuiAgentRuntimeConfig:
     # 至少需要一个视觉 memory 槽位，才能形成历史视觉上下文。
     if visual_memory_slots <= 0:
       raise ValueError("visual_memory_slots must be positive")
-    # 时间间隔必须为正，后续会离散化为 dt bucket。
-    if dt_ms <= 0:
-      raise ValueError("dt_ms must be positive")
     # action history 上限允许为 0，表示完全不保留动作历史。
     if max_action_history_tokens < 0:
       raise ValueError("max_action_history_tokens cannot be negative")
@@ -67,7 +60,6 @@ class GuiAgentRuntimeConfig:
     return cls(
       task_token_ids=task,
       visual_memory_slots=visual_memory_slots,
-      dt_ms=dt_ms,
       max_action_history_tokens=max_action_history_tokens,
       include_current_image_block=include_current_image_block,
       device=device,
@@ -118,7 +110,7 @@ class GuiVisualMemoryBuffer:
     self._frames.append(frame.copy())
     self._frame_indices.append(frame_index)
 
-  def clips_and_slots(self, *, dt_ms: int) -> tuple[torch.Tensor, tuple[GuiVisualMemorySlot, ...]]:
+  def clips_and_slots(self) -> tuple[torch.Tensor, tuple[GuiVisualMemorySlot, ...]]:
     # 至少要有一帧才能构造历史视觉输入。
     if not self._frames:
       raise ValueError("visual memory buffer is empty")
@@ -131,8 +123,8 @@ class GuiVisualMemoryBuffer:
       frame_indices.insert(0, frame_indices[0])
     # 输出 clips: [M, 12, H/2, W/2]，随后补 batch 维得到 [1, M, 12, H/2, W/2]。
     clips = rgb_frames_to_yuv420_history_clips(frames)
-    # slots 元数据与 clips 的 M 维一一对应。
-    slots = tuple(GuiVisualMemorySlot(dt_ms=dt_ms, frame_index=index) for index in frame_indices)
+    # slots 元数据与 clips 的 M 维一一对应，只保留帧序号。
+    slots = tuple(GuiVisualMemorySlot(frame_index=index) for index in frame_indices)
     return torch.from_numpy(clips).unsqueeze(0), slots
 
 
@@ -170,8 +162,8 @@ class GuiAgentRuntime:
     # 当前帧先进入历史 buffer；本步 prompt 会使用包含当前帧在内的最近历史。
     self.visual_memory.append(rgb_frame, frame_index=self.step_index)
 
-    # history_clips 是 openpilot_like 历史视觉输入，visual_slots 是对应帧序号和 dt 元数据。
-    history_clips, visual_slots = self.visual_memory.clips_and_slots(dt_ms=self.config.dt_ms)
+    # history_clips 是 openpilot_like 历史视觉输入，visual_slots 是对应帧序号元数据。
+    history_clips, visual_slots = self.visual_memory.clips_and_slots()
 
     # 记录本步之前的动作历史长度，便于结果和测试校验。
     history_before = len(self.action_history_token_ids)

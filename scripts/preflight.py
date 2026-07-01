@@ -317,9 +317,8 @@ def _record_visual_memory_bridge_contract(record) -> None:
   bridge = VisualMemoryBridge(cfg)
   raw = torch.zeros((1, 2, cfg.memory_hidden_dim), dtype=torch.float32)
   frame_indices = torch.tensor([[0, 1]], dtype=torch.long)
-  dt_buckets = torch.tensor([[0, cfg.dt_bucket_count - 1]], dtype=torch.long)
   with torch.no_grad():
-    tokens = bridge(raw, frame_indices=frame_indices, dt_buckets=dt_buckets)
+    tokens = bridge(raw, frame_indices=frame_indices)
   record(
     "visual_memory_bridge_contract",
     tokens.shape == (1, 2, cfg.qwen_hidden_dim) and torch.isfinite(tokens).all().item(),
@@ -328,7 +327,6 @@ def _record_visual_memory_bridge_contract(record) -> None:
     bridge_hidden_dim=cfg.bridge_hidden_dim,
     qwen_hidden_dim=cfg.qwen_hidden_dim,
     max_memory_slots=cfg.max_memory_slots,
-    dt_bucket_count=cfg.dt_bucket_count,
   )
 
 

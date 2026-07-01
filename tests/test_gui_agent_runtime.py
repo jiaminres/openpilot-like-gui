@@ -1,4 +1,4 @@
-from types import SimpleNamespace
+﻿from types import SimpleNamespace
 
 import numpy as np
 import torch
@@ -14,15 +14,14 @@ def test_visual_memory_buffer_pads_until_full():
   buffer = GuiVisualMemoryBuffer(slots=2)
   buffer.append(_frame(0), frame_index=7)
 
-  clips, slots = buffer.clips_and_slots(dt_ms=50)
+  clips, slots = buffer.clips_and_slots()
 
   assert clips.shape == (1, 2, 12, 4, 8)
   assert [slot.frame_index for slot in slots] == [7, 7]
-  assert [slot.dt_ms for slot in slots] == [50, 50]
 
 
 def test_gui_agent_runtime_runs_two_online_steps_and_updates_action_history():
-  model = ScriptedRuntimeModel([4399, 34, 15, 18, 2217 + 520, 3241 + 512, 21] * 2)
+  model = ScriptedRuntimeModel([4373, 8, 2191 + 520, 3215 + 512, 5] * 2)
   executor = DryRunKeyboardMouseExecutor()
   runtime = GuiAgentRuntime(
     model=model,
@@ -39,19 +38,19 @@ def test_gui_agent_runtime_runs_two_online_steps_and_updates_action_history():
   assert first.history_clips_shape == (1, 2, 12, 4, 8)
   assert second.history_clips_shape == (1, 2, 12, 4, 8)
   assert first.action_history_token_count_before == 0
-  assert first.action_history_token_count_after == 13
-  assert second.action_history_token_count_before == 13
-  assert second.action_history_token_count_after == 26
+  assert first.action_history_token_count_after == 8
+  assert second.action_history_token_count_before == 8
+  assert second.action_history_token_count_after == 16
   assert first.action_result.token_ids[:2] == (INTENTION_BEGIN_TOKEN_ID, INTENTION_END_TOKEN_ID)
   assert first.events == ("MOVE dx=4 dy=0 duration=50ms",)
   assert second.events == ("MOVE dx=4 dy=0 duration=50ms",)
   assert model.last_history_shape == [1, 2, 12, 4, 8]
   assert model.last_frame_indices == [[0, 1]]
-  assert model.last_dt_buckets == [[4, 4]]
+  assert model.last_dt_buckets is None
 
 
 def test_gui_agent_runtime_can_disable_action_history():
-  model = ScriptedRuntimeModel([4399, 19, 21])
+  model = ScriptedRuntimeModel([4373, 5])
   runtime = GuiAgentRuntime(
     model=model,
     executor=DryRunKeyboardMouseExecutor(),
@@ -77,12 +76,12 @@ class ScriptedRuntimeModel:
     self.last_frame_indices = None
     self.last_dt_buckets = None
 
-  def __call__(self, *, input_ids, attention_mask, logits_to_keep, history_clips, frame_indices, dt_buckets):
+  def __call__(self, *, input_ids, attention_mask, logits_to_keep, history_clips, frame_indices):
     assert logits_to_keep == 1
     assert attention_mask.shape == input_ids.shape
     self.last_history_shape = list(history_clips.shape)
     self.last_frame_indices = frame_indices.detach().cpu().tolist()
-    self.last_dt_buckets = dt_buckets.detach().cpu().tolist()
+    self.last_dt_buckets = None
     logits = torch.full((1, 1, FINAL_VOCAB_SIZE), -1000.0, dtype=torch.float32)
     logits[0, 0, gui_token_id(self.best_offsets[self.call_index])] = 10.0
     self.call_index += 1

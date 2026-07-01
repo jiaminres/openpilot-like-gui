@@ -11,17 +11,8 @@ from guipilot.actions.parser import (
   ABS_Y_START,
   DX_START,
   DY_START,
-  GUI_ACTION_BEGIN,
-  GUI_ACTION_END,
   GUI_ACTION_STEP_BEGIN,
   GUI_ACTION_STEP_END,
-  GUI_EXEC_COMMIT,
-  GUI_KEYS_BEGIN,
-  GUI_KEYS_END,
-  GUI_KEYS_NONE,
-  GUI_MOUSE_BUTTONS_BEGIN,
-  GUI_MOUSE_BUTTONS_END,
-  GUI_MOUSE_BUTTONS_NONE,
   KEY_START,
 )
 
@@ -38,7 +29,7 @@ from guipilot.data.gui_action import GuiActionSupervisedSample
 from guipilot.inference.prompt import gui_dt_token_id_for_ms
 
 # gui_token_id 用固定 offset 生成 GUI token id。
-from guipilot.models.gui_tokens import gui_token_id
+from guipilot.models.gui_tokens import GUI_MODE_OFFSET_START, GUI_MOUSE_BUTTON_OFFSET_START, gui_token_id
 
 
 @dataclass(frozen=True, slots=True)
@@ -273,27 +264,21 @@ def input_state_target_action_token_ids(
   reference_width = int(cursor.get("reference_width", 1500))
   reference_height = int(cursor.get("reference_height", 1500))
 
-  # action 序列固定为一个 step：begin、dt、mode、状态块、坐标/位移、commit、end。
+  # action 序列固定为一个 step：step_begin、dt、可选 mode+坐标、可选键鼠状态、step_end。
   token_ids: list[int] = [
-    GUI_ACTION_BEGIN,
     GUI_ACTION_STEP_BEGIN,
     gui_dt_token_id_for_ms(int(dt_ms)),
-    ABSOLUTE_POINTER_MODE if action_space == "absolute_pointer" else RELATIVE_MOUSE_MODE,
   ]
-
-  # 键盘状态块。
-  token_ids.extend(_key_block_tokens(keys_down))
-
-  # 鼠标按钮状态块。
-  token_ids.extend(_mouse_button_block_tokens(mouse_buttons_down))
 
   # absolute_pointer 使用目标帧绝对坐标。
   if action_space == "absolute_pointer":
+    token_ids.append(ABSOLUTE_POINTER_MODE)
     abs_x_bin = _normalized_axis_to_1024_bin(int(cursor["x"]), reference_width)
     abs_y_bin = _normalized_axis_to_1024_bin(int(cursor["y"]), reference_height)
     token_ids.append(ABS_X_START + abs_x_bin)
     token_ids.append(ABS_Y_START + abs_y_bin)
   else:
+    token_ids.append(RELATIVE_MOUSE_MODE)
     # relative_mouse 需要当前帧 cursor 作为差分基准。
     if current_input_state is None:
       raise ValueError("current_input_state is required for relative_mouse action space")
@@ -307,39 +292,31 @@ def input_state_target_action_token_ids(
     token_ids.append(DX_START + _relative_delta_to_1024_bin(dx))
     token_ids.append(DY_START + _relative_delta_to_1024_bin(dy))
 
-  # 导出的监督 action 总是显式 commit 并闭合 step/action。
-  token_ids.extend([GUI_EXEC_COMMIT, GUI_ACTION_STEP_END, GUI_ACTION_END])
+  # 键盘和鼠标按钮保持态直接追加 token，无 begin/end/none 包裹。
+  token_ids.extend(_key_block_tokens(keys_down))
+  token_ids.extend(_mouse_button_block_tokens(mouse_buttons_down))
+
+  # step_end 是当前 action 的唯一停止符。
+  token_ids.append(GUI_ACTION_STEP_END)
   return tuple(token_ids)
 
 
 # 绝对指针和相对鼠标 mode token。
-ABSOLUTE_POINTER_MODE = gui_token_id(33)
-RELATIVE_MOUSE_MODE = gui_token_id(34)
+ABSOLUTE_POINTER_MODE = gui_token_id(GUI_MODE_OFFSET_START)
+RELATIVE_MOUSE_MODE = gui_token_id(GUI_MODE_OFFSET_START + 1)
 
 # 当前导出器支持的动作空间。
 ACTION_SPACES = ("absolute_pointer", "relative_mouse")
 
 
 def _key_block_tokens(keys_down: Sequence[str]) -> tuple[int, ...]:
-  # 没有按键时写 GUI_KEYS_NONE。
-  if not keys_down:
-    return (GUI_KEYS_NONE,)
-
-  # 有按键时写 begin、排序去重后的 key token、end。
-  return (GUI_KEYS_BEGIN,) + tuple(KEY_START + _canonical_key_index(key) for key in sorted(set(keys_down))) + (GUI_KEYS_END,)
+  # 没有按键时不输出 token；有按键时直接输出排序去重后的 key token。
+  return tuple(KEY_START + _canonical_key_index(key) for key in sorted(set(keys_down)))
 
 
 def _mouse_button_block_tokens(buttons_down: Sequence[str]) -> tuple[int, ...]:
-  # 没有鼠标按钮时写 GUI_MOUSE_BUTTONS_NONE。
-  if not buttons_down:
-    return (GUI_MOUSE_BUTTONS_NONE,)
-
-  # 有按钮时按固定顺序写 begin、button token、end。
-  return (
-    (GUI_MOUSE_BUTTONS_BEGIN,)
-    + tuple(_mouse_button_token(button) for button in _ordered_mouse_buttons(buttons_down))
-    + (GUI_MOUSE_BUTTONS_END,)
-  )
+  # 没有鼠标按钮时不输出 token；有按钮时按固定顺序直接输出 button token。
+  return tuple(_mouse_button_token(button) for button in _ordered_mouse_buttons(buttons_down))
 
 
 def _ordered_mouse_buttons(buttons_down: Sequence[str]) -> tuple[str, ...]:
@@ -352,11 +329,11 @@ def _ordered_mouse_buttons(buttons_down: Sequence[str]) -> tuple[str, ...]:
 def _mouse_button_token(button: str) -> int:
   # 系统按钮名到 GUI mouse button token 的映射。
   mapping = {
-    "MOUSE_LEFT": gui_token_id(164),
-    "MOUSE_RIGHT": gui_token_id(165),
-    "MOUSE_MIDDLE": gui_token_id(166),
-    "MOUSE_X1": gui_token_id(167),
-    "MOUSE_X2": gui_token_id(168),
+    "MOUSE_LEFT": gui_token_id(GUI_MOUSE_BUTTON_OFFSET_START),
+    "MOUSE_RIGHT": gui_token_id(GUI_MOUSE_BUTTON_OFFSET_START + 1),
+    "MOUSE_MIDDLE": gui_token_id(GUI_MOUSE_BUTTON_OFFSET_START + 2),
+    "MOUSE_X1": gui_token_id(GUI_MOUSE_BUTTON_OFFSET_START + 3),
+    "MOUSE_X2": gui_token_id(GUI_MOUSE_BUTTON_OFFSET_START + 4),
   }
 
   # 不支持的按钮直接失败，避免生成错误 token。

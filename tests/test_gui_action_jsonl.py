@@ -1,4 +1,4 @@
-import json
+﻿import json
 
 import pytest
 
@@ -9,13 +9,9 @@ from guipilot.models.gui_tokens import gui_token_id
 
 def test_load_gui_action_jsonl_records_and_text_pair_conversion(tmp_path):
   target_action = [
-    gui_token_id(11),
-    gui_token_id(27),
-    gui_token_id(4399),
-    gui_token_id(19),
-    gui_token_id(21),
-    gui_token_id(28),
-    gui_token_id(12),
+    gui_token_id(4),
+    gui_token_id(4373),
+    gui_token_id(5),
   ]
   path = tmp_path / "gui_actions.jsonl"
   path.write_text(
@@ -41,9 +37,8 @@ def test_load_gui_action_jsonl_records_and_text_pair_conversion(tmp_path):
   assert len(records) == 1
   assert records[0].line_number == 1
   assert records[0].metadata == {"task": "click"}
-  assert records[0].sample.prompt.visual_memory_pad_positions == (9, 14)
+  assert records[0].sample.prompt.visual_memory_pad_positions == (5, 6)
   assert records[0].sample.prompt.frame_indices == (7, 1)
-  assert records[0].sample.prompt.dt_bucket_indices == (4, 6)
   assert records[0].sample.visual_memory_paths == ("frames/frame_0007.npy", "frames/frame_0008.npy")
   assert text_pairs[0].context_ids == records[0].sample.prompt.token_ids
   assert text_pairs[0].target_ids == tuple(target_action)
@@ -51,13 +46,9 @@ def test_load_gui_action_jsonl_records_and_text_pair_conversion(tmp_path):
 
 def test_load_gui_action_jsonl_parses_native_current_image_metadata(tmp_path):
   target_action = [
-    gui_token_id(11),
-    gui_token_id(27),
-    gui_token_id(4399),
-    gui_token_id(19),
-    gui_token_id(21),
-    gui_token_id(28),
-    gui_token_id(12),
+    gui_token_id(4),
+    gui_token_id(4373),
+    gui_token_id(5),
   ]
   path = tmp_path / "gui_actions.jsonl"
   path.write_text(
@@ -101,7 +92,7 @@ def test_load_gui_action_jsonl_reports_line_numbers(tmp_path):
     json.dumps(
       {
         "task_ids": [101],
-        "target_action_ids": [gui_token_id(11), gui_token_id(27), gui_token_id(4399)],
+        "target_action_ids": [gui_token_id(4), gui_token_id(4373)],
       }
     )
     + "\n",

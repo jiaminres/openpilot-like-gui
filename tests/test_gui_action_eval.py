@@ -1,4 +1,4 @@
-import json
+﻿import json
 
 import numpy as np
 
@@ -13,7 +13,7 @@ def test_evaluate_gui_action_jsonl_reports_exact_match(tmp_path):
   dataset_path = _write_gui_action_jsonl(output_dir, frames=[np.zeros((8, 16, 3), dtype=np.uint8)])
 
   report = evaluate_gui_action_jsonl(
-    ScriptedRuntimeModel([4399, 19, 21]),
+    ScriptedRuntimeModel([4373, 5]),
     dataset_path,
     device="cpu",
   )
@@ -31,7 +31,7 @@ def test_evaluate_gui_action_jsonl_reports_mismatch(tmp_path):
   dataset_path = _write_gui_action_jsonl(output_dir, frames=[np.zeros((8, 16, 3), dtype=np.uint8)])
 
   report = evaluate_gui_action_jsonl(
-    ScriptedRuntimeModel([4399, 20, 21]),
+    ScriptedRuntimeModel([4373, 8, 2191 + 520, 3215 + 512, 5]),
     dataset_path,
     device="cpu",
   )
@@ -44,13 +44,9 @@ def test_evaluate_gui_action_jsonl_reports_mismatch(tmp_path):
 
 def _noop_action_ids():
   return [
-    gui_token_id(11),
-    gui_token_id(27),
-    gui_token_id(4399),
-    gui_token_id(19),
-    gui_token_id(21),
-    gui_token_id(28),
-    gui_token_id(12),
+    gui_token_id(4),
+    gui_token_id(4373),
+    gui_token_id(5),
   ]
 
 

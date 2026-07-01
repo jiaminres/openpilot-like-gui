@@ -1,4 +1,4 @@
-import ctypes
+﻿import ctypes
 
 from guipilot.actions import GuiActionTokenController
 from guipilot.capture import (
@@ -19,13 +19,9 @@ def test_input_snapshots_encode_noop_action():
   token_ids = gui_action_tokens_from_input_snapshots(previous, current)
 
   assert token_ids == (
-    gui_token_id(11),
-    gui_token_id(27),
-    gui_token_id(4399),
-    gui_token_id(19),
-    gui_token_id(21),
-    gui_token_id(28),
-    gui_token_id(12),
+    gui_token_id(4),
+    gui_token_id(4373),
+    gui_token_id(5),
   )
 
 
@@ -40,7 +36,7 @@ def test_input_snapshots_encode_relative_move_and_held_inputs():
   )
 
   token_ids = gui_action_tokens_from_input_snapshots(previous, current, dt_ms=50)
-  plan = GuiActionTokenController().plan_tokens(token_ids, require_commit=True)
+  plan = GuiActionTokenController().plan_tokens(token_ids)
   control = plan.controls[0]
 
   assert control.mouse_dx == 12
@@ -63,7 +59,7 @@ def test_input_snapshots_encode_idle_held_inputs_without_motion():
   current = GuiInputSnapshot(timestamp_s=1.05, cursor_x=100, cursor_y=200, keys_down=("gui_key_001",))
 
   token_ids = gui_action_tokens_from_input_snapshots(previous, current, dt_ms=50)
-  plan = GuiActionTokenController().plan_tokens(token_ids, require_commit=True)
+  plan = GuiActionTokenController().plan_tokens(token_ids)
   control = plan.controls[0]
 
   assert control.mouse_dx == 0
@@ -72,8 +68,8 @@ def test_input_snapshots_encode_idle_held_inputs_without_motion():
 
 
 def test_nearest_dt_token_id_uses_closest_bucket():
-  assert nearest_dt_token_id(49) == gui_token_id(4399)
-  assert nearest_dt_token_id(120) == gui_token_id(4401)
+  assert nearest_dt_token_id(49) == gui_token_id(4373)
+  assert nearest_dt_token_id(120) == gui_token_id(4375)
 
 
 def test_windows_input_state_poller_uses_backend_maps():

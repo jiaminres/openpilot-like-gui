@@ -1,4 +1,4 @@
-import pytest
+﻿import pytest
 import torch
 from torch.nn import functional as F
 from types import SimpleNamespace
@@ -2186,8 +2186,8 @@ class FakeClosableManager:
 class FakeVisualBatchCycler:
   def batch_for_step(self, step: int):
     return SimpleNamespace(
-      input_ids=torch.tensor([[GUI_FRAME_MEMORY_PAD_ID, gui_token_id(11)]], dtype=torch.long),
-      labels=torch.tensor([[-100, gui_token_id(11)]], dtype=torch.long),
+      input_ids=torch.tensor([[GUI_FRAME_MEMORY_PAD_ID, gui_token_id(4)]], dtype=torch.long),
+      labels=torch.tensor([[-100, gui_token_id(4)]], dtype=torch.long),
       attention_mask=torch.ones((1, 2), dtype=torch.long),
       history_clips=torch.zeros((1, 1, 12, 32, 64), dtype=torch.uint8),
     )

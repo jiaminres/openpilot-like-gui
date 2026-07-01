@@ -36,7 +36,7 @@ class QwenActionLogitsProvider:
   # attention_mask_token 默认全 1，表示 prompt 和已生成前缀都是有效 token。
   attention_mask_token: int = 1
 
-  # prompt 保存结构化 prompt 元信息；有 history_clips 时需要读取 frame_indices/dt_buckets。
+  # prompt 保存结构化 prompt 元信息；有 history_clips 时需要读取 frame_indices。
   prompt: GuiPrompt | None = None
 
   # history_clips 是 openpilot_like 历史视觉输入，可为 [1, M, C, H, W] 或 [1, C, H, W]。
@@ -146,9 +146,8 @@ class QwenActionLogitsProvider:
     # history_clips 写入模型 kwargs。
     model_kwargs["history_clips"] = self.history_clips.to(self.device)
 
-    # frame_indices/dt_buckets 来自 prompt slot metadata，形状 [1, M]。
+    # frame_indices 来自 prompt slot metadata，形状 [1, M]。
     model_kwargs["frame_indices"] = torch.tensor([self.prompt.frame_indices], dtype=torch.long, device=self.device)
-    model_kwargs["dt_buckets"] = torch.tensor([self.prompt.dt_bucket_indices], dtype=torch.long, device=self.device)
     return model_kwargs
 
 

@@ -36,7 +36,6 @@ def test_record_session_run_with_fake_dependencies_writes_raw_timeline(tmp_path)
   assert payload["thumbnail_count"] == 0
   assert payload["task_segments"][0]["user_instruction"] == "进图杀怪"
   assert payload["task_segments"][0]["status"] == "achieved"
-  assert payload["intent_segments"] == []
   assert session["session"]["recorder"]["frame_storage"]["format"] == "png"
   assert session["session"]["recorder"]["frame_storage"]["compression_level"] == 0
   assert session["session"]["recorder"]["thumbnail_enabled"] is False

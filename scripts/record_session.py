@@ -226,7 +226,6 @@ def run_recording_session(
     "frame_count": len(list((args.output_dir / "frames").glob("frame_*.png"))),
     "thumbnail_count": len(list((args.output_dir / "thumbnails").glob("frame_*.png"))),
     "task_segments": session["task_segments"],
-    "intent_segments": session["intent_segments"],
     "first_step": None if not steps else steps[0],
     "last_step": None if not steps else steps[-1],
     "recording_metrics": _recording_metrics_payload(steps, metrics),

@@ -72,9 +72,6 @@ def _handler_for(session_dir: Path):
       if parsed.path == "/api/task-segments":
         self._send_json({"ok": True, "segment": upsert_task_segment(session_dir, payload)})
         return
-      if parsed.path == "/api/intent-segments":
-        self._send_json({"ok": True, "segment": upsert_intent_segment(session_dir, payload)})
-        return
       self.send_error(HTTPStatus.NOT_FOUND)
 
     def _read_json(self) -> dict[str, Any]:
@@ -146,27 +143,6 @@ def upsert_task_segment(session_dir: Path, payload: dict[str, Any]) -> dict[str,
   segment["notes"] = str(payload.get("notes", ""))
   session["task_segments"] = _replace_or_append(session["task_segments"], "task_id", segment)
   _validate_task_non_overlap(session["task_segments"])
-  _write_session(session_dir, session)
-  return segment
-
-
-def upsert_intent_segment(session_dir: Path, payload: dict[str, Any]) -> dict[str, Any]:
-  session = load_recording_session(session_dir)
-  step_count = len(tuple(iter_recording_steps(session_dir)))
-  segment = _normalize_range_segment(
-    payload,
-    step_count=step_count,
-    id_prefix="intent",
-    id_field="intent_id",
-    existing=session["intent_segments"],
-  )
-  segment["text"] = _required_text(payload, "text")
-  segment["source"] = str(payload.get("source", "human"))
-  if segment["source"] not in {"human", "auto", "model", "imported"}:
-    raise ValueError("intent source is unsupported")
-  segment["confidence"] = float(payload.get("confidence", 1.0))
-  segment["notes"] = str(payload.get("notes", ""))
-  session["intent_segments"] = _replace_or_append(session["intent_segments"], "intent_id", segment)
   _write_session(session_dir, session)
   return segment
 

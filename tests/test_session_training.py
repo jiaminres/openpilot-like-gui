@@ -40,16 +40,6 @@ def test_session_training_reader_concatenates_sessions_and_masks_excluded_loss(t
       "notes": "",
     }
   ]
-  payload["intent_segments"] = [
-    {
-      "intent_id": "intent_000001",
-      "start_step": 0,
-      "end_step": 3,
-      "text": "向右移动",
-      "source": "human",
-      "confidence": 1.0,
-    }
-  ]
   (session_a / "session.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
   summary = inspect_session_training_sequence([session_a, session_b])
@@ -128,7 +118,7 @@ def test_session_training_keyframe_policy_keeps_buffer_frames_in_history(tmp_pat
   assert int((batch.labels != -100).sum().item()) == sum(len(sample.target_ids) for sample in keyframe_samples)
 
 
-def test_session_training_keyframe_policy_does_not_treat_whole_intent_segment_as_keyframes(tmp_path):
+def test_session_training_keyframe_policy_ignores_legacy_intent_segments(tmp_path):
   session_dir = _write_hold_session(tmp_path / "session")
   payload = load_recording_session(session_dir)
   payload["intent_segments"] = [{"start_step": 0, "end_step": 5, "text": "hold right"}]
@@ -141,7 +131,7 @@ def test_session_training_keyframe_policy_does_not_treat_whole_intent_segment_as
   )
 
   assert [sample.turn.source_step for sample in keyframe_samples] == [0, 3]
-  assert keyframe_samples[0].turn.supervision_reason == "key_press+intent_boundary+task_boundary"
+  assert keyframe_samples[0].turn.supervision_reason == "key_press+task_boundary"
   assert keyframe_samples[1].turn.supervision_reason == "key_release"
 
 
@@ -238,7 +228,7 @@ def test_session_training_sequence_uses_qwen_roles_and_native_current_image_bloc
 def test_session_training_wraps_intent_text_before_action_tokens(tmp_path):
   session_dir = _write_session(tmp_path / "session", steps=3)
   payload = load_recording_session(session_dir)
-  payload["intent_segments"] = [{"start_step": 0, "end_step": 2, "text": "move right"}]
+  payload["frame_intent_overrides"] = {"0": {"mode": "text", "text": "move right"}}
   (session_dir / "session.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
   sample = build_session_training_samples(

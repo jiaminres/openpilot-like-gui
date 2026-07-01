@@ -154,7 +154,7 @@ def test_export_includes_training_validity_loss_mask(tmp_path):
   assert records[1].metadata["training_validity"]["source"] == "frame_override"
 
 
-def test_iter_records_resolves_frame_intent_overrides_before_segments(tmp_path):
+def test_iter_records_uses_only_frame_intent_overrides(tmp_path):
   session_dir = _write_four_step_session(tmp_path)
   session = load_recording_session(session_dir)
   session["intent_segments"] = [
@@ -173,12 +173,7 @@ def test_iter_records_resolves_frame_intent_overrides_before_segments(tmp_path):
 
   records = list(iter_recording_session_action_records(session_dir, include_native_current_image=False))
 
-  assert records[0].metadata["assistant_intent"] == {
-    "mode": "text",
-    "source": "intent_segment",
-    "text": "刷怪",
-    "intent_id": "intent_000001",
-  }
+  assert records[0].metadata["assistant_intent"] is None
   assert records[1].metadata["assistant_intent"] == {
     "mode": "text",
     "source": "frame_override",
@@ -187,7 +182,7 @@ def test_iter_records_resolves_frame_intent_overrides_before_segments(tmp_path):
   assert records[1].metadata["frame_intent_override"]["source"] == "frame_override"
   assert records[2].metadata["assistant_intent"] is None
   assert records[2].metadata["frame_intent_override"]["mode"] == "empty"
-  assert records[2].metadata["intent_segment"]["intent_id"] == "intent_000001"
+  assert "intent_segment" not in records[2].metadata
 
 
 def _write_session(tmp_path):

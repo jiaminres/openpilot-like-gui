@@ -630,19 +630,6 @@ def test_frame_training_override_roundtrip(tmp_path):
   assert "1" not in session["frame_training_overrides"]
 
 
-def test_remove_intent_ranges_splits_existing_segments(tmp_path):
-  session_dir = _write_session(tmp_path)
-  app.upsert_intent_segment(session_dir, {"start_step": 0, "end_step": 3, "text": "刷怪"})
-
-  app.remove_intent_ranges(session_dir, [(1, 2)])
-
-  session = load_recording_session(session_dir)
-  assert [(item["start_step"], item["end_step"], item["text"]) for item in session["intent_segments"]] == [
-    (0, 1, "刷怪"),
-    (2, 3, "刷怪"),
-  ]
-
-
 def test_gui_recorder_app_help(capsys):
   try:
     app.main(["--help"])

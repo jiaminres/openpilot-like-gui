@@ -232,9 +232,6 @@ class SessionTrainingBuildConfig:
     # system_prompt 是每个样本固定保留的 system role 文本。
     system_prompt: str = DEFAULT_SYSTEM_PROMPT
 
-    # action_space 可覆盖 session.json 中记录的 action space。
-    action_space: str | None = None
-
     # history_frame_height 是历史帧解码后 resize 高度。
     history_frame_height: int = 768
 
@@ -357,7 +354,7 @@ class SessionTrainingBatchCycler:
             # 生成长度等于 batch size 的 history 起点 tuple。
             effective_loaded_starts = tuple(int(loaded_history_start_count) for _index in indices)
         # 计算 batch 内真实共享 prefix/history；上下文截断后不能继续复用更长的旧 base_state。
-        shared_prefix_len, shared_history_count = _shared_continuous_prefix_metadata(selected_samples)
+        shared_prefix_len, shared_history_count = shared_continuous_prefix_metadata(selected_samples)
         # 如果调用方传入的已加载 history 起点超过当前共享 history，说明旧 reusable cache 已不适配当前 batch。
         if effective_loaded_starts is not None and any(
                 int(start) > shared_history_count for start in effective_loaded_starts):
@@ -480,9 +477,9 @@ class _HistoryContextEntry:
 
 def inspect_session_training_sequence(session_dirs: Sequence[str | Path]) -> SessionTrainingSummary:
     # 先校验 session 目录，确保每个目录都有 session.json 和 steps.jsonl。
-    dirs = _validate_session_dirs(session_dirs)
+    dirs = validate_session_dirs(session_dirs)
     # _load_turns 把多个 session 的相邻 step 转换成拼接长序列 turn。
-    turns, boundaries = _load_turns(dirs)
+    turns, boundaries = load_turns(dirs)
     # included 统计参与 loss 的 turn 数。
     included = sum(1 for turn in turns if turn.loss_enabled)
     # excluded 统计只进入上下文但不参与 loss 的 turn 数。
@@ -568,62 +565,81 @@ def build_session_training_samples(
 ) -> tuple[SessionTrainingSample, ...]:
     # 校验构造配置，保证上下文长度、历史比例和监督策略合法。
     config.validate()
+
     # limit 只允许正数，None 表示不截断。
     if limit is not None and limit <= 0:
         # 非正 limit 会让样本集合语义不明确。
         raise ValueError("limit must be positive when provided")
+
     # 校验并标准化 session 目录。
-    dirs = _validate_session_dirs(session_dirs)
+    dirs = validate_session_dirs(session_dirs)
+
     # 从 steps.jsonl/session.json 读取所有 transition turn。
-    turns, _boundaries = _load_turns(dirs, action_space=config.action_space)
+    turns, _boundaries = load_turns(dirs)
+
     # limit 存在时只保留前 limit 个 transition，常用于测试/profile。
     if limit is not None:
         # 这里按拼接长序列顺序截断。
         turns = turns[:limit]
+
     # 没有 turn 说明 session 不足两个 step，无法生成 transition。
     if not turns:
         # 直接失败，让 GUI/CLI 给用户明确提示。
         raise ValueError("selected sessions contain no trainable turns")
+
     # tokenizer 为空时使用确定性测试 tokenizer。
     text_tokenizer = tokenizer or DeterministicTextTokenizer()
+
     # system_message_ids 固定保留在每个样本开头。
-    system_message_ids = _message_ids(text_tokenizer, "system", _encode_text(text_tokenizer, config.system_prompt))
+    system_message_ids = message_ids(text_tokenizer, "system", encode_text(text_tokenizer, config.system_prompt))
+
     # samples 累积最终可训练样本。
     samples: list[SessionTrainingSample] = []
+
     # history_entries 保存已经发生的历史 observation + assistant 输出。
     history_entries: list[_HistoryContextEntry] = []
+
     # 逐个 turn 构造样本；即使 turn 不监督，也会追加进历史上下文。
     for turn in turns:
         # task_message_ids 是当前 user task，上下文截断时固定保留。
-        task_message_ids = _message_ids(text_tokenizer, "user", _task_content_ids(text_tokenizer, turn.task_text))
+        task_message_ids = message_ids(text_tokenizer, "user", task_content_ids(text_tokenizer, turn.task_text))
+
         # target_ids 是当前 assistant 输出：可选意图标签 + action token + im_end。
-        target_ids = _assistant_target_ids(text_tokenizer, turn.assistant_intent_text, turn.action_token_ids)
+        target_ids = assistant_target_ids(text_tokenizer, turn.assistant_intent_text, turn.action_token_ids)
+
         # 根据监督策略判断当前 turn 是否要产生训练样本。
-        if _turn_emits_training_sample(turn, config.supervision_policy):
+        if turn_emits_training_sample(turn, config.supervision_policy):
             # base_context 固定包含 system 和当前 user task。
             base_context = tuple(system_message_ids) + tuple(task_message_ids)
+
             # current_suffix_ids 是当前 observation 图像块和 assistant role start。
-            current_suffix_ids = _message_ids(
+            current_suffix_ids = message_ids(
                 text_tokenizer,
                 QWEN_OBSERVATION_ROLE,
-                _current_observation_content_ids(turn.current_image_token_count),
-            ) + _message_start_ids(text_tokenizer, "assistant")
+                current_observation_content_ids(turn.current_image_token_count),
+            ) + message_start_ids(text_tokenizer, "assistant")
+
             # 在 max_context_tokens 内保留固定上下文、近端历史和当前 observation。
-            retained_context, retained_entries = _truncate_context_with_history_entries(
+            retained_context, retained_entries = truncate_context_with_history_entries(
                 base_context_ids=base_context,
                 history_entries=tuple(history_entries),
                 current_suffix_ids=current_suffix_ids,
                 max_context_tokens=max(1, config.max_context_tokens - len(target_ids)),
                 history_context_ratio=config.history_context_ratio,
             )
+
             # retained_pairs 与保留下来的历史 token 对齐，用于加载历史视觉 memory。
             retained_pairs = tuple(entry.frame_pair for entry in retained_entries)
+
             # retained_indices 保存保留历史对应的 source_step。
             retained_indices = tuple(entry.frame_index for entry in retained_entries)
+
             # current_context_suffix_token_count 是当前 Qwen native observation + assistant start 长度。
             current_context_suffix_token_count = len(current_suffix_ids)
+
             # continuous_prefix_token_count 是已经可提交到 base_state 的上下文长度。
             continuous_prefix_token_count = max(0, len(retained_context) - current_context_suffix_token_count)
+
             # continuous_suffix_token_count 是本样本需要私有前向的 suffix 长度。
             continuous_suffix_token_count = current_context_suffix_token_count + len(target_ids)
 
@@ -649,12 +665,12 @@ def build_session_training_samples(
             # 历史条目包含压缩视觉占位 observation、assistant role start 和 target 输出。
             history_entries.append(
                 _HistoryContextEntry(
-                    ids=_message_ids(
+                    ids=message_ids(
                         text_tokenizer,
                         QWEN_OBSERVATION_ROLE,
-                        _history_observation_content_ids(),
+                        history_observation_content_ids(),
                     )
-                        + _message_start_ids(text_tokenizer, "assistant")
+                        + message_start_ids(text_tokenizer, "assistant")
                         + target_ids,
                     frame_pair=(turn.previous_frame_path, turn.current_frame_path),
                     frame_index=turn.source_step,
@@ -665,7 +681,7 @@ def build_session_training_samples(
             # frame_pair 留空，因为后续不会加载 history_clips。
             history_entries.append(
                 _HistoryContextEntry(
-                    ids=_message_start_ids(text_tokenizer, "assistant") + target_ids,
+                    ids=message_start_ids(text_tokenizer, "assistant") + target_ids,
                     frame_pair=("", ""),
                     frame_index=turn.source_step,
                 )
@@ -676,6 +692,7 @@ def build_session_training_samples(
         # 错误信息包含策略名，便于用户在 GUI 调整设置。
         raise ValueError(
             f"selected sessions contain no training samples for supervision_policy={config.supervision_policy}")
+
     # 返回不可变样本序列。
     return tuple(samples)
 
@@ -695,7 +712,7 @@ def build_session_training_batch(
         # 空 batch 没有任何可训练 token。
         raise ValueError("samples cannot be empty")
     # 自动模式下取 batch 内真实共同的 token/history 前缀，而不是盲用第一个样本的完整可提交 prefix。
-    inferred_prefix_len, inferred_prefix_history_count = _shared_continuous_prefix_metadata(samples)
+    inferred_prefix_len, inferred_prefix_history_count = shared_continuous_prefix_metadata(samples)
     # prefix_len 默认取第一个样本的可复用 continuous prefix 长度。
     prefix_len = int(inferred_prefix_len if shared_prefix_token_count is None else shared_prefix_token_count)
     # prefix_history_count 默认取第一个样本全部历史作为共享 history 前缀。
@@ -703,7 +720,7 @@ def build_session_training_batch(
         inferred_prefix_history_count if shared_prefix_history_count is None else shared_prefix_history_count
     )
     # 多样本 continuous batch 必须共享相同文本前缀和历史视觉前缀。
-    _validate_shared_continuous_prefix(
+    validate_shared_continuous_prefix(
         samples,
         shared_prefix_token_count=prefix_len,
         shared_prefix_history_count=prefix_history_count,
@@ -755,15 +772,15 @@ def build_session_training_batch(
     # attention_mask: [B, T] long，padding 位置为 0。
     attention_mask = torch.tensor(batch_attention, dtype=torch.long)
     # loaded_history_starts 标记每个样本从哪个历史 slot 开始实际加载视觉张量。
-    loaded_history_starts = _normalize_loaded_history_start_counts(samples, loaded_history_start_counts)
+    loaded_history_starts = normalize_loaded_history_start_counts(samples, loaded_history_start_counts)
     # history_clips: [B, M_tail, 12, H/2, W/2] 或 None。
-    history_clips, frame_indices, dt_buckets = _build_history_batch_tensors(
+    history_clips, frame_indices, dt_buckets = build_history_batch_tensors(
         samples,
         loaded_history_start_counts=loaded_history_starts,
     )
 
     # pixel_values/image_grid_thw/mm_token_type_ids 描述当前 Qwen native 帧。
-    pixel_values, image_grid_thw, mm_token_type_ids = _build_current_image_batch_tensors(samples, tensor_input_ids)
+    pixel_values, image_grid_thw, mm_token_type_ids = build_current_image_batch_tensors(samples, tensor_input_ids)
     # 返回完整 GuiTextPairBatch，训练循环会根据 continuous 字段切分 prefix/suffix。
     return GuiTextPairBatch(
         input_ids=tensor_input_ids,
@@ -791,7 +808,7 @@ def build_session_training_batch(
     )
 
 
-def _shared_continuous_prefix_metadata(samples: Sequence[SessionTrainingSample]) -> tuple[int, int]:
+def shared_continuous_prefix_metadata(samples: Sequence[SessionTrainingSample]) -> tuple[int, int]:
     # 至少需要一个样本；调用方已经校验，这里保留防御以便单独测试 helper。
     if not samples:
         # 空序列没有共同 prefix。
@@ -799,7 +816,7 @@ def _shared_continuous_prefix_metadata(samples: Sequence[SessionTrainingSample])
     # token_prefix_cap 是所有样本都声明为可复用上下文的最短长度。
     token_prefix_cap = min(int(sample.continuous_prefix_token_count) for sample in samples)
     # common_token_prefix 是 context_ids 从开头逐 token 完全一致的长度。
-    common_token_prefix = _common_token_prefix_length(tuple(sample.context_ids for sample in samples))
+    common_token_prefix = common_token_prefix_length(tuple(sample.context_ids for sample in samples))
     # prefix_len 不能超过任一样本自己的 safe reusable prefix。
     prefix_len = min(token_prefix_cap, common_token_prefix)
     # 多样本 batch 至少要共享一个 token；否则应拆 batch，而不是构造含义不明的 continuous batch。
@@ -811,10 +828,10 @@ def _shared_continuous_prefix_metadata(samples: Sequence[SessionTrainingSample])
         # 保守置 0，避免 prefix replay 中出现 memory pad token 与 history tensor 数量不一致。
         return prefix_len, 0
     # token prefix 覆盖到最短 safe prefix 时，history 可以按真实历史帧元数据取共同前缀。
-    return prefix_len, _common_history_prefix_length(samples)
+    return prefix_len, common_history_prefix_length(samples)
 
 
-def _common_token_prefix_length(rows: Sequence[Sequence[int]]) -> int:
+def common_token_prefix_length(rows: Sequence[Sequence[int]]) -> int:
     # 没有行时共同长度为 0。
     if not rows:
         # 调用方一般不会传空。
@@ -833,7 +850,7 @@ def _common_token_prefix_length(rows: Sequence[Sequence[int]]) -> int:
     return max_len
 
 
-def _common_history_prefix_length(samples: Sequence[SessionTrainingSample]) -> int:
+def common_history_prefix_length(samples: Sequence[SessionTrainingSample]) -> int:
     # history_cap 是所有样本历史槽位的最短长度。
     history_cap = min(len(sample.history_frame_pairs) for sample in samples)
     # 逐 history slot 比较 frame pair 和 frame index。
@@ -853,7 +870,7 @@ def _common_history_prefix_length(samples: Sequence[SessionTrainingSample]) -> i
     return history_cap
 
 
-def _normalize_loaded_history_start_counts(
+def normalize_loaded_history_start_counts(
         samples: Sequence[SessionTrainingSample],
         loaded_history_start_counts: Sequence[int] | None,
 ) -> tuple[int, ...]:
@@ -888,7 +905,7 @@ def _normalize_loaded_history_start_counts(
     return tuple(starts)
 
 
-def _turn_emits_training_sample(turn: SessionTrainingTurn, supervision_policy: str) -> bool:
+def turn_emits_training_sample(turn: SessionTrainingTurn, supervision_policy: str) -> bool:
     # all 策略下每个 turn 都生成训练样本，即使 loss 被 exclude 也会形成上下文样本。
     if supervision_policy == SUPERVISION_POLICY_ALL:
         # 直接保留当前 turn。
@@ -901,7 +918,7 @@ def _turn_emits_training_sample(turn: SessionTrainingTurn, supervision_policy: s
     raise ValueError(f"unsupported supervision_policy: {supervision_policy}")
 
 
-def _supervision_keyframe_for_transition(
+def supervision_keyframe_for_transition(
         *,
         current_input_state: Mapping[str, Any],
         target_input_state: Mapping[str, Any],
@@ -910,13 +927,13 @@ def _supervision_keyframe_for_transition(
     # reasons 收集当前 transition 作为 keyframe 的原因。
     reasons: list[str] = []
     # current_keys 是当前 step 按下的键集合。
-    current_keys = _input_state_set(current_input_state, "keys_down")
+    current_keys = input_state_set(current_input_state, "keys_down")
     # target_keys 是下一 step 按下的键集合。
-    target_keys = _input_state_set(target_input_state, "keys_down")
+    target_keys = input_state_set(target_input_state, "keys_down")
     # current_buttons 是当前 step 鼠标按键集合。
-    current_buttons = _input_state_set(current_input_state, "mouse_buttons_down")
+    current_buttons = input_state_set(current_input_state, "mouse_buttons_down")
     # target_buttons 是下一 step 鼠标按键集合。
-    target_buttons = _input_state_set(target_input_state, "mouse_buttons_down")
+    target_buttons = input_state_set(target_input_state, "mouse_buttons_down")
 
     # target 新增的键表示 key press 边界。
     if target_keys - current_keys:
@@ -936,7 +953,7 @@ def _supervision_keyframe_for_transition(
         reasons.append("mouse_release")
     # 人工语义边界也可以把当前 transition 提升为 keyframe。
     if semantic_keyframe_reason:
-        # 追加语义边界原因，例如 intent_boundary/task_boundary。
+        # 追加语义边界原因，例如 frame_intent/task_boundary。
         reasons.append(semantic_keyframe_reason)
     # 没有任何边界原因时，当前 transition 是 buffer 帧。
     if not reasons:
@@ -946,7 +963,7 @@ def _supervision_keyframe_for_transition(
     return True, "+".join(reasons)
 
 
-def _input_state_set(input_state: Mapping[str, Any], field: str) -> frozenset[str]:
+def input_state_set(input_state: Mapping[str, Any], field: str) -> frozenset[str]:
     # raw_values 是 input_state 中的 keys_down 或 mouse_buttons_down。
     raw_values = input_state.get(field, ())
     # 字符串虽然是 Sequence，但这里应视为坏类型并返回空集合。
@@ -957,28 +974,28 @@ def _input_state_set(input_state: Mapping[str, Any], field: str) -> frozenset[st
     return frozenset(str(value) for value in raw_values)
 
 
-def _semantic_keyframe_reason(session: Mapping[str, Any], step_index: int) -> str:
+def semantic_keyframe_reason(session: Mapping[str, Any], step_index: int) -> str:
     # reasons 收集人工语义层面的 keyframe 原因。
     reasons: list[str] = []
+
     # frame_override 检查当前帧是否有单帧意图覆盖。
-    frame_override = _frame_intent_override_for_step(session, step_index)
+    frame_override = frame_intent_override_for_step(session, step_index)
+
     # 非空单帧意图表示当前帧是人工指定语义边界。
     if frame_override is not None and str(frame_override.get("text", "")).strip():
         # 标记单帧意图边界。
         reasons.append("frame_intent")
-    # intent segment 起止边界是可监督语义边界。
-    if _step_is_segment_boundary(session.get("intent_segments", ()), step_index):
-        # 标记意图段边界。
-        reasons.append("intent_boundary")
+
     # task segment 起止边界也需要保留为 keyframe。
-    if _step_is_segment_boundary(session.get("task_segments", ()), step_index):
+    if step_is_segment_boundary(session.get("task_segments", ()), step_index):
         # 标记任务段边界。
         reasons.append("task_boundary")
+
     # 返回 + 拼接结果；空字符串表示没有语义边界。
     return "+".join(reasons)
 
 
-def _step_is_segment_boundary(segments: Any, step_index: int) -> bool:
+def step_is_segment_boundary(segments: Any, step_index: int) -> bool:
     # segments 必须是序列，非序列直接视为无边界。
     if not isinstance(segments, Sequence):
         # 返回 False 表示当前 step 不是该类边界。
@@ -1020,7 +1037,7 @@ def resolve_training_mode(session: Mapping[str, Any], step_index: int) -> Traini
     if isinstance(override, Mapping):
         # frame_override 可以精确控制单帧是否参与 loss。
         return TrainingMode(
-            mode=_validate_training_mode(str(override.get("mode", "include"))),
+            mode=validate_training_mode(str(override.get("mode", "include"))),
             source="frame_override",
             reason=str(override.get("reason", "")),
             notes=str(override.get("notes", "")),
@@ -1039,7 +1056,7 @@ def resolve_training_mode(session: Mapping[str, Any], step_index: int) -> Traini
         if start <= index < end:
             # 返回 segment 级训练模式，source 用于日志解释标注来源。
             return TrainingMode(
-                mode=_validate_training_mode(str(segment.get("mode", "include"))),
+                mode=validate_training_mode(str(segment.get("mode", "include"))),
                 source="segment",
                 reason=str(segment.get("reason", "")),
                 notes=str(segment.get("notes", "")),
@@ -1050,7 +1067,7 @@ def resolve_training_mode(session: Mapping[str, Any], step_index: int) -> Traini
 
 def resolve_task_text(session: Mapping[str, Any], step_index: int) -> str:
     # task_segments 决定当前 step 所属 user task。
-    segment = _segment_for_step(session.get("task_segments", ()), step_index)
+    segment = segment_for_step(session.get("task_segments", ()), step_index)
     # 没有 task segment 时返回空任务文本。
     if segment is None:
         # 空任务仍会被 GUI_TASK token 包裹，保持结构稳定。
@@ -1060,41 +1077,41 @@ def resolve_task_text(session: Mapping[str, Any], step_index: int) -> str:
 
 
 def resolve_assistant_intent_text(session: Mapping[str, Any], step_index: int) -> str:
-    # 单帧意图覆盖优先级高于 intent segment。
-    override = _frame_intent_override_for_step(session, step_index)
+    # 单帧意图覆盖是唯一 assistant 意图来源。
+    override = frame_intent_override_for_step(session, step_index)
+
     # 存在覆盖时，根据 mode 决定清空或使用覆盖文本。
     if override is not None:
         # mode=empty 表示人工明确要求该帧没有意图文本。
         return "" if override.get("mode") == "empty" else str(override.get("text", "")).strip()
-    # 没有单帧覆盖时，使用当前 step 所属 intent segment。
-    segment = _segment_for_step(session.get("intent_segments", ()), step_index)
-    # 没有 intent segment 时返回空意图，target 只保留 action token。
-    if segment is None:
-        # 空意图不会生成 <intention> 标签。
-        return ""
-    # 返回去空白后的意图文本。
-    return str(segment.get("text", "")).strip()
+
+    # 没有单帧覆盖时返回空意图，target 只保留 action token。
+    return ""
 
 
-def _load_turns(
+def load_turns(
         session_dirs: tuple[Path, ...],
-        *,
-        action_space: str | None = None,
 ) -> tuple[tuple[SessionTrainingTurn, ...], tuple[SessionBoundary, ...]]:
     # turns 累积所有 session 拼接后的 transition。
     turns: list[SessionTrainingTurn] = []
+
     # boundaries 记录每个 session 在拼接时间轴里的范围。
     boundaries: list[SessionBoundary] = []
+
     # sequence_position_ms 是拼接长序列中的当前时间位置。
     sequence_position_ms = 0
+
     # sequence_index 是拼接长序列中的 transition 序号。
     sequence_index = 0
+
     # 按用户选择顺序读取多个 session。
     for session_index, session_dir in enumerate(session_dirs):
-        # session 保存任务段、意图段、训练有效性和 action space 配置。
+        # session 保存任务段、单帧覆盖、训练有效性和 action space 配置。
         session = load_recording_session(session_dir)
+
         # steps 是原始录制帧/输入状态序列。
         steps = tuple(iter_recording_steps(session_dir))
+
         # 少于两个 step 无法形成 current->target transition。
         if len(steps) < 2:
             # 仍然记录 session boundary，方便 GUI 显示空 session。
@@ -1102,7 +1119,7 @@ def _load_turns(
                 SessionBoundary(
                     session_index=session_index,
                     session_dir=session_dir,
-                    session_id=_session_id(session),
+                    session_id=session_id(session),
                     start_ms=sequence_position_ms,
                     end_ms=sequence_position_ms,
                     step_count=len(steps),
@@ -1111,26 +1128,37 @@ def _load_turns(
             )
             # 当前 session 没有 turn，继续下一个 session。
             continue
+
         # session_start_ms 记录当前 session 在拼接时间轴的起点。
         session_start_ms = sequence_position_ms
+
         # resolved_action_space 决定动作 token 使用绝对坐标还是其他空间。
-        resolved_action_space = _resolve_action_space(session, action_space)
+        resolved_action_space = resolve_action_space(session)
+
         # 相邻 step 组成一个训练 turn：current observation -> target action。
         for current, target in zip(steps, steps[1:]):
+
             # step_index 是 current 的原始 step 下标。
             step_index = int(current["step_index"])
+
             # target_step_index 是下一状态 step 下标。
             target_step_index = int(target["step_index"])
+
             # dt_ms 至少为 1，避免时间 bucket 和动作 token 出现 0/负间隔。
             dt_ms = max(1, int(target["timestamp_ms"]) - int(current["timestamp_ms"]))
+
             # current_frame 是当前 Qwen native 图像帧元数据。
             current_frame = current["frame"]
+
             # previous_frame 与 current_frame 组成历史视觉帧对；第 0 帧用自身兜底。
             previous_frame = current_frame if step_index <= 0 else steps[step_index - 1]["frame"]
+
             # assistant_intent_text 是当前 action 前的意图文本。
             assistant_intent_text = resolve_assistant_intent_text(session, step_index)
-            # semantic_keyframe_reason 来自意图/任务边界和单帧意图标注。
-            semantic_keyframe_reason = _semantic_keyframe_reason(session, step_index)
+
+            # semantic_reason 来自意图/任务边界和单帧意图标注。
+            semantic_reason = semantic_keyframe_reason(session, step_index)
+
             # action_ids 描述 current input_state 到 target input_state 的 GUI 操作。
             action_ids = input_state_target_action_token_ids(
                 target["input_state"],
@@ -1138,19 +1166,21 @@ def _load_turns(
                 dt_ms=dt_ms,
                 action_space=resolved_action_space,
             )
+
             # keyframe 标记当前 transition 是否是边缘监督点。
-            keyframe, keyframe_reason = _supervision_keyframe_for_transition(
+            keyframe, keyframe_reason = supervision_keyframe_for_transition(
                 current_input_state=current["input_state"],
                 target_input_state=target["input_state"],
-                semantic_keyframe_reason=semantic_keyframe_reason,
+                semantic_keyframe_reason=semantic_reason,
             )
+
             # 创建训练 turn，后续 sample 构造会决定是否监督该 turn。
             turns.append(
                 SessionTrainingTurn(
                     sequence_index=sequence_index,
                     session_index=session_index,
                     session_dir=session_dir,
-                    session_id=_session_id(session),
+                    session_id=session_id(session),
                     source_step=step_index,
                     target_step=target_step_index,
                     timestamp_ms=int(current["timestamp_ms"]),
@@ -1162,57 +1192,66 @@ def _load_turns(
                     training_mode=resolve_training_mode(session, step_index),
                     current_frame_path=str(current_frame["path"]),
                     previous_frame_path=str(previous_frame["path"]),
-                    current_image_token_count=_current_image_token_count(current_frame),
+                    current_image_token_count=current_image_token_count(current_frame),
                     supervision_keyframe=keyframe,
                     supervision_reason=keyframe_reason,
                 )
             )
+
             # transition 序号前进一个。
             sequence_index += 1
+
             # 拼接时间轴按当前 transition 的 dt 前进。
             sequence_position_ms += dt_ms
+
         # 当前 session 处理完后记录它在拼接序列中的边界。
         boundaries.append(
             SessionBoundary(
                 session_index=session_index,
                 session_dir=session_dir,
-                session_id=_session_id(session),
+                session_id=session_id(session),
                 start_ms=session_start_ms,
                 end_ms=sequence_position_ms,
                 step_count=len(steps),
                 transition_count=max(0, len(steps) - 1),
             )
         )
+
     # 返回不可变 turn 列表和 session boundary 列表。
     return tuple(turns), tuple(boundaries)
 
 
-def _validate_session_dirs(session_dirs: Sequence[str | Path]) -> tuple[Path, ...]:
+def validate_session_dirs(session_dirs: Sequence[str | Path]) -> tuple[Path, ...]:
     # 至少需要一个 session 目录才能构造训练数据。
     if not session_dirs:
         # 空目录列表通常来自 GUI 未选择数据。
         raise ValueError("session_dirs cannot be empty")
+
     # 统一转换为 Path，后续文件检查不再处理 str。
     output = tuple(Path(path) for path in session_dirs)
+
     # 逐个目录检查必要录制文件。
     for path in output:
         # session 目录本身必须存在。
         if not path.exists():
             # 直接指出缺失目录。
             raise FileNotFoundError(f"session directory does not exist: {path}")
+
         # session.json 保存任务、意图和训练有效性标注。
         if not (path / "session.json").exists():
             # 缺 session.json 无法解析标注和元数据。
             raise FileNotFoundError(f"session directory missing session.json: {path}")
+
         # steps.jsonl 保存逐帧输入状态和图像路径。
         if not (path / "steps.jsonl").exists():
             # 缺 steps.jsonl 无法形成 current->target transition。
             raise FileNotFoundError(f"session directory missing steps.jsonl: {path}")
+
     # 返回标准化后的目录 tuple。
     return output
 
 
-def _segment_for_step(segments: Any, step_index: int) -> dict[str, Any] | None:
+def segment_for_step(segments: Any, step_index: int) -> dict[str, Any] | None:
     # segments 必须是序列，非序列表示没有可用段标注。
     if not isinstance(segments, Sequence):
         # 返回 None 表示当前 step 没有匹配 segment。
@@ -1239,50 +1278,53 @@ def _segment_for_step(segments: Any, step_index: int) -> dict[str, Any] | None:
     return None
 
 
-def _frame_intent_override_for_step(session: Mapping[str, Any], step_index: int) -> dict[str, Any] | None:
+def frame_intent_override_for_step(session: Mapping[str, Any], step_index: int) -> dict[str, Any] | None:
     # frame_intent_overrides 保存按 step 精确覆盖的意图标注。
     overrides = session.get("frame_intent_overrides", {})
+
     # 覆盖表必须是 Mapping。
     if not isinstance(overrides, Mapping):
         # 类型错误时视为没有覆盖。
         return None
     # 覆盖 key 使用字符串 step_index。
     override = overrides.get(str(int(step_index)))
+
     # 单帧覆盖必须是 Mapping 才能读取 mode/text。
     if not isinstance(override, Mapping):
         # 当前 step 没有覆盖。
         return None
-    # mode 控制使用文本还是显式清空意图。
-    mode = str(override.get("mode", "text"))
+
+    # mode 控制使用文本还是显式清空意图；缺省按 empty 处理，连续操作默认不要求输出意图。
+    mode = str(override.get("mode", "empty"))
+
     # empty 表示人工确认当前帧意图为空。
     if mode == "empty":
         # 返回标准化空意图覆盖。
         return {"mode": "empty", "text": ""}
+
     # 默认按 text 模式返回去空白后的覆盖文本。
     return {"mode": "text", "text": str(override.get("text", "")).strip()}
 
 
-def _validate_training_mode(value: str) -> str:
+def validate_training_mode(value: str) -> str:
     # 只接受 include/exclude，其他值回退 include 保持旧数据容错。
     return value if value in {"include", "exclude"} else "include"
 
 
-def _resolve_action_space(session: Mapping[str, Any], override: str | None) -> str:
-    # CLI/GUI 显式指定 action_space 时优先使用覆盖值。
-    if override is not None:
-        # 返回用户指定的 action space。
-        return override
+def resolve_action_space(session: Mapping[str, Any]) -> str:
     # session["training"] 保存录制后标注的训练配置。
     training = session.get("training", {})
+
     # training 不是 Mapping 时回退默认绝对指针空间。
     if not isinstance(training, Mapping):
         # absolute_pointer 是当前稳定默认 action space。
         return "absolute_pointer"
+
     # 从 session training 配置读取 action_space。
     return str(training.get("action_space", "absolute_pointer"))
 
 
-def _session_id(session: Mapping[str, Any]) -> str:
+def session_id(session: Mapping[str, Any]) -> str:
     # session payload 保存基础 session 元数据。
     payload = session.get("session", {})
     # payload 不是 Mapping 时无法读取 session_id。
@@ -1293,25 +1335,25 @@ def _session_id(session: Mapping[str, Any]) -> str:
     return str(payload.get("session_id", ""))
 
 
-def _current_image_token_count(frame: Mapping[str, Any]) -> int:
+def current_image_token_count(frame: Mapping[str, Any]) -> int:
     # height 是原始当前帧高度。
     height = int(frame["height"])
     # width 是原始当前帧宽度。
     width = int(frame["width"])
     # grid_h/grid_w 是 Qwen smart resize 后的 patch 网格大小。
-    grid_h, grid_w = _qwen_grid_hw(height=height, width=width)
+    grid_h, grid_w = qwen_grid_hw(height=height, width=width)
     # Qwen merge_size=2 时 image_pad token 数为 patch 数除以 4。
     return int(grid_h * grid_w // 4)
 
 
-def _qwen_grid_hw(*, height: int, width: int, patch_size: int = 16, merge_size: int = 2) -> tuple[int, int]:
+def qwen_grid_hw(*, height: int, width: int, patch_size: int = 16, merge_size: int = 2) -> tuple[int, int]:
     # resized_height/resized_width 是满足 Qwen factor 约束后的图像尺寸。
     resized_height, resized_width = qwen_smart_resize(height, width, factor=patch_size * merge_size)
     # 返回 patch 网格 [H/patch, W/patch]。
     return resized_height // patch_size, resized_width // patch_size
 
 
-def _encode_text(tokenizer: TextTokenizer, text: str) -> tuple[int, ...]:
+def encode_text(tokenizer: TextTokenizer, text: str) -> tuple[int, ...]:
     # 普通文本先 strip，避免首尾空白意外产生 token。
     text = text.strip()
     # 空文本不产生 token。
@@ -1319,19 +1361,19 @@ def _encode_text(tokenizer: TextTokenizer, text: str) -> tuple[int, ...]:
         # 返回空 tuple，便于和其他 token tuple 拼接。
         return ()
     # strip 模式进入缓存，避免大量重复任务/意图文本重复编码。
-    return _cached_tokenizer_encode(tokenizer, text, mode="strip")
+    return cached_tokenizer_encode(tokenizer, text, mode="strip")
 
 
-def _encode_raw_text(tokenizer: TextTokenizer, text: str) -> tuple[int, ...]:
+def encode_raw_text(tokenizer: TextTokenizer, text: str) -> tuple[int, ...]:
     # raw 文本保留换行等格式，适合 role header 和 message end。
     if not text:
         # 空 raw 文本返回空 tuple。
         return ()
     # raw 模式单独缓存，避免和 strip 模式混淆。
-    return _cached_tokenizer_encode(tokenizer, text, mode="raw")
+    return cached_tokenizer_encode(tokenizer, text, mode="raw")
 
 
-def _cached_tokenizer_encode(tokenizer: TextTokenizer, text: str, *, mode: str) -> tuple[int, ...]:
+def cached_tokenizer_encode(tokenizer: TextTokenizer, text: str, *, mode: str) -> tuple[int, ...]:
     # key 包含 tokenizer 对象 id，防止不同词表共用缓存。
     key = (id(tokenizer), mode, text)
     # cached 是此前编码出的 token tuple。
@@ -1348,28 +1390,28 @@ def _cached_tokenizer_encode(tokenizer: TextTokenizer, text: str, *, mode: str) 
     return encoded
 
 
-def _message_start_ids(tokenizer: TextTokenizer, role: str) -> tuple[int, ...]:
+def message_start_ids(tokenizer: TextTokenizer, role: str) -> tuple[int, ...]:
     # Qwen chat message 以 im_start + role + newline 开始。
-    return (QWEN_IM_START_TOKEN_ID,) + _encode_raw_text(tokenizer, f"{role}\n")
+    return (QWEN_IM_START_TOKEN_ID,) + encode_raw_text(tokenizer, f"{role}\n")
 
 
-def _message_end_ids(tokenizer: TextTokenizer) -> tuple[int, ...]:
+def message_end_ids(tokenizer: TextTokenizer) -> tuple[int, ...]:
     # Qwen chat message 以 im_end + newline 结束。
-    return (QWEN_IM_END_TOKEN_ID,) + _encode_raw_text(tokenizer, "\n")
+    return (QWEN_IM_END_TOKEN_ID,) + encode_raw_text(tokenizer, "\n")
 
 
-def _message_ids(tokenizer: TextTokenizer, role: str, content_ids: Sequence[int]) -> tuple[int, ...]:
+def message_ids(tokenizer: TextTokenizer, role: str, content_ids: Sequence[int]) -> tuple[int, ...]:
     # 完整 message = start(role) + content + end。
-    return _message_start_ids(tokenizer, role) + tuple(int(token_id) for token_id in content_ids) + _message_end_ids(
+    return message_start_ids(tokenizer, role) + tuple(int(token_id) for token_id in content_ids) + message_end_ids(
         tokenizer)
 
 
-def _task_content_ids(tokenizer: TextTokenizer, task_text: str) -> tuple[int, ...]:
+def task_content_ids(tokenizer: TextTokenizer, task_text: str) -> tuple[int, ...]:
     # task 内容只用 GUI_TASK 包裹；Qwen message 本身已经提供外层上下文边界。
-    return (GUI_TASK_BEGIN,) + _encode_text(tokenizer, task_text) + (GUI_TASK_END,)
+    return (GUI_TASK_BEGIN,) + encode_text(tokenizer, task_text) + (GUI_TASK_END,)
 
 
-def _current_observation_content_ids(image_token_count: int) -> tuple[int, ...]:
+def current_observation_content_ids(image_token_count: int) -> tuple[int, ...]:
     # 当前 Qwen native 图像必须至少有一个 image_pad token。
     if image_token_count <= 0:
         # 非正 token 数说明 frame 尺寸或 Qwen grid 计算异常。
@@ -1382,28 +1424,28 @@ def _current_observation_content_ids(image_token_count: int) -> tuple[int, ...]:
     )
 
 
-def _history_observation_content_ids() -> tuple[int, ...]:
+def history_observation_content_ids() -> tuple[int, ...]:
     # 历史 observation 直接写 openpilot_like 视觉 memory 占位。
-    return _history_observation_ids()
+    return history_observation_ids()
 
 
-def _assistant_target_ids(tokenizer: TextTokenizer, intent_text: str, action_token_ids: Sequence[int]) -> tuple[
+def assistant_target_ids(tokenizer: TextTokenizer, intent_text: str, action_token_ids: Sequence[int]) -> tuple[
     int, ...]:
     # intent_ids 是 action 前的自然语言意图 token。
-    intent_ids = _encode_text(tokenizer, intent_text)
+    intent_ids = encode_text(tokenizer, intent_text)
     # action_ids 是已经生成好的 GUI action token 序列。
     action_ids = tuple(int(token_id) for token_id in action_token_ids)
     # 空意图时不写 <intention> 标签，target 从 action 直接开始。
     if not intent_ids:
         # action 后仍写 message end，结束 assistant 输出。
-        return action_ids + _message_end_ids(tokenizer)
+        return action_ids + message_end_ids(tokenizer)
     # intention_ids 用新增 <intention> 标签包裹意图文本。
     intention_ids = (INTENTION_BEGIN_TOKEN_ID,) + tuple(intent_ids) + (INTENTION_END_TOKEN_ID,)
     # 非空意图后加换行，再接 action token 和 im_end。
-    return intention_ids + _encode_raw_text(tokenizer, "\n") + action_ids + _message_end_ids(tokenizer)
+    return intention_ids + encode_raw_text(tokenizer, "\n") + action_ids + message_end_ids(tokenizer)
 
 
-def _history_observation_ids() -> tuple[int, ...]:
+def history_observation_ids() -> tuple[int, ...]:
     # 历史视觉以 memory begin/end 包裹；每个槽位只保留 memory pad。
     return (
         GUI_VISUAL_MEMORY_BEGIN,
@@ -1412,7 +1454,7 @@ def _history_observation_ids() -> tuple[int, ...]:
     )
 
 
-def _truncate_context_with_history_entries(
+def truncate_context_with_history_entries(
         *,
         base_context_ids: tuple[int, ...],
         history_entries: tuple[_HistoryContextEntry, ...],
@@ -1483,7 +1525,7 @@ def _truncate_context_with_history_entries(
     return retained_context, retained_entries
 
 
-def _build_history_tensors(
+def build_history_tensors(
         sample: SessionTrainingSample,
 ) -> tuple[torch.Tensor | None, torch.LongTensor | None, torch.LongTensor | None]:
     # 没有历史帧时，openpilot_like 视觉分支不需要输入张量。
@@ -1495,13 +1537,13 @@ def _build_history_tensors(
     # 逐个历史帧对加载 previous/current RGB 帧。
     for previous_path, current_path in sample.history_frame_pairs:
         # previous 是上一帧 RGB，形状 [H, W, 3]。
-        previous = _load_history_rgb(
+        previous = load_history_rgb(
             sample.turn.session_dir / previous_path,
             height=sample.history_frame_height,
             width=sample.history_frame_width,
         )
         # current 是当前历史帧 RGB，形状 [H, W, 3]。
-        current = _load_history_rgb(
+        current = load_history_rgb(
             sample.turn.session_dir / current_path,
             height=sample.history_frame_height,
             width=sample.history_frame_width,
@@ -1516,7 +1558,7 @@ def _build_history_tensors(
     )
 
 
-def _validate_shared_continuous_prefix(
+def validate_shared_continuous_prefix(
         samples: Sequence[SessionTrainingSample],
         *,
         shared_prefix_token_count: int,
@@ -1579,7 +1621,8 @@ def _validate_shared_continuous_prefix(
             # 序号不同会让相同 memory token 表示不同时间点。
             raise ValueError("continuous batch samples must share identical prefix history frame indices")
 
-def _build_history_batch_tensors(
+
+def build_history_batch_tensors(
         samples: Sequence[SessionTrainingSample],
         *,
         loaded_history_start_counts: Sequence[int] | None = None,
@@ -1589,7 +1632,7 @@ def _build_history_batch_tensors(
         # 三个 None 分别对应 clips、frame_indices、dt_buckets。
         return None, None, None
     # starts 表示每个样本已在共享 prefix 中加载的历史帧数量。
-    starts = _normalize_loaded_history_start_counts(samples, loaded_history_start_counts)
+    starts = normalize_loaded_history_start_counts(samples, loaded_history_start_counts)
     # max_slots 是本 batch 中私有历史 suffix 的最大槽位数。
     max_slots = max(len(sample.history_frame_pairs) - int(start) for sample, start in zip(samples, starts, strict=True))
     # 如果全部历史都已经在共享 prefix 中加载，则当前 suffix 不再需要视觉张量。
@@ -1616,13 +1659,13 @@ def _build_history_batch_tensors(
         # 逐个私有 history slot 加载并转换帧对。
         for slot_index, (previous_path, current_path) in enumerate(loaded_pairs):
             # previous 是当前 history slot 的上一帧 RGB，形状 [H, W, 3]。
-            previous = _load_history_rgb(
+            previous = load_history_rgb(
                 sample.turn.session_dir / previous_path,
                 height=sample.history_frame_height,
                 width=sample.history_frame_width,
             )
             # current 是当前 history slot 的后一帧 RGB，形状 [H, W, 3]。
-            current = _load_history_rgb(
+            current = load_history_rgb(
                 sample.turn.session_dir / current_path,
                 height=sample.history_frame_height,
                 width=sample.history_frame_width,
@@ -1643,7 +1686,7 @@ def _build_history_batch_tensors(
     )
 
 
-def _build_current_image_tensors(
+def build_current_image_tensors(
         sample: SessionTrainingSample,
         input_ids: torch.LongTensor,
 ) -> tuple[torch.Tensor, torch.LongTensor, torch.IntTensor]:
@@ -1676,7 +1719,7 @@ def _build_current_image_tensors(
     )
 
 
-def _build_current_image_batch_tensors(
+def build_current_image_batch_tensors(
         samples: Sequence[SessionTrainingSample],
         input_ids: torch.LongTensor,
 ) -> tuple[torch.Tensor, torch.LongTensor, torch.IntTensor]:
@@ -1720,7 +1763,7 @@ def _build_current_image_batch_tensors(
 
 
 @lru_cache(maxsize=768)
-def _load_history_rgb(path: Path, *, height: int = 768, width: int = 1344) -> np.ndarray:
+def load_history_rgb(path: Path, *, height: int = 768, width: int = 1344) -> np.ndarray:
     # 延迟导入 PIL，避免无图像测试路径提前加载图像库。
     from PIL import Image
 

@@ -20,7 +20,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
   parser.add_argument("--no-action-history", action="store_true")
   parser.add_argument("--no-native-current-image", action="store_true")
   parser.add_argument("--max-history-token-count", type=int, default=2048)
-  parser.add_argument("--action-space", choices=("absolute_pointer", "relative_mouse"), default=None)
   parser.add_argument("--json", action="store_true", dest="json_output")
   return parser
 
@@ -36,7 +35,6 @@ def main(argv: list[str] | None = None) -> int:
     include_action_history=not args.no_action_history,
     include_native_current_image=not args.no_native_current_image,
     max_history_token_count=args.max_history_token_count,
-    action_space=args.action_space,
   )
   payload = {
     "ok": True,
@@ -47,7 +45,6 @@ def main(argv: list[str] | None = None) -> int:
     "include_action_history": not args.no_action_history,
     "include_native_current_image": not args.no_native_current_image,
     "max_history_token_count": args.max_history_token_count,
-    "action_space": args.action_space,
   }
   if args.json_output:
     print(json.dumps(payload, ensure_ascii=False, indent=2))

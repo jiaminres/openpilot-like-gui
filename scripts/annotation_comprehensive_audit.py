@@ -19,7 +19,6 @@ def main() -> int:
     frame_intents = session.get("frame_intent_overrides", {})
     task_segments = session.get("task_segments", [])
     training_segments = session.get("training_segments", [])
-    intent_segments = session.get("intent_segments", [])
 
     # Build exclusion set
     excluded_steps = set()
@@ -47,7 +46,6 @@ def main() -> int:
                 override = frame_intents[str(t)]
                 intent_text = str(override.get("text", "")) if isinstance(override, Mapping) else str(override)
             task_seg = _segment_for_step(task_segments, t)
-            intent_seg = _segment_for_step(intent_segments, t)
             press_edges.append({
                 "step": t,
                 "ts_ms": ts_ms,
@@ -59,7 +57,6 @@ def main() -> int:
                 "task_id": task_seg.get("task_id", "") if task_seg else "",
                 "task_start": task_seg.get("start_step", 0) if task_seg else 0,
                 "task_end": task_seg.get("end_step", 0) if task_seg else 0,
-                "has_intent_segment": intent_seg is not None,
             })
 
     total_steps = len(steps)
@@ -82,7 +79,6 @@ def main() -> int:
         "frame_intent_overrides_count": len(frame_intents),
         "excluded_steps_count": len(excluded_steps),
         "task_segments_count": len(task_segments),
-        "intent_segments_count": len(intent_segments),
         "time_buckets": {},
     }
 

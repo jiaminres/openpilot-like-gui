@@ -47,7 +47,6 @@ def test_recording_session_writer_saves_png_steps_and_annotations(tmp_path):
       assistant_intent={"text": "杀怪", "source": "human"},
       timestamp_ms=50,
     )
-    writer.add_intent_segment(start_step=0, end_step=2, text="杀怪")
     writer.finish_task(status="achieved")
 
   session = load_recording_session(output_dir)
@@ -82,7 +81,6 @@ def test_recording_session_writer_saves_png_steps_and_annotations(tmp_path):
       "notes": "",
     }
   ]
-  assert session["intent_segments"][0]["text"] == "杀怪"
   assert len(steps) == 2
   assert steps[0]["dt_ms"] == 0
   assert steps[1]["dt_ms"] == 50
@@ -168,20 +166,6 @@ def test_recording_session_writer_truncates_partial_tail_line(tmp_path):
 
   steps = tuple(iter_recording_steps(output_dir))
   assert [step["step_index"] for step in steps] == [0, 1]
-
-
-def test_recording_session_writer_rejects_future_intent_range(tmp_path):
-  output_dir = tmp_path / "session"
-  frame = np.zeros((8, 16, 3), dtype=np.uint8)
-
-  with RecordingSessionWriter(output_dir, overwrite=True) as writer:
-    writer.write_step(
-      frame,
-      input_snapshot=GuiInputSnapshot(timestamp_s=0.0, cursor_x=1, cursor_y=2),
-      timestamp_ms=0,
-    )
-    with pytest.raises(ValueError, match="end_step cannot exceed"):
-      writer.add_intent_segment(start_step=0, end_step=2, text="杀怪")
 
 
 def test_recording_session_pause_records_pause_segment(tmp_path):

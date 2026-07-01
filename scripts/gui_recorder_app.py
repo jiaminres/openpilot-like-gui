@@ -1517,7 +1517,7 @@ def run_desktop_app(args: argparse.Namespace) -> None:
       intent_shell.pack(fill=tk.X)
       intent_row = tk.Frame(intent_frame, background="#FFFFFF")
       intent_row.pack(fill=tk.X, pady=(8, 0))
-      self.effective_intent_label = self._record_button(intent_row, "继承: -", self.clear_frame_intent_override, primary=False)
+      self.effective_intent_label = self._record_button(intent_row, "未标注: -", self.clear_frame_intent_override, primary=False)
       self.effective_intent_label.configure(background="#E7F6EC", activebackground="#DDF1E5", highlightbackground="#E7F6EC")
       self.effective_intent_label.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8), ipady=3)
       self._record_button(intent_row, "文字覆盖", self.save_frame_intent_override, primary=False).pack(side=tk.LEFT, padx=(0, 8), ipadx=8, ipady=3)
@@ -4075,14 +4075,15 @@ def run_desktop_app(args: argparse.Namespace) -> None:
       if not text:
         self.messagebox.showerror("标注失败", "意图不能为空")
         return
-      for start_step, end_step in self._gallery_selected_ranges():
-        upsert_intent_segment(self.review_state.session_dir, {"start_step": start_step, "end_step": end_step, "text": text})
+      for step_index in self._gallery_selected_steps():
+        set_frame_intent_override(self.review_state.session_dir, step_index, {"mode": "text", "text": text})
       self.load_session(preserve_step=True)
 
     def clear_gallery_intent(self) -> None:
       if self.review_state is None:
         return
-      remove_intent_ranges(self.review_state.session_dir, self._gallery_selected_ranges())
+      for step_index in self._gallery_selected_steps():
+        clear_frame_intent_override(self.review_state.session_dir, step_index)
       self.load_session(preserve_step=True)
 
     def apply_gallery_training_exclude(self) -> None:
@@ -4137,6 +4138,11 @@ def run_desktop_app(args: argparse.Namespace) -> None:
       ranges.append(self._gallery_index_range_to_step_range(start, previous))
       return ranges
 
+    def _gallery_selected_steps(self) -> list[int]:
+      if self.review_state is None or not self.gallery_selection:
+        return []
+      return [int(self.gallery_keyframes[index]) for index in sorted(self.gallery_selection)]
+
     def _gallery_index_range_to_step_range(self, start_index: int, end_index: int) -> tuple[int, int]:
       start_step = self.gallery_keyframes[start_index]
       if end_index + 1 < len(self.gallery_keyframes):
@@ -4157,9 +4163,6 @@ def run_desktop_app(args: argparse.Namespace) -> None:
           return "", "显式置空"
         if override.get("mode") == "text":
           return str(override.get("text", "")), "单帧覆盖"
-      for segment in reversed(self.review_state.session.get("intent_segments", [])):
-        if int(segment["start_step"]) <= step_index < int(segment["end_step"]):
-          return str(segment.get("text", "")), "范围意图"
       return "", "未标注"
 
     def save_frame_intent_override(self) -> None:
@@ -4397,60 +4400,6 @@ def choose_task_color(*, avoid: Iterable[str] = (), preferred_index: int = 0) ->
     if color.upper() not in avoided:
       return color
   return TASK_COLORS[int(preferred_index) % len(TASK_COLORS)]
-
-
-def upsert_intent_segment(session_dir: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
-  session = load_recording_session(session_dir)
-  step_count = len(tuple(iter_recording_steps(session_dir)))
-  start_step = int(payload["start_step"])
-  end_step = int(payload["end_step"])
-  if start_step < 0 or end_step <= start_step or end_step > step_count:
-    raise ValueError("intent range must satisfy 0 <= start < end <= step_count")
-  text = str(payload.get("text", "")).strip()
-  if not text:
-    raise ValueError("intent text cannot be empty")
-  existing = list(session.get("intent_segments", []))
-  intent_id = f"intent_{len(existing) + 1:06d}"
-  existing.append(
-    {
-      "intent_id": intent_id,
-      "start_step": start_step,
-      "end_step": end_step,
-      "text": text,
-      "source": str(payload.get("source", "human")),
-      "confidence": float(payload.get("confidence", 1.0)),
-      "notes": str(payload.get("notes", "")),
-    }
-  )
-  session["intent_segments"] = sorted(existing, key=lambda item: (int(item["start_step"]), int(item["end_step"])))
-  _write_session(session_dir, session)
-  return session["intent_segments"][-1]
-
-
-def remove_intent_ranges(session_dir: Path, ranges: Sequence[tuple[int, int]]) -> None:
-  if not ranges:
-    return
-  session = load_recording_session(session_dir)
-  output = []
-  for segment in session.get("intent_segments", []):
-    remaining = [(int(segment["start_step"]), int(segment["end_step"]))]
-    for remove_start, remove_end in ranges:
-      next_remaining: list[tuple[int, int]] = []
-      for start, end in remaining:
-        if end <= remove_start or start >= remove_end:
-          next_remaining.append((start, end))
-          continue
-        if start < remove_start:
-          next_remaining.append((start, remove_start))
-        if remove_end < end:
-          next_remaining.append((remove_end, end))
-      remaining = next_remaining
-    for start, end in remaining:
-      if end <= start:
-        continue
-      output.append({**segment, "start_step": start, "end_step": end})
-  session["intent_segments"] = _renumber_intent_ranges(output)
-  _write_session(session_dir, session)
 
 
 def intent_text_presets_from_session(session: Mapping[str, Any]) -> list[str]:
@@ -4711,15 +4660,6 @@ def _renumber_task_ranges(ranges: Sequence[Mapping[str, Any]]) -> list[dict[str,
     segment["user_instruction"] = str(segment.get("user_instruction", ""))
     segment["notes"] = str(segment.get("notes", ""))
     output.append(segment)
-  return output
-
-
-def _renumber_intent_ranges(ranges: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-  ordered = sorted((dict(item) for item in ranges), key=lambda item: (int(item["start_step"]), int(item["end_step"])))
-  output = []
-  for index, item in enumerate(ordered, start=1):
-    item["intent_id"] = f"intent_{index:06d}"
-    output.append(item)
   return output
 
 

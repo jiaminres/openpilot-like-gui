@@ -25,13 +25,13 @@ def test_training_cli_defaults_match_confirmed_plan():
   assert config.sequence.micro_batch_size == 1
   assert config.max_resident_parameter_gb == 0.0
   assert config.pinned_frozen_parameter_gb == 60.0
-  assert args.metrics_jsonl is None
-  assert args.debug_profile is False
+  assert config.metrics_jsonl is None
   assert config.debug_profile is False
-  assert args.profile_steps == 3
   assert config.profile_steps == 3
-  assert args.full_save_interval_steps == 100
-  assert args.qat_routed_experts is False
+  assert config.full_save_interval_steps == 100
+  assert config.qat_routed_experts is False
+  assert config.session_dirs == ()
+  assert config.supervision_policy == cli.SUPERVISION_POLICY_ALL
 
 
 def test_training_cli_requires_session_dir_for_production_train():
@@ -251,7 +251,7 @@ def test_qwen_production_session_train_uses_shared_master_store(monkeypatch, tmp
   monkeypatch.setattr(cli, "train_qwen_lora_resident_schedule", fake_train)
 
   cli._configure_training_logging(debug=config.debug_profile)
-  result = cli._run_qwen_production_session_train_locked(args, config)
+  result = cli._run_qwen_production_session_train_locked(config)
 
   output = capsys.readouterr().out
   assert result == 0
@@ -323,7 +323,7 @@ def test_qwen_production_session_train_passes_resident_parameter_limit(monkeypat
   monkeypatch.setattr(cli, "train_qwen_lora_resident_schedule", fake_train)
 
   cli._configure_training_logging(debug=config.debug_profile)
-  result = cli._run_qwen_production_session_train_locked(args, config)
+  result = cli._run_qwen_production_session_train_locked(config)
 
   output = capsys.readouterr().out
   assert result == 0
@@ -380,7 +380,7 @@ def test_qwen_production_session_train_resumes_from_current_epoch_step(monkeypat
   monkeypatch.setattr(cli, "train_qwen_lora_resident_schedule", fake_train)
 
   cli._configure_training_logging(debug=config.debug_profile)
-  result = cli._run_qwen_production_session_train_locked(args, config)
+  result = cli._run_qwen_production_session_train_locked(config)
 
   assert result == 0
   assert captured["epoch_steps"] == 12
@@ -433,7 +433,7 @@ def test_qwen_production_session_train_noops_when_target_epoch_already_complete(
   )
 
   cli._configure_training_logging(debug=config.debug_profile)
-  result = cli._run_qwen_production_session_train_locked(args, config)
+  result = cli._run_qwen_production_session_train_locked(config)
 
   output = capsys.readouterr().out
   assert result == 0
@@ -487,7 +487,7 @@ def test_qwen_production_session_train_normalizes_resume_step_when_session_combo
   monkeypatch.setattr(cli, "train_qwen_lora_resident_schedule", fake_train)
 
   cli._configure_training_logging(debug=config.debug_profile)
-  result = cli._run_qwen_production_session_train_locked(args, config)
+  result = cli._run_qwen_production_session_train_locked(config)
 
   output = capsys.readouterr().out
   assert result == 0
@@ -535,7 +535,7 @@ def test_qwen_production_session_train_requires_cache_state_for_mid_epoch_resume
   )
 
   try:
-    cli._run_qwen_production_session_train_locked(args, config)
+    cli._run_qwen_production_session_train_locked(config)
   except RuntimeError as exc:
     assert "lacks qwen continuous cache state" in str(exc)
   else:
@@ -580,7 +580,7 @@ def test_qwen_production_session_train_passes_micro_batch_size(monkeypatch, tmp_
   monkeypatch.setattr(cli, "train_qwen_lora_resident_schedule", fake_train)
 
   cli._configure_training_logging(debug=config.debug_profile)
-  result = cli._run_qwen_production_session_train_locked(args, config)
+  result = cli._run_qwen_production_session_train_locked(config)
 
   assert result == 0
   assert captured["cycler_kwargs"]["micro_batch_size"] == 2
@@ -622,7 +622,7 @@ def test_qwen_production_session_train_omits_static_resource_profile(monkeypatch
   )
 
   cli._configure_training_logging(debug=config.debug_profile)
-  result = cli._run_qwen_production_session_train_locked(args, config)
+  result = cli._run_qwen_production_session_train_locked(config)
 
   output = capsys.readouterr().out
   assert result == 0
@@ -672,7 +672,7 @@ def test_qwen_production_session_train_does_not_save_epoch_artifact(monkeypatch,
   monkeypatch.setattr(cli, "_save_production_session_artifact", fake_save)
 
   cli._configure_training_logging(debug=config.debug_profile)
-  result = cli._run_qwen_production_session_train_locked(args, config)
+  result = cli._run_qwen_production_session_train_locked(config)
 
   output = capsys.readouterr().out
   assert result == 0
@@ -723,7 +723,7 @@ def test_qwen_production_session_train_fixed_step_callback_saves_step_artifact(m
   monkeypatch.setattr(cli, "prune_previous_verified_step_checkpoints", lambda output_dir, *, keep: pruned.append((output_dir, keep)) or ())
 
   cli._configure_training_logging(debug=config.debug_profile)
-  result = cli._run_qwen_production_session_train_locked(args, config)
+  result = cli._run_qwen_production_session_train_locked(config)
 
   output = capsys.readouterr().out
   assert result == 0

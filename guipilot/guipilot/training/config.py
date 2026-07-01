@@ -3,8 +3,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from guipilot.data import SequencePackingConfig
+from guipilot.data import SequencePackingConfig, SUPERVISION_POLICIES, SUPERVISION_POLICY_ALL
 from guipilot.models.qwen_gui_vla import DEFAULT_QWEN36_LOCAL_PATH
+from guipilot.models.qwen_lora import DEFAULT_QWEN36_QKV_LORA_RANK
 from guipilot.training.schedule import TrainingScheduleConfig
 
 
@@ -21,6 +22,28 @@ class TrainingRuntimeConfig:
   sequence: SequencePackingConfig = SequencePackingConfig()
   # output_dir 是训练指标、checkpoint 和导出权重的默认写入根目录。
   output_dir: Path = Path("outputs") / "train"
+  # device 是训练目标设备，生产演示默认使用 cuda，测试可显式切到 cpu。
+  device: str = "cuda"
+  # session_dirs 是生产训练唯一数据源，按传入顺序构造 session cycler。
+  session_dirs: tuple[Path, ...] = ()
+  # supervision_policy 控制 session 中哪些 turn 会产生监督样本。
+  supervision_policy: str = SUPERVISION_POLICY_ALL
+  # target_epochs 是本次训练希望累计完成的 session epoch 数。
+  target_epochs: int = 1
+  # max_steps 限制当前进程最多执行多少 step；0 表示按 epoch 计划跑完。
+  max_steps: int = 10
+  # learning_rate 是 resident LoRA/非主干 CPU AdamW 的学习率。
+  learning_rate: float = 1e-3
+  # lora_rank 控制 Qwen 文本 qkv LoRA adapter 的低秩宽度。
+  lora_rank: int = DEFAULT_QWEN36_QKV_LORA_RANK
+  # full_save_interval_steps 控制每隔多少 step 保存一次完整可恢复 artifact。
+  full_save_interval_steps: int = 100
+  # qat_routed_experts 显式启用 routed expert QAT 后处理。
+  qat_routed_experts: bool = False
+  # continuous_cache_block_size_tokens 是 full attention KV cache 的 block 粒度。
+  continuous_cache_block_size_tokens: int = 128
+  # metrics_jsonl 是 step 指标输出文件；None 时使用 output_dir 下的默认路径。
+  metrics_jsonl: Path | None = None
   # max_resident_parameter_gb 表示 GPU 可同时驻留的冻结主干参数上限；生产训练必须传入正数。
   max_resident_parameter_gb: float = 0.0
   # pinned_frozen_parameter_gb 表示最多把多少冻结主干 CPU 参数转成 pinned host 内存。
@@ -48,4 +71,36 @@ class TrainingRuntimeConfig:
     # profile_steps 不能为负；0 表示开启 DEBUG 日志但不采集 step 阶段耗时。
     if self.profile_steps < 0:
       # 负数没有可解释的 step profile 范围。
-      raise ValueError("profile_steps cannot be negative")
+      raise ValueError("profile-steps cannot be negative")
+    # 生产训练设备只支持 cuda/cpu 两种入口值。
+    if self.device not in {"cuda", "cpu"}:
+      # 非法设备应在构造 runtime 前暴露。
+      raise ValueError("device must be 'cuda' or 'cpu'")
+    # 监督策略必须来自 session_training.py 的固定集合。
+    if self.supervision_policy not in SUPERVISION_POLICIES:
+      # 非法策略会导致 session 样本筛选语义不明确。
+      raise ValueError(f"unsupported supervision_policy: {self.supervision_policy}")
+    # target_epochs 至少为 1，生产训练不能声明 0 轮 epoch。
+    if self.target_epochs <= 0:
+      # 0 或负数 epoch 没有训练目标语义。
+      raise ValueError("target-epochs must be positive")
+    # max_steps 允许 0 表示不额外限制，负数没有可解释语义。
+    if self.max_steps < 0:
+      # 负 step 会破坏剩余步数计算。
+      raise ValueError("max-steps cannot be negative")
+    # LoRA rank 必须为正，否则 qkv adapter 没有可训练参数。
+    if self.lora_rank <= 0:
+      # rank<=0 会使 LoRA 路径静默失效。
+      raise ValueError("lora-rank must be positive")
+    # full_save_interval_steps 小于 0 会破坏保存边界计算。
+    if self.full_save_interval_steps < 0:
+      # 负保存间隔无法映射到 step 边界。
+      raise ValueError("full-save-interval-steps cannot be negative")
+    # continuous cache block 必须能容纳至少一个 token。
+    if self.continuous_cache_block_size_tokens <= 0:
+      # 0 token block 无法创建 KV cache。
+      raise ValueError("continuous-cache-block-size-tokens must be positive")
+    # 非 dry-run 必须有 session 数据源。
+    if not self.dry_run and not self.session_dirs:
+      # 没有 session 时无法构造生产训练 batch。
+      raise ValueError("production training requires one or more --session-dir")

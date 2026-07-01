@@ -22,7 +22,7 @@ from guipilot.data import (
   inspect_session_training_sequence,
 )
 from guipilot.capture import QWEN_NATIVE_IMAGE_TOKEN_ID
-from guipilot.inference.prompt import GUI_FRAME_MEMORY_PAD
+from guipilot.inference.prompt import GUI_FRAME_MEMORY_PAD, GUI_TASK_BEGIN
 from guipilot.models.gui_tokens import INTENTION_BEGIN_TOKEN_ID, INTENTION_END_TOKEN_ID
 
 
@@ -281,6 +281,44 @@ def test_session_training_history_is_interleaved_before_current_observation(tmp_
   assert context.index(GUI_FRAME_MEMORY_PAD) < context.index(QWEN_VISION_START_TOKEN_ID)
   for token_id in samples[0].target_ids:
     assert token_id in context
+
+
+def test_session_training_stream_context_inserts_task_only_on_task_boundary(tmp_path):
+  session_dir = _write_session(tmp_path / "session", steps=5)
+  payload = load_recording_session(session_dir)
+  payload["task_segments"] = [
+    {
+      "task_id": "task_000001",
+      "start_step": 0,
+      "end_step": 2,
+      "user_instruction": "任务一",
+      "status": "achieved",
+      "color": "#2F80ED",
+      "notes": "",
+    },
+    {
+      "task_id": "task_000002",
+      "start_step": 2,
+      "end_step": 5,
+      "user_instruction": "任务二",
+      "status": "achieved",
+      "color": "#27AE60",
+      "notes": "",
+    },
+  ]
+  (session_dir / "session.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+  samples = build_session_training_samples(
+    [session_dir],
+    tokenizer=DeterministicTextTokenizer(),
+    config=SessionTrainingBuildConfig(max_context_tokens=4096),
+  )
+  boundary_sample = samples[2]
+
+  assert boundary_sample.turn.source_step == 2
+  assert boundary_sample.context_ids.count(GUI_TASK_BEGIN) == 2
+  assert _subsequence(boundary_sample.context_ids, samples[0].target_ids)
+  assert _subsequence(boundary_sample.context_ids, samples[1].target_ids)
 
 
 def test_session_training_continuous_suffix_batch_keeps_current_image_and_drops_history(tmp_path):

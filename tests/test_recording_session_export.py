@@ -103,9 +103,74 @@ def test_input_state_target_action_token_ids_can_emit_relative_mouse():
   parsed = parse_gui_action_tokens(target_ids, strict=True)
 
   assert parsed.steps[0].mode == "relative_mouse"
-  assert parsed.steps[0].dx_units == 28
-  assert parsed.steps[0].dy_units == -22
+  assert parsed.steps[0].dx_units == 19
+  assert parsed.steps[0].dy_units == -15
   assert parsed.steps[0].key_down_ids == (7,)
+  assert parsed.steps[0].mouse_buttons_down == ("left",)
+
+
+def test_input_state_target_action_token_ids_omits_mouse_position_for_keyboard_only_step():
+  target_ids = input_state_target_action_token_ids(
+    {
+      "keys_down": ["KEY_H"],
+      "mouse_buttons_down": [],
+      "cursor": {
+        "x": 700,
+        "y": 700,
+        "reference_width": 1500,
+        "reference_height": 1500,
+      },
+    },
+    current_input_state={
+      "cursor": {
+        "x": 700,
+        "y": 700,
+        "reference_width": 1500,
+        "reference_height": 1500,
+      }
+    },
+    dt_ms=50,
+    action_space="absolute_pointer",
+  )
+
+  parsed = parse_gui_action_tokens(target_ids, strict=True)
+
+  assert parsed.steps[0].mode is None
+  assert parsed.steps[0].abs_x_bin is None
+  assert parsed.steps[0].abs_y_bin is None
+  assert parsed.steps[0].key_down_ids == (7,)
+  assert parsed.steps[0].mouse_buttons_down == ()
+
+
+def test_input_state_target_action_token_ids_keeps_mouse_position_when_button_held():
+  target_ids = input_state_target_action_token_ids(
+    {
+      "keys_down": [],
+      "mouse_buttons_down": ["MOUSE_LEFT"],
+      "cursor": {
+        "x": 700,
+        "y": 700,
+        "reference_width": 1500,
+        "reference_height": 1500,
+      },
+    },
+    current_input_state={
+      "cursor": {
+        "x": 700,
+        "y": 700,
+        "reference_width": 1500,
+        "reference_height": 1500,
+      }
+    },
+    dt_ms=50,
+    action_space="absolute_pointer",
+  )
+
+  parsed = parse_gui_action_tokens(target_ids, strict=True)
+
+  assert parsed.steps[0].mode == "absolute_pointer"
+  assert parsed.steps[0].abs_x_bin is not None
+  assert parsed.steps[0].abs_y_bin is not None
   assert parsed.steps[0].mouse_buttons_down == ("left",)
 
 

@@ -159,7 +159,7 @@ class SessionTrainingTurn:
 class SessionTrainingSample:
     # turn 保存该样本对应的原始 transition 元数据。
     turn: SessionTrainingTurn
-    # context_ids 是输入模型的上下文 token，包含 system/user/history/current observation/assistant start。
+    # context_ids 是输入模型的上下文 token，包含流式 system/task/history/current observation/assistant start。
     context_ids: tuple[int, ...]
     # target_ids 是当前 assistant 监督输出，包含意图标签、action token 和 im_end。
     target_ids: tuple[int, ...]
@@ -229,7 +229,7 @@ class SessionTrainingBuildConfig:
     # supervision_policy 控制 all 或 keyframes 两种样本生成策略。
     supervision_policy: str = SUPERVISION_POLICY_ALL
 
-    # system_prompt 是每个样本固定保留的 system role 文本。
+    # system_prompt 是每个 session 流式上下文起点的 system role 文本。
     system_prompt: str = DEFAULT_SYSTEM_PROMPT
 
     # history_frame_height 是历史帧解码后 resize 高度。
@@ -469,10 +469,32 @@ class DeterministicTextTokenizer:
 class _HistoryContextEntry:
     # ids 是该历史 turn 写入文本上下文的 token 序列。
     ids: tuple[int, ...]
-    # frame_pair 是 openpilot_like 历史视觉编码需要的 previous/current 帧路径。
-    frame_pair: tuple[str, str]
-    # frame_index 是该历史条目对应的 source_step。
-    frame_index: int
+    # frame_pair 只有历史 observation/action 条目才有；system/task 文本消息没有视觉帧对。
+    frame_pair: tuple[str, str] | None = None
+    # frame_index 是历史 observation/action 条目对应的 source_step；纯文本消息为 None。
+    frame_index: int | None = None
+
+
+def visual_history_from_entries(
+        entries: Sequence[_HistoryContextEntry],
+) -> tuple[tuple[tuple[str, str], ...], tuple[int, ...]]:
+    # pairs 保存 retained history 中真正对应 openpilot_like 视觉 memory 的帧对。
+    pairs: list[tuple[str, str]] = []
+
+    # indices 保存 pairs 对应的 source_step，用于视觉 memory 位置编码。
+    indices: list[int] = []
+
+    # system/task 等纯文本 history entry 没有 frame_pair，不参与视觉 memory。
+    for entry in entries:
+        if entry.frame_pair is None:
+            continue
+        if entry.frame_index is None:
+            raise ValueError("visual history entry must include frame_index")
+        pairs.append(entry.frame_pair)
+        indices.append(int(entry.frame_index))
+
+    # 返回不可变视觉历史元数据。
+    return tuple(pairs), tuple(indices)
 
 
 def inspect_session_training_sequence(session_dirs: Sequence[str | Path]) -> SessionTrainingSummary:
@@ -563,6 +585,7 @@ def build_session_training_samples(
         config: SessionTrainingBuildConfig = SessionTrainingBuildConfig(),
         limit: int | None = None,
 ) -> tuple[SessionTrainingSample, ...]:
+    # ------------------------------- 校验配置与输入目录 -------------------------------
     # 校验构造配置，保证上下文长度、历史比例和监督策略合法。
     config.validate()
 
@@ -574,6 +597,7 @@ def build_session_training_samples(
     # 校验并标准化 session 目录。
     dirs = validate_session_dirs(session_dirs)
 
+    # ------------------------------- 读取 transition turns -------------------------------
     # 从 steps.jsonl/session.json 读取所有 transition turn。
     turns, _boundaries = load_turns(dirs)
 
@@ -587,11 +611,16 @@ def build_session_training_samples(
         # 直接失败，让 GUI/CLI 给用户明确提示。
         raise ValueError("selected sessions contain no trainable turns")
 
+    # ------------------------------- 初始化 tokenizer 与系统上下文 -------------------------------
     # tokenizer 为空时使用确定性测试 tokenizer。
     text_tokenizer = tokenizer or DeterministicTextTokenizer()
 
-    # system_message_ids 固定保留在每个样本开头。
-    system_message_ids = message_ids(text_tokenizer, "system", encode_text(text_tokenizer, config.system_prompt))
+    # system_message_ids 只在每个 session 流式上下文起点写入一次。
+    system_message_ids = message_ids(
+        text_tokenizer,
+        "system",
+        encode_text(text_tokenizer, config.system_prompt)
+    )
 
     # samples 累积最终可训练样本。
     samples: list[SessionTrainingSample] = []
@@ -599,19 +628,38 @@ def build_session_training_samples(
     # history_entries 保存已经发生的历史 observation + assistant 输出。
     history_entries: list[_HistoryContextEntry] = []
 
+    # active_session_index 记录当前流式上下文属于哪个 session；切换 session 时要重置上下文。
+    active_session_index: int | None = None
+
+    # active_task_text 记录当前流式上下文最后一次写入的 task 文本。
+    active_task_text: str | None = None
+
+    # ------------------------------- 按时间顺序构造训练样本 -------------------------------
     # 逐个 turn 构造样本；即使 turn 不监督，也会追加进历史上下文。
     for turn in turns:
-        # task_message_ids 是当前 user task，上下文截断时固定保留。
-        task_message_ids = message_ids(text_tokenizer, "user", task_content_ids(text_tokenizer, turn.task_text))
+        # ------------------------------- 维护 session/task 流式前缀 -------------------------------
+        # 新 session 不能复用上一个 session 的历史，先清空历史并写入一次 system message。
+        if active_session_index != int(turn.session_index):
+            history_entries = [_HistoryContextEntry(ids=tuple(system_message_ids))]
+            active_session_index = int(turn.session_index)
+            active_task_text = None
 
+        # task 只在任务文本变化时写入一次，避免每个 step 重复 user task。
+        if active_task_text != turn.task_text:
+            history_entries.append(
+                _HistoryContextEntry(
+                    ids=message_ids(text_tokenizer, "user", task_content_ids(text_tokenizer, turn.task_text)),
+                )
+            )
+            active_task_text = turn.task_text
+
+        # ------------------------------- 构造当前 turn 的文本与目标 token -------------------------------
         # target_ids 是当前 assistant 输出：可选意图标签 + action token + im_end。
         target_ids = assistant_target_ids(text_tokenizer, turn.assistant_intent_text, turn.action_token_ids)
 
         # 根据监督策略判断当前 turn 是否要产生训练样本。
         if turn_emits_training_sample(turn, config.supervision_policy):
-            # base_context 固定包含 system 和当前 user task。
-            base_context = tuple(system_message_ids) + tuple(task_message_ids)
-
+            # ------------------------------- 拼接并截断上下文 -------------------------------
             # current_suffix_ids 是当前 observation 图像块和 assistant role start。
             current_suffix_ids = message_ids(
                 text_tokenizer,
@@ -621,18 +669,20 @@ def build_session_training_samples(
 
             # 在 max_context_tokens 内保留固定上下文、近端历史和当前 observation。
             retained_context, retained_entries = truncate_context_with_history_entries(
-                base_context_ids=base_context,
+                base_context_ids=(),
                 history_entries=tuple(history_entries),
                 current_suffix_ids=current_suffix_ids,
                 max_context_tokens=max(1, config.max_context_tokens - len(target_ids)),
                 history_context_ratio=config.history_context_ratio,
             )
 
-            # retained_pairs 与保留下来的历史 token 对齐，用于加载历史视觉 memory。
-            retained_pairs = tuple(entry.frame_pair for entry in retained_entries)
+            # retained_pairs/indices 只提取 retained history 中带视觉帧对的条目。
+            retained_pairs, retained_indices = visual_history_from_entries(retained_entries)
 
-            # retained_indices 保存保留历史对应的 source_step。
-            retained_indices = tuple(entry.frame_index for entry in retained_entries)
+            # 关闭历史视觉时不向 batch 暴露任何 openpilot_like history 元数据。
+            if not config.include_history_visual_memory:
+                retained_pairs = ()
+                retained_indices = ()
 
             # current_context_suffix_token_count 是当前 Qwen native observation + assistant start 长度。
             current_context_suffix_token_count = len(current_suffix_ids)
@@ -643,6 +693,7 @@ def build_session_training_samples(
             # continuous_suffix_token_count 是本样本需要私有前向的 suffix 长度。
             continuous_suffix_token_count = current_context_suffix_token_count + len(target_ids)
 
+            # ------------------------------- 写入监督样本 -------------------------------
             # 生成一个训练样本；历史视觉可按配置关闭但历史文本仍保留。
             samples.append(
                 SessionTrainingSample(
@@ -660,6 +711,7 @@ def build_session_training_samples(
                 )
             )
 
+        # ------------------------------- 回写历史上下文 -------------------------------
         # 无论当前 turn 是否监督，都要把它写入历史，保证后续上下文完整。
         if config.include_history_visual_memory:
             # 历史条目包含压缩视觉占位 observation、assistant role start 和 target 输出。
@@ -682,11 +734,10 @@ def build_session_training_samples(
             history_entries.append(
                 _HistoryContextEntry(
                     ids=message_start_ids(text_tokenizer, "assistant") + target_ids,
-                    frame_pair=("", ""),
-                    frame_index=turn.source_step,
                 )
             )
 
+    # ------------------------------- 校验并返回样本 -------------------------------
     # 过滤后仍没有样本时，说明 keyframe 策略或训练标注让本次选择无监督样本。
     if not samples:
         # 错误信息包含策略名，便于用户在 GUI 调整设置。
@@ -926,12 +977,16 @@ def supervision_keyframe_for_transition(
 ) -> tuple[bool, str]:
     # reasons 收集当前 transition 作为 keyframe 的原因。
     reasons: list[str] = []
+
     # current_keys 是当前 step 按下的键集合。
     current_keys = input_state_set(current_input_state, "keys_down")
+
     # target_keys 是下一 step 按下的键集合。
     target_keys = input_state_set(target_input_state, "keys_down")
+
     # current_buttons 是当前 step 鼠标按键集合。
     current_buttons = input_state_set(current_input_state, "mouse_buttons_down")
+
     # target_buttons 是下一 step 鼠标按键集合。
     target_buttons = input_state_set(target_input_state, "mouse_buttons_down")
 
@@ -939,26 +994,32 @@ def supervision_keyframe_for_transition(
     if target_keys - current_keys:
         # 记录按键按下事件。
         reasons.append("key_press")
+
     # current 中消失的键表示 key release 边界。
     if current_keys - target_keys:
         # 记录按键释放事件。
         reasons.append("key_release")
+
     # target 新增的鼠标按键表示 mouse press 边界。
     if target_buttons - current_buttons:
         # 记录鼠标按下事件。
         reasons.append("mouse_press")
+
     # current 中消失的鼠标按键表示 mouse release 边界。
     if current_buttons - target_buttons:
         # 记录鼠标释放事件。
         reasons.append("mouse_release")
+
     # 人工语义边界也可以把当前 transition 提升为 keyframe。
     if semantic_keyframe_reason:
         # 追加语义边界原因，例如 frame_intent/task_boundary。
         reasons.append(semantic_keyframe_reason)
+
     # 没有任何边界原因时，当前 transition 是 buffer 帧。
     if not reasons:
         # 返回 False，并标记为 buffer，表示可进入历史但默认不监督。
         return False, "buffer"
+
     # 返回 True 和拼接后的边界原因。
     return True, "+".join(reasons)
 
@@ -1092,6 +1153,7 @@ def resolve_assistant_intent_text(session: Mapping[str, Any], step_index: int) -
 def load_turns(
         session_dirs: tuple[Path, ...],
 ) -> tuple[tuple[SessionTrainingTurn, ...], tuple[SessionBoundary, ...]]:
+    # ------------------------------- 初始化拼接状态 -------------------------------
     # turns 累积所有 session 拼接后的 transition。
     turns: list[SessionTrainingTurn] = []
 
@@ -1104,6 +1166,7 @@ def load_turns(
     # sequence_index 是拼接长序列中的 transition 序号。
     sequence_index = 0
 
+    # ------------------------------- 逐个读取 session -------------------------------
     # 按用户选择顺序读取多个 session。
     for session_index, session_dir in enumerate(session_dirs):
         # session 保存任务段、单帧覆盖、训练有效性和 action space 配置。
@@ -1135,9 +1198,9 @@ def load_turns(
         # resolved_action_space 决定动作 token 使用绝对坐标还是其他空间。
         resolved_action_space = resolve_action_space(session)
 
+        # ------------------------------- 构造 current -> target transition -------------------------------
         # 相邻 step 组成一个训练 turn：current observation -> target action。
         for current, target in zip(steps, steps[1:]):
-
             # step_index 是 current 的原始 step 下标。
             step_index = int(current["step_index"])
 
@@ -1156,9 +1219,6 @@ def load_turns(
             # assistant_intent_text 是当前 action 前的意图文本。
             assistant_intent_text = resolve_assistant_intent_text(session, step_index)
 
-            # semantic_reason 来自意图/任务边界和单帧意图标注。
-            semantic_reason = semantic_keyframe_reason(session, step_index)
-
             # action_ids 描述 current input_state 到 target input_state 的 GUI 操作。
             action_ids = input_state_target_action_token_ids(
                 target["input_state"],
@@ -1167,6 +1227,10 @@ def load_turns(
                 action_space=resolved_action_space,
             )
 
+            # ------------------------------- 计算监督边界 -------------------------------
+            # semantic_reason 记录当前帧是否任务边界或标注帧。
+            semantic_reason = semantic_keyframe_reason(session, step_index)
+
             # keyframe 标记当前 transition 是否是边缘监督点。
             keyframe, keyframe_reason = supervision_keyframe_for_transition(
                 current_input_state=current["input_state"],
@@ -1174,6 +1238,7 @@ def load_turns(
                 semantic_keyframe_reason=semantic_reason,
             )
 
+            # ------------------------------- 写入训练 turn -------------------------------
             # 创建训练 turn，后续 sample 构造会决定是否监督该 turn。
             turns.append(
                 SessionTrainingTurn(
@@ -1204,6 +1269,7 @@ def load_turns(
             # 拼接时间轴按当前 transition 的 dt 前进。
             sequence_position_ms += dt_ms
 
+        # ------------------------------- 记录 session 边界 -------------------------------
         # 当前 session 处理完后记录它在拼接序列中的边界。
         boundaries.append(
             SessionBoundary(
@@ -1217,6 +1283,7 @@ def load_turns(
             )
         )
 
+    # ------------------------------- 返回不可变结果 -------------------------------
     # 返回不可变 turn 列表和 session boundary 列表。
     return tuple(turns), tuple(boundaries)
 

@@ -7,10 +7,24 @@ from typing import Iterable
 GUI_BASE_TOKEN_ID = 248_320
 
 # GUI_TOKEN_COUNT 是本文件额外追加的 GUI token 总数；修改任何分段都必须同步它。
-GUI_TOKEN_COUNT = 4_580
+GUI_TOKEN_COUNT = 4_582
 
 # FINAL_VOCAB_SIZE 是 Qwen + GUI 扩展后的最终 embedding/lm_head 词表大小。
 FINAL_VOCAB_SIZE = GUI_BASE_TOKEN_ID + GUI_TOKEN_COUNT
+
+# Qwen chat 模板的 role 开始 token。
+QWEN_IM_START_TOKEN_ID = 248_045
+# Qwen chat 模板的 role 结束 token。
+QWEN_IM_END_TOKEN_ID = 248_046
+# Qwen 原生视觉块开始 token。
+QWEN_VISION_START_TOKEN_ID = 248_053
+# Qwen 原生视觉块结束 token。
+QWEN_VISION_END_TOKEN_ID = 248_054
+# Qwen 原生图像占位 token。
+QWEN_NATIVE_IMAGE_TOKEN_ID = 248_056
+# Qwen 默认 tool role 会被 chat template 渲染成 user message 内的 tool_response 块。
+QWEN_TOOL_RESPONSE_BEGIN_TEXT = "<tool_response>\n"
+QWEN_TOOL_RESPONSE_END_TEXT = "\n</tool_response>"
 
 # intention token 包住 action 前的意图文本，训练时用于显式监督模型先描述意图。
 INTENTION_BEGIN_TOKEN = "<intention>"
@@ -38,13 +52,38 @@ GUI_DY_OFFSET_START = 3_215
 GUI_WHEEL_X_OFFSET_START = 4_239
 GUI_WHEEL_Y_OFFSET_START = 4_304
 GUI_DT_OFFSET_START = 4_369
-GUI_RESERVED_OFFSET_START = 4_380
+GUI_INTENTION_OFFSET_START = 4_380
+GUI_RESERVED_OFFSET_START = 4_382
 
-# intention token 放在 reserved 段开头，固定 offset 方便训练/推理直接引用 token id。
-INTENTION_BEGIN_OFFSET = GUI_RESERVED_OFFSET_START
-INTENTION_END_OFFSET = GUI_RESERVED_OFFSET_START + 1
+# intention token 是正式协议段，不占用 reserved 段。
+INTENTION_BEGIN_OFFSET = GUI_INTENTION_OFFSET_START
+INTENTION_END_OFFSET = GUI_INTENTION_OFFSET_START + 1
 INTENTION_BEGIN_TOKEN_ID = GUI_BASE_TOKEN_ID + INTENTION_BEGIN_OFFSET
 INTENTION_END_TOKEN_ID = GUI_BASE_TOKEN_ID + INTENTION_END_OFFSET
+GUI_TASK_BEGIN_TOKEN_ID = GUI_BASE_TOKEN_ID + GUI_TASK_BEGIN_OFFSET
+GUI_TASK_END_TOKEN_ID = GUI_BASE_TOKEN_ID + GUI_TASK_END_OFFSET
+GUI_VISUAL_MEMORY_BEGIN_TOKEN_ID = GUI_BASE_TOKEN_ID + GUI_VISUAL_MEMORY_BEGIN_OFFSET
+GUI_VISUAL_MEMORY_END_TOKEN_ID = GUI_BASE_TOKEN_ID + GUI_VISUAL_MEMORY_END_OFFSET
+GUI_ACTION_STEP_BEGIN_TOKEN_ID = GUI_BASE_TOKEN_ID + GUI_ACTION_STEP_BEGIN_OFFSET
+GUI_ACTION_STEP_END_TOKEN_ID = GUI_BASE_TOKEN_ID + GUI_ACTION_STEP_END_OFFSET
+GUI_FRAME_MEMORY_PAD_ID = GUI_BASE_TOKEN_ID + GUI_FRAME_MEMORY_PAD_OFFSET
+
+SEQUENCE_MARKER_NAMES = {
+    QWEN_IM_START_TOKEN_ID: "<|im_start|>",
+    QWEN_IM_END_TOKEN_ID: "<|im_end|>",
+    QWEN_VISION_START_TOKEN_ID: "<|vision_start|>",
+    QWEN_VISION_END_TOKEN_ID: "<|vision_end|>",
+    QWEN_NATIVE_IMAGE_TOKEN_ID: "<|image_pad|>",
+    GUI_TASK_BEGIN_TOKEN_ID: "<|gui_task_begin|>",
+    GUI_TASK_END_TOKEN_ID: "<|gui_task_end|>",
+    GUI_VISUAL_MEMORY_BEGIN_TOKEN_ID: "<|gui_visual_memory_begin|>",
+    GUI_VISUAL_MEMORY_END_TOKEN_ID: "<|gui_visual_memory_end|>",
+    GUI_FRAME_MEMORY_PAD_ID: "<|gui_frame_memory_pad|>",
+    INTENTION_BEGIN_TOKEN_ID: "<intention>",
+    INTENTION_END_TOKEN_ID: "</intention>",
+    GUI_ACTION_STEP_BEGIN_TOKEN_ID: "<|gui_action_step_begin|>",
+    GUI_ACTION_STEP_END_TOKEN_ID: "<|gui_action_step_end|>",
+}
 
 # 结构 token 必须保持当前顺序；parser/decoder 会按固定 offset 读取 step 边界。
 STRUCTURE_TOKENS: tuple[str, ...] = (
@@ -92,10 +131,6 @@ DT_TOKENS: tuple[str, ...] = (
     "<|gui_dt_500ms|>",
 )
 
-# frame memory pad 的固定 id 由 qwen_gui_vla.py 用来定位并替换历史视觉 embedding。
-GUI_FRAME_MEMORY_PAD_ID = GUI_BASE_TOKEN_ID + GUI_FRAME_MEMORY_PAD_OFFSET
-
-
 @dataclass(frozen=True, slots=True)
 class GuiTokenRange:
     """描述 GUI 词表中一段连续 offset 区间。"""
@@ -123,6 +158,23 @@ class GuiTokenRange:
         return GUI_BASE_TOKEN_ID + self.end_offset
 
 
+@dataclass(frozen=True, slots=True)
+class GuiTokenSpec:
+    """描述一个 GUI token 的完整人工可读映射。"""
+
+    # range_name 是 token 所属协议段，例如 structure/abs_x/reserved。
+    range_name: str
+
+    # offset 是相对 GUI_BASE_TOKEN_ID 的偏移。
+    offset: int
+
+    # token_id 是最终写入模型输入/输出序列的 id。
+    token_id: int
+
+    # token 是 tokenizer 中可读的特殊 token 字符串。
+    token: str
+
+
 # 分段表定义了 build_gui_added_tokens 的生成顺序，任何新增段都要同步维护测试。
 GUI_TOKEN_RANGES: tuple[GuiTokenRange, ...] = (
     # 0..6: 精简结构 token。
@@ -144,9 +196,23 @@ GUI_TOKEN_RANGES: tuple[GuiTokenRange, ...] = (
     GuiTokenRange("wheel_y", GUI_WHEEL_Y_OFFSET_START, 65),
     # 4369..4379: 时间间隔 bucket。
     GuiTokenRange("dt", GUI_DT_OFFSET_START, 11),
-    # 4380..4579: intention token 和未来扩展保留位。
+    # 4380..4381: intention 标签 token。
+    GuiTokenRange("intention", GUI_INTENTION_OFFSET_START, 2),
+    # 4382..4581: 未来扩展保留位。
     GuiTokenRange("reserved", GUI_RESERVED_OFFSET_START, 200),
 )
+
+
+def gui_token_range_name_for_offset(offset: int) -> str:
+    """返回指定 GUI offset 所属的协议段名称。"""
+
+    # ranges 是闭区间；命中后直接返回段名。
+    for token_range in GUI_TOKEN_RANGES:
+        if token_range.start_offset <= int(offset) <= token_range.end_offset:
+            return token_range.name
+
+    # 没有命中说明 offset 不属于当前 GUI token 表。
+    raise ValueError(f"GUI token offset has no range: {offset}")
 
 
 def gui_token_id(offset: int) -> int:
@@ -197,11 +263,11 @@ def build_gui_added_tokens() -> list[str]:
     # 4369..4379: 时间间隔 bucket。
     tokens.extend(DT_TOKENS)
 
-    # 4380..4381: intention 标签 token。
+    # 4380..4381: intention 标签 token，属于正式协议段，不占用 reserved。
     tokens.extend((INTENTION_BEGIN_TOKEN, INTENTION_END_TOKEN))
 
-    # 4382..4579: 保留 token，从 2 开始是因为 reserved 段前两位已经给 intention 使用。
-    tokens.extend(f"<|gui_reserved_{index:03d}|>" for index in range(2, 200))
+    # 4382..4581: 完整保留 200 个 reserved token，供后续协议扩展使用。
+    tokens.extend(f"<|gui_reserved_{index:03d}|>" for index in range(200))
 
     # 长度校验保护 offset 协议；一旦分段数量不匹配，启动/测试阶段直接失败。
     if len(tokens) != GUI_TOKEN_COUNT:
@@ -210,11 +276,33 @@ def build_gui_added_tokens() -> list[str]:
     return tokens
 
 
+def build_gui_token_specs() -> tuple[GuiTokenSpec, ...]:
+    """生成完整 GUI token 对照表：range/offset/token_id/token。"""
+
+    # 按 offset 顺序枚举 token，得到人工可查的稳定表。
+    return tuple(
+        GuiTokenSpec(
+            range_name=gui_token_range_name_for_offset(offset),
+            offset=offset,
+            token_id=GUI_BASE_TOKEN_ID + offset,
+            token=token,
+        )
+        for offset, token in enumerate(build_gui_added_tokens())
+    )
+
+
 def build_token_id_map() -> dict[str, int]:
     """构造 token 字符串到最终 token id 的映射。"""
 
     # enumerate offset 后加 GUI_BASE_TOKEN_ID，得到与 tokenizer 中一致的最终 id。
     return {token: GUI_BASE_TOKEN_ID + offset for offset, token in enumerate(build_gui_added_tokens())}
+
+
+def build_token_id_to_token_map() -> dict[int, str]:
+    """构造最终 token id 到 token 字符串的映射，方便人工查阅输出 id。"""
+
+    # token_id -> token 是 build_token_id_map 的反向可读索引。
+    return {spec.token_id: spec.token for spec in build_gui_token_specs()}
 
 
 def empty_intention_token_ids() -> tuple[int, int]:

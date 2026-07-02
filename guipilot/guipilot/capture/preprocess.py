@@ -6,9 +6,8 @@ import math
 
 import numpy as np
 
+from guipilot.models.gui_tokens import QWEN_NATIVE_IMAGE_TOKEN_ID
 
-# Qwen 原生视觉占位 token id，来自本地 Qwen 词表配置。
-QWEN_NATIVE_IMAGE_TOKEN_ID = 248_056
 
 
 @dataclass(frozen=True, slots=True)

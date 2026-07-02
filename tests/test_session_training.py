@@ -6,7 +6,6 @@ import numpy as np
 from guipilot.capture import GuiInputSnapshot, RecordingSessionWriter, load_recording_session
 from guipilot.actions.parser import GUI_ACTION_STEP_BEGIN, GUI_ACTION_STEP_END
 from guipilot.data import (
-  DeterministicTextTokenizer,
   QWEN_IM_END_TOKEN_ID,
   QWEN_IM_START_TOKEN_ID,
   QWEN_VISION_END_TOKEN_ID,
@@ -23,7 +22,27 @@ from guipilot.data import (
 )
 from guipilot.capture import QWEN_NATIVE_IMAGE_TOKEN_ID
 from guipilot.inference.prompt import GUI_FRAME_MEMORY_PAD, GUI_TASK_BEGIN
-from guipilot.models.gui_tokens import INTENTION_BEGIN_TOKEN_ID, INTENTION_END_TOKEN_ID
+from guipilot.models.gui_tokens import (
+  INTENTION_BEGIN_TOKEN_ID,
+  INTENTION_END_TOKEN_ID,
+  QWEN_TOOL_RESPONSE_BEGIN_TEXT,
+  QWEN_TOOL_RESPONSE_END_TEXT,
+)
+
+
+class DeterministicTextTokenizer:
+  """测试专用 tokenizer，生产包不再提供隐式 fallback。"""
+
+  def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+    # 测试 tokenizer 不自动注入特殊 token。
+    del add_special_tokens
+
+    # 空文本保持空 token 序列。
+    if not text:
+      return []
+
+    # 每个字符映射到稳定 id，保证测试不依赖 Qwen 词表文件。
+    return [1000 + (ord(char) % 60_000) for char in text]
 
 
 def test_session_training_reader_concatenates_sessions_and_masks_excluded_loss(tmp_path):
@@ -71,6 +90,20 @@ def test_session_training_reader_concatenates_sessions_and_masks_excluded_loss(t
   assert included_batch.image_grid_thw is not None
   assert included_batch.mm_token_type_ids is not None
   assert int((included_batch.mm_token_type_ids == 1).sum().item()) > 0
+
+
+def test_session_training_samples_require_explicit_tokenizer(tmp_path):
+  session_dir = _write_session(tmp_path / "session", steps=3)
+
+  try:
+    build_session_training_samples(
+      [session_dir],
+      config=SessionTrainingBuildConfig(max_context_tokens=1024),
+    )
+  except TypeError as exc:
+    assert "tokenizer" in str(exc)
+  else:
+    raise AssertionError("tokenizer must be required")
 
 
 def test_session_training_samples_keep_action_text_in_history_after_excluded_turn(tmp_path):
@@ -186,7 +219,7 @@ def test_session_training_cycler_micro_batch_does_not_wrap_inside_epoch(tmp_path
   assert "sample_indices" not in second_metrics
 
 
-def test_session_training_sequence_uses_qwen_roles_and_native_current_image_block(tmp_path):
+def test_session_training_sequence_uses_qwen_tool_response_and_native_current_image_block(tmp_path):
   session_dir = _write_session(tmp_path / "session", steps=3)
 
   samples = build_session_training_samples(
@@ -221,6 +254,12 @@ def test_session_training_sequence_uses_qwen_roles_and_native_current_image_bloc
       QWEN_VISION_END_TOKEN_ID,
     ),
   )
+  assert _subsequence(sample.context_ids, _fake_raw_token_ids(QWEN_TOOL_RESPONSE_BEGIN_TEXT))
+  assert _subsequence(sample.context_ids, _fake_raw_token_ids(QWEN_TOOL_RESPONSE_END_TEXT))
+  assert not _subsequence(
+    sample.context_ids,
+    (QWEN_IM_START_TOKEN_ID,) + _fake_raw_token_ids("observation\n"),
+  )
   assert "<|gui_action_step_begin|>" in marker_names
   assert "<|gui_action_step_end|>" in marker_names
 
@@ -249,7 +288,7 @@ def test_session_training_wraps_intent_text_before_action_tokens(tmp_path):
   assert target[action_end + 1] == QWEN_IM_END_TOKEN_ID
 
 
-def test_session_training_omits_intention_tags_for_empty_intent(tmp_path):
+def test_session_training_omits_intention_tags_when_intent_is_unset(tmp_path):
   session_dir = _write_session(tmp_path / "session", steps=3)
 
   sample = build_session_training_samples(
@@ -261,6 +300,24 @@ def test_session_training_omits_intention_tags_for_empty_intent(tmp_path):
   assert INTENTION_BEGIN_TOKEN_ID not in sample.target_ids
   assert INTENTION_END_TOKEN_ID not in sample.target_ids
   assert sample.target_ids[0] == GUI_ACTION_STEP_BEGIN
+
+
+def test_session_training_wraps_empty_intent_when_explicitly_cleared(tmp_path):
+  session_dir = _write_session(tmp_path / "session", steps=3)
+  payload = load_recording_session(session_dir)
+  payload["frame_intent_overrides"] = {"0": {}}
+  (session_dir / "session.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+  sample = build_session_training_samples(
+    [session_dir],
+    tokenizer=DeterministicTextTokenizer(),
+    config=SessionTrainingBuildConfig(max_context_tokens=1024),
+  )[0]
+  target = sample.target_ids
+
+  assert target[0] == INTENTION_BEGIN_TOKEN_ID
+  assert target[1] == INTENTION_END_TOKEN_ID
+  assert target.index(GUI_ACTION_STEP_BEGIN) > 1
 
 
 def test_session_training_history_is_interleaved_before_current_observation(tmp_path):
@@ -529,6 +586,10 @@ def torch_equal(left, right) -> bool:
 def _subsequence(values, expected) -> bool:
   size = len(expected)
   return any(tuple(values[index:index + size]) == tuple(expected) for index in range(0, len(values) - size + 1))
+
+
+def _fake_raw_token_ids(text: str) -> tuple[int, ...]:
+  return tuple(1000 + (ord(char) % 60_000) for char in text)
 
 
 def _write_session(path, *, steps: int):

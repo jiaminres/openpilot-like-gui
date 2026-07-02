@@ -9,13 +9,9 @@ from typing import Any, Protocol
 import numpy as np
 import torch
 
-from guipilot.capture import iter_recording_steps, load_recording_session
-from guipilot.capture.preprocess import (
-    QWEN_NATIVE_IMAGE_TOKEN_ID,
-    qwen_smart_resize,
-    rgb_pair_to_yuv420_12ch,
-)
 from guipilot.actions.parser import GUI_ACTION_STEP_BEGIN, GUI_ACTION_STEP_END
+from guipilot.capture import iter_recording_steps, load_recording_session
+from guipilot.capture.preprocess import qwen_smart_resize, rgb_pair_to_yuv420_12ch
 from guipilot.data.recording_session import input_state_target_action_token_ids
 from guipilot.data.text_pair import GuiTextPairBatch, IGNORE_INDEX
 from guipilot.inference.prompt import (
@@ -25,7 +21,18 @@ from guipilot.inference.prompt import (
     GUI_VISUAL_MEMORY_BEGIN,
     GUI_VISUAL_MEMORY_END,
 )
-from guipilot.models.gui_tokens import INTENTION_BEGIN_TOKEN_ID, INTENTION_END_TOKEN_ID
+from guipilot.models.gui_tokens import (
+    INTENTION_BEGIN_TOKEN_ID,
+    INTENTION_END_TOKEN_ID,
+    QWEN_IM_END_TOKEN_ID,
+    QWEN_IM_START_TOKEN_ID,
+    QWEN_NATIVE_IMAGE_TOKEN_ID,
+    QWEN_TOOL_RESPONSE_BEGIN_TEXT,
+    QWEN_TOOL_RESPONSE_END_TEXT,
+    QWEN_VISION_END_TOKEN_ID,
+    QWEN_VISION_START_TOKEN_ID,
+    SEQUENCE_MARKER_NAMES,
+)
 
 DEFAULT_SYSTEM_PROMPT = "You are a GUI action model."
 # 历史上下文超长时，默认最多保留 max_context_tokens 的 30% 给近端历史。
@@ -36,34 +43,6 @@ SUPERVISION_POLICY_ALL = "all"
 SUPERVISION_POLICY_KEYFRAMES = "keyframes"
 # 训练样本构造只允许这两个监督策略，避免脚本传入未定义策略。
 SUPERVISION_POLICIES = (SUPERVISION_POLICY_ALL, SUPERVISION_POLICY_KEYFRAMES)
-# Qwen chat 模板的 role 开始 token。
-QWEN_IM_START_TOKEN_ID = 248_045
-# Qwen chat 模板的 role 结束 token。
-QWEN_IM_END_TOKEN_ID = 248_046
-# Qwen 原生视觉块开始 token。
-QWEN_VISION_START_TOKEN_ID = 248_053
-# Qwen 原生视觉块结束 token。
-QWEN_VISION_END_TOKEN_ID = 248_054
-# 当前帧和历史帧在训练序列里使用 observation role。
-QWEN_OBSERVATION_ROLE = "observation"
-
-_SEQUENCE_MARKER_NAMES = {
-    QWEN_IM_START_TOKEN_ID: "<|im_start|>",
-    QWEN_IM_END_TOKEN_ID: "<|im_end|>",
-    QWEN_VISION_START_TOKEN_ID: "<|vision_start|>",
-    QWEN_VISION_END_TOKEN_ID: "<|vision_end|>",
-    QWEN_NATIVE_IMAGE_TOKEN_ID: "<|image_pad|>",
-    GUI_TASK_BEGIN: "<|gui_task_begin|>",
-    GUI_TASK_END: "<|gui_task_end|>",
-    GUI_VISUAL_MEMORY_BEGIN: "<|gui_visual_memory_begin|>",
-    GUI_VISUAL_MEMORY_END: "<|gui_visual_memory_end|>",
-    GUI_FRAME_MEMORY_PAD: "<|gui_frame_memory_pad|>",
-    INTENTION_BEGIN_TOKEN_ID: "<intention>",
-    INTENTION_END_TOKEN_ID: "</intention>",
-    GUI_ACTION_STEP_BEGIN: "<|gui_action_step_begin|>",
-    GUI_ACTION_STEP_END: "<|gui_action_step_end|>",
-}
-
 # tokenizer encode 以 tokenizer 对象 id、strip/raw 模式和文本为 key 做进程内缓存。
 _TOKENIZER_ENCODE_CACHE: dict[tuple[int, str, str], tuple[int, ...]] = {}
 
@@ -132,8 +111,8 @@ class SessionTrainingTurn:
     dt_ms: int
     # task_text 是当前 user task 文本，来自 task_segments。
     task_text: str
-    # assistant_intent_text 是 action 前的意图文本，训练时会被 <intention> 包裹。
-    assistant_intent_text: str
+    # assistant_intent_text 为 None 表示没有意图标注；空字符串表示人工显式输出空 intention。
+    assistant_intent_text: str | None
     # action_token_ids 是由输入状态差分生成的 GUI action token 序列。
     action_token_ids: tuple[int, ...]
     # training_mode 决定当前 turn 的 target 是否参与 loss。
@@ -451,32 +430,20 @@ def load_qwen_tokenizer_for_gui(model_path: str | Path) -> TextTokenizer:
     return tokenizer
 
 
-class DeterministicTextTokenizer:
-    """在 Qwen 不可用时给测试使用的确定性 tokenizer。"""
-
-    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
-        # 测试 tokenizer 不使用外部特殊 token 自动添加。
-        del add_special_tokens
-        # 空文本编码为空 tuple/list，匹配真实 tokenizer 的常见行为。
-        if not text:
-            # 没有文本就没有 token。
-            return []
-        # 每个字符映射到稳定 token id，保证测试可复现且不依赖 Qwen 词表。
-        return [1000 + (ord(char) % 60_000) for char in text]
-
-
 @dataclass(frozen=True, slots=True)
-class _HistoryContextEntry:
+class HistoryContextEntry:
     # ids 是该历史 turn 写入文本上下文的 token 序列。
     ids: tuple[int, ...]
+
     # frame_pair 只有历史 observation/action 条目才有；system/task 文本消息没有视觉帧对。
     frame_pair: tuple[str, str] | None = None
+
     # frame_index 是历史 observation/action 条目对应的 source_step；纯文本消息为 None。
     frame_index: int | None = None
 
 
 def visual_history_from_entries(
-        entries: Sequence[_HistoryContextEntry],
+        entries: Sequence[HistoryContextEntry],
 ) -> tuple[tuple[tuple[str, str], ...], tuple[int, ...]]:
     # pairs 保存 retained history 中真正对应 openpilot_like 视觉 memory 的帧对。
     pairs: list[tuple[str, str]] = []
@@ -535,7 +502,7 @@ def inspect_session_training_sample_markers(sample: SessionTrainingSample) -> tu
     # 遍历完整 token 序列，寻找已知特殊 token。
     for position, token_id in enumerate(token_ids):
         # name 为 None 表示普通文本或 action 数值 token，不作为 marker 输出。
-        name = _SEQUENCE_MARKER_NAMES.get(int(token_id))
+        name = SEQUENCE_MARKER_NAMES.get(int(token_id))
         # 普通 token 跳过。
         if name is None:
             # 继续扫描后续 token。
@@ -556,7 +523,7 @@ def inspect_session_training_sample_markers(sample: SessionTrainingSample) -> tu
 def build_session_training_cycler(
         session_dirs: Sequence[str | Path],
         *,
-        tokenizer: TextTokenizer | None = None,
+        tokenizer: TextTokenizer,
         config: SessionTrainingBuildConfig = SessionTrainingBuildConfig(),
         limit: int | None = None,
         sequential: bool = False,
@@ -581,7 +548,7 @@ def build_session_training_cycler(
 def build_session_training_samples(
         session_dirs: Sequence[str | Path],
         *,
-        tokenizer: TextTokenizer | None = None,
+        tokenizer: TextTokenizer,
         config: SessionTrainingBuildConfig = SessionTrainingBuildConfig(),
         limit: int | None = None,
 ) -> tuple[SessionTrainingSample, ...]:
@@ -612,8 +579,12 @@ def build_session_training_samples(
         raise ValueError("selected sessions contain no trainable turns")
 
     # ------------------------------- 初始化 tokenizer 与系统上下文 -------------------------------
-    # tokenizer 为空时使用确定性测试 tokenizer。
-    text_tokenizer = tokenizer or DeterministicTextTokenizer()
+    # 生产路径必须显式传入真实 Qwen tokenizer；测试需要的 fake tokenizer 放在测试文件本地。
+    if tokenizer is None:
+        raise ValueError("tokenizer is required")
+
+    # text_tokenizer 只保存调用方显式提供的 tokenizer，不再隐式创建测试替身。
+    text_tokenizer = tokenizer
 
     # system_message_ids 只在每个 session 流式上下文起点写入一次。
     system_message_ids = message_ids(
@@ -626,7 +597,7 @@ def build_session_training_samples(
     samples: list[SessionTrainingSample] = []
 
     # history_entries 保存已经发生的历史 observation + assistant 输出。
-    history_entries: list[_HistoryContextEntry] = []
+    history_entries: list[HistoryContextEntry] = []
 
     # active_session_index 记录当前流式上下文属于哪个 session；切换 session 时要重置上下文。
     active_session_index: int | None = None
@@ -640,30 +611,38 @@ def build_session_training_samples(
         # ------------------------------- 维护 session/task 流式前缀 -------------------------------
         # 新 session 不能复用上一个 session 的历史，先清空历史并写入一次 system message。
         if active_session_index != int(turn.session_index):
-            history_entries = [_HistoryContextEntry(ids=tuple(system_message_ids))]
+            history_entries = [HistoryContextEntry(ids=tuple(system_message_ids))]
+
             active_session_index = int(turn.session_index)
+
             active_task_text = None
 
         # task 只在任务文本变化时写入一次，避免每个 step 重复 user task。
         if active_task_text != turn.task_text:
             history_entries.append(
-                _HistoryContextEntry(
-                    ids=message_ids(text_tokenizer, "user", task_content_ids(text_tokenizer, turn.task_text)),
+                HistoryContextEntry(
+                    ids=message_ids(
+                        text_tokenizer,
+                        "user",
+                        task_content_ids(text_tokenizer, turn.task_text)),
                 )
             )
             active_task_text = turn.task_text
 
         # ------------------------------- 构造当前 turn 的文本与目标 token -------------------------------
         # target_ids 是当前 assistant 输出：可选意图标签 + action token + im_end。
-        target_ids = assistant_target_ids(text_tokenizer, turn.assistant_intent_text, turn.action_token_ids)
+        target_ids = assistant_target_ids(
+            text_tokenizer,
+            turn.assistant_intent_text,
+            turn.action_token_ids
+        )
 
         # 根据监督策略判断当前 turn 是否要产生训练样本。
         if turn_emits_training_sample(turn, config.supervision_policy):
             # ------------------------------- 拼接并截断上下文 -------------------------------
-            # current_suffix_ids 是当前 observation 图像块和 assistant role start。
-            current_suffix_ids = message_ids(
+            # current_suffix_ids 是 Qwen 默认 tool_response 图像块和 assistant role start。
+            current_suffix_ids = tool_response_message_ids(
                 text_tokenizer,
-                QWEN_OBSERVATION_ROLE,
                 current_observation_content_ids(turn.current_image_token_count),
             ) + message_start_ids(text_tokenizer, "assistant")
 
@@ -714,12 +693,11 @@ def build_session_training_samples(
         # ------------------------------- 回写历史上下文 -------------------------------
         # 无论当前 turn 是否监督，都要把它写入历史，保证后续上下文完整。
         if config.include_history_visual_memory:
-            # 历史条目包含压缩视觉占位 observation、assistant role start 和 target 输出。
+            # 历史条目包含压缩视觉 tool_response、assistant role start 和 target 输出。
             history_entries.append(
-                _HistoryContextEntry(
-                    ids=message_ids(
+                HistoryContextEntry(
+                    ids=tool_response_message_ids(
                         text_tokenizer,
-                        QWEN_OBSERVATION_ROLE,
                         history_observation_content_ids(),
                     )
                         + message_start_ids(text_tokenizer, "assistant")
@@ -732,7 +710,7 @@ def build_session_training_samples(
         else:
             # frame_pair 留空，因为后续不会加载 history_clips。
             history_entries.append(
-                _HistoryContextEntry(
+                HistoryContextEntry(
                     ids=message_start_ids(text_tokenizer, "assistant") + target_ids,
                 )
             )
@@ -1137,17 +1115,17 @@ def resolve_task_text(session: Mapping[str, Any], step_index: int) -> str:
     return str(segment.get("user_instruction", "")).strip()
 
 
-def resolve_assistant_intent_text(session: Mapping[str, Any], step_index: int) -> str:
+def resolve_assistant_intent_text(session: Mapping[str, Any], step_index: int) -> str | None:
     # 单帧意图覆盖是唯一 assistant 意图来源。
     override = frame_intent_override_for_step(session, step_index)
 
-    # 存在覆盖时，根据 mode 决定清空或使用覆盖文本。
+    # 存在覆盖时，根据 mode 决定显式置空或使用覆盖文本。
     if override is not None:
-        # mode=empty 表示人工明确要求该帧没有意图文本。
+        # mode=empty 表示人工明确要求输出空 <intention></intention>。
         return "" if override.get("mode") == "empty" else str(override.get("text", "")).strip()
 
-    # 没有单帧覆盖时返回空意图，target 只保留 action token。
-    return ""
+    # 没有单帧覆盖时返回 None，target 不写 intention 标签。
+    return None
 
 
 def load_turns(
@@ -1423,10 +1401,12 @@ def qwen_grid_hw(*, height: int, width: int, patch_size: int = 16, merge_size: i
 def encode_text(tokenizer: TextTokenizer, text: str) -> tuple[int, ...]:
     # 普通文本先 strip，避免首尾空白意外产生 token。
     text = text.strip()
+
     # 空文本不产生 token。
     if not text:
         # 返回空 tuple，便于和其他 token tuple 拼接。
         return ()
+
     # strip 模式进入缓存，避免大量重复任务/意图文本重复编码。
     return cached_tokenizer_encode(tokenizer, text, mode="strip")
 
@@ -1443,16 +1423,22 @@ def encode_raw_text(tokenizer: TextTokenizer, text: str) -> tuple[int, ...]:
 def cached_tokenizer_encode(tokenizer: TextTokenizer, text: str, *, mode: str) -> tuple[int, ...]:
     # key 包含 tokenizer 对象 id，防止不同词表共用缓存。
     key = (id(tokenizer), mode, text)
+
     # cached 是此前编码出的 token tuple。
     cached = _TOKENIZER_ENCODE_CACHE.get(key)
+
     # 命中缓存时直接返回。
     if cached is not None:
         # tuple 不可变，可以安全复用。
         return cached
+
     # 调用 tokenizer.encode，并显式禁止 tokenizer 自动加特殊 token。
-    encoded = tuple(int(token_id) for token_id in tokenizer.encode(text, add_special_tokens=False))
+    encoded = (
+        tuple(int(token_id) for token_id in tokenizer.encode(text, add_special_tokens=False)))
+
     # 写入进程内缓存。
     _TOKENIZER_ENCODE_CACHE[key] = encoded
+
     # 返回编码结果。
     return encoded
 
@@ -1469,8 +1455,22 @@ def message_end_ids(tokenizer: TextTokenizer) -> tuple[int, ...]:
 
 def message_ids(tokenizer: TextTokenizer, role: str, content_ids: Sequence[int]) -> tuple[int, ...]:
     # 完整 message = start(role) + content + end。
-    return message_start_ids(tokenizer, role) + tuple(int(token_id) for token_id in content_ids) + message_end_ids(
-        tokenizer)
+    return (
+            message_start_ids(tokenizer, role) +
+            tuple(int(token_id) for token_id in content_ids) +
+            message_end_ids(tokenizer)
+    )
+
+
+def tool_response_message_ids(tokenizer: TextTokenizer, content_ids: Sequence[int]) -> tuple[int, ...]:
+    # Qwen chat_template 的 tool role 会渲染为 user message 内的 <tool_response> 块。
+    return (
+            message_start_ids(tokenizer, "user") +
+            encode_raw_text(tokenizer, QWEN_TOOL_RESPONSE_BEGIN_TEXT) +
+            tuple(int(token_id) for token_id in content_ids) +
+            encode_raw_text(tokenizer, QWEN_TOOL_RESPONSE_END_TEXT) +
+            message_end_ids(tokenizer)
+    )
 
 
 def task_content_ids(tokenizer: TextTokenizer, task_text: str) -> tuple[int, ...]:
@@ -1496,19 +1496,24 @@ def history_observation_content_ids() -> tuple[int, ...]:
     return history_observation_ids()
 
 
-def assistant_target_ids(tokenizer: TextTokenizer, intent_text: str, action_token_ids: Sequence[int]) -> tuple[
-    int, ...]:
-    # intent_ids 是 action 前的自然语言意图 token。
-    intent_ids = encode_text(tokenizer, intent_text)
+def assistant_target_ids(tokenizer: TextTokenizer,
+                         intent_text: str | None,
+                         action_token_ids: Sequence[int]) -> tuple[int, ...]:
     # action_ids 是已经生成好的 GUI action token 序列。
     action_ids = tuple(int(token_id) for token_id in action_token_ids)
-    # 空意图时不写 <intention> 标签，target 从 action 直接开始。
-    if not intent_ids:
+
+    # intent_text=None 表示没有人工意图标注，target 从 action 直接开始。
+    if intent_text is None:
         # action 后仍写 message end，结束 assistant 输出。
         return action_ids + message_end_ids(tokenizer)
-    # intention_ids 用新增 <intention> 标签包裹意图文本。
+
+    # intent_ids 是 action 前的自然语言意图 token；空字符串会得到空 token 序列。
+    intent_ids = encode_text(tokenizer, intent_text)
+
+    # intention_ids 用新增 <intention> 标签包裹意图文本；显式空意图保留 begin/end。
     intention_ids = (INTENTION_BEGIN_TOKEN_ID,) + tuple(intent_ids) + (INTENTION_END_TOKEN_ID,)
-    # 非空意图后加换行，再接 action token 和 im_end。
+
+    # intention 后加换行，再接 action token 和 im_end。
     return intention_ids + encode_raw_text(tokenizer, "\n") + action_ids + message_end_ids(tokenizer)
 
 
@@ -1524,33 +1529,41 @@ def history_observation_ids() -> tuple[int, ...]:
 def truncate_context_with_history_entries(
         *,
         base_context_ids: tuple[int, ...],
-        history_entries: tuple[_HistoryContextEntry, ...],
+        history_entries: tuple[HistoryContextEntry, ...],
         current_suffix_ids: tuple[int, ...],
         max_context_tokens: int,
         history_context_ratio: float,
-) -> tuple[tuple[int, ...], tuple[_HistoryContextEntry, ...]]:
+) -> tuple[tuple[int, ...], tuple[HistoryContextEntry, ...]]:
     # fixed_budget 是 system/user/current observation 这些不可删除部分的 token 数。
     fixed_budget = len(base_context_ids) + len(current_suffix_ids)
+
     # 固定部分已经超预算时，只能返回固定部分并删除全部历史。
     if fixed_budget > max_context_tokens:
         # 这里不裁剪 current observation 或 task，保持当前样本语义完整。
         return tuple(base_context_ids) + tuple(current_suffix_ids), ()
+
     # max_full_history_tokens 是除固定部分外可给全部历史的预算。
     max_full_history_tokens = max_context_tokens - fixed_budget
+
     # full_history_tokens 累计所有历史条目 token 数。
     full_history_tokens = 0
+
     # full_history_fits 标记完整历史是否能放入预算。
     full_history_fits = True
+
     # 从近到远统计历史 token，超限即可判定放不下。
     for entry in reversed(history_entries):
         # 累计当前历史条目长度。
         full_history_tokens += len(entry.ids)
+
         # 超过预算时完整历史不能保留。
         if full_history_tokens > max_full_history_tokens:
             # 标记需要执行近端截断。
             full_history_fits = False
+
             # 结束统计，进入截断路径。
             break
+
     # 全部历史能放下时，按原顺序完整拼接。
     if full_history_fits:
         # 返回 base + 全历史 + current suffix，并保留全部历史 entry。
@@ -1560,34 +1573,45 @@ def truncate_context_with_history_entries(
             + tuple(current_suffix_ids),
             history_entries,
         )
+
     # max_history_tokens 是截断模式下历史最多占总上下文的比例预算。
     max_history_tokens = max(0, int(max_context_tokens * history_context_ratio))
+
     # available_history 还要受固定部分剩余空间约束。
     available_history = max(0, min(max_history_tokens, max_context_tokens - fixed_budget))
+
     # retained_reversed 从近到远收集保留历史。
-    retained_reversed: list[_HistoryContextEntry] = []
+    retained_reversed: list[HistoryContextEntry] = []
+
     # retained_tokens 统计已保留历史 token 数。
     retained_tokens = 0
+
     # 从最近历史向更早历史尝试保留，保持近端上下文。
     for entry in reversed(history_entries):
         # entry_len 是当前历史条目的 token 数。
         entry_len = len(entry.ids)
+
         # 加上该条会超出历史预算时停止。
         if retained_tokens + entry_len > available_history:
             # 停止后不会继续保留更早历史。
             break
+
         # 暂存当前近端历史条目。
         retained_reversed.append(entry)
+
         # 累计已保留 token 数。
         retained_tokens += entry_len
+
     # 反转回时间正序，保证上下文仍按历史发生顺序排列。
     retained_entries = tuple(reversed(retained_reversed))
+
     # retained_context 是最终训练 context。
     retained_context = (
             tuple(base_context_ids)
             + tuple(token_id for entry in retained_entries for token_id in entry.ids)
             + tuple(current_suffix_ids)
     )
+
     # 返回截断后的 context 和对应历史 entry。
     return retained_context, retained_entries
 

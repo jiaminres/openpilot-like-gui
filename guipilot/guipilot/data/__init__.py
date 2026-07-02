@@ -16,13 +16,13 @@ from guipilot.data.recording_session import (
   input_state_target_action_token_ids,
   iter_recording_session_action_records,
 )
-from guipilot.data.session_training import (
-  DeterministicTextTokenizer,
+from guipilot.models.gui_tokens import (
   QWEN_IM_END_TOKEN_ID,
   QWEN_IM_START_TOKEN_ID,
-  QWEN_OBSERVATION_ROLE,
   QWEN_VISION_END_TOKEN_ID,
   QWEN_VISION_START_TOKEN_ID,
+)
+from guipilot.data.session_training import (
   SessionBoundary,
   SessionTrainingBatchCycler,
   SessionTrainingBuildConfig,
@@ -61,12 +61,10 @@ __all__ = [
   "GuiActionBatchCycler",
   "GuiActionSupervisedSample",
   "RecordingSessionActionRecord",
-  "DeterministicTextTokenizer",
   "GuiTextPairBatch",
   "GuiTextPairSample",
   "QWEN_IM_END_TOKEN_ID",
   "QWEN_IM_START_TOKEN_ID",
-  "QWEN_OBSERVATION_ROLE",
   "QWEN_VISION_END_TOKEN_ID",
   "QWEN_VISION_START_TOKEN_ID",
   "SequencePackingConfig",

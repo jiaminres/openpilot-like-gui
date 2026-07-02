@@ -1,5 +1,5 @@
 import json
-from dataclasses import replace
+from dataclasses import fields, replace
 
 import numpy as np
 
@@ -28,6 +28,7 @@ from guipilot.models.gui_tokens import (
   QWEN_TOOL_RESPONSE_BEGIN_TEXT,
   QWEN_TOOL_RESPONSE_END_TEXT,
 )
+from guipilot.data.session_training import HistoryContextEntry, truncate_context_with_history_entries
 
 
 class DeterministicTextTokenizer:
@@ -457,6 +458,44 @@ def test_session_training_empty_intention_does_not_force_keep_history(tmp_path):
   assert not _subsequence(samples[-1].context_ids, samples[3].target_ids)
 
 
+def test_session_training_truncation_keeps_far_key_history_before_recent_non_key():
+  entries = tuple(
+    HistoryContextEntry(
+      ids=(10_000 + index,),
+      frame_pair=(f"previous_{index}.png", f"current_{index}.png"),
+      frame_index=index,
+      force_keep=index == 1,
+    )
+    for index in range(6)
+  )
+
+  context_ids, retained_entries = truncate_context_with_history_entries(
+    base_context_ids=(1,),
+    history_entries=entries,
+    current_suffix_ids=(2,),
+    max_context_tokens=4,
+    history_context_ratio=1.0,
+    history_frame_sample_ratio=1.0,
+  )
+
+  assert tuple(entry.frame_index for entry in retained_entries) == (1, 5)
+  assert context_ids == (1, 10_001, 10_005, 2)
+
+
+def test_session_training_sample_does_not_store_expanded_context_ids(tmp_path):
+  session_dir = _write_session(tmp_path / "session", steps=4)
+
+  samples = build_session_training_samples(
+    [session_dir],
+    tokenizer=DeterministicTextTokenizer(),
+    config=SessionTrainingBuildConfig(max_context_tokens=2048),
+  )
+
+  assert "context_ids" not in {field.name for field in fields(samples[1])}
+  assert samples[1].history_entries
+  assert _subsequence(samples[1].context_ids, samples[0].target_ids)
+
+
 def test_session_training_continuous_suffix_batch_keeps_current_image_and_drops_history(tmp_path):
   session_dir = _write_session(tmp_path / "session", steps=4)
   cycler = build_session_training_cycler(
@@ -566,11 +605,8 @@ def test_session_training_batch_shortens_shared_prefix_after_context_diverges(tm
     + tuple(samples[1].context_ids[shared_len + 1 :])
   )
   changed = replace(
-    samples[1],
-    context_ids=changed_context,
+    _sample_with_context_ids(samples[1], changed_context),
     continuous_prefix_token_count=max(shared_len + 5, samples[1].continuous_prefix_token_count),
-    history_frame_pairs=(),
-    history_frame_indices=(),
   )
 
   batch = build_session_training_batch(
@@ -593,10 +629,10 @@ def test_session_training_cycler_drops_stale_loaded_history_after_context_diverg
   )
   shared_len = 10
   changed = replace(
-    samples[1],
-    context_ids=tuple(samples[0].context_ids[:shared_len]) + (999999,) + tuple(samples[1].context_ids[shared_len + 1 :]),
-    history_frame_pairs=(),
-    history_frame_indices=(),
+    _sample_with_context_ids(
+      samples[1],
+      tuple(samples[0].context_ids[:shared_len]) + (999999,) + tuple(samples[1].context_ids[shared_len + 1 :]),
+    ),
   )
   cycler = SessionTrainingBatchCycler.from_samples(
     [samples[0], changed],
@@ -648,7 +684,7 @@ def test_session_training_batch_rejects_multi_sample_with_different_prefix(tmp_p
     tokenizer=DeterministicTextTokenizer(),
     config=SessionTrainingBuildConfig(max_context_tokens=2048),
   )
-  bad_sample = replace(samples[1], context_ids=(999999,) + tuple(samples[1].context_ids[1:]))
+  bad_sample = _sample_with_context_ids(samples[1], (999999,) + tuple(samples[1].context_ids[1:]))
 
   try:
     build_session_training_batch([samples[0], bad_sample], max_context_tokens=2048)
@@ -665,6 +701,19 @@ def torch_equal(left, right) -> bool:
 def _subsequence(values, expected) -> bool:
   size = len(expected)
   return any(tuple(values[index:index + size]) == tuple(expected) for index in range(0, len(values) - size + 1))
+
+
+def _sample_with_context_ids(sample, context_ids):
+  return replace(
+    sample,
+    base_context_ids=tuple(context_ids),
+    history_entries=(),
+    current_suffix_ids=(),
+    current_context_suffix_token_count=0,
+    continuous_suffix_token_count=len(sample.target_ids),
+    history_frame_pairs=(),
+    history_frame_indices=(),
+  )
 
 
 def _fake_raw_token_ids(text: str) -> tuple[int, ...]:

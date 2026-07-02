@@ -138,8 +138,12 @@ class SessionTrainingTurn:
 class SessionTrainingSample:
     # turn 保存该样本对应的原始 transition 元数据。
     turn: SessionTrainingTurn
-    # context_ids 是输入模型的上下文 token，包含流式 system/task/history/current observation/assistant start。
-    context_ids: tuple[int, ...]
+    # base_context_ids 是不可截断前缀，包含 system、已完成任务摘要和当前 user task。
+    base_context_ids: tuple[int, ...]
+    # history_entries 只保存 retained 历史条目的引用，不把历史 token 展开复制到每个 sample。
+    history_entries: tuple["HistoryContextEntry", ...]
+    # current_suffix_ids 是当前 tool observation 和 assistant role start。
+    current_suffix_ids: tuple[int, ...]
     # target_ids 是当前 assistant 监督输出，包含意图标签、action token 和 im_end。
     target_ids: tuple[int, ...]
     # continuous_prefix_token_count 是可被 base_state/KV cache 复用的共享前缀长度。
@@ -160,6 +164,15 @@ class SessionTrainingSample:
     history_frame_width: int = 1344
     # current_image_token_id 是 Qwen native 图像占位 token id。
     current_image_token_id: int = QWEN_NATIVE_IMAGE_TOKEN_ID
+
+    @property
+    def context_ids(self) -> tuple[int, ...]:
+        # context_ids 只在打 batch 或调试时临时展开，避免每个 sample 常驻一份完整历史 token 副本。
+        return (
+                tuple(self.base_context_ids)
+                + tuple(token_id for entry in self.history_entries for token_id in entry.ids)
+                + tuple(self.current_suffix_ids)
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -696,8 +709,8 @@ def build_session_training_samples(
                 current_observation_content_ids(turn.current_image_token_count),
             ) + message_start_ids(text_tokenizer, "assistant")
 
-            # 在 max_context_tokens 内保留固定上下文、近端历史和当前 observation。
-            retained_context, retained_entries = truncate_context_with_history_entries(
+            # 在 max_context_tokens 内选择 retained 历史条目；sample 不常驻展开后的完整 context。
+            retained_entries = select_retained_history_entries(
                 base_context_ids=base_context_ids,
                 history_entries=tuple(history_entries),
                 current_suffix_ids=current_suffix_ids,
@@ -718,7 +731,7 @@ def build_session_training_samples(
             current_context_suffix_token_count = len(current_suffix_ids)
 
             # continuous_prefix_token_count 是已经可提交到 base_state 的上下文长度。
-            continuous_prefix_token_count = max(0, len(retained_context) - current_context_suffix_token_count)
+            continuous_prefix_token_count = len(base_context_ids) + sum(len(entry.ids) for entry in retained_entries)
 
             # continuous_suffix_token_count 是本样本需要私有前向的 suffix 长度。
             continuous_suffix_token_count = current_context_suffix_token_count + len(target_ids)
@@ -728,7 +741,9 @@ def build_session_training_samples(
             samples.append(
                 SessionTrainingSample(
                     turn=turn,
-                    context_ids=retained_context,
+                    base_context_ids=base_context_ids,
+                    history_entries=retained_entries,
+                    current_suffix_ids=current_suffix_ids,
                     target_ids=target_ids,
                     continuous_prefix_token_count=continuous_prefix_token_count,
                     current_context_suffix_token_count=current_context_suffix_token_count,
@@ -1624,7 +1639,7 @@ def history_observation_ids() -> tuple[int, ...]:
     )
 
 
-def truncate_context_with_history_entries(
+def select_retained_history_entries(
         *,
         base_context_ids: tuple[int, ...],
         history_entries: tuple[HistoryContextEntry, ...],
@@ -1632,14 +1647,14 @@ def truncate_context_with_history_entries(
         max_context_tokens: int,
         history_context_ratio: float,
         history_frame_sample_ratio: float,
-) -> tuple[tuple[int, ...], tuple[HistoryContextEntry, ...]]:
+) -> tuple[HistoryContextEntry, ...]:
     # fixed_budget 是 system/当前任务/current observation 这些不可删除部分的 token 数。
     fixed_budget = len(base_context_ids) + len(current_suffix_ids)
 
     # 固定部分已经超预算时，只能返回固定部分并删除全部历史。
     if fixed_budget > max_context_tokens:
-        # 这里不裁剪 system、current task 或 current observation，保持当前样本语义完整。
-        return tuple(base_context_ids) + tuple(current_suffix_ids), ()
+        # 这里不裁剪 system、current task 或 current observation，历史全部删除。
+        return ()
 
     # max_history_tokens 是历史最多占总上下文的比例预算；无论完整历史是否放得下都遵守该上限。
     max_history_tokens = max(0, int(max_context_tokens * history_context_ratio))
@@ -1653,30 +1668,69 @@ def truncate_context_with_history_entries(
         history_frame_sample_ratio=history_frame_sample_ratio,
     )
 
-    # retained_reversed 从近到远收集保留历史。
-    retained_reversed: list[HistoryContextEntry] = []
+    # force_keep_entries 是必须进入历史栈的关键历史，例如带真实 intention 的 assistant 输出及其前置 tool observation。
+    force_keep_entries = tuple(entry for entry in history_entries if entry.force_keep)
 
-    # retained_tokens 统计已保留历史 token 数。
-    retained_tokens = 0
+    # force_keep_tokens 先占用历史预算，避免后续近端历史截断把远端关键历史挤掉。
+    force_keep_tokens = sum(len(entry.ids) for entry in force_keep_entries)
 
-    # 从最近历史向更早历史尝试保留，保持近端上下文。
-    for entry in reversed(history_entries):
+    # 如果关键历史自身已经超过预算，继续静默丢弃会破坏标注意图语义，直接要求提高上下文或历史比例。
+    if force_keep_tokens > available_history:
+        raise RuntimeError(
+            "Key history entries exceed history token budget: "
+            f"required={force_keep_tokens} available={available_history}"
+        )
+
+    # retained_indices 记录最终保留的 history_entries 下标，先加入全部关键历史。
+    retained_indices = {index for index, entry in enumerate(history_entries) if entry.force_keep}
+
+    # retained_tokens 统计已保留历史 token 数，初始值为关键历史消耗。
+    retained_tokens = force_keep_tokens
+
+    # 从最近历史向更早历史补充非关键历史，使用关键历史之外的剩余预算。
+    for index in range(len(history_entries) - 1, -1, -1):
+        if index in retained_indices:
+            # 关键历史已经保留，不重复计入预算。
+            continue
+
+        # entry 是当前候选非关键历史条目。
+        entry = history_entries[index]
+
         # entry_len 是当前历史条目的 token 数。
         entry_len = len(entry.ids)
 
-        # 加上该条会超出历史预算时停止。
+        # 加上该条会超出历史预算时跳过，继续尝试更早但可能更短的历史条目。
         if retained_tokens + entry_len > available_history:
-            # 停止后不会继续保留更早历史。
-            break
+            continue
 
-        # 暂存当前近端历史条目。
-        retained_reversed.append(entry)
+        # 记录当前非关键历史条目，最终会按时间顺序恢复排列。
+        retained_indices.add(index)
 
         # 累计已保留 token 数。
         retained_tokens += entry_len
 
-    # 反转回时间正序，保证上下文仍按历史发生顺序排列。
-    retained_entries = tuple(reversed(retained_reversed))
+    # 按原始时间顺序恢复 retained entries，保证模型看到的上下文顺序仍然正确。
+    return tuple(history_entries[index] for index in sorted(retained_indices))
+
+
+def truncate_context_with_history_entries(
+        *,
+        base_context_ids: tuple[int, ...],
+        history_entries: tuple[HistoryContextEntry, ...],
+        current_suffix_ids: tuple[int, ...],
+        max_context_tokens: int,
+        history_context_ratio: float,
+        history_frame_sample_ratio: float,
+) -> tuple[tuple[int, ...], tuple[HistoryContextEntry, ...]]:
+    # retained_entries 只选择历史条目，不在 sample 构造路径里复制完整历史 token。
+    retained_entries = select_retained_history_entries(
+        base_context_ids=base_context_ids,
+        history_entries=history_entries,
+        current_suffix_ids=current_suffix_ids,
+        max_context_tokens=max_context_tokens,
+        history_context_ratio=history_context_ratio,
+        history_frame_sample_ratio=history_frame_sample_ratio,
+    )
 
     # retained_context 是最终训练 context。
     retained_context = (

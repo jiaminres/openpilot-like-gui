@@ -32,6 +32,7 @@ def test_training_cli_defaults_match_confirmed_plan():
   assert config.qat_routed_experts is False
   assert config.session_dirs == ()
   assert config.supervision_policy == cli.SUPERVISION_POLICY_ALL
+  assert config.history_frame_sample_ratio == 1.0
 
 
 def test_training_cli_requires_session_dir_for_production_train():
@@ -86,6 +87,17 @@ def test_training_cli_profile_args_set_runtime_config():
 
   assert config.debug_profile is True
   assert config.profile_steps == 2
+
+
+def test_training_cli_rejects_invalid_history_frame_sample_ratio():
+  args = build_arg_parser().parse_args(["--dry-run", "--history-frame-sample-ratio", "1.5"])
+
+  try:
+    config_from_args(args)
+  except ValueError as exc:
+    assert "history-frame-sample-ratio must be in [0, 1]" in str(exc)
+  else:
+    raise AssertionError("config_from_args should reject invalid history frame sample ratio")
 
 
 def test_resolve_production_resume_artifact_uses_manifest_presence(tmp_path):

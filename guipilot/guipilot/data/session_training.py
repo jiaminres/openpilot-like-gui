@@ -202,6 +202,9 @@ class SessionTrainingBuildConfig:
     # history_context_ratio 是截断时留给近端历史的上下文比例。
     history_context_ratio: float = DEFAULT_HISTORY_CONTEXT_RATIO
 
+    # history_frame_sample_ratio 控制非关键历史帧的抽样比例；1.0 表示不抽样，0.1 表示每 10 个非关键历史保留 1 个。
+    history_frame_sample_ratio: float = 1.0
+
     # include_history_visual_memory 控制历史 observation 是否带 openpilot_like 视觉 memory。
     include_history_visual_memory: bool = True
 
@@ -226,6 +229,10 @@ class SessionTrainingBuildConfig:
         if not (0.0 < self.history_context_ratio <= 1.0):
             # 0 会删除全部历史，>1 会超过总上下文预算。
             raise ValueError("history_context_ratio must be in (0, 1]")
+        # history_frame_sample_ratio 是非关键历史帧抽样比例；0 表示只保留关键历史，1 表示全部保留。
+        if not (0.0 <= self.history_frame_sample_ratio <= 1.0):
+            # 负数或超过 1 都无法映射为稳定的历史抽样步长。
+            raise ValueError("history_frame_sample_ratio must be in [0, 1]")
         # supervision_policy 必须是显式支持的策略。
         if self.supervision_policy not in SUPERVISION_POLICIES:
             # 未知策略会改变样本生成语义，直接拒绝。
@@ -441,6 +448,9 @@ class HistoryContextEntry:
     # frame_index 是历史 observation/action 条目对应的 source_step；纯文本消息为 None。
     frame_index: int | None = None
 
+    # force_keep=True 表示关键历史条目，历史帧抽样时必须保留并重置非关键计数。
+    force_keep: bool = False
+
 
 def visual_history_from_entries(
         entries: Sequence[HistoryContextEntry],
@@ -462,6 +472,46 @@ def visual_history_from_entries(
 
     # 返回不可变视觉历史元数据。
     return tuple(pairs), tuple(indices)
+
+
+def sample_history_entries_by_frame_ratio(
+        entries: Sequence[HistoryContextEntry],
+        *,
+        history_frame_sample_ratio: float,
+) -> tuple[HistoryContextEntry, ...]:
+    # 1.0 表示不压缩非关键历史，直接保持原始时间顺序。
+    if history_frame_sample_ratio >= 1.0:
+        return tuple(entries)
+
+    # 0.0 表示只保留关键历史条目；非关键条目全部跳过。
+    if history_frame_sample_ratio <= 0.0:
+        return tuple(entry for entry in entries if entry.force_keep)
+
+    # ratio=0.1 对应 stride=10，即每 10 个连续非关键历史条目保留 1 个。
+    stride = max(1, int(round(1.0 / history_frame_sample_ratio)))
+
+    # retained 按原始时间顺序收集抽样后的历史条目。
+    retained: list[HistoryContextEntry] = []
+
+    # non_key_counter 只统计连续非关键历史；遇到关键历史后重新计数。
+    non_key_counter = 0
+
+    # 逐条扫描历史，关键条目强制保留，非关键条目按 stride 抽样。
+    for entry in entries:
+        if entry.force_keep:
+            # 关键历史必须进入历史栈，并重置后续非关键抽样窗口。
+            retained.append(entry)
+            non_key_counter = 0
+            continue
+
+        # 非关键历史先累计，达到 stride 时保留当前条目。
+        non_key_counter += 1
+        if non_key_counter >= stride:
+            retained.append(entry)
+            non_key_counter = 0
+
+    # 返回不可变抽样结果。
+    return tuple(retained)
 
 
 def inspect_session_training_sequence(session_dirs: Sequence[str | Path]) -> SessionTrainingSummary:
@@ -586,13 +636,6 @@ def build_session_training_samples(
     # text_tokenizer 只保存调用方显式提供的 tokenizer，不再隐式创建测试替身。
     text_tokenizer = tokenizer
 
-    # system_message_ids 只在每个 session 流式上下文起点写入一次。
-    system_message_ids = message_ids(
-        text_tokenizer,
-        "system",
-        encode_text(text_tokenizer, config.system_prompt)
-    )
-
     # samples 累积最终可训练样本。
     samples: list[SessionTrainingSample] = []
 
@@ -605,28 +648,27 @@ def build_session_training_samples(
     # active_task_text 记录当前流式上下文最后一次写入的 task 文本。
     active_task_text: str | None = None
 
+    # completed_task_texts 只保存已切换离开的任务，后续会折叠进 system message。
+    completed_task_texts: list[str] = []
+
     # ------------------------------- 按时间顺序构造训练样本 -------------------------------
     # 逐个 turn 构造样本；即使 turn 不监督，也会追加进历史上下文。
     for turn in turns:
         # ------------------------------- 维护 session/task 流式前缀 -------------------------------
-        # 新 session 不能复用上一个 session 的历史，先清空历史并写入一次 system message。
+        # 新 session 不能复用上一个 session 的历史，先清空可截断历史和任务摘要状态。
         if active_session_index != int(turn.session_index):
-            history_entries = [HistoryContextEntry(ids=tuple(system_message_ids))]
+            history_entries = []
 
             active_session_index = int(turn.session_index)
 
             active_task_text = None
 
-        # task 只在任务文本变化时写入一次，避免每个 step 重复 user task。
+            completed_task_texts = []
+
+        # task 文本变化表示上一个任务已经完成；完成任务折叠进 system，当前任务保留为 user message。
         if active_task_text != turn.task_text:
-            history_entries.append(
-                HistoryContextEntry(
-                    ids=message_ids(
-                        text_tokenizer,
-                        "user",
-                        task_content_ids(text_tokenizer, turn.task_text)),
-                )
-            )
+            if active_task_text is not None and active_task_text.strip():
+                completed_task_texts.append(active_task_text.strip())
             active_task_text = turn.task_text
 
         # ------------------------------- 构造当前 turn 的文本与目标 token -------------------------------
@@ -640,6 +682,14 @@ def build_session_training_samples(
         # 根据监督策略判断当前 turn 是否要产生训练样本。
         if turn_emits_training_sample(turn, config.supervision_policy):
             # ------------------------------- 拼接并截断上下文 -------------------------------
+            # base_context_ids 是不可截断前缀：system + 已完成任务摘要 + 当前任务 user message。
+            base_context_ids = fixed_session_prefix_ids(
+                text_tokenizer,
+                system_prompt=config.system_prompt,
+                completed_task_texts=tuple(completed_task_texts),
+                current_task_text=turn.task_text,
+            )
+
             # current_suffix_ids 是 Qwen 默认 tool_response 图像块和 assistant role start。
             current_suffix_ids = tool_response_message_ids(
                 text_tokenizer,
@@ -648,11 +698,12 @@ def build_session_training_samples(
 
             # 在 max_context_tokens 内保留固定上下文、近端历史和当前 observation。
             retained_context, retained_entries = truncate_context_with_history_entries(
-                base_context_ids=(),
+                base_context_ids=base_context_ids,
                 history_entries=tuple(history_entries),
                 current_suffix_ids=current_suffix_ids,
                 max_context_tokens=max(1, config.max_context_tokens - len(target_ids)),
                 history_context_ratio=config.history_context_ratio,
+                history_frame_sample_ratio=config.history_frame_sample_ratio,
             )
 
             # retained_pairs/indices 只提取 retained history 中带视觉帧对的条目。
@@ -692,6 +743,12 @@ def build_session_training_samples(
 
         # ------------------------------- 回写历史上下文 -------------------------------
         # 无论当前 turn 是否监督，都要把它写入历史，保证后续上下文完整。
+        # marked_intention=True 表示 assistant 真实输出了非空意图；显式空 intention 和未设置 intention 都不算关键历史。
+        marked_intention = (
+                isinstance(turn.assistant_intent_text, str)
+                and bool(turn.assistant_intent_text.strip())
+        )
+
         if config.include_history_visual_memory:
             # 历史条目包含压缩视觉 tool_response、assistant role start 和 target 输出。
             history_entries.append(
@@ -704,6 +761,7 @@ def build_session_training_samples(
                         + target_ids,
                     frame_pair=(turn.previous_frame_path, turn.current_frame_path),
                     frame_index=turn.source_step,
+                    force_keep=marked_intention,
                 )
             )
         # 关闭历史视觉时仍保留 assistant target 文本，保证操作历史进入上下文。
@@ -712,6 +770,7 @@ def build_session_training_samples(
             history_entries.append(
                 HistoryContextEntry(
                     ids=message_start_ids(text_tokenizer, "assistant") + target_ids,
+                    force_keep=marked_intention,
                 )
             )
 
@@ -1462,6 +1521,45 @@ def message_ids(tokenizer: TextTokenizer, role: str, content_ids: Sequence[int])
     )
 
 
+def fixed_session_prefix_ids(
+        tokenizer: TextTokenizer,
+        *,
+        system_prompt: str,
+        completed_task_texts: Sequence[str],
+        current_task_text: str,
+) -> tuple[int, ...]:
+    # system message 固定保留，同时把已完成任务摘要折叠进去，避免远端历史被截断后丢失全局流程。
+    system_ids = message_ids(
+        tokenizer,
+        "system",
+        encode_text(tokenizer, system_prompt_with_completed_tasks(system_prompt, completed_task_texts)),
+    )
+
+    # 当前任务必须作为 user message 固定保留，不能被近端历史截断逻辑删除。
+    current_task_ids = message_ids(
+        tokenizer,
+        "user",
+        task_content_ids(tokenizer, current_task_text),
+    )
+
+    # 返回不可截断前缀。
+    return system_ids + current_task_ids
+
+
+def system_prompt_with_completed_tasks(system_prompt: str, completed_task_texts: Sequence[str]) -> str:
+    # completed 只保留非空任务文本，避免摘要里出现空条目。
+    completed = tuple(text.strip() for text in completed_task_texts if text.strip())
+
+    # 没有已完成任务时，保持原始 system prompt。
+    if not completed:
+        return system_prompt
+
+    # 已完成任务折叠到 system，给模型保留全局流程但不重复保存完整远端交互。
+    lines = [system_prompt.strip(), "", "已完成任务:"]
+    lines.extend(f"{index}. {task_text}" for index, task_text in enumerate(completed, start=1))
+    return "\n".join(lines).strip()
+
+
 def tool_response_message_ids(tokenizer: TextTokenizer, content_ids: Sequence[int]) -> tuple[int, ...]:
     # Qwen chat_template 的 tool role 会渲染为 user message 内的 <tool_response> 块。
     return (
@@ -1533,52 +1631,27 @@ def truncate_context_with_history_entries(
         current_suffix_ids: tuple[int, ...],
         max_context_tokens: int,
         history_context_ratio: float,
+        history_frame_sample_ratio: float,
 ) -> tuple[tuple[int, ...], tuple[HistoryContextEntry, ...]]:
-    # fixed_budget 是 system/user/current observation 这些不可删除部分的 token 数。
+    # fixed_budget 是 system/当前任务/current observation 这些不可删除部分的 token 数。
     fixed_budget = len(base_context_ids) + len(current_suffix_ids)
 
     # 固定部分已经超预算时，只能返回固定部分并删除全部历史。
     if fixed_budget > max_context_tokens:
-        # 这里不裁剪 current observation 或 task，保持当前样本语义完整。
+        # 这里不裁剪 system、current task 或 current observation，保持当前样本语义完整。
         return tuple(base_context_ids) + tuple(current_suffix_ids), ()
 
-    # max_full_history_tokens 是除固定部分外可给全部历史的预算。
-    max_full_history_tokens = max_context_tokens - fixed_budget
-
-    # full_history_tokens 累计所有历史条目 token 数。
-    full_history_tokens = 0
-
-    # full_history_fits 标记完整历史是否能放入预算。
-    full_history_fits = True
-
-    # 从近到远统计历史 token，超限即可判定放不下。
-    for entry in reversed(history_entries):
-        # 累计当前历史条目长度。
-        full_history_tokens += len(entry.ids)
-
-        # 超过预算时完整历史不能保留。
-        if full_history_tokens > max_full_history_tokens:
-            # 标记需要执行近端截断。
-            full_history_fits = False
-
-            # 结束统计，进入截断路径。
-            break
-
-    # 全部历史能放下时，按原顺序完整拼接。
-    if full_history_fits:
-        # 返回 base + 全历史 + current suffix，并保留全部历史 entry。
-        return (
-            tuple(base_context_ids)
-            + tuple(token_id for entry in history_entries for token_id in entry.ids)
-            + tuple(current_suffix_ids),
-            history_entries,
-        )
-
-    # max_history_tokens 是截断模式下历史最多占总上下文的比例预算。
+    # max_history_tokens 是历史最多占总上下文的比例预算；无论完整历史是否放得下都遵守该上限。
     max_history_tokens = max(0, int(max_context_tokens * history_context_ratio))
 
     # available_history 还要受固定部分剩余空间约束。
     available_history = max(0, min(max_history_tokens, max_context_tokens - fixed_budget))
+
+    # 先按关键历史/非关键历史抽样比例压缩，再做 token 预算截断。
+    history_entries = sample_history_entries_by_frame_ratio(
+        history_entries,
+        history_frame_sample_ratio=history_frame_sample_ratio,
+    )
 
     # retained_reversed 从近到远收集保留历史。
     retained_reversed: list[HistoryContextEntry] = []

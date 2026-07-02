@@ -28,6 +28,8 @@ class TrainingRuntimeConfig:
   session_dirs: tuple[Path, ...] = ()
   # supervision_policy 控制 session 中哪些 turn 会产生监督样本。
   supervision_policy: str = SUPERVISION_POLICY_ALL
+  # history_frame_sample_ratio 控制非关键历史帧抽样比例，关键历史不受该比例影响。
+  history_frame_sample_ratio: float = 1.0
   # target_epochs 是本次训练希望累计完成的 session epoch 数。
   target_epochs: int = 1
   # max_steps 限制当前进程最多执行多少 step；0 表示按 epoch 计划跑完。
@@ -80,6 +82,10 @@ class TrainingRuntimeConfig:
     if self.supervision_policy not in SUPERVISION_POLICIES:
       # 非法策略会导致 session 样本筛选语义不明确。
       raise ValueError(f"unsupported supervision_policy: {self.supervision_policy}")
+    # 非关键历史帧抽样比例必须在 [0, 1]；0 表示只保留关键历史，1 表示不抽样。
+    if not (0.0 <= self.history_frame_sample_ratio <= 1.0):
+      # 超出范围无法转换成稳定的历史帧保留步长。
+      raise ValueError("history-frame-sample-ratio must be in [0, 1]")
     # target_epochs 至少为 1，生产训练不能声明 0 轮 epoch。
     if self.target_epochs <= 0:
       # 0 或负数 epoch 没有训练目标语义。

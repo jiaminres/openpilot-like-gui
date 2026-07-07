@@ -374,7 +374,7 @@ def test_session_training_stream_context_inserts_task_only_on_task_boundary(tmp_
   boundary_sample = samples[2]
 
   assert boundary_sample.turn.source_step == 2
-  assert boundary_sample.context_ids.count(GUI_TASK_BEGIN) == 1
+  assert boundary_sample.context_ids.count(GUI_TASK_BEGIN) == 2
   assert _subsequence(boundary_sample.context_ids, _fake_raw_token_ids("任务一"))
   assert _subsequence(
     boundary_sample.context_ids,
@@ -384,19 +384,50 @@ def test_session_training_stream_context_inserts_task_only_on_task_boundary(tmp_
   assert _subsequence(boundary_sample.context_ids, samples[1].target_ids)
 
 
-def test_session_training_history_window_does_not_store_full_stream_per_sample(tmp_path):
+def test_session_training_history_ratio_does_not_apply_before_context_overflow(tmp_path):
   session_dir = _write_session(tmp_path / "session", steps=8)
 
   samples = build_session_training_samples(
     [session_dir],
     tokenizer=DeterministicTextTokenizer(),
-    config=SessionTrainingBuildConfig(max_context_tokens=1024, history_context_ratio=0.01),
+    config=SessionTrainingBuildConfig(max_context_tokens=4096, history_context_ratio=0.01),
+  )
+  late_sample = samples[-1]
+
+  assert _subsequence(late_sample.context_ids, samples[0].target_ids)
+  assert _subsequence(late_sample.context_ids, _fake_raw_token_ids("You are a GUI action model."))
+  assert late_sample.context_ids.count(GUI_TASK_BEGIN) == 1
+  assert late_sample.continuous_prefix_token_count + late_sample.current_context_suffix_token_count == len(
+    late_sample.context_ids
+  )
+
+
+def test_session_training_non_compressed_segment_grows_from_previous_sample(tmp_path):
+  session_dir = _write_session(tmp_path / "session", steps=5)
+
+  samples = build_session_training_samples(
+    [session_dir],
+    tokenizer=DeterministicTextTokenizer(),
+    config=SessionTrainingBuildConfig(max_context_tokens=4096, history_context_ratio=0.01),
+  )
+
+  assert samples[0].base_context_ids == samples[1].base_context_ids == samples[2].base_context_ids
+  assert samples[1].history_entries[: len(samples[0].history_entries)] == samples[0].history_entries
+  assert samples[2].history_entries[: len(samples[1].history_entries)] == samples[1].history_entries
+
+
+def test_session_training_history_ratio_applies_after_context_overflow(tmp_path):
+  session_dir = _write_session(tmp_path / "session", steps=8)
+
+  samples = build_session_training_samples(
+    [session_dir],
+    tokenizer=DeterministicTextTokenizer(),
+    config=SessionTrainingBuildConfig(max_context_tokens=256, history_context_ratio=0.30),
   )
   late_sample = samples[-1]
 
   assert not _subsequence(late_sample.context_ids, samples[0].target_ids)
-  assert _subsequence(late_sample.context_ids, _fake_raw_token_ids("You are a GUI action model."))
-  assert late_sample.context_ids.count(GUI_TASK_BEGIN) == 1
+  assert late_sample.history_frame_indices == (4, 5)
   assert late_sample.continuous_prefix_token_count + late_sample.current_context_suffix_token_count == len(
     late_sample.context_ids
   )
@@ -475,7 +506,6 @@ def test_session_training_truncation_keeps_far_key_history_before_recent_non_key
     current_suffix_ids=(2,),
     max_context_tokens=4,
     history_context_ratio=1.0,
-    history_frame_sample_ratio=1.0,
   )
 
   assert tuple(entry.frame_index for entry in retained_entries) == (1, 5)

@@ -105,8 +105,12 @@ DEFAULT_PINNED_FROZEN_PARAMETER_BYTES = 60 * 1024 ** 3
 
 
 class BatchCycler(Protocol):
-    # batch_for_step 根据训练 step 返回一个 GuiTextPairBatch。
-    def batch_for_step(self, step: int) -> GuiTextPairBatch:
+    # batch_for_step 根据内部 cursor 返回一个 GuiTextPairBatch。
+    def batch_for_step(
+            self,
+            *,
+            loaded_history_start: int | Sequence[int] | None = None,
+    ) -> GuiTextPairBatch:
         # Protocol 方法只描述接口，不提供实现。
         ...
 
@@ -638,7 +642,6 @@ def run_qwen_lora_resident_training_loop(
                 # 构造当前 batch。
                 batch = _cycler_batch_for_training_step(
                     text_pair_cycler,
-                    step_index,
                     reusable_prefix_state=reusable_prefix_state,
                 )
 
@@ -5727,34 +5730,44 @@ def _cycler_metrics_for_last_batch(cycler: BatchCycler | None) -> dict[str, Any]
     return dict(metrics) if isinstance(metrics, dict) else {}
 
 
-def _can_use_sequential_session_batch_fast_path(cycler: BatchCycler | None) -> bool:
+def _can_use_session_batch_fast_path(cycler: BatchCycler | None) -> bool:
     # 没有 cycler 不可使用 session 快路径。
     if cycler is None:
         return False
-    # 只有顺序 cycler 能安全手动读取下一段样本并在构造成功后推进 cursor。
-    if not bool(getattr(cycler, "sequential", False)):
-        return False
-    # 需要访问这些内部字段来复刻 batch_for_step 语义。
-    return all(hasattr(cycler, name) for name in ("samples", "_cursor", "micro_batch_size", "max_context_tokens"))
+    # 生产 session cycler 必须支持预览同段 batch 下标，并在构造成功后由调用方提交 cursor。
+    return all(
+        hasattr(cycler, name)
+        for name in ("samples", "_cursor", "micro_batch_size", "max_context_tokens", "batch_indices_for_step")
+    )
 
 
 def _build_session_training_batch_for_indices(
         cycler: BatchCycler,
         sample_indices: tuple[int, ...],
-        loaded_history_start_count: int | None,
+        loaded_history_start: int | None,
 ) -> GuiTextPairBatch:
     # 延迟导入避免训练入口顶层导入 session 数据构造依赖。
-    from guipilot.data.session_training import build_session_training_batch
+    from guipilot.data.session_training import build_session_training_batch, streaming_shared_continuous_prefix_metadata
 
     # samples 是当前 cycler 的完整样本序列。
     samples = tuple(getattr(cycler, "samples"))
     # selected_samples 是本次同步构造 batch 使用的连续样本。
     selected_samples = [samples[index] for index in sample_indices]
+    # prefix 元数据来自生产流式段，不做逐 token 共同前缀扫描。
+    shared_prefix_len, shared_history_count = streaming_shared_continuous_prefix_metadata(selected_samples)
+    # current_segment_id 是本 batch 所属稳定前缀段。
+    current_segment_id = int(selected_samples[0].continuous_segment_id)
+    # last_segment_id 是上一批提交的稳定前缀段。
+    last_segment_id = getattr(cycler, "_last_batch_segment_id", None)
+    # 换段时不能复用上一段 committed prefix 的 history 起点。
+    if loaded_history_start is not None and (
+            last_segment_id is None or int(last_segment_id) != current_segment_id):
+        loaded_history_start = None
     # loaded_history_starts 按样本重复同一个 committed prefix 历史起点。
     loaded_history_starts = (
         None
-        if loaded_history_start_count is None
-        else tuple(int(loaded_history_start_count) for _index in sample_indices)
+        if loaded_history_start is None
+        else tuple(int(loaded_history_start) for _index in sample_indices)
     )
     # 构造训练 batch，张量 padding 和 loss mask 在 session_training 内完成。
     return build_session_training_batch(
@@ -5762,13 +5775,14 @@ def _build_session_training_batch_for_indices(
         max_context_tokens=int(getattr(cycler, "max_context_tokens")),
         ignore_index=int(getattr(cycler, "ignore_index", IGNORE_INDEX)),
         pad_token_id=int(getattr(cycler, "pad_token_id", SequencePackingConfig().pad_token_id)),
+        shared_prefix_token_count=shared_prefix_len,
+        shared_prefix_history_count=shared_history_count,
         loaded_history_start_counts=loaded_history_starts,
     )
 
 
 def _cycler_batch_for_training_step(
         cycler: BatchCycler | None,
-        step: int,
         *,
         reusable_prefix_state: _QwenReusableContinuousPrefixState | None,
 ) -> GuiTextPairBatch | None:
@@ -5777,20 +5791,20 @@ def _cycler_batch_for_training_step(
         return None
     # 没有 reusable prefix 时直接按普通 step 构造 batch。
     if reusable_prefix_state is None or reusable_prefix_state.history_count <= 0:
-        return cycler.batch_for_step(step)
+        return cycler.batch_for_step()
 
     # 对生产 session cycler，先尝试用已提交 history 起点构造轻量 batch。
     # 如果 token/history 检查发现旧 reusable prefix 已因上下文截断失效，则用同一批样本重建完整历史 batch。
-    if _can_use_sequential_session_batch_fast_path(cycler):
+    if _can_use_session_batch_fast_path(cycler):
         # 直接访问 session cycler 的 cursor/samples，避免失败后再次调用 batch_for_step 导致 cursor 跳过样本。
-        raw_cursor, sample_indices = _session_cycler_next_indices(cycler, step)
+        raw_cursor, sample_indices = _session_cycler_next_indices(cycler)
 
         # 先按 reusable history_count 跳过已经在 base_state 中的历史视觉 slot。
         try:
             candidate = _build_session_training_batch_for_indices(
                 cycler,
                 sample_indices=sample_indices,
-                loaded_history_start_count=int(reusable_prefix_state.history_count),
+                loaded_history_start=int(reusable_prefix_state.history_count),
             )
         except ValueError:
             # 旧 state 的 history_count 可能超过当前截断后样本可用 history；这时不能跳过加载。
@@ -5806,47 +5820,22 @@ def _cycler_batch_for_training_step(
         rebuilt = _build_session_training_batch_for_indices(
             cycler,
             sample_indices=sample_indices,
-            loaded_history_start_count=None,
+            loaded_history_start=None,
         )
         _commit_session_cycler_batch(cycler, raw_cursor, sample_indices)
         return rebuilt
-    # 尝试把已加载历史条目数传给 session batch 构造器。
-    try:
-        return cycler.batch_for_step(
-            step,
-            loaded_history_start_count=int(reusable_prefix_state.history_count),
-        )
-    # 兼容不支持 loaded_history_start_count 的 cycler。
-    except TypeError:
-        return cycler.batch_for_step(step)
+    # 生产 continuous cache 必须使用 session cycler 快路径，否则无法保证 compact 边界和 prefix 复用语义。
+    raise RuntimeError("production continuous training requires SessionTrainingBatchCycler fast path")
 
 
-def _session_cycler_next_indices(cycler: BatchCycler, step: int) -> tuple[int, tuple[int, ...]]:
-    # samples 是完整 session 样本序列。
-    samples = tuple(getattr(cycler, "samples"))
+def _session_cycler_next_indices(cycler: BatchCycler) -> tuple[int, tuple[int, ...]]:
+    # SessionTrainingBatchCycler 暴露同段 batch 预览方法，避免 fast path 绕过 compact 边界。
+    batch_indices_for_step = getattr(cycler, "batch_indices_for_step", None)
+    if callable(batch_indices_for_step):
+        return batch_indices_for_step()
 
-    # micro_batch_size 是本次最多取多少样本。
-    micro_batch_size = int(getattr(cycler, "micro_batch_size"))
-
-    # sequential 模式使用 cursor；非 sequential 模式使用 step 计算起点。
-    if bool(getattr(cycler, "sequential", False)):
-        # raw_cursor 用于稍后 commit，batch 构造前不修改 cycler。
-        raw_cursor = int(getattr(cycler, "_cursor"))
-
-        # start 是当前 epoch 内起点。
-        start = raw_cursor % len(samples)
-    else:
-        # 非 sequential 模式没有持久 cursor。
-        raw_cursor = (int(step) * micro_batch_size) % len(samples)
-
-        # start 与 raw_cursor 一致。
-        start = raw_cursor
-
-    # 不在一个 micro batch 内跨 epoch wrap。
-    take = min(micro_batch_size, len(samples) - start)
-
-    # 返回当前 batch 样本下标。
-    return raw_cursor, tuple(range(start, start + take))
+    # 缺少该方法说明不是生产 session cycler。
+    raise RuntimeError("SessionTrainingBatchCycler.batch_indices_for_step is required")
 
 
 def _commit_session_cycler_batch(
@@ -5856,13 +5845,15 @@ def _commit_session_cycler_batch(
 ) -> None:
     # 保存最近 batch 下标，供 metrics_for_last_batch 使用。
     setattr(cycler, "_last_sample_indices", tuple(int(index) for index in sample_indices))
-    # sequential 模式只有在 batch 成功构造后才推进 cursor。
-    if bool(getattr(cycler, "sequential", False)):
-        # 如果外部已经移动 cursor，说明存在并发消费，直接报错。
-        if int(getattr(cycler, "_cursor")) != int(raw_cursor):
-            raise RuntimeError("session training cycler cursor changed while building batch")
-        # 推进到下一批样本。
-        setattr(cycler, "_cursor", int(raw_cursor) + len(sample_indices))
+    # 保存最近 batch 的稳定前缀段，用于下一批判断是否可以沿用 loaded history 起点。
+    samples = tuple(getattr(cycler, "samples"))
+    if sample_indices:
+        setattr(cycler, "_last_batch_segment_id", int(samples[int(sample_indices[0])].continuous_segment_id))
+    # 如果外部已经移动 cursor，说明存在并发消费，直接报错。
+    if int(getattr(cycler, "_cursor")) != int(raw_cursor):
+        raise RuntimeError("session training cycler cursor changed while building batch")
+    # 推进到下一批样本。
+    setattr(cycler, "_cursor", int(raw_cursor) + len(sample_indices))
 
 
 def _resident_qwen_text_modules(model: GuiVLAModel) -> tuple[tuple[str, torch.nn.Module], ...]:

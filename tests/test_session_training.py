@@ -1,5 +1,5 @@
 import json
-from dataclasses import fields, replace
+from dataclasses import fields
 
 import numpy as np
 
@@ -28,7 +28,11 @@ from guipilot.models.gui_tokens import (
   QWEN_TOOL_RESPONSE_BEGIN_TEXT,
   QWEN_TOOL_RESPONSE_END_TEXT,
 )
-from guipilot.data.session_training import HistoryContextEntry, truncate_context_with_history_entries
+from guipilot.data.session_training import (
+  HistoryContextEntry,
+  streaming_shared_continuous_prefix_metadata,
+  truncate_context_with_history_entries,
+)
 
 
 class DeterministicTextTokenizer:
@@ -77,8 +81,8 @@ def test_session_training_reader_concatenates_sessions_and_masks_excluded_loss(t
     tokenizer=DeterministicTextTokenizer(),
     config=SessionTrainingBuildConfig(max_context_tokens=512),
   )
-  excluded_batch = cycler.batch_for_step(0)
-  included_batch = cycler.batch_for_step(1)
+  excluded_batch = cycler.batch_for_step()
+  included_batch = cycler.batch_for_step()
 
   assert int((excluded_batch.labels != -100).sum().item()) == 0
   assert int((included_batch.labels != -100).sum().item()) == included_batch.target_lengths[0]
@@ -148,7 +152,7 @@ def test_session_training_keyframe_policy_keeps_buffer_frames_in_history(tmp_pat
   assert _subsequence(keyframe_samples[1].context_ids, all_samples[1].target_ids)
   assert _subsequence(keyframe_samples[1].context_ids, all_samples[2].target_ids)
 
-  batch = build_session_training_batch(keyframe_samples, max_context_tokens=4096)
+  batch = _build_production_session_batch(keyframe_samples, max_context_tokens=4096)
   assert int((batch.labels != -100).sum().item()) == sum(len(sample.target_ids) for sample in keyframe_samples)
 
 
@@ -175,12 +179,11 @@ def test_session_training_cycler_reports_last_batch_metrics(tmp_path):
     [session_dir],
     tokenizer=DeterministicTextTokenizer(),
     config=SessionTrainingBuildConfig(max_context_tokens=1024),
-    sequential=True,
   )
 
-  cycler.batch_for_step(0)
+  cycler.batch_for_step()
   first = cycler.metrics_for_last_batch()
-  second_batch = cycler.batch_for_step(1)
+  second_batch = cycler.batch_for_step()
   second = cycler.metrics_for_last_batch()
 
   assert first["sample_index"] == 0
@@ -204,13 +207,12 @@ def test_session_training_cycler_micro_batch_does_not_wrap_inside_epoch(tmp_path
     [session_dir],
     tokenizer=DeterministicTextTokenizer(),
     config=SessionTrainingBuildConfig(max_context_tokens=2048),
-    sequential=True,
     micro_batch_size=2,
   )
 
-  first = cycler.batch_for_step(0)
+  first = cycler.batch_for_step()
   first_metrics = cycler.metrics_for_last_batch()
-  second = cycler.batch_for_step(1)
+  second = cycler.batch_for_step()
   second_metrics = cycler.metrics_for_last_batch()
 
   assert first.input_ids.shape[0] == 2
@@ -533,7 +535,8 @@ def test_session_training_continuous_suffix_batch_keeps_current_image_and_drops_
     tokenizer=DeterministicTextTokenizer(),
     config=SessionTrainingBuildConfig(max_context_tokens=2048),
   )
-  full_batch = cycler.batch_for_step(1)
+  cycler.batch_for_step()
+  full_batch = cycler.batch_for_step()
   prefix_len = full_batch.continuous_prefix_lengths[0]
   suffix_len = full_batch.continuous_suffix_lengths[0]
 
@@ -559,7 +562,8 @@ def test_session_training_continuous_prefix_replay_batch_keeps_history_and_drops
     tokenizer=DeterministicTextTokenizer(),
     config=SessionTrainingBuildConfig(max_context_tokens=2048),
   )
-  full_batch = cycler.batch_for_step(1)
+  cycler.batch_for_step()
+  full_batch = cycler.batch_for_step()
   prefix_len = full_batch.continuous_prefix_lengths[0]
 
   prefix_batch = build_continuous_prefix_replay_batch(full_batch)
@@ -585,7 +589,7 @@ def test_session_training_batch_supports_multi_sample_shared_prefix(tmp_path):
     config=SessionTrainingBuildConfig(max_context_tokens=2048),
   )
 
-  batch = build_session_training_batch(
+  batch = _build_production_session_batch(
     samples[:2],
     max_context_tokens=2048,
   )
@@ -621,61 +625,37 @@ def test_session_training_batch_supports_multi_sample_shared_prefix(tmp_path):
   ]
 
 
-def test_session_training_batch_shortens_shared_prefix_after_context_diverges(tmp_path):
-  session_dir = _write_session(tmp_path / "session", steps=4)
+def test_session_training_cycler_splits_batch_at_compact_boundary_and_drops_stale_loaded_history(tmp_path):
+  session_dir = _write_session(tmp_path / "session", steps=8)
   samples = build_session_training_samples(
     [session_dir],
     tokenizer=DeterministicTextTokenizer(),
-    config=SessionTrainingBuildConfig(max_context_tokens=2048),
+    config=SessionTrainingBuildConfig(max_context_tokens=256, history_context_ratio=0.30),
   )
-  shared_len = 10
-  changed_context = (
-    tuple(samples[0].context_ids[:shared_len])
-    + (999999,)
-    + tuple(samples[1].context_ids[shared_len + 1 :])
-  )
-  changed = replace(
-    _sample_with_context_ids(samples[1], changed_context),
-    continuous_prefix_token_count=max(shared_len + 5, samples[1].continuous_prefix_token_count),
-  )
-
-  batch = build_session_training_batch(
-    [samples[0], changed],
-    max_context_tokens=2048,
-  )
-  suffix_batch = build_continuous_suffix_batch(batch)
-
-  assert batch.continuous_prefix_lengths == (shared_len, shared_len)
-  assert batch.continuous_prefix_history_lengths == (0, 0)
-  assert suffix_batch.input_ids.shape[0] == 2
-
-
-def test_session_training_cycler_drops_stale_loaded_history_after_context_diverges(tmp_path):
-  session_dir = _write_session(tmp_path / "session", steps=4)
-  samples = build_session_training_samples(
-    [session_dir],
-    tokenizer=DeterministicTextTokenizer(),
-    config=SessionTrainingBuildConfig(max_context_tokens=2048),
-  )
-  shared_len = 10
-  changed = replace(
-    _sample_with_context_ids(
-      samples[1],
-      tuple(samples[0].context_ids[:shared_len]) + (999999,) + tuple(samples[1].context_ids[shared_len + 1 :]),
-    ),
+  boundary_index = next(
+    index
+    for index in range(1, len(samples))
+    if samples[index].continuous_segment_id != samples[index - 1].continuous_segment_id
   )
   cycler = SessionTrainingBatchCycler.from_samples(
-    [samples[0], changed],
-    max_context_tokens=2048,
+    samples,
+    max_context_tokens=256,
     micro_batch_size=2,
-    sequential=True,
   )
+  cycler._cursor = boundary_index - 1
 
-  batch = cycler.batch_for_step(0, loaded_history_start_count=99)
+  before_compact = cycler.batch_for_step()
 
-  assert batch.continuous_prefix_lengths == (shared_len, shared_len)
-  assert batch.loaded_history_start_lengths == (0, 0)
-  assert cycler._cursor == 2
+  assert before_compact.input_ids.shape[0] == 1
+  assert cycler.metrics_for_last_batch()["sample_index"] == boundary_index - 1
+  assert cycler._cursor == boundary_index
+
+  after_compact = cycler.batch_for_step(loaded_history_start=99)
+  after_metrics = cycler.metrics_for_last_batch()
+  after_indices = after_metrics.get("sample_indices", (after_metrics["sample_index"],))
+
+  assert all(index >= boundary_index for index in after_indices)
+  assert after_compact.loaded_history_start_lengths == tuple(0 for _row in range(after_compact.input_ids.shape[0]))
 
 
 def test_session_training_batch_can_load_only_tail_history_slots(tmp_path):
@@ -688,8 +668,8 @@ def test_session_training_batch_can_load_only_tail_history_slots(tmp_path):
   selected = samples[2:4]
   loaded_start = len(selected[0].history_frame_pairs)
 
-  full = build_session_training_batch(selected, max_context_tokens=4096)
-  tail = build_session_training_batch(
+  full = _build_production_session_batch(selected, max_context_tokens=4096)
+  tail = _build_production_session_batch(
     selected,
     max_context_tokens=4096,
     loaded_history_start_counts=(loaded_start, loaded_start),
@@ -707,43 +687,47 @@ def test_session_training_batch_can_load_only_tail_history_slots(tmp_path):
   assert torch_equal(tail.frame_indices[:, : tail.history_clips.shape[1]], full.frame_indices[:, loaded_start:])
 
 
-def test_session_training_batch_rejects_multi_sample_with_different_prefix(tmp_path):
-  session_dir = _write_session(tmp_path / "session", steps=4)
+def test_session_training_cycler_accepts_per_sample_loaded_history_start(tmp_path):
+  session_dir = _write_session(tmp_path / "session", steps=6)
   samples = build_session_training_samples(
     [session_dir],
     tokenizer=DeterministicTextTokenizer(),
-    config=SessionTrainingBuildConfig(max_context_tokens=2048),
+    config=SessionTrainingBuildConfig(max_context_tokens=4096),
   )
-  bad_sample = _sample_with_context_ids(samples[1], (999999,) + tuple(samples[1].context_ids[1:]))
+  selected = samples[2:4]
+  loaded_start = len(selected[0].history_frame_pairs)
+  cycler = SessionTrainingBatchCycler.from_samples(
+    selected,
+    max_context_tokens=4096,
+    micro_batch_size=2,
+  )
+  cycler._last_batch_segment_id = selected[0].continuous_segment_id
 
-  try:
-    build_session_training_batch([samples[0], bad_sample], max_context_tokens=2048)
-  except ValueError as exc:
-    assert "continuous batch samples must share" in str(exc)
-  else:
-    raise AssertionError("different continuous prefixes must be rejected")
+  batch = cycler.batch_for_step(loaded_history_start=(loaded_start, loaded_start))
+
+  assert batch.loaded_history_start_lengths == (loaded_start, loaded_start)
+  assert batch.history_clips is not None
+  assert batch.history_clips.shape[1] == len(selected[1].history_frame_pairs) - loaded_start
 
 
 def torch_equal(left, right) -> bool:
   return bool((left == right).all().item())
 
 
+def _build_production_session_batch(samples, *, max_context_tokens: int, **kwargs):
+  shared_prefix_len, shared_history_count = streaming_shared_continuous_prefix_metadata(samples)
+  return build_session_training_batch(
+    samples,
+    max_context_tokens=max_context_tokens,
+    shared_prefix_token_count=shared_prefix_len,
+    shared_prefix_history_count=shared_history_count,
+    **kwargs,
+  )
+
+
 def _subsequence(values, expected) -> bool:
   size = len(expected)
   return any(tuple(values[index:index + size]) == tuple(expected) for index in range(0, len(values) - size + 1))
-
-
-def _sample_with_context_ids(sample, context_ids):
-  return replace(
-    sample,
-    base_context_ids=tuple(context_ids),
-    history_entries=(),
-    current_suffix_ids=(),
-    current_context_suffix_token_count=0,
-    continuous_suffix_token_count=len(sample.target_ids),
-    history_frame_pairs=(),
-    history_frame_indices=(),
-  )
 
 
 def _fake_raw_token_ids(text: str) -> tuple[int, ...]:

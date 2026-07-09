@@ -45,8 +45,7 @@ class StaticBatchCycler:
       target_chunk_starts=(0,),
     )
 
-  def batch_for_step(self, step: int) -> GuiTextPairBatch:
-    del step
+  def batch_for_step(self) -> GuiTextPairBatch:
     return self.batch
 
 
@@ -1806,8 +1805,7 @@ def test_qwen_train_loop_prepares_nonzero_session_prefix_before_cache_train_step
     return fake_resident_non_backbone_store(model)
 
   class PrefixBatchCycler:
-    def batch_for_step(self, step):
-      del step
+    def batch_for_step(self):
       return GuiTextPairBatch(
         input_ids=torch.tensor([[11, 12, 13]], dtype=torch.long),
         labels=torch.tensor([[-100, -100, 13]], dtype=torch.long),
@@ -2184,7 +2182,7 @@ class FakeClosableManager:
 
 
 class FakeVisualBatchCycler:
-  def batch_for_step(self, step: int):
+  def batch_for_step(self):
     return SimpleNamespace(
       input_ids=torch.tensor([[GUI_FRAME_MEMORY_PAD_ID, gui_token_id(4)]], dtype=torch.long),
       labels=torch.tensor([[-100, gui_token_id(4)]], dtype=torch.long),

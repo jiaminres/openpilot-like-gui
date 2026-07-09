@@ -456,7 +456,6 @@ def _run_qwen_production_session_train_locked(config: TrainingRuntimeConfig) -> 
         tokenizer=tokenizer,
         config=build_config,
         limit=None,
-        sequential=True,
         micro_batch_size=config.sequence.micro_batch_size,
     )
 

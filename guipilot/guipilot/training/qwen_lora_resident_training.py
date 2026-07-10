@@ -109,8 +109,30 @@ class BatchCycler(Protocol):
     def batch_for_step(
             self,
             *,
-            loaded_history_start: int | Sequence[int] | None = None,
+            loaded_history_start: int | None = None,
+            loaded_prefix_token_count: int | None = None,
     ) -> GuiTextPairBatch:
+        # Protocol 方法只描述接口，不提供实现。
+        ...
+
+    # next_batch_indices 预览下一批同 segment 样本，不推进内部 cursor。
+    def next_batch_indices(self) -> tuple[int, tuple[int, ...]]:
+        # Protocol 方法只描述接口，不提供实现。
+        ...
+
+    # build_batch_for_indices 按预览下标构造 batch，内部处理 prefix/history 对齐。
+    def build_batch_for_indices(
+            self,
+            indices: Sequence[int],
+            *,
+            loaded_history_start: int | None = None,
+            loaded_prefix_token_count: int | None = None,
+    ) -> GuiTextPairBatch:
+        # Protocol 方法只描述接口，不提供实现。
+        ...
+
+    # commit_batch_indices 在 batch 构造成功后提交 cursor。
+    def commit_batch_indices(self, raw_cursor: int, indices: Sequence[int]) -> None:
         # Protocol 方法只描述接口，不提供实现。
         ...
 
@@ -640,7 +662,7 @@ def run_qwen_lora_resident_training_loop(
             # batch_for_step 阶段包含 prefetch 消费和必要时同步构造 batch。
             with step_profile.stage("batch_for_step"):
                 # 构造当前 batch。
-                batch = _cycler_batch_for_training_step(
+                batch = cycler_batch_for_training_step(
                     text_pair_cycler,
                     reusable_prefix_state=reusable_prefix_state,
                 )
@@ -878,6 +900,7 @@ def run_qwen_lora_resident_training_loop(
                             committed_safe_state,
                             history_count=int(safe_commit_boundary.history_count),
                             sample_index=int(safe_commit_boundary.sample_index),
+                            base_reusable_prefix_state=reusable_prefix_state,
                         )
                         # 更新 metrics 中的 safe commit 信息。
                         continuous_cache_metrics.update(
@@ -3953,6 +3976,8 @@ def _select_qwen_continuous_safe_commit_boundary(
         return None
     # total_commit_len 是完整坐标系的提交终点。
     total_commit_len = int(batch.continuous_safe_commit_lengths[best_index])
+    # omitted_prefix_len 是当前 batch.input_ids 左侧已经省略的完整坐标 token 数。
+    omitted_prefix_len = _batch_omitted_prefix_token_count(batch, best_index)
     # base_token_count 是当前 reusable base 长度。
     base_token_count = (
         int(batch.continuous_prefix_lengths[best_index])
@@ -3963,15 +3988,22 @@ def _select_qwen_continuous_safe_commit_boundary(
     if total_commit_len < base_token_count:
         # 这会回退已提交 cache。
         raise ValueError("safe commit boundary cannot be before the reusable base prefix")
+    # local_commit_len 是本地 input_ids 坐标下的提交终点；省略的 prefix 不在当前 batch 张量内。
+    local_commit_len = max(0, total_commit_len - omitted_prefix_len)
+    # 本地提交终点不能超过当前行非 padding 长度。
+    if local_commit_len > _batch_non_padding_length(batch, best_index):
+        raise ValueError("safe commit boundary exceeds local non-padding batch length")
     # safe commit 不能包含监督 label token。
-    if int((batch.labels[best_index, :total_commit_len] != IGNORE_INDEX).sum().item()) != 0:
+    if int((batch.labels[best_index, :local_commit_len] != IGNORE_INDEX).sum().item()) != 0:
         # 被监督的当前预测部分不能直接写入历史 cache。
         raise ValueError("safe commit boundary cannot include supervised label tokens")
     # safe commit 不能包含当前 Qwen 原生视觉 token。
     if batch.mm_token_type_ids is not None:
+        # local_base_token_count 是本地坐标下需要检查的起点。
+        local_base_token_count = max(0, base_token_count - omitted_prefix_len)
         # 检查 base 到 commit 边界之间是否有 native image token。
         unsafe_native_tokens = int(
-            (batch.mm_token_type_ids[best_index, base_token_count:total_commit_len] == 1).sum().item())
+            (batch.mm_token_type_ids[best_index, local_base_token_count:local_commit_len] == 1).sum().item())
         # 有 native image token 则不安全。
         if unsafe_native_tokens != 0:
             # 当前原生视觉需要训练后转换为 openpilot 历史表示才能提交。
@@ -4072,12 +4104,25 @@ def _prepare_qwen_session_continuous_cache_training_batch(
     )
     # 如果 reusable prefix 可用，只 replay 新增 delta，不重放全部 prefix。
     if reusable_prefix_state is not None:
-        # suffix_batch 从 base_prefix 后开始，包含 delta prefix + 当前训练 suffix。
-        suffix_batch = _build_continuous_delta_suffix_batch(
-            batch,
-            base_prefix_token_count=reusable_prefix_state.committed_state.context_token_count,
-            base_prefix_history_count=reusable_prefix_state.history_count,
-        )
+        # base_prefix_token_count 是已经存在于 committed cache 中的 token 数。
+        base_prefix_token_count = int(reusable_prefix_state.committed_state.context_token_count)
+        # omitted_prefix_lengths 记录 batch 是否已经在数据层省略了 committed prefix。
+        omitted_prefix_lengths = tuple(_batch_omitted_prefix_token_count(batch, row) for row in range(batch_size))
+        # 省略路径要求所有样本行都精确省略同一个 committed prefix。
+        if any(length not in (0, base_prefix_token_count) for length in omitted_prefix_lengths):
+            raise ValueError(
+                "continuous delta batch omitted prefix length must be either 0 or the reusable base length"
+            )
+        # 数据层已经构造 delta/suffix 时，直接作为训练 suffix batch 使用，不再从完整 batch 二次切片。
+        if all(length == base_prefix_token_count for length in omitted_prefix_lengths):
+            suffix_batch = batch
+        else:
+            # 兼容 prefix replay 后的完整 batch：从 base_prefix 后切出 delta prefix + 当前训练 suffix。
+            suffix_batch = _build_continuous_delta_suffix_batch(
+                batch,
+                base_prefix_token_count=base_prefix_token_count,
+                base_prefix_history_count=reusable_prefix_state.history_count,
+            )
         # CUDA/SDPA 路径可能需要 padding 到算子对齐长度。
         if device.type == "cuda":
             # padding 只影响输入长度，labels padding 仍为 IGNORE_INDEX。
@@ -4204,13 +4249,23 @@ def _usable_reusable_prefix_state(
         return None
     # batch_size 是当前 batch 行数。
     batch_size = int(batch.input_ids.shape[0])
-    # expected 是 state input_ids 转到 batch device/dtype，用于逐行比较。
+    # expected 是 state input_ids 转到 batch device/dtype，用于完整 batch 的逐行比较。
     expected = state.input_ids.to(device=batch.input_ids.device, dtype=batch.input_ids.dtype)
-    # 每行 batch prefix 的前 base_len token 都必须相同。
+    # 每行 batch 要么完整携带 base prefix，要么从左侧精确省略 base prefix。
     for row in range(batch_size):
+        # omitted_prefix_len 是当前行已经从 input_ids 左侧省略的 committed prefix 长度。
+        omitted_prefix_len = _batch_omitted_prefix_token_count(batch, row)
+        # delta batch 必须正好省略当前 reusable state 的 base_len，不能省略半段旧 prefix。
+        if omitted_prefix_len > 0:
+            if omitted_prefix_len != base_len:
+                # 省略长度不匹配说明 batch 与 reusable state 不同源。
+                return None
+            # 当前行不再携带 base token，后续依赖 history/segment metadata 校验。
+            continue
+
         # non_pad_len 是该行有效 token 数。
-        non_pad_len = int(batch.attention_mask[row].sum().item())
-        # base_len 不能超过该行有效长度。
+        non_pad_len = _batch_non_padding_length(batch, row)
+        # 完整 batch 中 base_len 不能超过该行有效长度。
         if base_len > non_pad_len:
             # 当前行不包含完整 reusable prefix。
             return None
@@ -4232,52 +4287,56 @@ def _usable_reusable_prefix_state(
             return None
     # 如果 state 保存了 frame_indices，要与 batch 对齐。
     if state.frame_indices is not None:
-        # batch 必须也有 frame_indices。
-        if batch.frame_indices is None:
-            # 缺失则不能验证。
-            return None
         # loaded_history_starts 表示 batch.history_clips 的全局起点。
         loaded_history_starts = _loaded_history_start_lengths(batch)
-        # expected_frames 转到 batch device/dtype。
-        expected_frames = state.frame_indices.to(device=batch.frame_indices.device, dtype=batch.frame_indices.dtype)
-        # 逐行验证 frame history。
-        for row in range(batch_size):
-            # 如果 batch 是从非 0 历史起点加载，只能验证起点是否不早于 state。
-            if int(loaded_history_starts[row]) > 0:
-                # 加载起点小于 state.history_count 说明缺少已提交历史片段。
-                if int(loaded_history_starts[row]) < state.history_count:
-                    # 不可复用。
-                    return None
-                # 起点在 state 之后时不做逐帧比较。
-                continue
-            # 从 0 加载时要求前 history_count 帧序号完全一致。
-            if not torch.equal(batch.frame_indices[row, : state.history_count], expected_frames):
-                # 不一致不可复用。
+        # 当前 batch 没有新增 history 张量时，只要加载起点已经覆盖旧 state，就可以复用。
+        if batch.frame_indices is None:
+            if not all(int(start) >= state.history_count for start in loaded_history_starts):
+                # 缺失且起点未覆盖旧 state 时不能验证。
                 return None
+        else:
+            # expected_frames 转到 batch device/dtype。
+            expected_frames = state.frame_indices.to(device=batch.frame_indices.device, dtype=batch.frame_indices.dtype)
+            # 逐行验证 frame history。
+            for row in range(batch_size):
+                # 如果 batch 是从非 0 历史起点加载，只能验证起点是否不早于 state。
+                if int(loaded_history_starts[row]) > 0:
+                    # 加载起点小于 state.history_count 说明缺少已提交历史片段。
+                    if int(loaded_history_starts[row]) < state.history_count:
+                        # 不可复用。
+                        return None
+                    # 起点在 state 之后时不做逐帧比较。
+                    continue
+                # 从 0 加载时要求前 history_count 帧序号完全一致。
+                if not torch.equal(batch.frame_indices[row, : state.history_count], expected_frames):
+                    # 不一致不可复用。
+                    return None
     # 如果 state 保存了 dt_buckets，也要与 batch 对齐。
     if state.dt_buckets is not None:
-        # batch 必须也有 dt_buckets。
-        if batch.dt_buckets is None:
-            # 缺失则不能验证。
-            return None
         # loaded_history_starts 表示 batch.history_clips 的全局起点。
         loaded_history_starts = _loaded_history_start_lengths(batch)
-        # expected_dt 转到 batch device/dtype。
-        expected_dt = state.dt_buckets.to(device=batch.dt_buckets.device, dtype=batch.dt_buckets.dtype)
-        # 逐行验证 dt history。
-        for row in range(batch_size):
-            # 非 0 加载起点只检查起点覆盖关系。
-            if int(loaded_history_starts[row]) > 0:
-                # 加载起点小于 state.history_count 说明缺少已提交历史。
-                if int(loaded_history_starts[row]) < state.history_count:
-                    # 不可复用。
-                    return None
-                # 跳过逐 bucket 比较。
-                continue
-            # 从 0 加载时要求前 history_count bucket 一致。
-            if not torch.equal(batch.dt_buckets[row, : state.history_count], expected_dt):
-                # 不一致不可复用。
+        # 当前 batch 没有新增 dt 张量时，只要加载起点已经覆盖旧 state，就可以复用。
+        if batch.dt_buckets is None:
+            if not all(int(start) >= state.history_count for start in loaded_history_starts):
+                # 缺失且起点未覆盖旧 state 时不能验证。
                 return None
+        else:
+            # expected_dt 转到 batch device/dtype。
+            expected_dt = state.dt_buckets.to(device=batch.dt_buckets.device, dtype=batch.dt_buckets.dtype)
+            # 逐行验证 dt history。
+            for row in range(batch_size):
+                # 非 0 加载起点只检查起点覆盖关系。
+                if int(loaded_history_starts[row]) > 0:
+                    # 加载起点小于 state.history_count 说明缺少已提交历史。
+                    if int(loaded_history_starts[row]) < state.history_count:
+                        # 不可复用。
+                        return None
+                    # 跳过逐 bucket 比较。
+                    continue
+                # 从 0 加载时要求前 history_count bucket 一致。
+                if not torch.equal(batch.dt_buckets[row, : state.history_count], expected_dt):
+                    # 不一致不可复用。
+                    return None
     # 所有检查通过，返回原 state。
     return state
 
@@ -4328,6 +4387,7 @@ def _make_reusable_prefix_state_at_boundary(
         *,
         history_count: int,
         sample_index: int = 0,
+        base_reusable_prefix_state: _QwenReusableContinuousPrefixState | None = None,
 ) -> _QwenReusableContinuousPrefixState:
     # prefix_len 是 boundary committed state 的 token 数。
     prefix_len = int(committed_state.context_token_count)
@@ -4342,11 +4402,35 @@ def _make_reusable_prefix_state_at_boundary(
         # 越界无法切 token/history。
         raise ValueError("committed boundary sample index is outside the batch")
     # non_pad_len 是该行有效 token 数。
-    non_pad_len = int(batch.attention_mask[row].sum().item())
-    # boundary token 长度不能超过有效 token。
-    if prefix_len > non_pad_len:
-        # 否则会保存 padding token。
-        raise ValueError("committed boundary exceeds batch non-padding length")
+    non_pad_len = _batch_non_padding_length(batch, row)
+    # omitted_prefix_len 是本地 batch 左侧已经省略的 committed prefix token 数。
+    omitted_prefix_len = _batch_omitted_prefix_token_count(batch, row)
+    # local_prefix_len 是需要从当前 batch.input_ids 中保存的新增 prefix token 数。
+    local_prefix_len = prefix_len - omitted_prefix_len
+    # local_prefix_len 必须落在当前 batch 有效 token 范围内。
+    if local_prefix_len < 0 or local_prefix_len > non_pad_len:
+        # 否则会保存 padding token 或回退已省略 prefix。
+        raise ValueError("committed boundary exceeds local batch non-padding length")
+    # input_ids 保存完整 prefix token；delta batch 需要拼接旧 state 和本地新增 token。
+    if omitted_prefix_len > 0:
+        # 省略旧 prefix 时必须提供旧 reusable state 才能恢复完整 token 历史。
+        if base_reusable_prefix_state is None:
+            raise ValueError("base reusable prefix state is required for delta batch boundary")
+        # 旧 state 的 token 数必须正好等于省略长度。
+        if int(base_reusable_prefix_state.input_ids.numel()) != omitted_prefix_len:
+            raise ValueError("base reusable prefix token length does not match omitted prefix length")
+        # base_tokens 是旧 prefix，形状 [omitted_prefix_len]。
+        base_tokens = base_reusable_prefix_state.input_ids.detach().cpu().to(dtype=torch.long).reshape(-1)
+        # local_tokens 是本次新增可提交 token，形状 [local_prefix_len]。
+        local_tokens = batch.input_ids[row, :local_prefix_len].detach().cpu().to(dtype=torch.long).reshape(-1)
+        # 拼成完整 prefix token 序列。
+        input_ids = torch.cat((base_tokens, local_tokens), dim=0).contiguous()
+    else:
+        # 完整 batch 直接从本行开头截取 prefix token。
+        input_ids = batch.input_ids[row, :prefix_len].detach().cpu().to(dtype=torch.long).reshape(-1).contiguous()
+    # 拼接后的 token 数必须与 committed cache 长度一致。
+    if int(input_ids.numel()) != prefix_len:
+        raise ValueError("committed boundary input_ids length mismatch")
     # history_count 不能为负。
     if history_count < 0:
         # 负历史 slot 无意义。
@@ -4357,18 +4441,54 @@ def _make_reusable_prefix_state_at_boundary(
     dt_buckets = None
     # loaded_history_start 是该行历史加载起点。
     loaded_history_start = _loaded_history_start_lengths(batch)[row]
-    # 从 0 起点加载时保存 frame_indices。
-    if batch.frame_indices is not None and history_count > 0 and loaded_history_start == 0:
-        # 保存 CPU clone，形状 [history_count]。
-        frame_indices = batch.frame_indices[row, :history_count].detach().cpu().clone().contiguous()
-    # 从 0 起点加载时保存 dt_buckets。
-    if batch.dt_buckets is not None and history_count > 0 and loaded_history_start == 0:
-        # 保存 CPU clone，形状 [history_count]。
-        dt_buckets = batch.dt_buckets[row, :history_count].detach().cpu().clone().contiguous()
+    # delta batch 尽量把旧 history 元数据和本地新增 history 元数据拼成完整记录。
+    if omitted_prefix_len > 0 and base_reusable_prefix_state is not None:
+        # base_history_count 是旧 prefix 已提交的 history slot 数。
+        base_history_count = int(base_reusable_prefix_state.history_count)
+        # new_history_count 是本次边界相对旧 prefix 新增的 history slot 数。
+        new_history_count = history_count - base_history_count
+        # 新增 history 不能为负。
+        if new_history_count < 0:
+            raise ValueError("history boundary cannot be before base reusable history")
+        # frame_indices 只有旧 state 和当前 batch 都提供且加载起点对齐时才保存。
+        if (
+                history_count > 0
+                and base_reusable_prefix_state.frame_indices is not None
+                and batch.frame_indices is not None
+                and int(loaded_history_start) == base_history_count
+        ):
+            # base_frame_indices 是旧 prefix 的历史帧序号。
+            base_frame_indices = base_reusable_prefix_state.frame_indices.detach().cpu().to(dtype=torch.long).reshape(-1)
+            # local_frame_indices 是本次新增历史帧序号。
+            local_frame_indices = batch.frame_indices[row, :new_history_count].detach().cpu().to(dtype=torch.long).reshape(-1)
+            # 拼接后保存到 state。
+            frame_indices = torch.cat((base_frame_indices, local_frame_indices), dim=0).contiguous()
+        # dt_buckets 同 frame_indices 的拼接规则。
+        if (
+                history_count > 0
+                and base_reusable_prefix_state.dt_buckets is not None
+                and batch.dt_buckets is not None
+                and int(loaded_history_start) == base_history_count
+        ):
+            # base_dt_buckets 是旧 prefix 的时间桶。
+            base_dt_buckets = base_reusable_prefix_state.dt_buckets.detach().cpu().to(dtype=torch.long).reshape(-1)
+            # local_dt_buckets 是本次新增时间桶。
+            local_dt_buckets = batch.dt_buckets[row, :new_history_count].detach().cpu().to(dtype=torch.long).reshape(-1)
+            # 拼接后保存到 state。
+            dt_buckets = torch.cat((base_dt_buckets, local_dt_buckets), dim=0).contiguous()
+    else:
+        # 从 0 起点加载时保存 frame_indices。
+        if batch.frame_indices is not None and history_count > 0 and loaded_history_start == 0:
+            # 保存 CPU clone，形状 [history_count]。
+            frame_indices = batch.frame_indices[row, :history_count].detach().cpu().clone().contiguous()
+        # 从 0 起点加载时保存 dt_buckets。
+        if batch.dt_buckets is not None and history_count > 0 and loaded_history_start == 0:
+            # 保存 CPU clone，形状 [history_count]。
+            dt_buckets = batch.dt_buckets[row, :history_count].detach().cpu().clone().contiguous()
     # 构造 safe boundary reusable state。
     return _QwenReusableContinuousPrefixState(
         committed_state=committed_state,
-        input_ids=batch.input_ids[row, :prefix_len].detach().cpu().clone().contiguous(),
+        input_ids=input_ids,
         history_count=history_count,
         frame_indices=frame_indices,
         dt_buckets=dt_buckets,
@@ -4444,6 +4564,28 @@ def _loaded_history_start_lengths(batch: GuiTextPairBatch) -> tuple[int, ...]:
         return tuple(int(length) for length in batch.loaded_history_start_lengths)
     # 默认从全局 history 0 开始加载。
     return tuple(0 for _index in range(batch_size))
+
+
+def _batch_non_padding_length(batch: GuiTextPairBatch, row: int) -> int:
+    # attention_mask 中 1 的数量就是该行真实输入 token 数，不包含右侧 padding。
+    return int(batch.attention_mask[int(row)].sum().item())
+
+
+def _batch_omitted_prefix_token_count(batch: GuiTextPairBatch, row: int) -> int:
+    # 没有 continuous metadata 时，batch 没有省略任何左侧 prefix。
+    if not batch.continuous_prefix_lengths or not batch.continuous_suffix_lengths:
+        return 0
+
+    # prefix_len/suffix_len 属于完整坐标系；non_pad_len 是当前 batch 实际携带的局部 token 数。
+    prefix_len = int(batch.continuous_prefix_lengths[int(row)])
+    suffix_len = int(batch.continuous_suffix_lengths[int(row)])
+    non_pad_len = _batch_non_padding_length(batch, int(row))
+
+    # 完整长度减去实际长度，就是已由 committed KV cache 覆盖并从 input_ids 左侧省略的 token 数。
+    omitted = prefix_len + suffix_len - non_pad_len
+
+    # 完整 batch omitted=0；delta batch omitted>0。
+    return max(0, int(omitted))
 
 
 def _build_continuous_delta_suffix_batch(
@@ -5730,58 +5872,7 @@ def _cycler_metrics_for_last_batch(cycler: BatchCycler | None) -> dict[str, Any]
     return dict(metrics) if isinstance(metrics, dict) else {}
 
 
-def _can_use_session_batch_fast_path(cycler: BatchCycler | None) -> bool:
-    # 没有 cycler 不可使用 session 快路径。
-    if cycler is None:
-        return False
-    # 生产 session cycler 必须支持预览同段 batch 下标，并在构造成功后由调用方提交 cursor。
-    return all(
-        hasattr(cycler, name)
-        for name in ("samples", "_cursor", "micro_batch_size", "max_context_tokens", "batch_indices_for_step")
-    )
-
-
-def _build_session_training_batch_for_indices(
-        cycler: BatchCycler,
-        sample_indices: tuple[int, ...],
-        loaded_history_start: int | None,
-) -> GuiTextPairBatch:
-    # 延迟导入避免训练入口顶层导入 session 数据构造依赖。
-    from guipilot.data.session_training import build_session_training_batch, streaming_shared_continuous_prefix_metadata
-
-    # samples 是当前 cycler 的完整样本序列。
-    samples = tuple(getattr(cycler, "samples"))
-    # selected_samples 是本次同步构造 batch 使用的连续样本。
-    selected_samples = [samples[index] for index in sample_indices]
-    # prefix 元数据来自生产流式段，不做逐 token 共同前缀扫描。
-    shared_prefix_len, shared_history_count = streaming_shared_continuous_prefix_metadata(selected_samples)
-    # current_segment_id 是本 batch 所属稳定前缀段。
-    current_segment_id = int(selected_samples[0].continuous_segment_id)
-    # last_segment_id 是上一批提交的稳定前缀段。
-    last_segment_id = getattr(cycler, "_last_batch_segment_id", None)
-    # 换段时不能复用上一段 committed prefix 的 history 起点。
-    if loaded_history_start is not None and (
-            last_segment_id is None or int(last_segment_id) != current_segment_id):
-        loaded_history_start = None
-    # loaded_history_starts 按样本重复同一个 committed prefix 历史起点。
-    loaded_history_starts = (
-        None
-        if loaded_history_start is None
-        else tuple(int(loaded_history_start) for _index in sample_indices)
-    )
-    # 构造训练 batch，张量 padding 和 loss mask 在 session_training 内完成。
-    return build_session_training_batch(
-        selected_samples,
-        max_context_tokens=int(getattr(cycler, "max_context_tokens")),
-        ignore_index=int(getattr(cycler, "ignore_index", IGNORE_INDEX)),
-        pad_token_id=int(getattr(cycler, "pad_token_id", SequencePackingConfig().pad_token_id)),
-        shared_prefix_token_count=shared_prefix_len,
-        shared_prefix_history_count=shared_history_count,
-        loaded_history_start_counts=loaded_history_starts,
-    )
-
-
-def _cycler_batch_for_training_step(
+def cycler_batch_for_training_step(
         cycler: BatchCycler | None,
         *,
         reusable_prefix_state: _QwenReusableContinuousPrefixState | None,
@@ -5789,71 +5880,50 @@ def _cycler_batch_for_training_step(
     # 没有 cycler 时无法构造生产 batch。
     if cycler is None:
         return None
-    # 没有 reusable prefix 时直接按普通 step 构造 batch。
-    if reusable_prefix_state is None or reusable_prefix_state.history_count <= 0:
+    # 没有 reusable prefix token 时直接按普通 step 构造 batch。
+    if reusable_prefix_state is None or int(reusable_prefix_state.committed_state.context_token_count) <= 0:
         return cycler.batch_for_step()
 
     # 对生产 session cycler，先尝试用已提交 history 起点构造轻量 batch。
     # 如果 token/history 检查发现旧 reusable prefix 已因上下文截断失效，则用同一批样本重建完整历史 batch。
-    if _can_use_session_batch_fast_path(cycler):
-        # 直接访问 session cycler 的 cursor/samples，避免失败后再次调用 batch_for_step 导致 cursor 跳过样本。
-        raw_cursor, sample_indices = _session_cycler_next_indices(cycler)
+    next_batch_indices = getattr(cycler, "next_batch_indices", None)
+    build_batch_for_indices = getattr(cycler, "build_batch_for_indices", None)
+    commit_batch_indices = getattr(cycler, "commit_batch_indices", None)
 
-        # 先按 reusable history_count 跳过已经在 base_state 中的历史视觉 slot。
-        try:
-            candidate = _build_session_training_batch_for_indices(
-                cycler,
-                sample_indices=sample_indices,
-                loaded_history_start=int(reusable_prefix_state.history_count),
-            )
-        except ValueError:
-            # 旧 state 的 history_count 可能超过当前截断后样本可用 history；这时不能跳过加载。
-            candidate = None
-
-        # 如果 state 可复用，candidate 可以直接进入 continuous cache prepare。
-        if (candidate is not None and
-                _usable_reusable_prefix_state(reusable_prefix_state, candidate) is not None):
-            _commit_session_cycler_batch(cycler, raw_cursor, sample_indices)
-            return candidate
-
-        # state 不可复用时，必须重新加载完整 history；否则 prefix replay 会缺少早期 memory slots。
-        rebuilt = _build_session_training_batch_for_indices(
-            cycler,
-            sample_indices=sample_indices,
-            loaded_history_start=None,
+    # 生产 continuous cache 必须使用 session cycler 的公开预览/构造/提交接口。
+    if not (callable(next_batch_indices) and callable(build_batch_for_indices) and callable(commit_batch_indices)):
+        raise RuntimeError(
+            "production continuous training requires SessionTrainingBatchCycler "
+            "next_batch_indices/build_batch_for_indices/commit_batch_indices"
         )
-        _commit_session_cycler_batch(cycler, raw_cursor, sample_indices)
-        return rebuilt
-    # 生产 continuous cache 必须使用 session cycler 快路径，否则无法保证 compact 边界和 prefix 复用语义。
-    raise RuntimeError("production continuous training requires SessionTrainingBatchCycler fast path")
 
+    # 先预览同段样本下标，避免失败后再次调用 batch_for_step 导致 cursor 跳过样本。
+    raw_cursor, sample_indices = next_batch_indices()
 
-def _session_cycler_next_indices(cycler: BatchCycler) -> tuple[int, tuple[int, ...]]:
-    # SessionTrainingBatchCycler 暴露同段 batch 预览方法，避免 fast path 绕过 compact 边界。
-    batch_indices_for_step = getattr(cycler, "batch_indices_for_step", None)
-    if callable(batch_indices_for_step):
-        return batch_indices_for_step()
+    # 先按 reusable history_count 跳过已经在 base_state 中的历史视觉 slot。
+    try:
+        candidate = build_batch_for_indices(
+            sample_indices,
+            loaded_history_start=int(reusable_prefix_state.history_count),
+            loaded_prefix_token_count=int(reusable_prefix_state.committed_state.context_token_count),
+        )
+    except ValueError:
+        # 旧 state 的 history_count 可能超过当前截断后样本可用 history；这时不能跳过加载。
+        candidate = None
 
-    # 缺少该方法说明不是生产 session cycler。
-    raise RuntimeError("SessionTrainingBatchCycler.batch_indices_for_step is required")
+    # 如果 state 可复用，candidate 可以直接进入 continuous cache prepare。
+    if (candidate is not None and
+            _usable_reusable_prefix_state(reusable_prefix_state, candidate) is not None):
+        commit_batch_indices(raw_cursor, sample_indices)
+        return candidate
 
-
-def _commit_session_cycler_batch(
-        cycler: BatchCycler,
-        raw_cursor: int,
-        sample_indices: tuple[int, ...],
-) -> None:
-    # 保存最近 batch 下标，供 metrics_for_last_batch 使用。
-    setattr(cycler, "_last_sample_indices", tuple(int(index) for index in sample_indices))
-    # 保存最近 batch 的稳定前缀段，用于下一批判断是否可以沿用 loaded history 起点。
-    samples = tuple(getattr(cycler, "samples"))
-    if sample_indices:
-        setattr(cycler, "_last_batch_segment_id", int(samples[int(sample_indices[0])].continuous_segment_id))
-    # 如果外部已经移动 cursor，说明存在并发消费，直接报错。
-    if int(getattr(cycler, "_cursor")) != int(raw_cursor):
-        raise RuntimeError("session training cycler cursor changed while building batch")
-    # 推进到下一批样本。
-    setattr(cycler, "_cursor", int(raw_cursor) + len(sample_indices))
+    # state 不可复用时，必须重新加载完整 history；否则 prefix replay 会缺少早期 memory slots。
+    rebuilt = build_batch_for_indices(
+        sample_indices,
+        loaded_history_start=None,
+    )
+    commit_batch_indices(raw_cursor, sample_indices)
+    return rebuilt
 
 
 def _resident_qwen_text_modules(model: GuiVLAModel) -> tuple[tuple[str, torch.nn.Module], ...]:

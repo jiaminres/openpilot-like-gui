@@ -672,7 +672,7 @@ def test_session_training_batch_can_load_only_tail_history_slots(tmp_path):
   tail = _build_production_session_batch(
     selected,
     max_context_tokens=4096,
-    loaded_history_start_counts=(loaded_start, loaded_start),
+    loaded_history_start=loaded_start,
   )
 
   assert torch_equal(tail.input_ids, full.input_ids)
@@ -687,7 +687,7 @@ def test_session_training_batch_can_load_only_tail_history_slots(tmp_path):
   assert torch_equal(tail.frame_indices[:, : tail.history_clips.shape[1]], full.frame_indices[:, loaded_start:])
 
 
-def test_session_training_cycler_accepts_per_sample_loaded_history_start(tmp_path):
+def test_session_training_batch_can_omit_committed_prefix_tokens(tmp_path):
   session_dir = _write_session(tmp_path / "session", steps=6)
   samples = build_session_training_samples(
     [session_dir],
@@ -695,19 +695,72 @@ def test_session_training_cycler_accepts_per_sample_loaded_history_start(tmp_pat
     config=SessionTrainingBuildConfig(max_context_tokens=4096),
   )
   selected = samples[2:4]
-  loaded_start = len(selected[0].history_frame_pairs)
-  cycler = SessionTrainingBatchCycler.from_samples(
+  committed_prefix_len = selected[0].continuous_prefix_token_count
+  committed_history_count = len(selected[0].history_frame_pairs)
+
+  full = _build_production_session_batch(selected, max_context_tokens=4096)
+  delta = _build_production_session_batch(
+    selected,
+    max_context_tokens=4096,
+    loaded_history_start=committed_history_count,
+    loaded_prefix_token_count=committed_prefix_len,
+  )
+
+  assert delta.continuous_prefix_lengths == full.continuous_prefix_lengths
+  assert delta.continuous_suffix_lengths == full.continuous_suffix_lengths
+  assert delta.current_context_suffix_lengths == full.current_context_suffix_lengths
+  assert delta.context_lengths == tuple(
+    full_context_len - committed_prefix_len
+    for full_context_len in full.context_lengths
+  )
+  for row in range(delta.input_ids.shape[0]):
+    full_len = int(full.attention_mask[row].sum().item())
+    delta_len = int(delta.attention_mask[row].sum().item())
+    assert torch_equal(delta.input_ids[row, :delta_len], full.input_ids[row, committed_prefix_len:full_len])
+    assert torch_equal(delta.labels[row, :delta_len], full.labels[row, committed_prefix_len:full_len])
+  assert delta.loaded_history_start_lengths == (committed_history_count, committed_history_count)
+
+
+def test_session_training_cycler_can_omit_committed_prefix_tokens(tmp_path):
+  session_dir = _write_session(tmp_path / "session", steps=6)
+  samples = build_session_training_samples(
+    [session_dir],
+    tokenizer=DeterministicTextTokenizer(),
+    config=SessionTrainingBuildConfig(max_context_tokens=4096),
+  )
+  selected = samples[2:4]
+  committed_prefix_len = selected[0].continuous_prefix_token_count
+  committed_history_count = len(selected[0].history_frame_pairs)
+
+  full_cycler = SessionTrainingBatchCycler.from_samples(
     selected,
     max_context_tokens=4096,
     micro_batch_size=2,
   )
-  cycler._last_batch_segment_id = selected[0].continuous_segment_id
+  full = full_cycler.batch_for_step()
 
-  batch = cycler.batch_for_step(loaded_history_start=(loaded_start, loaded_start))
+  delta_cycler = SessionTrainingBatchCycler.from_samples(
+    selected,
+    max_context_tokens=4096,
+    micro_batch_size=2,
+  )
+  delta_cycler._last_batch_segment_id = selected[0].continuous_segment_id
+  delta = delta_cycler.batch_for_step(
+    loaded_history_start=committed_history_count,
+    loaded_prefix_token_count=committed_prefix_len,
+  )
 
-  assert batch.loaded_history_start_lengths == (loaded_start, loaded_start)
-  assert batch.history_clips is not None
-  assert batch.history_clips.shape[1] == len(selected[1].history_frame_pairs) - loaded_start
+  assert delta.continuous_prefix_lengths == full.continuous_prefix_lengths
+  assert delta.continuous_suffix_lengths == full.continuous_suffix_lengths
+  assert delta.context_lengths == tuple(
+    full_context_len - committed_prefix_len
+    for full_context_len in full.context_lengths
+  )
+  for row in range(delta.input_ids.shape[0]):
+    full_len = int(full.attention_mask[row].sum().item())
+    delta_len = int(delta.attention_mask[row].sum().item())
+    assert torch_equal(delta.input_ids[row, :delta_len], full.input_ids[row, committed_prefix_len:full_len])
+  assert delta.loaded_history_start_lengths == (committed_history_count, committed_history_count)
 
 
 def torch_equal(left, right) -> bool:

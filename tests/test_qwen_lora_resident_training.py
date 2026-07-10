@@ -903,6 +903,83 @@ def test_prepare_session_continuous_cache_training_batch_replays_prefix_then_bui
   assert prepared.suffix_cache_build.full_kv_pool.free_block_count == 0
 
 
+def test_prepare_session_continuous_cache_training_batch_accepts_prebuilt_delta_batch(monkeypatch):
+  model = FakeGuiVLAForResidentCheckpoint()
+  text_model = model.qwen.model.language_model
+  text_model.layers[0].layer_type = "full_attention"
+  text_model.layers[1].layer_type = "linear_attention"
+  text_model.config = SimpleNamespace(
+    num_key_value_heads=2,
+    head_dim=3,
+    linear_num_key_heads=2,
+    linear_num_value_heads=3,
+    linear_key_head_dim=5,
+    linear_value_head_dim=7,
+    linear_conv_kernel_dim=4,
+  )
+  base_build = training_mod.build_qwen_continuous_cache_adapter(
+    text_config=text_model.config,
+    suffix_token_count=2,
+    kv_block_size_tokens=2,
+    batch_size=1,
+    device=torch.device("cpu"),
+    layer_types=("full_attention", "linear_attention"),
+    base_full_kv_token_count=0,
+    full_kv_dtype=torch.float32,
+    linear_conv_dtype=torch.float32,
+    linear_recurrent_dtype=torch.float32,
+    additional_full_kv_blocks=2,
+  )
+  committed = training_mod.commit_qwen_cache_adapter_working_state(
+    build_result=base_build,
+    state_id="base",
+    context_token_count=2,
+  )
+  reusable = training_mod._QwenReusableContinuousPrefixState(
+    committed_state=committed,
+    input_ids=torch.tensor([11, 12], dtype=torch.long),
+    history_count=0,
+  )
+  batch = GuiTextPairBatch(
+    input_ids=torch.tensor([[21, 22, 23]], dtype=torch.long),
+    labels=torch.tensor([[-100, 22, 23]], dtype=torch.long),
+    attention_mask=torch.ones((1, 3), dtype=torch.long),
+    context_lengths=(1,),
+    target_lengths=(2,),
+    target_chunk_starts=(0,),
+    continuous_prefix_lengths=(2,),
+    current_context_suffix_lengths=(1,),
+    continuous_suffix_lengths=(3,),
+  )
+
+  def fail_replay(**kwargs):
+    del kwargs
+    raise AssertionError("prebuilt delta batch must not replay prefix")
+
+  monkeypatch.setattr(training_mod, "_run_qwen_detached_replay_to_cache", fail_replay)
+
+  prepared = _prepare_qwen_session_continuous_cache_training_batch(
+    model=model,
+    manager=FakeClosableManager(),
+    schedule=TrainingScheduleConfig(
+      num_layers=2,
+      layer_types=("full_attention", "linear_attention"),
+    ),
+    batch=batch,
+    cache_block_size_tokens=2,
+    state_id="delta-1",
+    device=torch.device("cpu"),
+    dtype=torch.float32,
+    reusable_prefix_state=reusable,
+  )
+
+  assert prepared.replay is None
+  assert prepared.suffix_batch is batch
+  assert prepared.prefix_reused is True
+  assert prepared.delta_token_count == 0
+  assert prepared.suffix_cache_build.adapter.get_seq_length(0) == 2
+
+
 def test_prepare_session_continuous_cache_training_batch_reports_safe_commit_boundary(monkeypatch):
   model = FakeGuiVLAForResidentCheckpoint()
   text_model = model.qwen.model.language_model
@@ -1289,6 +1366,44 @@ def test_make_reusable_prefix_state_at_boundary_uses_safe_commit_sample():
   assert state.input_ids.tolist() == [11, 12, 31, 32]
   assert state.frame_indices.tolist() == [1, 2, 30]
   assert state.dt_buckets.tolist() == [4, 4, 3]
+
+
+def test_make_reusable_prefix_state_at_boundary_combines_delta_batch_prefix():
+  base_committed = SimpleNamespace(context_token_count=2)
+  base_state = training_mod._QwenReusableContinuousPrefixState(
+    committed_state=base_committed,
+    input_ids=torch.tensor([11, 12], dtype=torch.long),
+    history_count=1,
+    frame_indices=torch.tensor([7], dtype=torch.long),
+    dt_buckets=torch.tensor([3], dtype=torch.long),
+  )
+  batch = GuiTextPairBatch(
+    input_ids=torch.tensor([[31, 32, 41]], dtype=torch.long),
+    labels=torch.full((1, 3), -100, dtype=torch.long),
+    attention_mask=torch.ones((1, 3), dtype=torch.long),
+    context_lengths=(3,),
+    target_lengths=(0,),
+    target_chunk_starts=(0,),
+    frame_indices=torch.tensor([[8]], dtype=torch.long),
+    dt_buckets=torch.tensor([[4]], dtype=torch.long),
+    continuous_prefix_lengths=(4,),
+    continuous_suffix_lengths=(1,),
+    loaded_history_start_lengths=(1,),
+  )
+  committed_state = SimpleNamespace(context_token_count=4)
+
+  state = training_mod._make_reusable_prefix_state_at_boundary(
+    batch,
+    committed_state,
+    history_count=2,
+    sample_index=0,
+    base_reusable_prefix_state=base_state,
+  )
+
+  assert state.committed_state is committed_state
+  assert state.input_ids.tolist() == [11, 12, 31, 32]
+  assert state.frame_indices.tolist() == [7, 8]
+  assert state.dt_buckets.tolist() == [3, 4]
 
 
 def test_qwen_reusable_prefix_state_snapshot_restore_keeps_committed_cache():

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from enum import Enum
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 import numpy as np
 import torch
@@ -146,28 +146,46 @@ class SessionTrainingTurn:
 class SessionTrainingSample:
     # turn 保存该样本对应的原始 transition 元数据。
     turn: SessionTrainingTurn
+
     # base_context_ids 是不可截断前缀，包含 system、已完成任务摘要和当前 user task。
     base_context_ids: tuple[int, ...]
+
     # history_entries 只保存 retained 历史条目的引用，不把历史 token 展开复制到每个 sample。
     history_entries: tuple["HistoryContextEntry", ...]
+
+    # history_frame_pairs 是当前 sample 实际需要的历史视觉帧对，构造 sample 时一次性从 history_entries 提取。
+    history_frame_pairs: tuple[tuple[str, str], ...]
+
+    # history_frame_indices 与 history_frame_pairs 一一对应，保存每个历史视觉槽位的 source_step。
+    history_frame_indices: tuple[int, ...]
+
     # current_suffix_ids 是当前 tool observation 和 assistant role start。
     current_suffix_ids: tuple[int, ...]
+
     # target_ids 是当前 assistant 监督输出，包含意图标签、action token 和 im_end。
     target_ids: tuple[int, ...]
+
     # continuous_prefix_token_count 是可被 base_state/KV cache 复用的共享前缀长度。
     continuous_prefix_token_count: int
+
     # current_context_suffix_token_count 是当前 observation + assistant start 的 token 长度。
     current_context_suffix_token_count: int
+
     # continuous_suffix_token_count 是当前样本私有 suffix 长度，即 current suffix + target。
     continuous_suffix_token_count: int
+
     # current_image_path 是当前 Qwen native 图像帧路径。
     current_image_path: str
+
     # continuous_segment_id 标记稳定前缀段；新 session 或 context compact 会开启新段，batch 不能跨段。
     continuous_segment_id: int = 0
+
     # history_frame_height 是历史帧 resize 后输入 openpilot_like 的高度。
     history_frame_height: int = 768
+
     # history_frame_width 是历史帧 resize 后输入 openpilot_like 的宽度。
     history_frame_width: int = 1344
+
     # current_image_token_id 是 Qwen native 图像占位 token id。
     current_image_token_id: int = QWEN_NATIVE_IMAGE_TOKEN_ID
 
@@ -179,16 +197,6 @@ class SessionTrainingSample:
                 + tuple(token_id for entry in self.history_entries for token_id in entry.ids)
                 + tuple(self.current_suffix_ids)
         )
-
-    @property
-    def history_frame_pairs(self) -> tuple[tuple[str, str], ...]:
-        # 历史视觉帧对从 history_entries 派生，避免 sample 额外保存一份重复路径列表。
-        return visual_history_from_entries(self.history_entries)[0]
-
-    @property
-    def history_frame_indices(self) -> tuple[int, ...]:
-        # 历史视觉 source_step 同样从 history_entries 派生，保持视觉元数据和历史条目一一对应。
-        return visual_history_from_entries(self.history_entries)[1]
 
 
 @dataclass(frozen=True, slots=True)
@@ -341,86 +349,24 @@ class SessionTrainingBatchCycler:
     def batch_for_step(
             self,
             *,
-            loaded_history_start: int | Sequence[int] | None = None,
+            loaded_history_start: int | None = None,
+            loaded_prefix_token_count: int | None = None,
     ) -> GuiTextPairBatch:
-        # raw_cursor 用于成功构造 batch 后推进 cursor。
-        raw_cursor, indices = self.batch_indices_for_step()
+        # 先预览本轮同段样本下标，batch 构造成功后才提交 cursor。
+        raw_cursor, indices = self.next_batch_indices()
 
-        # selected_samples 是本次要打包的样本，后续会据此计算真实共享 prefix。
-        selected_samples = [self.samples[index] for index in indices]
-
-        # current_segment_id 是本 batch 所属稳定前缀段；batch_indices_for_step 已保证同 batch 不跨段。
-        current_segment_id = int(selected_samples[0].continuous_segment_id)
-
-        # loaded_history_start 既支持标量，也支持逐样本序列；None 表示本轮从第 0 个 history slot 加载。
-        if loaded_history_start is None:
-            # 没有传入旧 prefix 的 history 起点时，后续会完整加载当前 batch 的视觉历史。
-            effective_loaded_starts = None
-
-        elif isinstance(loaded_history_start, int):
-            # 标量形式表示 batch 内所有样本使用同一个已加载 history 起点。
-            effective_loaded_starts = tuple(int(loaded_history_start) for _index in indices)
-
-        else:
-            # 序列形式表示每个样本单独指定已加载 history 起点。
-            effective_loaded_starts = tuple(int(start) for start in loaded_history_start)
-
-        # 如果进入新稳定段，旧 prefix cache 的视觉 history 起点不能沿用。
-        if (
-                effective_loaded_starts is not None
-                and (
-                    self._last_batch_segment_id is None
-                    or int(self._last_batch_segment_id) != current_segment_id
-                )
-        ):
-            # 缺少上一批段记录或段变化时，都必须从当前段真实 prefix 重新加载。
-            effective_loaded_starts = None
-
-        # 生产流已经由 segment 保证共享 prefix，直接使用首样本 safe prefix，避免逐 token 重扫。
-        shared_prefix_len, shared_history_count = streaming_shared_continuous_prefix_metadata(selected_samples)
-
-        # 已加载 history 起点必须刚好等于当前共享 history；过大/过小都说明 reusable cache 状态不匹配。
-        if effective_loaded_starts is not None and any(
-                int(start) != shared_history_count for start in effective_loaded_starts):
-            # warning 记录关键上下文，方便排查 reusable cache 与当前 batch 前缀不一致或重复加载的问题。
-            LOG.warning(
-                "session_training_loaded_history_start_mismatch="
-                "loaded_starts:%s,shared_history_count:%d,segment_id:%d,sample_indices:%s",
-                tuple(int(start) for start in effective_loaded_starts),
-                int(shared_history_count),
-                int(current_segment_id),
-                tuple(int(index) for index in indices),
-            )
-
-            # 清空 loaded starts，后续 continuous cache prepare 会重新 replay 当前 batch 的真实 prefix。
-            effective_loaded_starts = None
-
-        # 根据样本下标构造 GuiTextPairBatch。
-        batch = build_session_training_batch(
-            selected_samples,
-            max_context_tokens=self.max_context_tokens,
-            ignore_index=self.ignore_index,
-            pad_token_id=self.pad_token_id,
-            shared_prefix_token_count=shared_prefix_len,
-            shared_prefix_history_count=shared_history_count,
-            loaded_history_start_counts=effective_loaded_starts,
+        # 按下标构造 batch，所有 prefix/history 对齐逻辑集中在 cycler 内部。
+        batch = self.build_batch_for_indices(
+            indices,
+            loaded_history_start=loaded_history_start,
+            loaded_prefix_token_count=loaded_prefix_token_count,
         )
 
-        # 保存最近 batch 下标，供 metrics_for_last_batch 回看；只有 batch 构造成功才更新。
-        self._last_sample_indices = indices
-
-        # 保存最近 batch 的稳定段；下个 batch 若换段，则拒绝沿用旧 loaded history 起点。
-        self._last_batch_segment_id = current_segment_id
-
-        # cursor 只有在 batch 构造成功后才前进，避免异常重试跳过样本。
-        if int(self._cursor) != int(raw_cursor):
-            raise RuntimeError("session training cycler cursor changed while building batch")
-        self._cursor += len(indices)
-
-        # 返回构造完成的 batch。
+        # 构造成功后提交 cursor 和最近 batch 元数据。
+        self.commit_batch_indices(raw_cursor, indices)
         return batch
 
-    def batch_indices_for_step(self) -> tuple[int, tuple[int, ...]]:
+    def next_batch_indices(self) -> tuple[int, tuple[int, ...]]:
         # raw_cursor 是当前持久游标，batch 构造成功后才会提交。
         raw_cursor = int(self._cursor)
 
@@ -448,6 +394,135 @@ class SessionTrainingBatchCycler:
 
         # 返回当前 batch 样本下标。
         return raw_cursor, tuple(range(start, start + take))
+
+    def build_batch_for_indices(
+            self,
+            indices: Sequence[int],
+            *,
+            loaded_history_start: int | None = None,
+            loaded_prefix_token_count: int | None = None,
+    ) -> GuiTextPairBatch:
+        # indices 是 next_batch_indices 预览出的同段样本下标，空序列没有训练语义。
+        indices = tuple(int(index) for index in indices)
+        if not indices:
+            raise ValueError("indices cannot be empty")
+
+        # selected_samples 是本次要打包的样本，后续共享 prefix 元数据都来自它。
+        selected_samples = [self.samples[index] for index in indices]
+
+        # current_segment_id 是本 batch 所属稳定前缀段；next_batch_indices 已保证同 batch 不跨段。
+        current_segment_id = int(selected_samples[0].continuous_segment_id)
+
+        # loaded_prefix_token_count 是已提交到 KV cache 的 token 前缀长度；None 表示本轮构造完整输入。
+        effective_loaded_prefix_len = None if loaded_prefix_token_count is None else int(loaded_prefix_token_count)
+
+        # loaded_history_start 是当前 batch 统一的 history cache 起点；None 表示从第 0 个 history slot 加载。
+        if loaded_history_start is None:
+            # 没有传入旧 prefix 的 history 起点时，后续会完整加载当前 batch 的视觉历史。
+            effective_loaded_history_start = None
+        else:
+            # 生产 continuous batch 要求 batch 内所有样本共享同一个已加载 history 起点。
+            effective_loaded_history_start = int(loaded_history_start)
+
+        # 如果进入新稳定段，旧 prefix cache 的视觉 history 起点不能沿用。
+        if (
+                effective_loaded_history_start is not None
+                and (
+                self._last_batch_segment_id is None
+                or int(self._last_batch_segment_id) != current_segment_id
+        )
+        ):
+            # 缺少上一批段记录或段变化时，都必须从当前段真实 prefix 重新加载。
+            effective_loaded_history_start = None
+
+            # token prefix 和 visual history prefix 必须来自同一个 committed cache；换段后不能只省略 token。
+            effective_loaded_prefix_len = None
+
+        # 生产流已经由 segment 保证共享 prefix，直接使用首样本 safe prefix，避免逐 token 重扫。
+        shared_prefix_len, shared_history_count = streaming_shared_continuous_prefix_metadata(selected_samples)
+
+        # 已提交 token prefix 也必须刚好等于当前共享 prefix；过大/过小都说明 reusable cache 状态不匹配。
+        if effective_loaded_prefix_len is not None and int(effective_loaded_prefix_len) != int(shared_prefix_len):
+            # warning 记录 token 维度的 cache 不一致，便于定位 compact/session/batch 起点变化问题。
+            LOG.warning(
+                "session_training_loaded_prefix_token_mismatch="
+                "loaded_prefix_tokens:%d,shared_prefix_tokens:%d,segment_id:%d,sample_indices:%s",
+                int(effective_loaded_prefix_len),
+                int(shared_prefix_len),
+                int(current_segment_id),
+                tuple(int(index) for index in indices),
+            )
+
+            # token prefix 不匹配时不能继续省略输入。
+            effective_loaded_prefix_len = None
+
+            # token prefix 和 visual history prefix 必须成对来自同一个 committed cache。
+            effective_loaded_history_start = None
+
+        # 已加载 history 起点必须刚好等于当前共享 history；过大/过小都说明 reusable cache 状态不匹配。
+        if (effective_loaded_history_start is not None
+                and int(effective_loaded_history_start) != int(shared_history_count)):
+            # warning 记录关键上下文，方便排查 reusable cache 与当前 batch 前缀不一致或重复加载的问题。
+            LOG.warning(
+                "session_training_loaded_history_start_mismatch="
+                "loaded_start:%d,shared_history_count:%d,segment_id:%d,sample_indices:%s",
+                int(effective_loaded_history_start),
+                int(shared_history_count),
+                int(current_segment_id),
+                tuple(int(index) for index in indices),
+            )
+
+            # 清空 loaded start，后续 continuous cache prepare 会重新 replay 当前 batch 的真实 prefix。
+            effective_loaded_history_start = None
+
+            # history 起点不匹配时，token prefix 也不能继续省略。
+            effective_loaded_prefix_len = None
+
+        # 当前 batch 有共享视觉 history 时，省略 token prefix 必须同时有有效 history 起点。
+        if (effective_loaded_prefix_len is not None
+                and effective_loaded_history_start is None
+                and shared_history_count > 0):
+            # 只省略 token 不省略对应 history，会让 <|gui_frame_memory_pad|> 与 history_clips 错位。
+            LOG.warning(
+                "session_training_loaded_prefix_without_history_start="
+                "loaded_prefix_tokens:%d,shared_history_count:%d,segment_id:%d,sample_indices:%s",
+                int(effective_loaded_prefix_len),
+                int(shared_history_count),
+                int(current_segment_id),
+                tuple(int(index) for index in indices),
+            )
+
+            # 退回完整 batch，交给 continuous cache prepare 重新 replay。
+            effective_loaded_prefix_len = None
+
+        # 根据样本下标构造 GuiTextPairBatch。
+        return build_session_training_batch(
+            selected_samples,
+            max_context_tokens=self.max_context_tokens,
+            ignore_index=self.ignore_index,
+            pad_token_id=self.pad_token_id,
+            shared_prefix_token_count=shared_prefix_len,
+            shared_prefix_history_count=shared_history_count,
+            loaded_history_start=effective_loaded_history_start,
+            loaded_prefix_token_count=effective_loaded_prefix_len,
+        )
+
+    def commit_batch_indices(self, raw_cursor: int, indices: Sequence[int]) -> None:
+        # indices 是 build_batch_for_indices 已成功构造的样本下标。
+        indices = tuple(int(index) for index in indices)
+        if not indices:
+            raise ValueError("indices cannot be empty")
+
+        # 保存最近 batch 下标，供 metrics_for_last_batch 回看；只有 batch 构造成功才更新。
+        self._last_sample_indices = indices
+
+        # 保存最近 batch 的稳定段；下个 batch 若换段，则拒绝沿用旧 loaded history 起点。
+        self._last_batch_segment_id = int(self.samples[indices[0]].continuous_segment_id)
+
+        # cursor 只有在 batch 构造成功后才前进，避免异常重试跳过样本。
+        if int(self._cursor) != int(raw_cursor):
+            raise RuntimeError("session training cycler cursor changed while building batch")
+        self._cursor += len(indices)
 
     def metrics_for_last_batch(self) -> dict[str, Any]:
         # 没有生成过 batch 时没有可报告指标。
@@ -872,6 +947,14 @@ def build_session_training_samples(
             # retained_entries 是当前持久历史状态的快照；sample 不常驻展开后的完整 context。
             retained_entries = tuple(history_entries)
 
+            # history_frame_pairs/indices 只在 sample 构造时提取一次，避免 batch 阶段重复扫描 history_entries。
+            history_frame_pairs, history_frame_indices = visual_history_from_entries(retained_entries)
+
+            # 关闭历史视觉时，文本历史仍保留，但不向 batch 暴露 openpilot_like history metadata。
+            if not config.include_history_visual_memory:
+                history_frame_pairs = ()
+                history_frame_indices = ()
+
             # current_context_suffix_token_count 是当前 Qwen native observation + assistant start 长度。
             current_context_suffix_token_count = len(current_suffix_ids)
 
@@ -888,6 +971,8 @@ def build_session_training_samples(
                     turn=turn,
                     base_context_ids=base_context_ids,
                     history_entries=retained_entries,
+                    history_frame_pairs=history_frame_pairs,
+                    history_frame_indices=history_frame_indices,
                     current_suffix_ids=current_suffix_ids,
                     target_ids=target_ids,
                     continuous_prefix_token_count=continuous_prefix_token_count,
@@ -965,7 +1050,8 @@ def build_session_training_batch(
         shared_prefix_history_count: int,
         ignore_index: int = IGNORE_INDEX,
         pad_token_id: int = 248_044,
-        loaded_history_start_counts: Sequence[int] | None = None,
+        loaded_history_start: int | None = None,
+        loaded_prefix_token_count: int | None = None,
 ) -> GuiTextPairBatch:
     # 至少需要一个样本才能形成 batch。
     if not samples:
@@ -978,24 +1064,42 @@ def build_session_training_batch(
     # prefix_history_count 同样由生产流 segment 元数据提供。
     prefix_history_count = int(shared_prefix_history_count)
 
-    # packed_inputs 保存每个样本的 context+target token 序列。
+    # loaded_prefix_token_count 为 None 时构造完整 replay batch；非 None 时从已提交 prefix 后构造 delta/suffix。
+    loaded_prefix_token_count = 0 if loaded_prefix_token_count is None else int(loaded_prefix_token_count)
+
+    # packed_inputs 保存每个样本实际送入模型的 token 序列；delta 路径不包含已提交 prefix。
     packed_inputs: list[list[int]] = []
 
-    # packed_labels 保存每个样本的 loss mask 后标签序列。
+    # packed_labels 保存每个样本实际送入模型的 loss mask 后标签序列。
     packed_labels: list[list[int]] = []
+
+    # full_context_lengths 保存完整坐标系下的 context 长度，用于 continuous metadata。
+    full_context_lengths: list[int] = []
+
+    # local_context_lengths 保存实际 input_ids 中、target 之前的上下文长度。
+    local_context_lengths: list[int] = []
 
     # 逐样本打包 input_ids 和 labels。
     for sample in samples:
-        # input_ids 是完整模型输入：[context, target]。
-        input_ids = tuple(sample.context_ids) + tuple(sample.target_ids)
+        # full_context_len 只通过组件长度求和，不展开完整 context_ids。
+        full_context_len = session_sample_context_token_count(sample)
+
+        # 完整样本长度用于校验 max_context_tokens，即使当前实际只构造 delta/suffix。
+        full_input_len = full_context_len + len(sample.target_ids)
 
         # 单样本长度不能超过训练配置的最大上下文长度。
-        if len(input_ids) > max_context_tokens:
+        if full_input_len > max_context_tokens:
             # 超长说明截断逻辑或配置有问题，不能静默裁剪 target。
-            raise ValueError(f"packed input length {len(input_ids)} exceeds max_context_tokens {max_context_tokens}")
+            raise ValueError(f"packed input length {full_input_len} exceeds max_context_tokens {max_context_tokens}")
 
-        # labels 的 context 部分全部忽略，不参与 loss。
-        labels = [ignore_index] * len(sample.context_ids)
+        # local_context_ids 从 loaded_prefix_token_count 后开始，避免重复展开已提交到 KV cache 的长前缀。
+        local_context_ids = session_sample_context_ids_from_offset(sample, loaded_prefix_token_count)
+
+        # input_ids 是本次实际模型输入：[local_context, target]。
+        input_ids = tuple(local_context_ids) + tuple(sample.target_ids)
+
+        # labels 的本地 context 部分全部忽略，不参与 loss。
+        labels = [ignore_index] * len(local_context_ids)
 
         # target 部分只有 loss_enabled=True 时参与 loss；exclude 样本全部忽略。
         labels.extend(sample.target_ids if sample.turn.loss_enabled else [ignore_index] * len(sample.target_ids))
@@ -1005,6 +1109,12 @@ def build_session_training_batch(
 
         # 保存当前样本 labels。
         packed_labels.append(labels)
+
+        # 记录完整 context 长度。
+        full_context_lengths.append(full_context_len)
+
+        # 记录实际输入中的 context 长度。
+        local_context_lengths.append(len(local_context_ids))
 
     # max_len 是 batch 内最长序列长度，用于右侧 padding。
     max_len = max(len(row) for row in packed_inputs)
@@ -1042,42 +1152,131 @@ def build_session_training_batch(
     attention_mask = torch.tensor(batch_attention, dtype=torch.long)
 
     # loaded_history_starts 标记每个样本从哪个历史 slot 开始实际加载视觉张量。
-    loaded_history_starts = normalize_loaded_history_start_counts(samples, loaded_history_start_counts)
+    loaded_history_starts = normalize_loaded_history_start_count(samples, loaded_history_start)
 
     # history_clips: [B, M_tail, 12, H/2, W/2] 或 None。
     history_clips, frame_indices, dt_buckets = build_history_batch_tensors(
         samples,
-        loaded_history_start_counts=loaded_history_starts,
+        loaded_history_starts=loaded_history_starts,
     )
 
     # pixel_values/image_grid_thw/mm_token_type_ids 描述当前 Qwen native 帧。
-    pixel_values, image_grid_thw, mm_token_type_ids = build_current_image_batch_tensors(samples, tensor_input_ids)
+    pixel_values, image_grid_thw, mm_token_type_ids = (
+        build_current_image_batch_tensors(samples, tensor_input_ids))
 
     # 返回完整 GuiTextPairBatch，训练循环会根据 continuous 字段切分 prefix/suffix。
     return GuiTextPairBatch(
+        # ------------------------------- 文本 token 张量 -------------------------------
+        # input_ids 是实际送入 Qwen 的本地序列；delta 路径下不包含已提交 prefix。
         input_ids=tensor_input_ids,
+        # labels 与 input_ids 对齐，context/pad 位置使用 ignore_index。
         labels=tensor_labels,
+        # attention_mask 标记真实 token 和右侧 padding。
         attention_mask=attention_mask,
-        context_lengths=tuple(len(sample.context_ids) for sample in samples),
+        # context_lengths 是当前 input_ids 中 target 之前的本地 context 长度。
+        context_lengths=tuple(local_context_lengths),
+        # target_lengths 是每个样本参与监督的 assistant target 长度。
         target_lengths=tuple(len(sample.target_ids) for sample in samples),
+        # target_chunk_starts 当前生产路径不切分 target，统一从 0 开始。
         target_chunk_starts=tuple(0 for _sample in samples),
+
+        # ------------------------------- 历史视觉 memory 输入 -------------------------------
+        # history_clips 是 openpilot_like 历史视觉帧对张量；已加载 prefix 对应的槽位会被裁掉。
         history_clips=history_clips,
+        # frame_indices 与 history_clips 的 history slot 对齐。
         frame_indices=frame_indices,
+        # dt_buckets 与 history_clips 的 history slot 对齐，当前由样本历史元数据派生。
         dt_buckets=dt_buckets,
+
+        # ------------------------------- 当前 Qwen 原生视觉输入 -------------------------------
+        # pixel_values 是当前帧的 Qwen native vision 输入。
         pixel_values=pixel_values,
+        # image_grid_thw 描述当前帧视觉 token 网格。
         image_grid_thw=image_grid_thw,
+        # mm_token_type_ids 与 input_ids 对齐，用于区分文本和多模态 token。
         mm_token_type_ids=mm_token_type_ids,
+
+        # ------------------------------- continuous cache token 元数据 -------------------------------
+        # continuous_prefix_lengths 使用完整 context 坐标，表示可复用的共享 token prefix。
         continuous_prefix_lengths=tuple(prefix_len for _sample in samples),
+        # continuous_suffix_lengths 使用完整 context 坐标，表示 prefix 之后需要本轮处理的 token 数。
         continuous_suffix_lengths=tuple(
-            len(sample.context_ids) - prefix_len + len(sample.target_ids) for sample in samples),
-        current_context_suffix_lengths=tuple(len(sample.context_ids) - prefix_len for sample in samples),
+            full_context_len - prefix_len + len(sample.target_ids)
+            for sample, full_context_len in zip(samples, full_context_lengths, strict=True)
+        ),
+        # current_context_suffix_lengths 表示当前 observation + assistant start 的上下文尾段长度。
+        current_context_suffix_lengths=tuple(
+            full_context_len - prefix_len for full_context_len in full_context_lengths),
+
+        # ------------------------------- continuous cache 历史视觉元数据 -------------------------------
+        # continuous_prefix_history_lengths 是共享 prefix 中已经包含的历史视觉 slot 数。
         continuous_prefix_history_lengths=tuple(prefix_history_count for _sample in samples),
+        # continuous_suffix_history_lengths 是 prefix 后本轮仍需处理的历史视觉 slot 数。
         continuous_suffix_history_lengths=tuple(
             len(sample.history_frame_pairs) - prefix_history_count for sample in samples),
-        continuous_safe_commit_lengths=tuple(sample.continuous_prefix_token_count for sample in samples),
-        continuous_safe_commit_history_lengths=tuple(len(sample.history_frame_pairs) for sample in samples),
+        # loaded_history_start_lengths 是本轮实际从哪个历史 slot 开始加载 history_clips。
         loaded_history_start_lengths=loaded_history_starts,
+
+        # ------------------------------- safe commit 边界 -------------------------------
+        # continuous_safe_commit_lengths 表示本 step 后最多可提交进 reusable prefix 的 token 边界。
+        continuous_safe_commit_lengths=tuple(sample.continuous_prefix_token_count for sample in samples),
+        # continuous_safe_commit_history_lengths 是 safe commit 边界对应的历史视觉 slot 数。
+        continuous_safe_commit_history_lengths=tuple(len(sample.history_frame_pairs) for sample in samples),
     )
+
+
+def session_sample_context_token_count(sample: SessionTrainingSample) -> int:
+    # context 长度按 base/history/current suffix 组件求和，避免构造完整 context_ids tuple。
+    return (
+            len(sample.base_context_ids)
+            + sum(len(entry.ids) for entry in sample.history_entries)
+            + len(sample.current_suffix_ids)
+    )
+
+
+def session_sample_context_ids_from_offset(sample: SessionTrainingSample, start_token_count: int) -> tuple[int, ...]:
+    # start_token_count 是完整 context 坐标系下已由 committed KV cache 覆盖的 token 数。
+    start = int(start_token_count)
+
+    # 起点不能为负。
+    if start < 0:
+        raise ValueError("start_token_count cannot be negative")
+
+    # parts 保持 context 的真实流式顺序，但每个 part 都是已有 tuple 引用。
+    parts = (
+            (tuple(sample.base_context_ids),)
+            + tuple(tuple(entry.ids) for entry in sample.history_entries)
+            + (tuple(sample.current_suffix_ids),)
+    )
+
+    # total 是完整 context 长度。
+    total = sum(len(part) for part in parts)
+
+    # 起点最多等于 context 末尾。
+    if start > total:
+        raise ValueError(f"start_token_count {start} exceeds context length {total}")
+
+    # offset 在遍历各组件时逐段扣减，直到找到实际开始位置。
+    offset = start
+
+    # output 只收集 start 之后的局部 context，不复制 start 之前的长历史。
+    output: list[int] = []
+
+    # 逐组件跳过已提交 prefix。
+    for part in parts:
+        # 当前组件完全落在已提交 prefix 内，直接跳过。
+        if offset >= len(part):
+            offset -= len(part)
+            continue
+
+        # 当前组件从 offset 处开始进入本次实际输入。
+        output.extend(int(token_id) for token_id in part[offset:])
+
+        # 后续组件全部保留。
+        offset = 0
+
+    # 返回局部 context token。
+    return tuple(output)
 
 
 def streaming_shared_continuous_prefix_metadata(samples: Sequence[SessionTrainingSample]) -> tuple[int, int]:
@@ -1115,28 +1314,22 @@ def streaming_shared_continuous_prefix_metadata(samples: Sequence[SessionTrainin
     return prefix_len, prefix_history_count
 
 
-def normalize_loaded_history_start_counts(
+def normalize_loaded_history_start_count(
         samples: Sequence[SessionTrainingSample],
-        loaded_history_start_counts: Sequence[int] | None,
+        loaded_history_start: int | None,
 ) -> tuple[int, ...]:
     # 未指定时，每个样本都从第 0 个历史 slot 开始加载。
-    if loaded_history_start_counts is None:
-        # 返回长度等于 batch size 的全 0 tuple。
-        return tuple(0 for _sample in samples)
-    # 每个样本必须有一个对应的历史加载起点。
-    if len(loaded_history_start_counts) != len(samples):
-        # 长度不匹配会让 history_clips 和样本行错位。
-        raise ValueError("loaded_history_start_counts must have one entry per sample")
-    # starts 保存标准化后的整数起点。
+    start = 0 if loaded_history_start is None else int(loaded_history_start)
+
+    # 起点不能为负。
+    if start < 0:
+        # 负起点会造成 Python 反向切片，必须禁止。
+        raise ValueError("loaded_history_start cannot be negative")
+
+    # starts 保存标准化后的整数起点；生产 batch 内每个 sample 使用同一个起点。
     starts: list[int] = []
     # 逐样本校验起点范围。
-    for sample, raw_start in zip(samples, loaded_history_start_counts, strict=True):
-        # start 是当前样本从哪个 history_frame_pairs 下标开始加载视觉张量。
-        start = int(raw_start)
-        # 起点不能为负。
-        if start < 0:
-            # 负起点会造成 Python 反向切片，必须禁止。
-            raise ValueError("loaded_history_start_counts cannot contain negative values")
+    for sample in samples:
         # 起点最多等于历史 slot 数，表示不再加载任何历史视觉。
         if start > len(sample.history_frame_pairs):
             # 超出 slot 数说明 cache/loaded history 计数和样本不一致。
@@ -1976,31 +2169,43 @@ def build_history_tensors(
         )
         # rgb_pair_to_yuv420_12ch 把两帧打包为 [12, H/2, W/2]，供 openpilot_like encoder 使用。
         clips.append(rgb_pair_to_yuv420_12ch(previous, current))
-    # 返回 clips=[1, M, 12, H/2, W/2]、frame_indices=[1, M]；dt_buckets 不再用于视觉 memory。
-    return (
-        torch.from_numpy(np.stack(clips, axis=0)).unsqueeze(0),
+    # clip_tensor: [1, M, 12, H/2, W/2]。
+    clip_tensor = torch.from_numpy(np.stack(clips, axis=0)).unsqueeze(0)
+
+    # frame_index_tensor: [1, M]，dtype=torch.long。
+    frame_index_tensor = cast(
+        torch.LongTensor,
         torch.tensor([sample.history_frame_indices], dtype=torch.long),
-        None,
     )
+
+    # dt_buckets 不再用于视觉 memory，保留 None 与 GuiTextPairBatch 字段兼容。
+    dt_bucket_tensor: torch.LongTensor | None = None
+
+    # 返回 clips=[1, M, 12, H/2, W/2]、frame_indices=[1, M]。
+    return clip_tensor, frame_index_tensor, dt_bucket_tensor
 
 
 def build_history_batch_tensors(
         samples: Sequence[SessionTrainingSample],
         *,
-        loaded_history_start_counts: Sequence[int] | None = None,
+        loaded_history_starts: tuple[int, ...],
 ) -> tuple[torch.Tensor | None, torch.LongTensor | None, torch.LongTensor | None]:
     # 所有样本都没有历史帧时，openpilot_like 视觉分支不需要 batch 输入。
     if not any(sample.history_frame_pairs for sample in samples):
         # 三个 None 分别对应 clips、frame_indices、dt_buckets。
         return None, None, None
-    # starts 表示每个样本已在共享 prefix 中加载的历史帧数量。
-    starts = normalize_loaded_history_start_counts(samples, loaded_history_start_counts)
+
     # max_slots 是本 batch 中私有历史 suffix 的最大槽位数。
-    max_slots = max(len(sample.history_frame_pairs) - int(start) for sample, start in zip(samples, starts, strict=True))
+    max_slots = max(
+        len(sample.history_frame_pairs) - int(start)
+        for sample, start in zip(samples, loaded_history_starts, strict=True)
+    )
+
     # 如果全部历史都已经在共享 prefix 中加载，则当前 suffix 不再需要视觉张量。
     if max_slots <= 0:
         # 返回 None，让训练侧跳过本轮 visual memory suffix 编码。
         return None, None, None
+
     # sample_shape 是单样本视觉 history suffix 形状 [M, 12, H/2, W/2]。
     sample_shape = (
         max_slots,
@@ -2008,16 +2213,21 @@ def build_history_batch_tensors(
         samples[0].history_frame_height // 2,
         samples[0].history_frame_width // 2,
     )
+
     # batch_clips 是批量 openpilot_like 输入，形状 [B, M, 12, H/2, W/2]，空槽用 0 padding。
     batch_clips = np.zeros((len(samples), *sample_shape), dtype=np.uint8)
+
     # frame_indices 是每个 history slot 的源 step 序号，形状 [B, M]。
     frame_indices = np.zeros((len(samples), max_slots), dtype=np.int64)
+
     # 逐样本填充私有 history suffix。
     for batch_index, sample in enumerate(samples):
         # loaded_start 是该样本已由共享 prefix 覆盖的历史帧数量。
-        loaded_start = int(starts[batch_index])
+        loaded_start = int(loaded_history_starts[batch_index])
+
         # loaded_pairs 是本样本需要在 suffix 中实际编码的历史帧对。
         loaded_pairs = sample.history_frame_pairs[loaded_start:]
+
         # 逐个私有 history slot 加载并转换帧对。
         for slot_index, (previous_path, current_path) in enumerate(loaded_pairs):
             # previous 是当前 history slot 的上一帧 RGB，形状 [H, W, 3]。
@@ -2026,26 +2236,39 @@ def build_history_batch_tensors(
                 height=sample.history_frame_height,
                 width=sample.history_frame_width,
             )
+
             # current 是当前 history slot 的后一帧 RGB，形状 [H, W, 3]。
             current = load_history_rgb(
                 sample.turn.session_dir / current_path,
                 height=sample.history_frame_height,
                 width=sample.history_frame_width,
             )
+
             # 写入 [B, M, 12, H/2, W/2] 的当前样本、当前 slot。
             batch_clips[batch_index, slot_index] = rgb_pair_to_yuv420_12ch(previous, current)
+
         # loaded_frame_indices 是与 loaded_pairs 对齐的源 step 序号列表。
         loaded_frame_indices = sample.history_frame_indices[loaded_start:]
+
         # 有实际 history suffix 时才写入 frame_indices。
         if loaded_frame_indices:
             # 写入 [B, M] 的前 len(loaded_frame_indices) 个槽位，尾部保持 padding 0。
             frame_indices[batch_index, : len(loaded_frame_indices)] = np.asarray(loaded_frame_indices, dtype=np.int64)
-    # 返回 clips=[B, M, 12, H/2, W/2]、frame_indices=[B, M]；dt_buckets 不再用于视觉 memory。
-    return (
-        torch.from_numpy(batch_clips),
+
+    # clip_tensor: [B, M, 12, H/2, W/2]。
+    clip_tensor = torch.from_numpy(batch_clips)
+
+    # frame_index_tensor: [B, M]，dtype=torch.long。
+    frame_index_tensor = cast(
+        torch.LongTensor,
         torch.from_numpy(frame_indices).to(dtype=torch.long),
-        None,
     )
+
+    # dt_buckets 不再用于视觉 memory，保留 None 与 GuiTextPairBatch 字段兼容。
+    dt_bucket_tensor: torch.LongTensor | None = None
+
+    # 返回 clips=[B, M, 12, H/2, W/2]、frame_indices=[B, M]。
+    return clip_tensor, frame_index_tensor, dt_bucket_tensor
 
 
 def build_current_image_tensors(
@@ -2133,15 +2356,19 @@ def load_history_rgb(path: Path, *, height: int = 768, width: int = 1344) -> np.
     with Image.open(path) as image:
         # resized 是固定尺寸 RGB 图像，形状语义为 [height, width, 3]。
         resized = image.convert("RGB").resize((width, height), resample=Image.Resampling.BICUBIC)
+
         # frame 是 uint8 numpy 数组，形状 [H, W, 3]。
         frame = np.asarray(resized, dtype=np.uint8)
+
     # YUV420 要求高度为偶数。
     if frame.shape[0] % 2:
         # 删除最后一行，使 H 变为偶数。
         frame = frame[:-1, :, :]
+
     # YUV420 要求宽度为偶数。
     if frame.shape[1] % 2:
         # 删除最后一列，使 W 变为偶数。
         frame = frame[:, :-1, :]
+
     # 返回缓存后的 RGB 帧，供多个相邻样本复用磁盘读取结果。
     return frame

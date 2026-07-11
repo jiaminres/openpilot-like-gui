@@ -9,19 +9,16 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Protocol
 
-from guipilot.actions.parser import (
-  GUI_ACTION_STEP_BEGIN,
-  GUI_ACTION_STEP_END,
-)
 from guipilot.executor.keymap import GUI_KEY_WINDOWS_VK
 from guipilot.models.gui_tokens import (
-  GUI_DT_OFFSET_START,
-  GUI_DX_OFFSET_START,
-  GUI_DY_OFFSET_START,
-  GUI_KEY_OFFSET_START,
-  GUI_MODE_OFFSET_START,
-  GUI_MOUSE_BUTTON_OFFSET_START,
-  gui_token_id,
+  DT_MS_BY_ID,
+  DX_START,
+  DY_START,
+  GUI_ACTION_STEP_BEGIN,
+  GUI_ACTION_STEP_END,
+  KEY_START,
+  MOUSE_BUTTON_TOKEN_ID_BY_NAME,
+  RELATIVE_MOUSE_MODE,
 )
 
 
@@ -61,35 +58,12 @@ _RI_MOUSE_BUTTON_5_DOWN = 0x0100
 _RI_MOUSE_BUTTON_5_UP = 0x0200
 _RI_MOUSE_WHEEL = 0x0400
 _RI_MOUSE_HWHEEL = 0x0800
+# WINDOWS_WHEEL_DELTA 是 Win32 定义的一格标准滚轮增量；它是事件尺度，不是像素距离。
+WINDOWS_WHEEL_DELTA = 120
 _PM_REMOVE = 0x0001
 _WS_OVERLAPPED = 0x00000000
 _WS_OVERLAPPEDWINDOW = 0x00CF0000
 _SW_SHOWNORMAL = 1
-
-# MOUSE_BUTTON_TOKEN_OFFSET 是鼠标按钮 GUI token 在扩展词表中的 offset。
-MOUSE_BUTTON_TOKEN_OFFSET: dict[str, int] = {
-  "left": GUI_MOUSE_BUTTON_OFFSET_START,
-  "right": GUI_MOUSE_BUTTON_OFFSET_START + 1,
-  "middle": GUI_MOUSE_BUTTON_OFFSET_START + 2,
-  "x1": GUI_MOUSE_BUTTON_OFFSET_START + 3,
-  "x2": GUI_MOUSE_BUTTON_OFFSET_START + 4,
-}
-
-# DT_TOKEN_BY_MS 是动作 step 里的时间间隔 token 离散表。
-DT_TOKEN_BY_MS: tuple[tuple[int, int], ...] = (
-  (8, gui_token_id(GUI_DT_OFFSET_START)),
-  (16, gui_token_id(GUI_DT_OFFSET_START + 1)),
-  (25, gui_token_id(GUI_DT_OFFSET_START + 2)),
-  (33, gui_token_id(GUI_DT_OFFSET_START + 3)),
-  (50, gui_token_id(GUI_DT_OFFSET_START + 4)),
-  (67, gui_token_id(GUI_DT_OFFSET_START + 5)),
-  (100, gui_token_id(GUI_DT_OFFSET_START + 6)),
-  (150, gui_token_id(GUI_DT_OFFSET_START + 7)),
-  (200, gui_token_id(GUI_DT_OFFSET_START + 8)),
-  (300, gui_token_id(GUI_DT_OFFSET_START + 9)),
-  (500, gui_token_id(GUI_DT_OFFSET_START + 10)),
-)
-
 
 class InputStateBackend(Protocol):
   # key_is_down 查询某个 Windows VK 当前是否处于按下状态。
@@ -99,6 +73,20 @@ class InputStateBackend(Protocol):
   # cursor_pos 返回当前屏幕鼠标坐标。
   def cursor_pos(self) -> tuple[int, int]:
     ...
+
+
+def consume_windows_wheel_delta(raw_delta: int) -> tuple[int, int]:
+  """从累计 Win32 原始滚轮量中取出完整 detent，并返回尚不足一格的有符号余数。"""
+
+  # magnitude_detents 只按绝对值计算完整格数，避免负数 // 运算向负无穷取整。
+  magnitude_detents = abs(int(raw_delta)) // WINDOWS_WHEEL_DELTA
+
+  # detents 恢复原始方向；不足 120 的输入不会提前四舍五入成一格。
+  detents = magnitude_detents if raw_delta >= 0 else -magnitude_detents
+
+  # remainder 保留给后续 Raw Input 事件，多个高精度小增量最终可以合成完整 detent。
+  remainder = int(raw_delta) - detents * WINDOWS_WHEEL_DELTA
+  return detents, remainder
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,7 +104,7 @@ class GuiInputSnapshot:
   # mouse_buttons_down 是当前保持按下的鼠标按钮集合。
   mouse_buttons_down: tuple[str, ...] = ()
 
-  # wheel_delta_x/y 是两次 snapshot 之间累计的滚轮增量。
+  # wheel_delta_x/y 是自上一个 snapshot 起累计完成的整数滚轮格数；不足一格的原始余数留在 poller 内。
   wheel_delta_x: int = 0
   wheel_delta_y: int = 0
 
@@ -208,9 +196,9 @@ class WindowsRawInputStatePoller:
     self.keys_down: set[str] = set()
     self.mouse_buttons_down: set[str] = set()
 
-    # wheel_delta_x/y 累计两个 snapshot 之间的滚轮增量，snapshot 后清零。
-    self.wheel_delta_x = 0
-    self.wheel_delta_y = 0
+    # wheel_raw_delta_x/y 保存尚未消费的 Win32 原始增量；120 个单位才形成一个 detent。
+    self.wheel_raw_delta_x = 0
+    self.wheel_raw_delta_y = 0
 
     # last_mouse_press_cursor 用于修正点击瞬间坐标，避免下一次轮询晚到导致标注位置偏移。
     self.last_mouse_press_cursor: tuple[int, int] | None = None
@@ -283,11 +271,9 @@ class WindowsRawInputStatePoller:
       keys_down = tuple(sorted(self.keys_down))
       mouse_buttons_down = tuple(sorted(self.mouse_buttons_down, key=_mouse_button_sort_key))
 
-      # 取出并清零滚轮累计值，使每个 snapshot 只消费一次滚轮事件。
-      wheel_delta_x = int(self.wheel_delta_x)
-      wheel_delta_y = int(self.wheel_delta_y)
-      self.wheel_delta_x = 0
-      self.wheel_delta_y = 0
+      # 只取出完整 detent；高精度滚轮不足 120 的余数继续留给后续 snapshot 累计。
+      wheel_delta_x, self.wheel_raw_delta_x = consume_windows_wheel_delta(self.wheel_raw_delta_x)
+      wheel_delta_y, self.wheel_raw_delta_y = consume_windows_wheel_delta(self.wheel_raw_delta_y)
 
     # 返回当前输入快照。
     return GuiInputSnapshot(
@@ -353,9 +339,9 @@ class WindowsRawInputStatePoller:
     # button_flags 同时携带按钮事件和滚轮事件。
     button_events = _raw_mouse_button_events(button_flags)
 
-    # Windows 滚轮标准单位是 120，这里转为离散格数。
-    wheel_delta_y = int(round(button_data / 120)) if button_flags & _RI_MOUSE_WHEEL else 0
-    wheel_delta_x = int(round(button_data / 120)) if button_flags & _RI_MOUSE_HWHEEL else 0
+    # 保留 Windows 原始滚轮量，不能逐事件除以 120，否则高精度设备的小增量会被提前舍弃。
+    wheel_raw_delta_y = int(button_data) if button_flags & _RI_MOUSE_WHEEL else 0
+    wheel_raw_delta_x = int(button_data) if button_flags & _RI_MOUSE_HWHEEL else 0
 
     # pressed_buttons 只关心 down 事件，用于记录点击瞬间坐标。
     pressed_buttons = tuple(button for button, event in button_events if event == "down")
@@ -375,8 +361,8 @@ class WindowsRawInputStatePoller:
           self.mouse_buttons_down.add(button)
         else:
           self.mouse_buttons_down.discard(button)
-      self.wheel_delta_x += wheel_delta_x
-      self.wheel_delta_y += wheel_delta_y
+      self.wheel_raw_delta_x += wheel_raw_delta_x
+      self.wheel_raw_delta_y += wheel_raw_delta_y
       if press_cursor is not None:
         self.last_mouse_press_cursor = press_cursor
         self.last_mouse_press_buttons = tuple(sorted(pressed_buttons, key=_mouse_button_sort_key))
@@ -804,9 +790,9 @@ def gui_action_tokens_from_input_snapshots(
 
   # 有鼠标移动时输出 relative mode 和 dx/dy；没有移动则不输出 mode。
   if dx or dy:
-    token_ids.append(gui_token_id(GUI_MODE_OFFSET_START + 1))
-    token_ids.append(gui_token_id(GUI_DX_OFFSET_START + dx + 512))
-    token_ids.append(gui_token_id(GUI_DY_OFFSET_START + dy + 512))
+    token_ids.append(RELATIVE_MOUSE_MODE)
+    token_ids.append(DX_START + dx + 512)
+    token_ids.append(DY_START + dy + 512)
 
   # 键盘和鼠标按钮保持态直接追加 token，无 begin/end/none 包裹。
   token_ids.extend(_key_block_tokens(keys))
@@ -822,9 +808,11 @@ def nearest_dt_token_id(dt_ms: int) -> int:
   if dt_ms <= 0:
     raise ValueError("dt_ms must be positive")
 
-  # 先按绝对距离排序，距离相同选择更小 bucket。
-  _, token_id = min(DT_TOKEN_BY_MS, key=lambda item: (abs(item[0] - int(dt_ms)), item[0]))
-  return token_id
+  # 先按绝对距离排序，距离相同选择更小 bucket；token ID 映射统一来自 gui_tokens.py。
+  return min(
+    DT_MS_BY_ID,
+    key=lambda token_id: (abs(DT_MS_BY_ID[token_id] - int(dt_ms)), DT_MS_BY_ID[token_id]),
+  )
 
 
 def _resolve_dt_ms(previous: GuiInputSnapshot, current: GuiInputSnapshot, dt_ms: int | None) -> int:
@@ -848,12 +836,12 @@ def _clamp_delta(value: int) -> int:
 
 def _key_block_tokens(keys: tuple[str, ...]) -> tuple[int, ...]:
   # 无按键时直接不输出 token；有按键时输出每个 gui_key token。
-  return tuple(gui_token_id(GUI_KEY_OFFSET_START + _key_index(key)) for key in keys)
+  return tuple(KEY_START + _key_index(key) for key in keys)
 
 
 def _mouse_button_block_tokens(buttons: tuple[str, ...]) -> tuple[int, ...]:
   # 无鼠标按钮时直接不输出 token；有按钮时按固定顺序输出按钮 token。
-  return tuple(gui_token_id(MOUSE_BUTTON_TOKEN_OFFSET[button]) for button in buttons)
+  return tuple(MOUSE_BUTTON_TOKEN_ID_BY_NAME[button] for button in buttons)
 
 
 def _key_index(key: str) -> int:

@@ -4,8 +4,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from guipilot.models.gui_tokens import (
+  DT_BUCKETS_MS,
+  DT_TOKEN_ID_BY_MS,
   GUI_BASE_TOKEN_ID,
-  GUI_DT_OFFSET_START,
   GUI_FRAME_MEMORY_PAD_ID,
   GUI_TASK_BEGIN_TOKEN_ID,
   GUI_TASK_END_TOKEN_ID,
@@ -14,15 +15,8 @@ from guipilot.models.gui_tokens import (
   GUI_VISUAL_MEMORY_END_TOKEN_ID,
   QWEN_VISION_END_TOKEN_ID,
   QWEN_VISION_START_TOKEN_ID,
-  gui_token_id,
 )
 
-
-# DT_BUCKETS_MS 是 action step 的执行间隔离散桶；视觉 memory 不再使用 dt token 表达历史跨度。
-DT_BUCKETS_MS: tuple[int, ...] = (8, 16, 25, 33, 50, 67, 100, 150, 200, 300, 500)
-
-# DT_TOKEN_OFFSET_START 是时间间隔 token 在 GUI 扩展词表内的起始 offset。
-DT_TOKEN_OFFSET_START = GUI_DT_OFFSET_START
 
 # 以下常量是 prompt 结构 token，全部通过 GUI token offset 映射到最终 Qwen 词表 id。
 GUI_TASK_BEGIN = GUI_TASK_BEGIN_TOKEN_ID
@@ -73,8 +67,8 @@ def gui_dt_bucket_index_for_ms(dt_ms: int) -> int:
 
 
 def gui_dt_token_id_for_ms(dt_ms: int) -> int:
-  # bucket 下标先转为 GUI token offset，再映射到最终 Qwen token id。
-  return gui_token_id(DT_TOKEN_OFFSET_START + gui_dt_bucket_index_for_ms(dt_ms))
+  # 先选择最近毫秒 bucket，再从 gui_tokens.py 的统一协议表取得最终 token ID。
+  return DT_TOKEN_ID_BY_MS[DT_BUCKETS_MS[gui_dt_bucket_index_for_ms(dt_ms)]]
 
 
 def build_gui_prompt(

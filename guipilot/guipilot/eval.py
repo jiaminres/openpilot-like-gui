@@ -8,9 +8,9 @@ import numpy as np
 import torch
 
 from guipilot.actions import GuiActionDecodeConfig, GuiActionTokenController
-from guipilot.actions.parser import GUI_ACTION_STEP_BEGIN
 from guipilot.data import GuiActionJsonlRecord, load_gui_action_jsonl
 from guipilot.inference import generate_gui_action_from_prompt
+from guipilot.models.gui_tokens import GUI_ACTION_STEP_BEGIN
 
 
 @dataclass(frozen=True, slots=True)

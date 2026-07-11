@@ -62,6 +62,31 @@ def test_action_preview_absolute_uses_raw_cursor_values():
   assert absolute == ("鼠标移动 x=-720 y=-634",)
 
 
+def test_action_preview_reads_wheel_delta_from_target_snapshot():
+  steps = [
+    {
+      "input_state": {
+        "keys_down": [],
+        "mouse_buttons_down": [],
+        "cursor": {"x": 10, "y": 20},
+        "wheel_delta": {"dx": 9, "dy": 9},
+      }
+    },
+    {
+      "input_state": {
+        "keys_down": [],
+        "mouse_buttons_down": [],
+        "cursor": {"x": 10, "y": 20},
+        "wheel_delta": {"dx": -1, "dy": 2},
+      }
+    },
+  ]
+
+  assert app.action_preview_for_step(steps, 0, action_space="relative_mouse") == (
+    "滚轮 x=-1 y=2",
+  )
+
+
 def test_gallery_cache_is_stale_uses_source_mtime(tmp_path):
   source = tmp_path / "frame.png"
   cache = tmp_path / "cache.png"

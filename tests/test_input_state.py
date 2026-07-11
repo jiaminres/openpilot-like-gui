@@ -1,5 +1,7 @@
 ﻿import ctypes
 
+import threading
+
 from guipilot.actions import GuiActionTokenController
 from guipilot.capture import (
   GuiInputSnapshot,
@@ -110,6 +112,54 @@ def test_raw_input_dispatch_accepts_keyboard_buffer_smaller_than_mouse_union():
   )
 
   assert events == [("keyboard", {"vkey": 65, "flags": 0, "message": input_state_module._WM_KEYDOWN})]
+
+
+def test_raw_input_poller_accumulates_high_resolution_wheel_remainders():
+  # 绕过 Windows 窗口线程，只构造 _on_raw_mouse/snapshot 所需的状态。
+  poller = input_state_module.WindowsRawInputStatePoller.__new__(
+    input_state_module.WindowsRawInputStatePoller
+  )
+  poller.cursor_backend = FakeInputBackend(keys_down=set(), cursor=(7, 9))
+  poller.key_by_vk = {}
+  poller.keys_down = set()
+  poller.mouse_buttons_down = set()
+  poller.wheel_raw_delta_x = 0
+  poller.wheel_raw_delta_y = 0
+  poller.last_mouse_press_cursor = None
+  poller.last_mouse_press_buttons = ()
+  poller.last_mouse_press_event_count = 0
+  poller.event_count = 0
+  poller.keyboard_event_count = 0
+  poller.mouse_event_count = 0
+  poller._error = None
+  poller._lock = threading.Lock()
+
+  vertical_outputs = []
+  for index in range(4):
+    poller._on_raw_mouse(
+      dx=0,
+      dy=0,
+      button_flags=input_state_module._RI_MOUSE_WHEEL,
+      button_data=30,
+    )
+    vertical_outputs.append(poller.snapshot(timestamp_s=float(index)).wheel_delta_y)
+
+  assert vertical_outputs == [0, 0, 0, 1]
+  assert poller.wheel_raw_delta_y == 0
+
+  # 负方向同样保留有符号余数，不能被 Python 负数整除规则提前变成 -1。
+  negative_outputs = []
+  for index in range(4):
+    poller._on_raw_mouse(
+      dx=0,
+      dy=0,
+      button_flags=input_state_module._RI_MOUSE_WHEEL,
+      button_data=-30,
+    )
+    negative_outputs.append(poller.snapshot(timestamp_s=10.0 + index).wheel_delta_y)
+
+  assert negative_outputs == [0, 0, 0, -1]
+  assert poller.wheel_raw_delta_y == 0
 
 
 class FakeInputBackend:

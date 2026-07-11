@@ -1,5 +1,10 @@
 ﻿from guipilot.actions import GuiActionDecodeConfig, decode_gui_action_from_provider, decode_gui_action_logits
-from guipilot.models.gui_tokens import INTENTION_BEGIN_TOKEN_ID, INTENTION_END_TOKEN_ID, gui_token_id
+from guipilot.models.gui_tokens import (
+  GUI_BASE_TOKEN_ID,
+  INTENTION_BEGIN_TOKEN_ID,
+  INTENTION_END_TOKEN_ID,
+  gui_token_id,
+)
 
 
 def test_constrained_decoder_outputs_valid_relative_mouse_action():
@@ -114,7 +119,13 @@ def test_constrained_decoder_keeps_pre_action_prefix_out_of_control_plan():
     config=GuiActionDecodeConfig(pre_action_token_ids=(INTENTION_BEGIN_TOKEN_ID, INTENTION_END_TOKEN_ID)),
   )
 
-  assert result.token_offsets == (4380, 4381, 4, 4373, 5)
+  assert result.token_offsets == (
+    INTENTION_BEGIN_TOKEN_ID - GUI_BASE_TOKEN_ID,
+    INTENTION_END_TOKEN_ID - GUI_BASE_TOKEN_ID,
+    4,
+    4373,
+    5,
+  )
   assert calls[0].prefix_token_ids == (
     INTENTION_BEGIN_TOKEN_ID,
     INTENTION_END_TOKEN_ID,

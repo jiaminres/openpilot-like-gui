@@ -174,6 +174,50 @@ def test_input_state_target_action_token_ids_keeps_mouse_position_when_button_he
   assert parsed.steps[0].mouse_buttons_down == ("left",)
 
 
+def test_input_state_target_action_token_ids_emits_wheel_only_step():
+  target_ids = input_state_target_action_token_ids(
+    {
+      "keys_down": [],
+      "mouse_buttons_down": [],
+      "cursor": {"x": 700, "y": 700, "reference_width": 1500, "reference_height": 1500},
+      "wheel_delta": {"dx": -2, "dy": 5},
+    },
+    current_input_state={
+      "cursor": {"x": 700, "y": 700, "reference_width": 1500, "reference_height": 1500},
+    },
+    dt_ms=50,
+  )
+
+  parsed = parse_gui_action_tokens(target_ids, strict=True)
+
+  assert len(parsed.steps) == 1
+  assert parsed.steps[0].mode == "wheel"
+  assert parsed.steps[0].wheel_x == -2
+  assert parsed.steps[0].wheel_y == 5
+
+
+def test_input_state_target_action_token_ids_splits_large_wheel_delta_and_preserves_held_state():
+  target_ids = input_state_target_action_token_ids(
+    {
+      "keys_down": ["KEY_H"],
+      "mouse_buttons_down": ["MOUSE_LEFT"],
+      "cursor": {"x": 720, "y": 700, "reference_width": 1500, "reference_height": 1500},
+      "wheel_delta": {"dx": 70, "dy": -33},
+    },
+    current_input_state={
+      "cursor": {"x": 700, "y": 700, "reference_width": 1500, "reference_height": 1500},
+    },
+    dt_ms=50,
+  )
+
+  parsed = parse_gui_action_tokens(target_ids, strict=True)
+
+  assert [step.mode for step in parsed.steps] == ["absolute_pointer", "wheel", "wheel", "wheel"]
+  assert [(step.wheel_x, step.wheel_y) for step in parsed.steps[1:]] == [(32, -32), (32, -1), (6, 0)]
+  assert all(step.key_down_ids == (7,) for step in parsed.steps)
+  assert all(step.mouse_buttons_down == ("left",) for step in parsed.steps)
+
+
 def test_export_uses_session_relative_action_space(tmp_path):
   session_dir = _write_session(tmp_path)
   session = load_recording_session(session_dir)

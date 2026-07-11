@@ -10,7 +10,13 @@ from guipilot.inference import (
   generate_gui_action_from_model,
   generate_gui_action_from_prompt,
 )
-from guipilot.models.gui_tokens import FINAL_VOCAB_SIZE, INTENTION_BEGIN_TOKEN_ID, INTENTION_END_TOKEN_ID, gui_token_id
+from guipilot.models.gui_tokens import (
+  FINAL_VOCAB_SIZE,
+  GUI_BASE_TOKEN_ID,
+  INTENTION_BEGIN_TOKEN_ID,
+  INTENTION_END_TOKEN_ID,
+  gui_token_id,
+)
 
 
 def test_generate_gui_action_from_model_uses_prompt_plus_generated_prefix():
@@ -27,7 +33,16 @@ def test_generate_gui_action_from_model_uses_prompt_plus_generated_prefix():
 
   result = generate_gui_action_from_model(model, prompt, device="cpu")
 
-  assert result.token_offsets == (4380, 4381, 4, 4373, 8, 2191 + 520, 3215 + 512, 5)
+  assert result.token_offsets == (
+    INTENTION_BEGIN_TOKEN_ID - GUI_BASE_TOKEN_ID,
+    INTENTION_END_TOKEN_ID - GUI_BASE_TOKEN_ID,
+    4,
+    4373,
+    8,
+    2191 + 520,
+    3215 + 512,
+    5,
+  )
   assert model.input_id_history[0] == [
     101,
     102,
@@ -56,7 +71,16 @@ def test_generate_gui_action_from_prompt_uses_structured_prefix():
 
   result = generate_gui_action_from_prompt(model, prompt, device="cpu")
 
-  assert result.token_offsets == (4380, 4381, 4, 4373, 8, 2191 + 512, 3215 + 512, 5)
+  assert result.token_offsets == (
+    INTENTION_BEGIN_TOKEN_ID - GUI_BASE_TOKEN_ID,
+    INTENTION_END_TOKEN_ID - GUI_BASE_TOKEN_ID,
+    4,
+    4373,
+    8,
+    2191 + 512,
+    3215 + 512,
+    5,
+  )
   assert model.input_id_history[0][0] == gui_token_id(0)
   assert model.input_id_history[0][1:4] == [101, 102, 103]
   assert model.input_id_history[0][-3:] == [

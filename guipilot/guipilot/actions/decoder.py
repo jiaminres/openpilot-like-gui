@@ -6,7 +6,7 @@ from math import inf
 from typing import Any
 
 from guipilot.actions.adapter import GuiActionControlPlan, GuiActionTokenController
-from guipilot.actions.parser import (
+from guipilot.models.gui_tokens import (
   ABS_X_END,
   ABS_X_START,
   ABS_Y_END,

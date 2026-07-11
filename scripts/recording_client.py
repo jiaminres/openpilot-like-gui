@@ -544,7 +544,8 @@ INDEX_HTML = r"""
       const dx = next.input_state.cursor.x - current.input_state.cursor.x;
       const dy = next.input_state.cursor.y - current.input_state.cursor.y;
       if (dx || dy) events.push(`MOVE dx=${dx} dy=${dy}`);
-      const wheel = current.input_state.wheel_delta || {dx:0, dy:0};
+      // wheel_delta 属于 previous->current 区间，因此当前 transition 应读取 next snapshot。
+      const wheel = next.input_state.wheel_delta || {dx:0, dy:0};
       if (wheel.dx || wheel.dy) events.push(`WHEEL dx=${wheel.dx} dy=${wheel.dy}`);
       return events;
     }

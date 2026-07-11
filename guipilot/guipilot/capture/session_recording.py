@@ -734,12 +734,12 @@ def normalize_wheel_delta(value: Mapping[str, Any]) -> dict[str, Any]:
     # unit 当前固定为 detent，表示滚轮一格。
     unit = str(value.get("unit", "detent"))
 
-    # interval 固定表示当前 step 到下一 step 之间的滚轮累计。
-    interval = str(value.get("interval", "current_step_to_next_step"))
+    # interval 固定表示上一个 step 到当前 step 之间的滚轮累计，与 snapshot 的落盘位置一致。
+    interval = str(value.get("interval", "previous_step_to_current_step"))
     if unit != "detent":
         raise ValueError("wheel_delta.unit must be detent")
-    if interval != "current_step_to_next_step":
-        raise ValueError("wheel_delta.interval must be current_step_to_next_step")
+    if interval != "previous_step_to_current_step":
+        raise ValueError("wheel_delta.interval must be previous_step_to_current_step")
     return {"dx": int(dx), "dy": int(dy), "unit": unit, "interval": interval}
 
 

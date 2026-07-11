@@ -12,6 +12,7 @@ from guipilot.capture import (
   iter_recording_steps,
   load_recording_session,
   normalize_recording_input_state,
+  normalize_wheel_delta,
 )
 
 
@@ -218,6 +219,18 @@ def test_normalize_recording_input_state_rejects_old_capture_region_cursor():
         "cursor": {"mode": "absolute_pointer", "x": 0, "y": 0, "coordinate": "capture_region"},
       }
     )
+
+
+def test_normalize_wheel_delta_uses_previous_to_current_interval():
+  assert normalize_wheel_delta({"dx": -2, "dy": 3}) == {
+    "dx": -2,
+    "dy": 3,
+    "unit": "detent",
+    "interval": "previous_step_to_current_step",
+  }
+
+  with pytest.raises(ValueError, match="previous_step_to_current_step"):
+    normalize_wheel_delta({"dx": 0, "dy": 1, "interval": "current_step_to_next_step"})
 
 
 def test_input_state_from_snapshot_uses_normalized_recording_viewport_coordinates():

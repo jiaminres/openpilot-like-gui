@@ -475,8 +475,9 @@ def _snapshots_differ(first: GuiInputSnapshot, second: GuiInputSnapshot) -> bool
     or first.cursor_y != second.cursor_y
     or set(first.keys_down) != set(second.keys_down)
     or set(first.mouse_buttons_down) != set(second.mouse_buttons_down)
-    or int(getattr(first, "wheel_delta_x", 0)) != int(getattr(second, "wheel_delta_x", 0))
-    or int(getattr(first, "wheel_delta_y", 0)) != int(getattr(second, "wheel_delta_y", 0))
+    # wheel_delta 是区间事件而非保持态；只检查新 snapshot 是否携带滚轮量，不能把 1->0 当成新事件。
+    or int(getattr(second, "wheel_delta_x", 0)) != 0
+    or int(getattr(second, "wheel_delta_y", 0)) != 0
   )
 
 
@@ -484,8 +485,9 @@ def _snapshot_has_non_cursor_input_change(first: GuiInputSnapshot, second: GuiIn
   return (
     set(first.keys_down) != set(second.keys_down)
     or set(first.mouse_buttons_down) != set(second.mouse_buttons_down)
-    or int(getattr(first, "wheel_delta_x", 0)) != int(getattr(second, "wheel_delta_x", 0))
-    or int(getattr(first, "wheel_delta_y", 0)) != int(getattr(second, "wheel_delta_y", 0))
+    # baseline 中已经消费过的 wheel_delta 不参与比较；只有新 snapshot 的非零增量是新输入。
+    or int(getattr(second, "wheel_delta_x", 0)) != 0
+    or int(getattr(second, "wheel_delta_y", 0)) != 0
   )
 
 

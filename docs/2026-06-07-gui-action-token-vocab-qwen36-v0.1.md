@@ -1,5 +1,9 @@
 # GUI Action Token Vocabulary for Qwen3.6 v0.1
 
+> Historical design draft. The authoritative current protocol is
+> `guipilot/guipilot/models/gui_tokens.py`; its streamlined layout removes the
+> legacy wrapper/control tokens and extends DT buckets continuously to 3000ms.
+
 Reference model: `Qwen/Qwen3.6-35B-A3B`
 
 Observed tokenizer facts:

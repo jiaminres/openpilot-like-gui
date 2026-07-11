@@ -275,6 +275,30 @@ def test_record_session_parser_no_longer_exposes_test_backend_switches(capsys):
   assert "--action-window-ms" not in output
 
 
+def test_wheel_interval_event_is_detected_only_on_the_new_snapshot():
+  consumed = GuiInputSnapshot(
+    timestamp_s=1.0,
+    cursor_x=10,
+    cursor_y=20,
+    wheel_delta_y=1,
+  )
+  idle = GuiInputSnapshot(timestamp_s=1.1, cursor_x=10, cursor_y=20)
+  new_wheel = GuiInputSnapshot(
+    timestamp_s=1.2,
+    cursor_x=10,
+    cursor_y=20,
+    wheel_delta_y=-1,
+  )
+
+  # 已消费增量从 1 回到 0 不是新事件，不能额外生成一帧。
+  assert recorder._snapshots_differ(consumed, idle) is False
+  assert recorder._snapshot_has_non_cursor_input_change(consumed, idle) is False
+
+  # 新 snapshot 携带非零增量时才触发当前 transition 的滚轮事件。
+  assert recorder._snapshots_differ(idle, new_wheel) is True
+  assert recorder._snapshot_has_non_cursor_input_change(idle, new_wheel) is True
+
+
 def _args(
   output_dir,
   *,

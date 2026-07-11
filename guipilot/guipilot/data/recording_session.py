@@ -5,8 +5,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
-# action parser 常量用于构造目标 GUI action token 序列。
-from guipilot.actions.parser import (
+# GUI action token ID 和数值范围统一由词表协议模块提供。
+from guipilot.models.gui_tokens import (
+    ABSOLUTE_POINTER_MODE,
     ABS_X_START,
     ABS_Y_START,
     DX_START,
@@ -14,6 +15,11 @@ from guipilot.actions.parser import (
     GUI_ACTION_STEP_BEGIN,
     GUI_ACTION_STEP_END,
     KEY_START,
+    MOUSE_BUTTON_TOKEN_ID_BY_NAME,
+    RELATIVE_MOUSE_MODE,
+    WHEEL_MODE,
+    WHEEL_X_START,
+    WHEEL_Y_START,
 )
 
 # capture 模块负责读取录制 session 和逐 step 帧/输入状态。
@@ -27,9 +33,6 @@ from guipilot.data.gui_action import GuiActionSupervisedSample
 
 # dt token helper 将毫秒间隔映射到最近的 GUI dt bucket。
 from guipilot.inference.prompt import gui_dt_token_id_for_ms
-
-# gui_token_id 用固定 offset 生成 GUI token id。
-from guipilot.models.gui_tokens import GUI_MODE_OFFSET_START, GUI_MOUSE_BUTTON_OFFSET_START, gui_token_id
 
 
 @dataclass(frozen=True, slots=True)
@@ -254,6 +257,16 @@ def input_state_target_action_token_ids(
     mouse_buttons_down = (
         tuple(str(button) for button in input_state.get("mouse_buttons_down", ())))
 
+    # wheel_delta 保存 current->target 区间累计的水平/垂直滚轮格数。
+    wheel_delta = input_state.get("wheel_delta", {"dx": 0, "dy": 0})
+
+    if not isinstance(wheel_delta, Mapping):
+        raise ValueError("input_state.wheel_delta must be an object")
+
+    wheel_dx = int(wheel_delta.get("dx", 0))
+
+    wheel_dy = int(wheel_delta.get("dy", 0))
+
     # cursor 描述目标帧鼠标位置；只有需要输出鼠标运动 token 时才强制要求它存在。
     cursor = input_state.get("cursor")
 
@@ -276,7 +289,7 @@ def input_state_target_action_token_ids(
     # emit_pointer_motion 是是否输出 mode+坐标/位移 token 的唯一判断。
     emit_pointer_motion = cursor_changed or mouse_button_active
 
-    # action 序列固定为一个 step：step_begin、dt、可选 mode+坐标、可选键鼠保持态、step_end。
+    # action 序列先构造主 step；存在滚轮与指针复合动作时，后面会追加独立 wheel step。
     token_ids: list[int] = [
         # step_begin 标记一个可立即执行的 GUI 操作开始。
         GUI_ACTION_STEP_BEGIN,
@@ -343,19 +356,58 @@ def input_state_target_action_token_ids(
     # 鼠标按钮保持态直接追加 token；没有按钮时不输出任何 button token。
     token_ids.extend(mouse_button_block_tokens(mouse_buttons_down))
 
-    # step_end 是当前 action 的唯一停止符。
+    # step_end 结束主 step。
     token_ids.append(GUI_ACTION_STEP_END)
+
+    # wheel_chunks 把超出 [-32, 32] 的累计滚轮量拆成多个可无损执行的 step。
+    wheel_chunks = split_wheel_delta(wheel_dx, wheel_dy)
+
+    if wheel_chunks:
+        # 没有指针语义时，wheel step 自身即可携带键鼠保持态，直接替换主 step 避免重复动作。
+        main_step_has_no_pointer = not emit_pointer_motion
+        if main_step_has_no_pointer:
+            token_ids.clear()
+
+        for chunk_index, (chunk_x, chunk_y) in enumerate(wheel_chunks):
+            # 第一个纯 wheel step 保留真实 dt；复合动作或后续拆分 step 使用最小 8ms 间隔。
+            wheel_dt_ms = int(dt_ms) if main_step_has_no_pointer and chunk_index == 0 else 8
+
+            token_ids.extend(
+                (
+                    GUI_ACTION_STEP_BEGIN,
+                    gui_dt_token_id_for_ms(wheel_dt_ms),
+                    WHEEL_MODE,
+                    WHEEL_X_START + chunk_x + 32,
+                    WHEEL_Y_START + chunk_y + 32,
+                )
+            )
+            # 每个物理 step 都重申完整键鼠保持态，避免执行第二个 step 时意外释放按键或鼠标按钮。
+            token_ids.extend(key_block_tokens(keys_down))
+            token_ids.extend(mouse_button_block_tokens(mouse_buttons_down))
+            token_ids.append(GUI_ACTION_STEP_END)
 
     # 返回不可变 tuple，避免调用方后续误改训练样本 token。
     return tuple(token_ids)
 
 
-# 绝对指针和相对鼠标 mode token。
-ABSOLUTE_POINTER_MODE = gui_token_id(GUI_MODE_OFFSET_START)
-RELATIVE_MOUSE_MODE = gui_token_id(GUI_MODE_OFFSET_START + 1)
-
 # 当前导出器支持的动作空间。
 ACTION_SPACES = ("absolute_pointer", "relative_mouse")
+
+
+def split_wheel_delta(dx: int, dy: int) -> tuple[tuple[int, int], ...]:
+    """把任意累计滚轮量拆成协议可表达的 [-32, 32] 增量。"""
+
+    # remaining_x/y 是尚未编码的 detent 数；每轮同时消费两个轴最多 32。
+    remaining_x = int(dx)
+    remaining_y = int(dy)
+    chunks: list[tuple[int, int]] = []
+    while remaining_x or remaining_y:
+        chunk_x = max(-32, min(32, remaining_x))
+        chunk_y = max(-32, min(32, remaining_y))
+        chunks.append((chunk_x, chunk_y))
+        remaining_x -= chunk_x
+        remaining_y -= chunk_y
+    return tuple(chunks)
 
 
 def key_block_tokens(keys_down: Sequence[str]) -> tuple[int, ...]:
@@ -376,19 +428,13 @@ def ordered_mouse_buttons(buttons_down: Sequence[str]) -> tuple[str, ...]:
 
 
 def mouse_button_token(button: str) -> int:
-    # 系统按钮名到 GUI mouse button token 的映射。
-    mapping = {
-        "MOUSE_LEFT": gui_token_id(GUI_MOUSE_BUTTON_OFFSET_START),
-        "MOUSE_RIGHT": gui_token_id(GUI_MOUSE_BUTTON_OFFSET_START + 1),
-        "MOUSE_MIDDLE": gui_token_id(GUI_MOUSE_BUTTON_OFFSET_START + 2),
-        "MOUSE_X1": gui_token_id(GUI_MOUSE_BUTTON_OFFSET_START + 3),
-        "MOUSE_X2": gui_token_id(GUI_MOUSE_BUTTON_OFFSET_START + 4),
-    }
+    # 录制格式使用 MOUSE_LEFT，词表协议使用 left；这里仅做名称规范化，不再重复计算 token ID。
+    button_name = button.removeprefix("MOUSE_").lower()
 
     # 不支持的按钮直接失败，避免生成错误 token。
-    if button not in mapping:
+    if button_name not in MOUSE_BUTTON_TOKEN_ID_BY_NAME:
         raise ValueError(f"unsupported mouse button: {button}")
-    return mapping[button]
+    return MOUSE_BUTTON_TOKEN_ID_BY_NAME[button_name]
 
 
 def canonical_key_index(key: str) -> int:

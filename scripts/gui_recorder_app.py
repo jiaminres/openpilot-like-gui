@@ -400,7 +400,8 @@ def action_preview_for_step(steps: Sequence[Mapping[str, Any]], index: int, *, a
       events.append(f"鼠标移动 x={dx} y={dy}")
   else:
     raise ValueError(f"unsupported action space: {action_space}")
-  wheel = current.get("wheel_delta", {"dx": 0, "dy": 0})
+  # wheel_delta 保存在目标 snapshot，表示 current->next_state 区间内累计的滚轮量。
+  wheel = next_state.get("wheel_delta", {"dx": 0, "dy": 0})
   if int(wheel.get("dx", 0)) or int(wheel.get("dy", 0)):
     events.append(f"滚轮 x={wheel.get('dx', 0)} y={wheel.get('dy', 0)}")
   return tuple(events)

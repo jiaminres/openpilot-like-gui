@@ -159,7 +159,7 @@ Example:
       "dx": 0,
       "dy": 0,
       "unit": "detent",
-      "interval": "current_step_to_next_step"
+      "interval": "previous_step_to_current_step"
     }
   },
   "assistant_intent": {
@@ -563,7 +563,7 @@ Confirmed first-version shape:
     "dx": 0,
     "dy": 1,
     "unit": "detent",
-    "interval": "current_step_to_next_step"
+    "interval": "previous_step_to_current_step"
   },
   "focus": {
     "focused": true,
@@ -789,7 +789,7 @@ Confirmed definition:
 
 ```text
 For step_t, wheel_delta is the accumulated wheel movement in:
-  [timestamp_t, timestamp_{t+1})
+  [timestamp_{t-1}, timestamp_t)
 ```
 
 This differs from keys/buttons/cursor:
@@ -798,7 +798,7 @@ This differs from keys/buttons/cursor:
 keys_down_t             = state at timestamp_t
 mouse_buttons_down_t    = state at timestamp_t
 cursor_t                = state at timestamp_t
-wheel_delta_t           = interval delta from t to t+1
+wheel_delta_t           = interval delta from t-1 to t
 ```
 
 Training target implication:
@@ -807,7 +807,7 @@ Training target implication:
 For step_t:
   key/button target state is derived from input_state_{t+1}
   cursor absolute/delta target is derived from cursor_t and cursor_{t+1}
-  wheel target is wheel_delta_t
+  wheel target is wheel_delta_{t+1}
 ```
 
 Use field name `wheel_delta`, not `wheel`, to avoid implying persistent state.
@@ -901,7 +901,8 @@ The final step has no step_t+1 and should not produce action loss later.
 Confirmed wheel alignment:
 
 ```text
-wheel_delta_t is accumulated over [timestamp_t, timestamp_{t+1}).
+wheel_delta_t is accumulated over [timestamp_{t-1}, timestamp_t).
+Therefore the wheel target for transition step_t -> step_{t+1} is read from wheel_delta_{t+1}.
 ```
 
 ## 2026-06-09 DNF Recorder Sampling Update

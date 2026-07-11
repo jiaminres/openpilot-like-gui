@@ -4,85 +4,33 @@ from dataclasses import dataclass
 from typing import Iterable
 
 from guipilot.models.gui_tokens import (
-  GUI_ABS_X_OFFSET_START,
-  GUI_ABS_Y_OFFSET_START,
-  GUI_ACTION_STEP_BEGIN_OFFSET,
-  GUI_ACTION_STEP_END_OFFSET,
+  ABS_X_END,
+  ABS_X_START,
+  ABS_Y_END,
+  ABS_Y_START,
+  DT_MS_BY_ID,
+  DX_END,
+  DX_START,
+  DY_END,
+  DY_START,
+  GUI_ACTION_STEP_BEGIN,
+  GUI_ACTION_STEP_END,
   GUI_BASE_TOKEN_ID,
-  GUI_DT_OFFSET_START,
-  GUI_DX_OFFSET_START,
-  GUI_DY_OFFSET_START,
-  GUI_KEY_OFFSET_START,
-  GUI_MODE_OFFSET_START,
-  GUI_MOUSE_BUTTON_OFFSET_START,
   GUI_TOKEN_COUNT,
-  GUI_WHEEL_X_OFFSET_START,
-  GUI_WHEEL_Y_OFFSET_START,
-  gui_token_id,
+  KEY_END,
+  KEY_START,
+  MODE_BY_ID,
+  MOUSE_BUTTON_BY_ID,
+  WHEEL_X_END,
+  WHEEL_X_START,
+  WHEEL_Y_END,
+  WHEEL_Y_START,
 )
 
 
 class GuiActionParseError(ValueError):
   # strict=True 时，token 协议错误统一抛这个异常，方便调用方区分解析失败。
   pass
-
-
-# step begin/end 是当前 action 序列唯一结构边界；没有额外 action begin/end 包裹层。
-GUI_ACTION_STEP_BEGIN = gui_token_id(GUI_ACTION_STEP_BEGIN_OFFSET)
-GUI_ACTION_STEP_END = gui_token_id(GUI_ACTION_STEP_END_OFFSET)
-
-# mode token 只在坐标或滚轮变化时出现；没有 mode 表示本 step 只等待或更新键鼠保持态。
-MODE_BY_ID = {
-  gui_token_id(GUI_MODE_OFFSET_START): "absolute_pointer",
-  gui_token_id(GUI_MODE_OFFSET_START + 1): "relative_mouse",
-  gui_token_id(GUI_MODE_OFFSET_START + 2): "wheel",
-}
-
-# dt token 把动作间隔离散为固定毫秒 bucket，用于表示两个 step 之间的停留时间。
-DT_MS_BY_ID = {
-  gui_token_id(GUI_DT_OFFSET_START): 8,
-  gui_token_id(GUI_DT_OFFSET_START + 1): 16,
-  gui_token_id(GUI_DT_OFFSET_START + 2): 25,
-  gui_token_id(GUI_DT_OFFSET_START + 3): 33,
-  gui_token_id(GUI_DT_OFFSET_START + 4): 50,
-  gui_token_id(GUI_DT_OFFSET_START + 5): 67,
-  gui_token_id(GUI_DT_OFFSET_START + 6): 100,
-  gui_token_id(GUI_DT_OFFSET_START + 7): 150,
-  gui_token_id(GUI_DT_OFFSET_START + 8): 200,
-  gui_token_id(GUI_DT_OFFSET_START + 9): 300,
-  gui_token_id(GUI_DT_OFFSET_START + 10): 500,
-}
-
-# 鼠标按钮 token 到执行层按钮名的映射。
-MOUSE_BUTTON_BY_ID = {
-  gui_token_id(GUI_MOUSE_BUTTON_OFFSET_START): "left",
-  gui_token_id(GUI_MOUSE_BUTTON_OFFSET_START + 1): "right",
-  gui_token_id(GUI_MOUSE_BUTTON_OFFSET_START + 2): "middle",
-  gui_token_id(GUI_MOUSE_BUTTON_OFFSET_START + 3): "x1",
-  gui_token_id(GUI_MOUSE_BUTTON_OFFSET_START + 4): "x2",
-}
-
-# 键盘 token 范围：token_id - KEY_START 得到内部键位编号。
-KEY_START = gui_token_id(GUI_KEY_OFFSET_START)
-KEY_END = gui_token_id(GUI_KEY_OFFSET_START + 127)
-
-# 绝对坐标 token 范围：x/y 各 1024 桶，对应归一化屏幕坐标 [0, 1]。
-ABS_X_START = gui_token_id(GUI_ABS_X_OFFSET_START)
-ABS_X_END = gui_token_id(GUI_ABS_X_OFFSET_START + 1023)
-ABS_Y_START = gui_token_id(GUI_ABS_Y_OFFSET_START)
-ABS_Y_END = gui_token_id(GUI_ABS_Y_OFFSET_START + 1023)
-
-# 相对鼠标位移 token 范围：dx/dy 各 1024 桶，中心桶 512 表示 0 位移。
-DX_START = gui_token_id(GUI_DX_OFFSET_START)
-DX_END = gui_token_id(GUI_DX_OFFSET_START + 1023)
-DY_START = gui_token_id(GUI_DY_OFFSET_START)
-DY_END = gui_token_id(GUI_DY_OFFSET_START + 1023)
-
-# 滚轮 token 范围：x/y 各覆盖 -32..32。
-WHEEL_X_START = gui_token_id(GUI_WHEEL_X_OFFSET_START)
-WHEEL_X_END = gui_token_id(GUI_WHEEL_X_OFFSET_START + 64)
-WHEEL_Y_START = gui_token_id(GUI_WHEEL_Y_OFFSET_START)
-WHEEL_Y_END = gui_token_id(GUI_WHEEL_Y_OFFSET_START + 64)
 
 
 @dataclass(frozen=True, slots=True)

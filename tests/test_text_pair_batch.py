@@ -102,7 +102,6 @@ def test_continuous_suffix_batch_supports_private_multi_sample_suffixes():
     target_chunk_starts=(0, 0),
     history_clips=torch.zeros((2, 1, 12, 2, 2), dtype=torch.uint8),
     frame_indices=torch.tensor([[3], [3]], dtype=torch.long),
-    dt_buckets=torch.tensor([[4], [4]], dtype=torch.long),
     pixel_values=torch.ones((2, 3), dtype=torch.float32),
     image_grid_thw=torch.tensor([[1, 2, 2], [1, 2, 2]], dtype=torch.long),
     mm_token_type_ids=torch.tensor([[0, 0, 0, 1, 1, 0], [0, 0, 0, 1, 1, 1]], dtype=torch.int32),
@@ -120,7 +119,6 @@ def test_continuous_suffix_batch_supports_private_multi_sample_suffixes():
   assert suffix.target_lengths == (1, 2)
   assert suffix.history_clips is None
   assert suffix.frame_indices is None
-  assert suffix.dt_buckets is None
   assert suffix.pixel_values is batch.pixel_values
   assert suffix.image_grid_thw is batch.image_grid_thw
   assert suffix.mm_token_type_ids.tolist() == [[1, 1, 0], [1, 1, 1]]
@@ -163,7 +161,6 @@ def test_continuous_prefix_replay_batch_uses_single_shared_prefix():
     target_chunk_starts=(0, 0),
     history_clips=torch.zeros((2, 1, 12, 2, 2), dtype=torch.uint8),
     frame_indices=torch.tensor([[3], [3]], dtype=torch.long),
-    dt_buckets=torch.tensor([[4], [4]], dtype=torch.long),
     mm_token_type_ids=torch.zeros((2, 4), dtype=torch.int32),
     continuous_prefix_lengths=(3, 3),
     continuous_suffix_lengths=(1, 1),

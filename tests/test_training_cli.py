@@ -1,13 +1,12 @@
 import json
 from dataclasses import dataclass, field
-from pathlib import Path
 from types import SimpleNamespace
 
 import torch
+import pytest
 from torch import nn
 
 import guipilot.training.cli as cli
-from guipilot.models.gui_tokens import gui_token_id
 from guipilot.training.parameter_store import CpuMasterParameterStore
 from guipilot.training.cli import build_arg_parser, config_from_args
 from guipilot.training.safetensors_manifest import build_safetensors_manifest, load_cpu_master_store_from_safetensors
@@ -32,7 +31,7 @@ def test_training_cli_defaults_match_confirmed_plan():
   assert config.qat_routed_experts is False
   assert config.session_dirs == ()
   assert config.supervision_policy == cli.SUPERVISION_POLICY_ALL
-  assert config.history_frame_sample_ratio == 1.0
+  assert config.history_turn_sample_ratio == 1.0
 
 
 def test_training_cli_requires_session_dir_for_production_train():
@@ -89,15 +88,30 @@ def test_training_cli_profile_args_set_runtime_config():
   assert config.profile_steps == 2
 
 
-def test_training_cli_rejects_invalid_history_frame_sample_ratio():
-  args = build_arg_parser().parse_args(["--dry-run", "--history-frame-sample-ratio", "1.5"])
+def test_training_cli_rejects_invalid_history_turn_sample_ratio():
+  args = build_arg_parser().parse_args(["--dry-run", "--history-turn-sample-ratio", "1.5"])
 
   try:
     config_from_args(args)
   except ValueError as exc:
-    assert "history-frame-sample-ratio must be in [0, 1]" in str(exc)
+    assert "history-turn-sample-ratio must be in [0, 1]" in str(exc)
   else:
-    raise AssertionError("config_from_args should reject invalid history frame sample ratio")
+    raise AssertionError("config_from_args should reject invalid history turn sample ratio")
+
+
+def test_training_cli_requires_checkpoint_interval_at_gradient_boundary():
+  args = build_arg_parser().parse_args(
+    [
+      "--dry-run",
+      "--gradient-accumulation-steps",
+      "4",
+      "--full-save-interval-steps",
+      "10",
+    ]
+  )
+
+  with pytest.raises(ValueError, match="must be divisible"):
+    config_from_args(args)
 
 
 def test_resolve_production_resume_artifact_uses_manifest_presence(tmp_path):
@@ -318,7 +332,6 @@ def test_qwen_production_session_train_passes_resident_parameter_limit(monkeypat
       self.qwen.model.language_model = nn.Module()
       self.qwen.model.language_model.layers = nn.ModuleList([TinyLayer(), TinyLayer()])
 
-  master_store = CpuMasterParameterStore.from_model(TinyRoot(), dtype=torch.float32)
   captured = {}
 
   monkeypatch.setattr(cli, "load_qwen_tokenizer_for_gui", lambda model_path: object())
@@ -337,7 +350,6 @@ def test_qwen_production_session_train_passes_resident_parameter_limit(monkeypat
   cli._configure_training_logging(debug=config.debug_profile)
   result = cli._run_qwen_production_session_train_locked(config)
 
-  output = capsys.readouterr().out
   assert result == 0
   assert "backbone_weight_path" not in captured
   assert captured["max_resident_parameter_bytes"] == 4 * 1024**3

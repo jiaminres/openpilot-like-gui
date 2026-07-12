@@ -27,9 +27,8 @@ from guipilot.models.qwen_gui_vla import DEFAULT_QWEN36_LOCAL_PATH
 from guipilot.models.qwen_lora import DEFAULT_QWEN36_QKV_LORA_RANK
 from guipilot.models.qwen_weight_mapping import DEFAULT_QWEN_WEIGHT_NAME_MAPPING
 from guipilot.training.config import DEFAULT_PINNED_FROZEN_PARAMETER_GB, TrainingRuntimeConfig
-from guipilot.training.non_backbone import load_qwen_non_backbone_resident
 from guipilot.training.production_checkpoint import (
-    FULL_EPOCH_CHECKPOINT,
+    FULL_EPOCH_CHECKPOINT as FULL_EPOCH_CHECKPOINT,
     FULL_STEP_CHECKPOINT,
     ProductionCheckpointMetadata,
     is_production_checkpoint_metadata_verified,
@@ -127,7 +126,7 @@ def _log_training_start_config(config: TrainingRuntimeConfig) -> None:
         ("device", config.device),
         ("session_dirs", [str(path) for path in config.session_dirs]),
         ("supervision_policy", config.supervision_policy),
-        ("history_frame_sample_ratio", config.history_frame_sample_ratio),
+        ("history_turn_sample_ratio", config.history_turn_sample_ratio),
         ("target_epochs", config.target_epochs),
         ("max_steps", config.max_steps),
         ("max_context_tokens", config.sequence.max_context_tokens),
@@ -188,8 +187,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # supervision-policy 决定 session 中哪些帧/动作会成为监督样本。
     parser.add_argument("--supervision-policy", choices=SUPERVISION_POLICIES, default=SUPERVISION_POLICY_ALL)
 
-    # history-frame-sample-ratio 控制非关键历史帧抽样比例；关键历史帧始终保留并重置计数。
-    parser.add_argument("--history-frame-sample-ratio", type=float, default=1.0)
+    # history-turn-sample-ratio 控制非关键完整历史 turn 抽样比例；关键 turn 始终保留并重置计数。
+    parser.add_argument("--history-turn-sample-ratio", type=float, default=1.0)
 
     # target-epochs 是完整遍历 session 样本的目标轮数。
     parser.add_argument("--target-epochs", type=int, default=1)
@@ -261,7 +260,7 @@ def config_from_args(args: argparse.Namespace) -> TrainingRuntimeConfig:
         device=args.device,
         session_dirs=tuple(args.session_dirs),
         supervision_policy=args.supervision_policy,
-        history_frame_sample_ratio=args.history_frame_sample_ratio,
+        history_turn_sample_ratio=args.history_turn_sample_ratio,
         target_epochs=args.target_epochs,
         max_steps=args.max_steps,
         learning_rate=args.learning_rate,
@@ -447,7 +446,7 @@ def _run_qwen_production_session_train_locked(config: TrainingRuntimeConfig) -> 
     build_config = SessionTrainingBuildConfig(
         max_context_tokens=config.sequence.max_context_tokens,
         supervision_policy=config.supervision_policy,
-        history_frame_sample_ratio=config.history_frame_sample_ratio,
+        history_turn_sample_ratio=config.history_turn_sample_ratio,
     )
 
     # cycler 是 text_pair_cycler 的实际对象，按顺序从 session 样本生成训练 batch。

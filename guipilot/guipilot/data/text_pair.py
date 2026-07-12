@@ -77,7 +77,7 @@ class GuiTextPairBatch:
   history_clips: torch.Tensor | None = None
   # frame_indices 是历史视觉 slot 对应的原始帧序号，形状 [B, M]。
   frame_indices: torch.LongTensor | None = None
-  # dt_buckets 是历史帧时间间隔分桶，形状 [B, M]。
+  # dt_buckets 是旧训练器仍读取的历史时间分桶；新 session batch 固定不再生成该张量。
   dt_buckets: torch.LongTensor | None = None
   # pixel_values 是当前 Qwen 原生图像输入，形状由 Qwen processor 决定。
   pixel_values: torch.Tensor | None = None
@@ -105,6 +105,8 @@ class GuiTextPairBatch:
   continuous_safe_commit_history_lengths: tuple[int, ...] = ()
   # loaded_history_start_lengths 是当前 history_clips 第 0 个 slot 在全局历史中的起点，长度 [B]。
   loaded_history_start_lengths: tuple[int, ...] = ()
+  # continuous_segment_ids 是每行所属 compact/session 段；cache 只能在相同 segment 内复用。
+  continuous_segment_ids: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -398,6 +400,9 @@ def build_continuous_suffix_batch(batch: GuiTextPairBatch) -> GuiTextPairBatch:
     continuous_suffix_history_lengths=batch.continuous_suffix_history_lengths,
     continuous_safe_commit_lengths=batch.continuous_safe_commit_lengths,
     continuous_safe_commit_history_lengths=batch.continuous_safe_commit_history_lengths,
+    # suffix history_clips 已从共享 prefix history 之后切出，因此全局起点就是 prefix history 长度。
+    loaded_history_start_lengths=batch.continuous_prefix_history_lengths,
+    continuous_segment_ids=batch.continuous_segment_ids,
   )
 
 
@@ -482,6 +487,8 @@ def build_continuous_prefix_replay_batch(batch: GuiTextPairBatch) -> GuiTextPair
     continuous_suffix_history_lengths=(prefix_history_lengths[0],),
     continuous_safe_commit_lengths=(prefix_len,),
     continuous_safe_commit_history_lengths=(prefix_history_lengths[0],),
+    loaded_history_start_lengths=(0,),
+    continuous_segment_ids=(batch.continuous_segment_ids[0],) if batch.continuous_segment_ids else (),
   )
 
 
@@ -605,7 +612,7 @@ def _slice_history_batch(
     if any(int(length) > 0 for length in slice_lengths):
       # 缺少实际历史张量，不能切片。
       raise ValueError("history length metadata requires history_clips")
-    # 返回空历史三元组。
+    # 返回空历史张量、空帧序号和空时间分桶。
     return None, None, None
   # batch_size 是输入行数 B。
   batch_size = int(batch.input_ids.shape[0])
@@ -663,15 +670,27 @@ def _slice_history_batch(
         "history slice exceeds available memory slots: "
         f"start={start} loaded_start={loaded_start} length={length} slots={history_slots}"
       )
-  # 单行、全量、从 0 开始切片时可以直接复用原张量。
-  if (
-    first_row_only
-    and batch_size == 1
-    and int(start_lengths[0]) == 0
-    and int(slice_lengths[0]) == history_slots
-  ):
-    # 返回原始 history_clips/frame_indices/dt_buckets，避免额外拷贝。
-    return batch.history_clips, batch.frame_indices, batch.dt_buckets
+  # prefix replay 只使用首行；任意合法连续区间都可以直接返回 view，避免复制整段视觉 history。
+  if first_row_only:
+    # relative_start 把全局 history slot 转为当前已加载张量的局部下标。
+    relative_start = int(start_lengths[0]) - int(loaded_starts[0])
+    # length 是首行实际需要 replay 的 history slot 数。
+    length = int(slice_lengths[0])
+    # 0:1 保留 batch 维，[relative_start:relative_start+length] 只创建共享 storage 的 view。
+    clips_view = batch.history_clips[0:1, relative_start : relative_start + length]
+    # frame_indices 与 clips 使用完全相同的 slot 区间。
+    frame_indices_view = (
+      None
+      if batch.frame_indices is None
+      else batch.frame_indices[0:1, relative_start : relative_start + length]
+    )
+    # 旧 batch 提供 dt_buckets 时使用相同的 history slot 视图。
+    dt_buckets_view = (
+      None
+      if batch.dt_buckets is None
+      else batch.dt_buckets[0:1, relative_start : relative_start + length]
+    )
+    return clips_view, frame_indices_view, dt_buckets_view
   # clips 是输出历史视觉张量，形状 [B_out, M_out, *history_shape]。
   clips = torch.zeros(
     (len(rows), max_len, *tuple(batch.history_clips.shape[2:])),
@@ -680,15 +699,14 @@ def _slice_history_batch(
   )
   # frame_indices 输出默认为空。
   frame_indices = None
-  # dt_buckets 输出默认为空。
+  # dt_buckets 只为旧调用方保留，输入为空时输出也为空。
   dt_buckets = None
   # 如果输入提供 frame_indices，则构造输出张量 [B_out, M_out]。
   if batch.frame_indices is not None:
     # padding slot 的 frame index 默认 0。
     frame_indices = torch.zeros((len(rows), max_len), dtype=batch.frame_indices.dtype, device=batch.frame_indices.device)
-  # 如果输入提供 dt_buckets，则构造输出张量 [B_out, M_out]。
+  # 旧 batch 提供 dt_buckets 时创建对应输出张量。
   if batch.dt_buckets is not None:
-    # padding slot 的 dt bucket 默认 0。
     dt_buckets = torch.zeros((len(rows), max_len), dtype=batch.dt_buckets.dtype, device=batch.dt_buckets.device)
   # 逐行把请求的历史 slice 拷贝到输出张量。
   for output_row, source_row in enumerate(rows):
@@ -710,11 +728,10 @@ def _slice_history_batch(
     if frame_indices is not None and batch.frame_indices is not None:
       # frame_indices 切片形状 [length]。
       frame_indices[output_row, :length].copy_(batch.frame_indices[source_row, relative_start : relative_start + length])
-    # 同步拷贝 dt_buckets。
+    # 旧 dt_buckets 使用与视觉 slot 相同的切片范围。
     if dt_buckets is not None and batch.dt_buckets is not None:
-      # dt_buckets 切片形状 [length]。
       dt_buckets[output_row, :length].copy_(batch.dt_buckets[source_row, relative_start : relative_start + length])
-  # 返回连续内存布局的 history 三元组。
+  # 返回连续内存布局的 history clips、帧序号和旧时间分桶。
   return clips.contiguous(), frame_indices, dt_buckets
 
 

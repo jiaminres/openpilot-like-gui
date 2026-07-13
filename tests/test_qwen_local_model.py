@@ -371,6 +371,75 @@ def test_local_qwen_model_root_computes_placeholder_mask_and_3d_positions(tmp_pa
   assert position_ids[:, 0, 2].tolist() == [2, 2, 2]
 
 
+def test_local_qwen_mrope_delta_is_isolated_per_cache_and_slices_incremental_mask(
+  tmp_path: Path,
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  config_dir = tmp_path / "qwen"
+  config_dir.mkdir()
+  (config_dir / "config.json").write_text(json.dumps(_small_qwen_config()), encoding="utf-8")
+  config = load_qwen3_5_moe_config_from_local_json(config_dir)
+  model = build_local_qwen3_5_moe_for_conditional_generation(config)
+
+  class FakeCache:
+    def __init__(self) -> None:
+      self.sequence_length = 0
+
+    def get_seq_length(self) -> int:
+      return self.sequence_length
+
+  def fake_get_rope_index(input_ids: torch.Tensor, **kwargs):
+    del kwargs
+    batch_size, sequence_length = input_ids.shape
+    positions = torch.zeros((3, batch_size, sequence_length), dtype=torch.long)
+    return positions, input_ids[:, :1].clone()
+
+  monkeypatch.setattr(model.model, "get_rope_index", fake_get_rope_index)
+  cache_a = FakeCache()
+  cache_b = FakeCache()
+  inputs_embeds = torch.zeros((1, 2, config.text_config.hidden_size))
+  multimodal_kwargs = {
+    "inputs_embeds": inputs_embeds,
+    "image_grid_thw": torch.tensor([[1, 1, 1]], dtype=torch.long),
+    "video_grid_thw": None,
+    "attention_mask": torch.ones((1, 2), dtype=torch.long),
+    "mm_token_type_ids": torch.tensor([[0, 1]], dtype=torch.int),
+  }
+
+  model.model.compute_3d_position_ids(
+    input_ids=torch.tensor([[5, 6]], dtype=torch.long),
+    past_key_values=cache_a,
+    **multimodal_kwargs,
+  )
+  model.model.compute_3d_position_ids(
+    input_ids=torch.tensor([[20, 21]], dtype=torch.long),
+    past_key_values=cache_b,
+    **multimodal_kwargs,
+  )
+  cache_a.sequence_length = 2
+  cache_b.sequence_length = 2
+  incremental_embeds = torch.zeros((1, 1, config.text_config.hidden_size))
+  full_attention_mask = torch.ones((1, 3), dtype=torch.long)
+
+  positions_a = model.model.compute_3d_position_ids(
+    input_ids=None,
+    inputs_embeds=incremental_embeds,
+    attention_mask=full_attention_mask,
+    past_key_values=cache_a,
+  )
+  positions_b = model.model.compute_3d_position_ids(
+    input_ids=None,
+    inputs_embeds=incremental_embeds,
+    attention_mask=full_attention_mask,
+    past_key_values=cache_b,
+  )
+
+  assert positions_a.shape == (3, 1, 1)
+  assert positions_b.shape == (3, 1, 1)
+  assert positions_a[:, 0, 0].tolist() == [7, 7, 7]
+  assert positions_b[:, 0, 0].tolist() == [22, 22, 22]
+
+
 def test_flash_attention_mask_expands_suffix_mask_for_cached_kv() -> None:
   suffix_mask = torch.tensor([[1, 0, 1]], dtype=torch.long)
 
@@ -450,8 +519,8 @@ def test_local_qwen_native_visual_metadata_cache_reuses_same_grid(monkeypatch, t
   monkeypatch.setattr(qwen_local, "_qwen_vision_cu_seqlens", wrapped_cu)
   grid_thw = torch.tensor([[1, 2, 2]], dtype=torch.long)
 
-  metadata_a = model.model.visual._get_or_build_metadata(grid_thw)
-  metadata_b = model.model.visual._get_or_build_metadata(grid_thw.clone())
+  metadata_a = model.model.visual._get_or_build_metadata(grid_thw, target_device=torch.device("cpu"))
+  metadata_b = model.model.visual._get_or_build_metadata(grid_thw.clone(), target_device=torch.device("cpu"))
 
   assert metadata_a[0] is metadata_b[0]
   assert metadata_a[1] is metadata_b[1]

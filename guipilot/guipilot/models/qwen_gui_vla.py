@@ -251,8 +251,8 @@ class GuiVLAModel(nn.Module):
         if inputs_embeds.shape[-1] != hidden:
             raise ValueError(f"embedding dim {inputs_embeds.shape[-1]} != memory token dim {hidden}")
 
-        # clone 保留原始 token embedding，同时允许只替换 memory pad 对应位置。
-        output = inputs_embeds.clone()
+        # inputs_embeds 是本次 embedding forward 新生成的张量，可直接写入 memory token，避免复制完整 [B,T,D] 激活。
+        output = inputs_embeds
 
         # pad_id 是文本序列中声明“这里放历史视觉 memory”的特殊 token id。
         pad_id = self.config.gui_frame_memory_pad_id
@@ -309,6 +309,14 @@ class GuiVLAModel(nn.Module):
                 "use torch.inference_mode() or implement checkpointed recompute training"
             )
 
+        # qwen 是本地 Qwen 条件生成模型，后续 embedding、cache 和文本主干都从该对象取得。
+        qwen = self.qwen
+
+        # MRoPE 位置在进入 Qwen 文本主干前计算；启用 cache 时必须先创建当前请求的 cache。
+        if use_cache and past_key_values is None:
+            runtime = require_qwen3_5_moe_runtime()
+            past_key_values = runtime.DynamicCache(config=qwen.model.language_model.config)
+
         # inputs_embeds 是融合文本 token、openpilot_like 历史视觉和 Qwen native 当前图像后的 embedding。
         # input_ids: [B, T] -> inputs_embeds: [B, T, D_qwen]；position_ids 可能为 None、[B, T] 或 [4, B, T]。
         inputs_embeds, position_ids = prepare_gui_vla_inputs_embeds(
@@ -328,7 +336,6 @@ class GuiVLAModel(nn.Module):
         )
 
         # 非 resident 路径交给本地 Qwen 模块自己的 forward，避免 GUI VLA 重复接管文本主干执行。
-        qwen = self.qwen
         if resident_controller is None:
             return qwen(
                 input_ids=input_ids,
@@ -348,11 +355,6 @@ class GuiVLAModel(nn.Module):
         # runtime 封装当前 Qwen cache/mask helper，模型 forward 不直接依赖 Transformers 内部模块路径。
         runtime = require_qwen3_5_moe_runtime()
         config = text_model.config
-
-        # use_cache=True 且没有外部 past_key_values 时创建 DynamicCache。
-        if use_cache and past_key_values is None:
-            # DynamicCache 将接收每层 full attention/linear attention 状态。
-            past_key_values = runtime.DynamicCache(config=config)
 
         # 没有 position_ids 时按当前序列长度和已有 cache 长度生成位置。
         if position_ids is None:
@@ -455,6 +457,7 @@ def prepare_gui_vla_inputs_embeds(
         image_grid_thw: torch.LongTensor | None = None,
         video_grid_thw: torch.LongTensor | None = None,
         mm_token_type_ids: torch.IntTensor | None = None,
+        position_offset: int | None = None,
         **kwargs: Any,
 ) -> tuple[torch.Tensor, torch.LongTensor | None]:
     # input_ids: [B, T]；model.prepare_inputs_embeds 合并 token embedding 与 openpilot_like 历史视觉 memory。
@@ -492,17 +495,29 @@ def prepare_gui_vla_inputs_embeds(
             image_grid_thw=image_grid_thw,
             video_grid_thw=video_grid_thw,
     ):
-        # position_ids 形状通常为 [4, B, T]，第 0 维文本位置，后 3 维 M-RoPE。
-        position_ids = qwen_compute_3d_position_ids(
-            qwen_model,
-            input_ids=input_ids,
-            inputs_embeds=inputs_embeds,
-            image_grid_thw=image_grid_thw,
-            video_grid_thw=video_grid_thw,
-            attention_mask=attention_mask,
-            past_key_values=past_key_values,
-            mm_token_type_ids=mm_token_type_ids,
-        )
+        if position_offset is None:
+            # 普通模型 forward 沿用 Qwen 自身的 generation M-RoPE 状态机。
+            position_ids = qwen_compute_3d_position_ids(
+                qwen_model,
+                input_ids=input_ids,
+                inputs_embeds=inputs_embeds,
+                image_grid_thw=image_grid_thw,
+                video_grid_thw=video_grid_thw,
+                attention_mask=attention_mask,
+                past_key_values=past_key_values,
+                mm_token_type_ids=mm_token_type_ids,
+            )
+        else:
+            # 训练 continuous cache 的每个 suffix 都是独立多模态序列，不能复用模型对象上的 rope_deltas。
+            position_ids = qwen_local_sequence_position_ids(
+                qwen_model,
+                input_ids=input_ids,
+                image_grid_thw=image_grid_thw,
+                video_grid_thw=video_grid_thw,
+                attention_mask=attention_mask,
+                mm_token_type_ids=mm_token_type_ids,
+                position_offset=position_offset,
+            )
 
     # 返回融合后的 inputs_embeds=[B, T, hidden] 和 position_ids。
     return inputs_embeds, position_ids
@@ -514,11 +529,16 @@ def split_qwen_text_and_rope_position_ids(
         batch_size: int,
         seq_len: int,
         device: torch.device,
+        position_offset: int = 0,
 ) -> tuple[torch.LongTensor | None, torch.LongTensor]:
     # 没有 position_ids 时生成普通文本位置。
     if position_ids is None:
         # text_position_ids 形状 [B, T]。
-        text_position_ids = torch.arange(seq_len, device=device, dtype=torch.long).view(1, -1).expand(batch_size, -1)
+        text_position_ids = (
+            torch.arange(position_offset, position_offset + seq_len, device=device, dtype=torch.long)
+            .view(1, -1)
+            .expand(batch_size, -1)
+        )
         # rope_position_ids 形状 [3, B, T]，三维都复用文本位置。
         rope_position_ids = text_position_ids.unsqueeze(0).expand(3, batch_size, seq_len)
         return text_position_ids, rope_position_ids
@@ -537,6 +557,48 @@ def split_qwen_text_and_rope_position_ids(
 
     # 其他形状没有独立 text position，直接作为 rope position。
     return None, position_ids
+
+
+def qwen_local_sequence_position_ids(
+        qwen_model: nn.Module,
+        *,
+        input_ids: torch.LongTensor,
+        image_grid_thw: torch.LongTensor | None,
+        video_grid_thw: torch.LongTensor | None,
+        attention_mask: torch.Tensor | None,
+        mm_token_type_ids: torch.IntTensor | None,
+        position_offset: int,
+) -> torch.LongTensor:
+    """为独立 continuous-cache suffix 计算无状态 M-RoPE 位置。"""
+
+    # 原生图像/视频序列必须提供 token type，才能区分文本和视觉区间。
+    if mm_token_type_ids is None:
+        raise ValueError("mm_token_type_ids is required for local Qwen multimodal positions")
+
+    # offset 是 committed prefix 的逻辑位置长度；负值没有合法 cache 语义。
+    offset = int(position_offset)
+    if offset < 0:
+        raise ValueError("position_offset cannot be negative")
+
+    # get_rope_index 只根据当前局部序列计算 [3, B, T]，不会读取或修改模型的 rope_deltas。
+    position_ids, _rope_deltas = qwen_model.get_rope_index(
+        input_ids,
+        image_grid_thw=image_grid_thw,
+        video_grid_thw=video_grid_thw,
+        attention_mask=attention_mask,
+        mm_token_type_ids=mm_token_type_ids,
+    )
+
+    if offset == 0:
+        return position_ids
+
+    # 只给有效 token 加 committed prefix 偏移；右侧 padding 的位置继续保持 0。
+    if attention_mask is not None:
+        valid_tokens = attention_mask.to(device=position_ids.device, dtype=torch.bool).unsqueeze(0)
+        return torch.where(valid_tokens, position_ids + offset, position_ids)
+
+    # 无 padding 时所有局部位置统一平移。
+    return position_ids + offset
 
 
 def _has_native_qwen_visual_inputs(

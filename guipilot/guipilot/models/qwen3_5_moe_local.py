@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import copy
 import itertools
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -1148,17 +1149,24 @@ class GuiPilotQwen3_5MoeGatedDeltaNet(nn.Module):
             )
         else:
             # 多 token 训练/prefill 走 chunk kernel，可一次处理当前 suffix。
-            core_attn_out, last_recurrent_state = self.chunk_gated_delta_rule(
-                query,
-                key,
-                value,
-                g=g,
-                beta=beta,
-                initial_state=recurrent_state if use_precomputed_states else None,
-                output_final_state=cache_params is not None,
-                use_qk_l2norm_in_kernel=True,
-                cu_seqlens=kwargs.get("cu_seq_lens_q"),
-            )
+            # FLA 仅凭 T < H 猜测 head-first；本路径已经显式构造 [B, T, H, D]，短 prefix 下该警告是误报。
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore",
+                    message=r"Input tensor shape suggests potential format mismatch:.*",
+                    category=UserWarning,
+                )
+                core_attn_out, last_recurrent_state = self.chunk_gated_delta_rule(
+                    query,
+                    key,
+                    value,
+                    g=g,
+                    beta=beta,
+                    initial_state=recurrent_state if use_precomputed_states else None,
+                    output_final_state=cache_params is not None,
+                    use_qk_l2norm_in_kernel=True,
+                    cu_seqlens=kwargs.get("cu_seq_lens_q"),
+                )
 
         # cache 存在时，把最终 recurrent state 写回本层 cache。
         if cache_params is not None:
@@ -2197,13 +2205,17 @@ class GuiPilotQwen3_5MoeVisionModel(nn.Module):
         # 以 patch projection 权重 dtype 作为整个视觉塔的运行 dtype。
         return self.patch_embed.proj.weight.dtype
 
-    def _metadata_cache_key(self, grid_thw: torch.Tensor) -> tuple[Any, ...]:
+    def _metadata_cache_key(
+            self,
+            grid_thw: torch.Tensor,
+            *,
+            target_device: torch.device,
+    ) -> tuple[Any, ...]:
         # grid_tuple 记录当前 batch 中每个视觉片段的 T/H/W，作为 metadata 缓存的主要区分项。
         grid_tuple = tuple(tuple(int(value) for value in row) for row in grid_thw.detach().cpu().tolist())
 
-        # device_key 区分 CPU/CUDA 以及 CUDA index，避免跨设备复用 metadata tensor。
-        device = grid_thw.device
-        device_key = (device.type, device.index)
+        # device_key 跟随视觉 patch 张量目标设备，而不是 grid 元数据所在设备。
+        device_key = (target_device.type, target_device.index)
 
         # 缓存 key 同时包含影响 metadata 的视觉塔配置。
         return (
@@ -2217,9 +2229,11 @@ class GuiPilotQwen3_5MoeVisionModel(nn.Module):
     def _get_or_build_metadata(
             self,
             grid_thw: torch.Tensor,
+            *,
+            target_device: torch.device,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         # cache_key 只依赖 grid/device/配置，不依赖图像像素或训练权重。
-        cache_key = self._metadata_cache_key(grid_thw)
+        cache_key = self._metadata_cache_key(grid_thw, target_device=target_device)
 
         # 命中缓存时直接返回同设备 metadata tensor。
         cached = self._metadata_cache.get(cache_key)
@@ -2227,16 +2241,19 @@ class GuiPilotQwen3_5MoeVisionModel(nn.Module):
         if cached is not None:
             return cached
 
+        # grid_thw 通常保留在 CPU；只有缓存未命中时才把这几个整数搬到视觉计算设备。
+        metadata_grid_thw = grid_thw.to(device=target_device)
+
         # 未命中缓存时构造四项视觉 metadata。
         bilinear_indices, bilinear_weights = _qwen_vision_bilinear_indices_and_weights(
-            grid_thw,
+            metadata_grid_thw,
             num_grid_per_side=self.num_grid_per_side,
             spatial_merge_size=self.config.spatial_merge_size,
         )
 
-        position_ids = _qwen_vision_position_ids(grid_thw, self.spatial_merge_size)
+        position_ids = _qwen_vision_position_ids(metadata_grid_thw, self.spatial_merge_size)
 
-        cu_seqlens = _qwen_vision_cu_seqlens(grid_thw)
+        cu_seqlens = _qwen_vision_cu_seqlens(metadata_grid_thw)
 
         metadata = (bilinear_indices, bilinear_weights, position_ids, cu_seqlens)
 
@@ -2259,7 +2276,7 @@ class GuiPilotQwen3_5MoeVisionModel(nn.Module):
 
         # 视觉 metadata 只依赖 grid/device/配置，可缓存复用。
         bilinear_indices, bilinear_weights, position_ids, cu_seqlens = (
-            self._get_or_build_metadata(grid_thw))
+            self._get_or_build_metadata(grid_thw, target_device=hidden_states.device))
 
         # pos_embeds: [S, Dv]，通过带 backward 的视觉 position interpolation 算子得到。
         pos_embeds = qwen_vision_position_embedding(self.pos_embed.weight, bilinear_indices, bilinear_weights)
@@ -2321,9 +2338,6 @@ class GuiPilotQwen3_5MoeModel(nn.Module):
         # language_model 是 Qwen 文本 MoE 主干。
         self.language_model = GuiPilotQwen3_5MoeTextModel(config.text_config)
 
-        # rope_deltas 缓存 MRoPE 相对偏移，供增量 token 位置计算复用。
-        self.rope_deltas: torch.Tensor | None = None
-
     def get_input_embeddings(self) -> nn.Embedding:
         # 返回文本 embedding，供 GUI VLA 构造输入 embedding 和扩展词表使用。
         return self.language_model.embed_tokens
@@ -2349,6 +2363,13 @@ class GuiPilotQwen3_5MoeModel(nn.Module):
     ) -> Any:
         # QwenModel.forward 负责原生 Qwen 文本/视觉路径。
         # GUI openpilot 历史视觉 memory 仍由 GuiVLAModel 在调用本模块前写入 inputs_embeds。
+        if use_cache and past_key_values is None:
+            # 多模态位置计算发生在文本主干之前，因此必须先创建当前请求独占的 cache。
+            from guipilot.models.qwen3_5_moe_runtime import require_qwen3_5_moe_runtime
+
+            runtime = require_qwen3_5_moe_runtime()
+            past_key_values = runtime.DynamicCache(config=self.language_model.config)
+
         if inputs_embeds is None:
             if input_ids is None:
                 raise ValueError("input_ids or inputs_embeds is required for Qwen model forward")
@@ -2619,6 +2640,12 @@ class GuiPilotQwen3_5MoeModel(nn.Module):
     ) -> torch.Tensor | None:
         # past_key_values_length 是当前增量 forward 之前已有的 KV 长度。
         past_key_values_length = 0 if past_key_values is None else past_key_values.get_seq_length()
+        # rope_deltas 属于单个请求的 MRoPE 状态，必须保存在该请求自己的 cache，不能挂在共享模型上。
+        rope_deltas = (
+            None
+            if past_key_values is None
+            else getattr(past_key_values, "guipilot_mrope_deltas", None)
+        )
         # has_multimodal 表示本次输入是否包含 Qwen 原生图像或视频网格。
         has_multimodal = image_grid_thw is not None or video_grid_thw is not None
         # 有原生多模态网格时必须提供 mm_token_type_ids 才能区分文本/视觉段。
@@ -2627,7 +2654,7 @@ class GuiPilotQwen3_5MoeModel(nn.Module):
         # can_compute_mrope 表示当前输入信息足够重新计算完整 MRoPE。
         can_compute_mrope = input_ids is not None and mm_token_type_ids is not None and has_multimodal
         # 首次多模态输入或 cache 重新开始时，完整计算 position_ids 和 rope_deltas。
-        if can_compute_mrope and (self.rope_deltas is None or past_key_values_length == 0):
+        if can_compute_mrope and (rope_deltas is None or past_key_values_length == 0):
             position_ids, rope_deltas = self.get_rope_index(
                 input_ids,
                 image_grid_thw=image_grid_thw,
@@ -2635,23 +2662,36 @@ class GuiPilotQwen3_5MoeModel(nn.Module):
                 attention_mask=attention_mask,
                 mm_token_type_ids=mm_token_type_ids,
             )
-            # 缓存 rope_deltas，后续增量 token 可复用相同偏移。
-            self.rope_deltas = rope_deltas
+            # cache 存在时保存当前请求的偏移，后续增量 token 只复用自己的 MRoPE 状态。
+            if past_key_values is not None:
+                past_key_values.guipilot_mrope_deltas = rope_deltas
         # 增量阶段已有 rope_deltas 时，按文本长度继续推进位置。
-        elif self.rope_deltas is not None and (past_key_values_length > 0 or input_ids is None):
+        elif rope_deltas is not None and (past_key_values_length > 0 or input_ids is None):
             # inputs_embeds: [B, T, D]，用于取得 batch 和当前增量长度。
             batch_size, seq_length, _ = inputs_embeds.shape
             # attention_mask 存在时，用有效 token 累加得到位置，padding 位置置 0。
             if attention_mask is not None:
+                if attention_mask.ndim != 2 or attention_mask.shape[0] != batch_size:
+                    raise ValueError("attention_mask must have shape [batch, sequence]")
+                if attention_mask.shape[1] < seq_length:
+                    raise ValueError("attention_mask sequence length cannot be shorter than the current input")
                 position_ids = attention_mask.long().cumsum(-1) - 1
                 position_ids = position_ids.masked_fill(attention_mask == 0, 0)
-                position_ids = position_ids.view(1, batch_size, -1).repeat(3, 1, 1).to(inputs_embeds.device)
+                # generation 通常传入完整 prefix+suffix mask；这里只保留当前增量 token 对应的尾部位置。
+                position_ids = position_ids[:, -seq_length:]
+                position_ids = position_ids.unsqueeze(0).expand(3, batch_size, -1).to(inputs_embeds.device)
             # 无 mask 时，增量位置从 past_key_values_length 继续顺序递增。
             else:
                 position_ids = torch.arange(past_key_values_length, past_key_values_length + seq_length)
                 position_ids = position_ids.view(1, 1, -1).expand(3, batch_size, -1).to(inputs_embeds.device)
             # delta 扩展到当前 batch，处理 beam/重复 batch 场景。
-            delta = self.rope_deltas.repeat_interleave(batch_size // self.rope_deltas.shape[0], dim=0)
+            delta_batch_size = int(rope_deltas.shape[0])
+            if delta_batch_size <= 0 or batch_size % delta_batch_size != 0:
+                raise ValueError(
+                    "cached MRoPE delta batch must divide the current batch: "
+                    f"delta_batch={delta_batch_size} current_batch={batch_size}"
+                )
+            delta = rope_deltas.repeat_interleave(batch_size // delta_batch_size, dim=0)
             # 叠加 MRoPE delta，恢复多模态位置偏移。
             position_ids = position_ids + delta.to(device=inputs_embeds.device)
         # 纯文本且无历史 delta 时不需要三维 position_ids。

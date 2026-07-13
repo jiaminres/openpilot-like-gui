@@ -108,7 +108,7 @@ def _bucket_live_trace_enabled() -> bool:
 def _bucket_live_trace(message: str) -> None:
     # bucket trace 用于定位 H2D/slot/event 阻塞点。
     if _bucket_live_trace_enabled():
-        LOG.debug("[bucket-live] %s", message)
+        LOG.debug("Bucket 实时调度 | %s", message)
 
 
 class LayerWindowResidentManager:
@@ -760,8 +760,8 @@ class _LazyParameterBucketWindow:
         self._bucket_position = {bucket_index: position for position, bucket_index in
                                  enumerate(self._visible_bucket_indices)}
         _bucket_live_trace(
-            f"enter window={window_index} buckets={self._visible_bucket_indices} "
-            f"free_slots={self.manager.free_parameter_transfer_slots}"
+            f"进入窗口：{window_index} | Bucket：{self._visible_bucket_indices} | "
+            f"空闲槽位：{self.manager.free_parameter_transfer_slots}"
         )
         stats = ResidentWindowStats(
             window_index=window_index,
@@ -893,17 +893,18 @@ class _LazyParameterBucketWindow:
             return
         result = self._results_by_bucket.get(bucket_index)
         if result is None:
-            _bucket_live_trace(f"wait-start missing bucket={bucket_index} block=True")
+            _bucket_live_trace(f"等待前补发传输 | Bucket：{bucket_index} | 阻塞：是")
             result = self._start_bucket_transfer(bucket_index, block=True)
         pool = self._require_transfer_pool()
         _bucket_live_trace(
-            f"wait bucket={bucket_index} slot={result.slot.slot_id} bytes={result.bytes_used}"
+            f"等待传输 | Bucket：{bucket_index} | 槽位：{result.slot.slot_id} | 字节数：{result.bytes_used}"
         )
         pool.wait_ready(result)
         self._ready_buckets.add(bucket_index)
         self._run_post_materialize_for_bucket(bucket_index)
         _bucket_live_trace(
-            f"ready bucket={bucket_index} slot={result.slot.slot_id} free_slots={self.manager.free_parameter_transfer_slots}"
+            f"传输就绪 | Bucket：{bucket_index} | 槽位：{result.slot.slot_id} | "
+            f"空闲槽位：{self.manager.free_parameter_transfer_slots}"
         )
         del register_gradient_hooks
 
@@ -917,7 +918,8 @@ class _LazyParameterBucketWindow:
             if bucket_index in self._released_buckets or bucket_index in self._results_by_bucket:
                 continue
             _bucket_live_trace(
-                f"prefetch bucket={bucket_index} free_slots_before={self.manager.free_parameter_transfer_slots}"
+                f"开始预取 | Bucket：{bucket_index} | "
+                f"预取前空闲槽位：{self.manager.free_parameter_transfer_slots}"
             )
             self._start_bucket_transfer(bucket_index, block=False)
 
@@ -926,9 +928,10 @@ class _LazyParameterBucketWindow:
         pool = self._require_transfer_pool()
         result = pool.load_bucket(active.store, bucket_index=bucket_index, block=block)
         _bucket_live_trace(
-            f"started bucket={bucket_index} slot={result.slot.slot_id} bytes={result.bytes_used} "
-            f"direct_tensors={result.direct_tensor_count} staged_tensors={result.staged_tensor_count} "
-            f"free_slots_after={self.manager.free_parameter_transfer_slots}"
+            f"传输已提交 | Bucket：{bucket_index} | 槽位：{result.slot.slot_id} | "
+            f"字节数：{result.bytes_used} | 直接传输张量：{result.direct_tensor_count} | "
+            f"暂存传输张量：{result.staged_tensor_count} | "
+            f"提交后空闲槽位：{self.manager.free_parameter_transfer_slots}"
         )
         self._released_buckets.discard(bucket_index)
         self._results_by_bucket[bucket_index] = result
@@ -974,7 +977,8 @@ class _LazyParameterBucketWindow:
         active = self._require_active()
         pool = self._require_transfer_pool()
         _bucket_live_trace(
-            f"release bucket={bucket_index} slot={result.slot.slot_id} wait_ready={wait_ready}"
+            f"释放槽位 | Bucket：{bucket_index} | 槽位：{result.slot.slot_id} | "
+            f"等待就绪：{'是' if wait_ready else '否'}"
         )
         if wait_ready:
             pool.wait_ready(result)

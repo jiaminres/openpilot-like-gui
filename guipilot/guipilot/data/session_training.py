@@ -40,7 +40,8 @@ from guipilot.models.gui_tokens import (
     SEQUENCE_MARKER_NAMES,
 )
 
-LOG = logging.getLogger("guipilot.data.session_training")
+# 会话训练告警复用统一训练 logger，确保 CLI 中文格式和级别过滤同时生效。
+LOG = logging.getLogger("guipilot.training")
 
 DEFAULT_SYSTEM_PROMPT = "You are a GUI action model."
 # 历史上下文超长时，默认最多保留 max_context_tokens 的 30% 给近端历史。
@@ -623,8 +624,8 @@ class SessionTrainingBatchCycler:
                 int(effective_loaded_prefix_len) > int(shared_prefix_len)):
             # warning 记录越界 cache，便于定位 epoch wrap、compact 或错误 resume 状态。
             LOG.warning(
-                "session_training_loaded_prefix_token_overflow="
-                "loaded_prefix_tokens:%d,shared_prefix_tokens:%d,segment_id:%d,sample_indices:%s",
+                "连续缓存 Token 前缀越界，已禁用本批复用 | 已加载：%d | 共享上限：%d | "
+                "分段：%d | 样本下标：%s",
                 int(effective_loaded_prefix_len),
                 int(shared_prefix_len),
                 int(current_segment_id),
@@ -642,8 +643,8 @@ class SessionTrainingBatchCycler:
                 and int(effective_loaded_history_start) > int(shared_history_count)):
             # warning 记录越界视觉 cache，方便排查旧 state 与当前 segment 不一致的问题。
             LOG.warning(
-                "session_training_loaded_history_start_overflow="
-                "loaded_start:%d,shared_history_count:%d,segment_id:%d,sample_indices:%s",
+                "连续缓存视觉历史越界，已禁用本批复用 | 已加载：%d | 共享上限：%d | "
+                "分段：%d | 样本下标：%s",
                 int(effective_loaded_history_start),
                 int(shared_history_count),
                 int(current_segment_id),
@@ -662,8 +663,8 @@ class SessionTrainingBatchCycler:
                 and shared_history_count > 0):
             # 只省略 token 不省略对应 history，会让 <|gui_frame_memory_pad|> 与 history_clips 错位。
             LOG.warning(
-                "session_training_loaded_prefix_without_history_start="
-                "loaded_prefix_tokens:%d,shared_history_count:%d,segment_id:%d,sample_indices:%s",
+                "连续缓存缺少视觉历史起点，已回退完整重放 | 已加载 Token：%d | "
+                "共享视觉历史：%d | 分段：%d | 样本下标：%s",
                 int(effective_loaded_prefix_len),
                 int(shared_history_count),
                 int(current_segment_id),

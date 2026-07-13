@@ -34,6 +34,14 @@ def test_training_cli_defaults_match_confirmed_plan():
   assert config.history_turn_sample_ratio == 1.0
 
 
+def test_training_logging_uses_chinese_level_and_message(capsys):
+  cli._configure_training_logging(debug=True)
+
+  cli.LOG.debug("训练计时测试")
+
+  assert "| 调试 | 训练计时测试" in capsys.readouterr().out
+
+
 def test_training_cli_requires_session_dir_for_production_train():
   args = build_arg_parser().parse_args([])
 

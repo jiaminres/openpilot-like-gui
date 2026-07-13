@@ -420,13 +420,13 @@ def _build_qwen_lora_resident_training_runtime(
 
     # 输出最终派生的 resident 配置，供 GUI/日志确认实际训练运行参数。
     LOG.info(
-        "qwen_production_derived_schedule="
-        "max_resident_parameter_bytes:%s,"
-        "resident_bucket_slots:%s,"
-        "current_bucket_slots:1,"
-        "prefetch_bucket_slots:%s,"
-        "checkpoint_recompute_layers:%s",
-        0 if max_resident_parameter_bytes is None else max_resident_parameter_bytes,
+        "训练调度 | 常驻参数上限：%s | 常驻 Bucket：%d | 当前 Bucket：1 | "
+        "预取 Bucket：%d | 检查点重算层数：%d",
+        (
+            "未设置"
+            if max_resident_parameter_bytes is None
+            else f"{max_resident_parameter_bytes / 1024 ** 3:.3f} GiB"
+        ),
         estimate_resident_parameter_bucket_slots(schedule),
         estimate_prefetch_parameter_bucket_slots(schedule),
         schedule.checkpoint_recompute_layers,
@@ -1077,7 +1077,7 @@ def run_qwen_lora_resident_training_loop(
                 )
             )
             # CLI 演示需要看到训练持续推进；每 step 输出一条紧凑进度日志。
-            loss_text = "skipped" if step.loss_skipped else f"{float(step.loss):.6f}"
+            loss_text = "跳过" if step.loss_skipped else f"{float(step.loss):.6f}"
             # 这里使用进程口径峰值显存，和 GUI/metrics 的训练进程峰值定义一致。
             peak_gib = (
                 0.0
@@ -1085,20 +1085,13 @@ def run_qwen_lora_resident_training_loop(
                 else float(step_process_memory.peak_used_bytes) / 1024 ** 3
             )
             LOG.info(
-                "qwen_train_step_progress="
-                "step:%s,"
-                "loss:%s,"
-                "step_seconds:%.3f,"
-                "train_seconds:%.3f,"
-                "optimizer:%s,"
-                "batch:%s,"
-                "seq_len:%s,"
-                "peak_gib:%.3f",
+                "训练进度 | 步数：%d | 损失：%s | 总耗时：%.3f 秒 | 训练耗时：%.3f 秒 | "
+                "参数更新：%s | 批量：%d | 序列长度：%d | 峰值显存：%.3f GiB",
                 metric_step,
                 loss_text,
                 step_seconds,
                 train_step_seconds,
-                bool(step.resident_optimizer_step_applied),
+                "是" if step.resident_optimizer_step_applied else "否",
                 step.batch_size,
                 step.seq_len,
                 peak_gib,
@@ -1106,9 +1099,9 @@ def run_qwen_lora_resident_training_loop(
 
     # ------------------ 正常结束后的资源收尾 ------------------
     # 如果调用方传入 resident_training_state，则把 resident 非主干训练状态写回。
-    LOG.info("qwen_resident_state_snapshot=started")
+    LOG.info("开始保存常驻参数与优化器内存快照")
     runtime.store_resident_training_state(resident_training_state)
-    LOG.info("qwen_resident_state_snapshot=finished")
+    LOG.info("常驻参数与优化器内存快照保存完成")
 
     # ------------------ 返回 loop 汇总结果 ------------------
     # 返回训练 loop 汇总结果。
@@ -2482,11 +2475,8 @@ def _resolve_pinned_host_parameter_budget(
     host_param_budget = max(0, min(host_param_budget_target, effective_budget - transfer_buffers))
 
     LOG.info(
-        "pinned_memory_budget="
-        "frozen_config_gib:%.3f,"
-        "frozen_applied_gib:%.3f,"
-        "transfer_gib:%.3f,"
-        "available_ram_gib:%.3f",
+        "锁页内存预算 | 冻结参数配置：%.3f GiB | 冻结参数实际：%.3f GiB | "
+        "传输缓冲区：%.3f GiB | 系统可用内存：%.3f GiB",
         pinned_frozen_parameter_bytes / 1024 ** 3,
         host_param_budget / 1024 ** 3,
         transfer_buffers / 1024 ** 3,
@@ -2494,11 +2484,8 @@ def _resolve_pinned_host_parameter_budget(
     )
 
     LOG.info(
-        "pinned_transfer_buffers_accounted="
-        "h2d_stage_gib:%.3f,"
-        "resident_gradient_gib:%.3f,"
-        "resident_reload_gib:%.3f,"
-        "metadata_gib:%.3f",
+        "锁页传输缓冲区 | 主干 H2D：%.3f GiB | 常驻梯度：%.3f GiB | "
+        "常驻参数回载：%.3f GiB | 元数据预留：%.3f GiB",
         transfer_account.h2d_stage_bytes / 1024 ** 3,
         transfer_account.resident_gradient_bytes / 1024 ** 3,
         transfer_account.resident_reload_stage_bytes / 1024 ** 3,
@@ -2591,7 +2578,7 @@ def _apply_pinned_host_parameter_plan(
     host_param_budget = int(pinned_host_param_budget_bytes)
 
     if host_param_budget <= 0:
-        LOG.info("pinned_host_params_applied=bytes:0,tensors:0,skipped_bytes:0,skipped_tensors:0")
+        LOG.info("冻结参数锁页结果 | 已锁页：0.000 GiB（0 个张量）| 未锁页：0.000 GiB（0 个张量）")
         return
 
     # pinned 优先级按 layer 顺序推进，匹配前向/反向执行顺序。
@@ -2604,14 +2591,10 @@ def _apply_pinned_host_parameter_plan(
     applied = master_store.pin_by_plan(plan)
 
     LOG.info(
-        "pinned_host_params_applied="
-        "bytes:%s,"
-        "tensors:%s,"
-        "skipped_bytes:%s,"
-        "skipped_tensors:%s",
-        applied.pinned_bytes,
+        "冻结参数锁页结果 | 已锁页：%.3f GiB（%d 个张量）| 未锁页：%.3f GiB（%d 个张量）",
+        applied.pinned_bytes / 1024 ** 3,
         len(applied.names),
-        applied.skipped_bytes,
+        applied.skipped_bytes / 1024 ** 3,
         len(applied.skipped_names),
     )
 

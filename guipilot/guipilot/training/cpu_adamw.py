@@ -192,6 +192,21 @@ class CpuAdamWStateStore:
         # 状态元素总数等于一阶动量元素数的两倍。
         return sum(tensor.numel() for tensor in self._exp_avg.values()) * 2
 
+    def state_tensor_views(self) -> dict[str, torch.Tensor]:
+        # 返回现有 moment view 的轻量映射；checkpoint writer 直接分片读取，不 clone 全量状态。
+        tensors: dict[str, torch.Tensor] = {}
+        for name in self.names:
+            tensors[f"exp_avg.{name}"] = self._exp_avg[name]
+            tensors[f"exp_avg_sq.{name}"] = self._exp_avg_sq[name]
+        return tensors
+
+    def restore_step(self, step: int) -> None:
+        # moment tensor 原位恢复完成后单独恢复 AdamW bias-correction step。
+        resolved_step = int(step)
+        if resolved_step < 0:
+            raise ValueError("optimizer step cannot be negative")
+        self._step = resolved_step
+
     def apply_gradients(self, gradients: dict[str, torch.Tensor], *,
                         advance_step: bool = True) -> CpuAdamWUpdateSummary:
         # 先确认所有梯度名都由当前 CPU optimizer 管理。
@@ -683,50 +698,6 @@ class CpuAdamWStateStore:
             bias_correction2_sqrt=bias_correction2 ** 0.5,
             weight_decay_scale=(1 - cfg.learning_rate * cfg.weight_decay) if cfg.weight_decay else None,
         )
-
-    def state_dict(self) -> dict[str, object]:
-        # 返回 CPU AdamW 的可 checkpoint 状态。
-        return {
-            "step": self._step,
-            "config": {
-                "learning_rate": self.config.learning_rate,
-                "beta1": self.config.beta1,
-                "beta2": self.config.beta2,
-                "eps": self.config.eps,
-                "weight_decay": self.config.weight_decay,
-                "update_chunk_numel": self.config.update_chunk_numel,
-                "validate_gradients": self.config.validate_gradients,
-            },
-            "exp_avg": {name: tensor.clone() for name, tensor in self._exp_avg.items()},
-            "exp_avg_sq": {name: tensor.clone() for name, tensor in self._exp_avg_sq.items()},
-        }
-
-    def load_state_dict(self, state: dict[str, object]) -> None:
-        # 恢复 AdamW step 计数，影响后续 bias correction。
-        self._step = int(state["step"])
-        # exp_avg 是 checkpoint 中的一阶动量字典。
-        exp_avg = state["exp_avg"]
-        # exp_avg_sq 是 checkpoint 中的二阶动量字典。
-        exp_avg_sq = state["exp_avg_sq"]
-        # 两组状态都必须是 dict，才能按参数名对齐加载。
-        if not isinstance(exp_avg, dict) or not isinstance(exp_avg_sq, dict):
-            # 状态结构错误说明 checkpoint 不属于当前 CpuAdamWStateStore。
-            raise ValueError("Invalid CpuAdamW state tensors")
-        # missing 是当前 optimizer 管理但 checkpoint 缺失的一阶动量参数。
-        missing = self._name_set - set(exp_avg)
-        # missing_sq 是当前 optimizer 管理但 checkpoint 缺失的二阶动量参数。
-        missing_sq = self._name_set - set(exp_avg_sq)
-        # 两组状态都必须完整，否则参数更新会出现部分冷启动。
-        if missing or missing_sq:
-            # 直接失败，避免静默重置部分 optimizer state。
-            raise ValueError(
-                f"CpuAdamW state missing tensors: exp_avg={sorted(missing)} exp_avg_sq={sorted(missing_sq)}")
-        # 逐个参数恢复一阶和二阶动量到现有 CPU state tensor。
-        for name in self.names:
-            # exp_avg[name]: parameter.shape -> fp32 CPU，同形状 copy_。
-            self._exp_avg[name].copy_(exp_avg[name].to(dtype=torch.float32, device="cpu"))
-            # exp_avg_sq[name]: parameter.shape -> fp32 CPU，同形状 copy_。
-            self._exp_avg_sq[name].copy_(exp_avg_sq[name].to(dtype=torch.float32, device="cpu"))
 
     def _apply_one(self, name: str, gradient: torch.Tensor, scalars: _CpuAdamWStepScalars) -> None:
         # detach 切断 autograd 图，CPU AdamW 只处理数值梯度。

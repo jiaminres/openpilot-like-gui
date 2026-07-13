@@ -1,5 +1,6 @@
 import json
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import SimpleNamespace
 
 import torch
@@ -8,52 +9,13 @@ from torch import nn
 
 import guipilot.training.cli as cli
 from guipilot.training.parameter_store import CpuMasterParameterStore
+from guipilot.training.production_checkpoint import (
+  RESIDENT_OPTIMIZER_INDEX_FILENAME,
+  load_named_tensor_state_hf_folder,
+  save_parameter_store_hf_folder,
+)
 from guipilot.training.cli import build_arg_parser, config_from_args
 from guipilot.training.safetensors_manifest import build_safetensors_manifest, load_cpu_master_store_from_safetensors
-
-
-class FakeSessionCycler:
-  """提供生产 CLI 所依赖的最小 cycler 恢复协议。"""
-
-  def __init__(self, samples, *, epoch_step_count: int | None = None) -> None:
-    self.samples = tuple(samples)
-    self.epoch_step_count = len(self.samples) if epoch_step_count is None else int(epoch_step_count)
-    self.dataset_fingerprint = "fake-session-dataset-v1"
-    self.seek_calls: list[int] = []
-    self._cursor = 0
-
-  def seek_epoch_step(self, epoch_step: int) -> None:
-    self.seek_calls.append(int(epoch_step))
-    self._cursor = int(epoch_step)
-
-
-def fake_resume_artifact(
-  artifact_dir,
-  *,
-  config,
-  completed_epochs: int,
-  current_epoch_step: int,
-  epoch_steps: int,
-):
-  global_step = int(completed_epochs) * int(epoch_steps) + int(current_epoch_step)
-  return SimpleNamespace(
-    artifact_dir=artifact_dir,
-    completed_epochs=int(completed_epochs),
-    global_step=global_step,
-    weight_files=(artifact_dir / "model.safetensors.index.json",),
-    training_state={
-      "current_epoch_step": int(current_epoch_step),
-      "global_step": global_step,
-      "dataset_fingerprint": "fake-session-dataset-v1",
-      "epoch_steps_at_save": int(epoch_steps),
-      "micro_batch_size": int(config.sequence.micro_batch_size),
-      "max_context_tokens": int(config.sequence.max_context_tokens),
-      "lora_rank": int(config.lora_rank),
-      "supervision_policy": str(config.supervision_policy),
-      "history_turn_sample_ratio": float(config.history_turn_sample_ratio),
-      "gradient_accumulation_steps": int(config.schedule.gradient_accumulation_steps),
-    },
-  )
 
 
 def test_training_cli_defaults_match_confirmed_plan():
@@ -173,16 +135,15 @@ def test_resolve_production_resume_artifact_uses_manifest_presence(tmp_path):
   assert cli._resolve_production_resume_artifact(base_model_dir) is None
 
   artifact_dir = tmp_path / "artifact"
-  artifact_dir.mkdir()
-  weight_file = artifact_dir / "model.safetensors.index.json"
-  weight_file.write_text("{}", encoding="utf-8")
+  store = CpuMasterParameterStore.from_model(nn.Linear(2, 2), dtype=torch.float32)
+  weight_files = save_parameter_store_hf_folder(artifact_dir, store)
 
   cli.save_production_checkpoint_manifest(
     artifact_dir,
     artifact_type=cli.FULL_EPOCH_CHECKPOINT,
     completed_epochs=1,
     target_epochs=2,
-    weight_files=[weight_file],
+    weight_files=weight_files,
     full_weight_coverage=True,
     training_state={"current_epoch_step": 0},
     tokenizer={},
@@ -208,7 +169,7 @@ def test_resolve_production_resume_artifact_rejects_unverified_manifest(tmp_path
     target_epochs=2,
     weight_files=[weight_file],
     full_weight_coverage=False,
-    training_state={},
+    training_state={"current_epoch_step": 0},
     tokenizer={},
   )
 
@@ -344,8 +305,7 @@ def test_qwen_production_session_train_uses_shared_master_store(monkeypatch, tmp
   assert callable(captured["on_fixed_step_complete"])
   assert captured["fixed_step_save_interval_steps"] == 100
   assert "start_window_index" not in captured
-  resident_state = captured["resident_training_state"]
-  assert resident_state == {}
+  assert "resident_training_state" not in captured
   assert captured["continuous_cache_block_size_tokens"] == 128
   assert captured["total_steps"] == 3
   assert "qwen_production_resume_completed_epochs=1" in output
@@ -353,7 +313,7 @@ def test_qwen_production_session_train_uses_shared_master_store(monkeypatch, tmp
   assert "qwen_production_continuous_cache_block_size_tokens=128" in output
 
 
-def test_qwen_production_session_train_passes_resident_parameter_limit(monkeypatch, tmp_path, capsys):
+def test_qwen_production_session_train_passes_resident_parameter_limit(monkeypatch, tmp_path):
   output_dir = tmp_path / "out"
   args = build_arg_parser().parse_args(
     [
@@ -372,19 +332,6 @@ def test_qwen_production_session_train_passes_resident_parameter_limit(monkeypat
     ]
   )
   config = config_from_args(args)
-
-  class TinyLayer(nn.Module):
-    def __init__(self):
-      super().__init__()
-      self.weight = nn.Parameter(torch.ones((2, 2), dtype=torch.float32))
-
-  class TinyRoot(nn.Module):
-    def __init__(self):
-      super().__init__()
-      self.qwen = nn.Module()
-      self.qwen.model = nn.Module()
-      self.qwen.model.language_model = nn.Module()
-      self.qwen.model.language_model.layers = nn.ModuleList([TinyLayer(), TinyLayer()])
 
   captured = {}
 
@@ -442,8 +389,6 @@ def test_qwen_production_session_train_resumes_from_current_epoch_step(monkeypat
   captured = {}
 
   monkeypatch.setattr(cli, "_resolve_production_resume_artifact", lambda root: fake_artifact)
-  monkeypatch.setattr(cli, "_resident_training_state_from_artifact", lambda artifact, *, dtype: {})
-  monkeypatch.setattr(cli, "_load_reusable_prefix_state_from_artifact", lambda *args, **kwargs: "restored-cache")
   monkeypatch.setattr(cli, "load_qwen_tokenizer_for_gui", lambda model_path: object())
   monkeypatch.setattr(cli, "build_session_training_cycler", lambda *args, **kwargs: fake_cycler)
 
@@ -460,7 +405,7 @@ def test_qwen_production_session_train_resumes_from_current_epoch_step(monkeypat
   assert captured["epoch_steps"] == 12
   assert captured["initial_completed_epochs"] == 1
   assert captured["initial_epoch_step"] == 2
-  assert captured["initial_reusable_prefix_state"] == "restored-cache"
+  assert captured["initial_reusable_prefix_state"] is None
   assert captured["total_steps"] == 22
   assert fake_cycler.seek_calls == [2]
 
@@ -494,7 +439,6 @@ def test_qwen_production_session_train_noops_when_target_epoch_already_complete(
   )
 
   monkeypatch.setattr(cli, "_resolve_production_resume_artifact", lambda root: fake_artifact)
-  monkeypatch.setattr(cli, "_resident_training_state_from_artifact", lambda artifact, *, dtype: {})
   monkeypatch.setattr(cli, "load_qwen_tokenizer_for_gui", lambda model_path: object())
   monkeypatch.setattr(
     cli,
@@ -547,7 +491,6 @@ def test_qwen_production_session_train_rejects_changed_epoch_batch_plan(monkeypa
   )
 
   monkeypatch.setattr(cli, "_resolve_production_resume_artifact", lambda root: fake_artifact)
-  monkeypatch.setattr(cli, "_resident_training_state_from_artifact", lambda artifact, *, dtype: {})
   monkeypatch.setattr(cli, "load_qwen_tokenizer_for_gui", lambda model_path: object())
   monkeypatch.setattr(
     cli,
@@ -566,7 +509,7 @@ def test_qwen_production_session_train_rejects_changed_epoch_batch_plan(monkeypa
     cli._run_qwen_production_session_train_locked(config)
 
 
-def test_qwen_production_session_train_requires_cache_state_for_mid_epoch_resume(monkeypatch, tmp_path):
+def test_qwen_production_session_train_replays_prefix_for_mid_epoch_resume(monkeypatch, tmp_path):
   session_dir = tmp_path / "session"
   output_dir = tmp_path / "out"
   args = build_arg_parser().parse_args(
@@ -595,21 +538,24 @@ def test_qwen_production_session_train_requires_cache_state_for_mid_epoch_resume
   )
 
   monkeypatch.setattr(cli, "_resolve_production_resume_artifact", lambda root: fake_artifact)
-  monkeypatch.setattr(cli, "_resident_training_state_from_artifact", lambda artifact, *, dtype: {})
-  monkeypatch.setattr(cli, "_load_reusable_prefix_state_from_artifact", lambda *args, **kwargs: None)
   monkeypatch.setattr(cli, "load_qwen_tokenizer_for_gui", lambda model_path: object())
+  fake_cycler = FakeSessionCycler(range(12))
+  captured = {}
   monkeypatch.setattr(
     cli,
     "build_session_training_cycler",
-    lambda *args, **kwargs: FakeSessionCycler(range(12)),
+    lambda *args, **kwargs: fake_cycler,
   )
 
-  try:
-    cli._run_qwen_production_session_train_locked(config)
-  except RuntimeError as exc:
-    assert "lacks qwen continuous cache state" in str(exc)
-  else:
-    raise AssertionError("mid-epoch resume without cache state should fail")
+  def fake_train(*args, **kwargs):
+    captured.update(kwargs)
+    return FakeQwenLoraResidentScheduleResult(metrics_path=kwargs["metrics_jsonl_path"])
+
+  monkeypatch.setattr(cli, "train_qwen_lora_resident_schedule", fake_train)
+
+  assert cli._run_qwen_production_session_train_locked(config) == 0
+  assert captured["initial_reusable_prefix_state"] is None
+  assert fake_cycler.seek_calls == [2]
 
 
 def test_qwen_production_session_train_passes_micro_batch_size(monkeypatch, tmp_path):
@@ -781,7 +727,15 @@ def test_qwen_production_session_train_fixed_step_callback_saves_step_artifact(m
   )
 
   def fake_train(*args, **kwargs):
-    kwargs["on_fixed_step_complete"](0, 10, 10, "cache-state", "runtime-master-store")
+    kwargs["on_fixed_step_complete"](
+      0,
+      10,
+      10,
+      "runtime-backbone-store",
+      "runtime-passthrough-store",
+      "runtime-resident-store",
+      "runtime-resident-optimizer",
+    )
     return FakeQwenLoraResidentScheduleResult(metrics_path=kwargs["metrics_jsonl_path"])
 
   def fake_save(**kwargs):
@@ -802,8 +756,10 @@ def test_qwen_production_session_train_fixed_step_callback_saves_step_artifact(m
   assert saved[0]["current_epoch_step"] == 10
   assert saved[0]["global_step"] == 10
   assert saved[0]["epoch_steps"] == 20
-  assert saved[0]["reusable_prefix_state"] == "cache-state"
-  assert saved[0]["master_store"] == "runtime-master-store"
+  assert saved[0]["backbone_store"] == "runtime-backbone-store"
+  assert saved[0]["frozen_passthrough_store"] == "runtime-passthrough-store"
+  assert saved[0]["resident_store"] == "runtime-resident-store"
+  assert saved[0]["resident_optimizer"] == "runtime-resident-optimizer"
   assert pruned and pruned[0][0] == output_dir
   assert "qwen_production_fixed_step_artifact=started,epoch:0,epoch_step:10,step:10" in output
   assert "qwen_production_fixed_step_artifact=finished,epoch:0,epoch_step:10,step:10" in output
@@ -811,7 +767,13 @@ def test_qwen_production_session_train_fixed_step_callback_saves_step_artifact(m
 
 def test_save_production_session_artifact_writes_verified_full_files(monkeypatch, tmp_path):
   model = FakeFullQwenStoreRoot()
-  store = CpuMasterParameterStore.from_model(model, dtype=torch.float32)
+  full_store = CpuMasterParameterStore.from_model(model, dtype=torch.float32)
+  backbone_store = full_store.subset(name for name in full_store.names if ".layers." in name)
+  resident_store = full_store.subset(name for name in full_store.names if ".layers." not in name)
+  passthrough_model = nn.Module()
+  passthrough_model.qwen = nn.Module()
+  passthrough_model.qwen.mtp = nn.Linear(2, 2, bias=False)
+  passthrough_store = CpuMasterParameterStore.from_model(passthrough_model, dtype=torch.float32)
   base_model_dir = tmp_path / "base"
   base_model_dir.mkdir()
   (base_model_dir / "config.json").write_text(
@@ -819,17 +781,12 @@ def test_save_production_session_artifact_writes_verified_full_files(monkeypatch
     encoding="utf-8",
   )
   visual_name = "qwen.model.visual.weight"
-  before = store.tensor(visual_name).clone()
-  resident_state = {
-    "module_state": {
-      "memory_encoder.weight": torch.ones((1,), dtype=torch.float32),
-      "memory_bridge.weight": torch.ones((1,), dtype=torch.float32) * 2,
-      "qwen_visual.weight": torch.ones_like(store.tensor(visual_name)) * 7,
-    },
-    "parameter_count": 3,
-  }
+  before = resident_store.tensor(visual_name).clone()
   fake_manifest = SimpleNamespace(
-    names=tuple(name.removeprefix("qwen.") for name in store.names),
+    names=(
+      *tuple(name.removeprefix("qwen.") for name in full_store.names if name.startswith("qwen.")),
+      "mtp.weight",
+    ),
   )
 
   monkeypatch.setattr(cli, "build_safetensors_manifest", lambda *args, **kwargs: fake_manifest)
@@ -840,8 +797,10 @@ def test_save_production_session_artifact_writes_verified_full_files(monkeypatch
     completed_epochs=1,
     target_epochs=2,
     model_path=base_model_dir,
-    master_store=store,
-    resident_training_state=resident_state,
+    backbone_store=backbone_store,
+    frozen_passthrough_store=passthrough_store,
+    resident_store=resident_store,
+    resident_optimizer=FakeCheckpointOptimizer(),
     tokenizer=FakeTokenizer(),
     config=config_from_args(build_arg_parser().parse_args(["--dry-run"])),
     dataset_fingerprint="test-dataset",
@@ -855,41 +814,30 @@ def test_save_production_session_artifact_writes_verified_full_files(monkeypatch
   assert exported_config["text_config"]["vocab_size"] == cli.FINAL_VOCAB_SIZE
   assert not (metadata.artifact_dir / "qwen_model.safetensors").exists()
   assert not (metadata.artifact_dir / "gui_resident_modules.safetensors").exists()
+  assert (metadata.artifact_dir / RESIDENT_OPTIMIZER_INDEX_FILENAME).exists()
+  assert (metadata.artifact_dir / "tokenizer_config.json").exists()
   restored = load_cpu_master_store_from_safetensors(
     build_safetensors_manifest(metadata.artifact_dir),
     names=("model.visual.weight",),
     dtype=torch.float32,
   )
-  assert not torch.allclose(before, restored.tensor(visual_name))
-  assert torch.allclose(restored.tensor(visual_name), torch.ones_like(before) * 7)
-
-
-def test_save_production_step_artifact_writes_continuous_cache_state(monkeypatch, tmp_path):
-  model = FakeFullQwenStoreRoot()
-  store = CpuMasterParameterStore.from_model(model, dtype=torch.float32)
-  resident_state = {
-    "module_state": {
-      "memory_encoder.weight": torch.ones((1,), dtype=torch.float32),
-      "memory_bridge.weight": torch.ones((1,), dtype=torch.float32) * 2,
-    },
-    "parameter_count": 2,
-  }
-  fake_manifest = SimpleNamespace(
-    names=tuple(name.removeprefix("qwen.") for name in store.names),
+  assert torch.allclose(before, restored.tensor(visual_name))
+  exported_index = json.loads(
+    (metadata.artifact_dir / "model.safetensors.index.json").read_text(encoding="utf-8")
   )
-  cache_tensors = {
-    "input_ids": torch.tensor([1, 2], dtype=torch.long),
-    "full_kv_keys": torch.zeros((1, 1, 2, 1, 1), dtype=torch.float32),
-  }
-  cache_metadata = {
-    "format": "guipilot.qwen_reusable_continuous_prefix_state",
-    "version": 1,
-    "context_token_count": 2,
-    "full_kv_committed_block_count": 1,
-  }
+  assert "mtp.weight" in exported_index["weight_map"]
+
+
+def test_save_production_step_artifact_writes_optimizer_state_without_kv_cache(monkeypatch, tmp_path):
+  model = FakeFullQwenStoreRoot()
+  full_store = CpuMasterParameterStore.from_model(model, dtype=torch.float32)
+  backbone_store = full_store.subset(name for name in full_store.names if ".layers." in name)
+  resident_store = full_store.subset(name for name in full_store.names if ".layers." not in name)
+  fake_manifest = SimpleNamespace(
+    names=tuple(name.removeprefix("qwen.") for name in full_store.names if name.startswith("qwen.")),
+  )
 
   monkeypatch.setattr(cli, "build_safetensors_manifest", lambda *args, **kwargs: fake_manifest)
-  monkeypatch.setattr(cli, "snapshot_qwen_reusable_prefix_state", lambda state: (cache_tensors, cache_metadata))
 
   metadata = cli._save_production_session_artifact(
     output_dir=tmp_path,
@@ -900,20 +848,31 @@ def test_save_production_step_artifact_writes_continuous_cache_state(monkeypatch
     epoch_steps=20,
     target_epochs=2,
     model_path=tmp_path / "base",
-    master_store=store,
-    resident_training_state=resident_state,
+    backbone_store=backbone_store,
+    resident_store=resident_store,
+    resident_optimizer=FakeCheckpointOptimizer(),
     tokenizer=FakeTokenizer(),
     config=config_from_args(build_arg_parser().parse_args(["--dry-run"])),
-    reusable_prefix_state=object(),
     dataset_fingerprint="test-dataset",
   )
 
-  cache_file = metadata.artifact_dir / "qwen_continuous_cache_state.safetensors"
+  optimizer_index = metadata.artifact_dir / RESIDENT_OPTIMIZER_INDEX_FILENAME
   assert metadata.verified is True
-  assert cache_file.exists()
-  assert cache_file in metadata.weight_files
-  assert metadata.training_state["continuous_cache_state"]["file"] == "qwen_continuous_cache_state.safetensors"
-  assert metadata.training_state["continuous_cache_state"]["context_token_count"] == 2
+  assert optimizer_index.exists()
+  assert "continuous_cache_state" not in metadata.training_state
+  assert not (metadata.artifact_dir / "qwen_continuous_cache_state.safetensors").exists()
+  targets = {
+    "exp_avg.test": torch.empty((2,), dtype=torch.float32),
+    "exp_avg_sq.test": torch.empty((2,), dtype=torch.float32),
+  }
+  optimizer_metadata = load_named_tensor_state_hf_folder(
+    metadata.artifact_dir,
+    targets,
+    index_filename=RESIDENT_OPTIMIZER_INDEX_FILENAME,
+  )
+  assert int(optimizer_metadata["optimizer_step"]) == 7
+  assert torch.equal(targets["exp_avg.test"], torch.zeros((2,), dtype=torch.float32))
+  assert torch.equal(targets["exp_avg_sq.test"], torch.ones((2,), dtype=torch.float32))
 
 
 def test_save_production_session_artifact_requires_non_layer_qwen_weights(monkeypatch, tmp_path):
@@ -921,34 +880,35 @@ def test_save_production_session_artifact_requires_non_layer_qwen_weights(monkey
   full_store = CpuMasterParameterStore.from_model(model, dtype=torch.float32)
   layer_only_names = [name for name in full_store.names if ".layers." in name]
   layer_only_store = full_store.subset(layer_only_names)
-  resident_state = {
-    "module_state": {
-      "memory_encoder.weight": torch.ones((1,), dtype=torch.float32),
-      "memory_bridge.weight": torch.ones((1,), dtype=torch.float32) * 2,
-    },
-    "parameter_count": 2,
-  }
+  gui_only_store = full_store.subset(name for name in full_store.names if name.startswith("memory_"))
   fake_manifest = SimpleNamespace(
-    names=tuple(name.removeprefix("qwen.") for name in full_store.names),
+    names=tuple(name.removeprefix("qwen.") for name in full_store.names if name.startswith("qwen.")),
   )
 
   monkeypatch.setattr(cli, "build_safetensors_manifest", lambda *args, **kwargs: fake_manifest)
 
-  metadata = cli._save_production_session_artifact(
-    output_dir=tmp_path,
-    artifact_type=cli.FULL_EPOCH_CHECKPOINT,
-    completed_epochs=1,
-    target_epochs=2,
-    model_path=tmp_path / "base",
-    master_store=layer_only_store,
-    resident_training_state=resident_state,
-    tokenizer=FakeTokenizer(),
-    config=config_from_args(build_arg_parser().parse_args(["--dry-run"])),
-    dataset_fingerprint="test-dataset",
-  )
+  with pytest.raises(RuntimeError, match="Production checkpoint verification failed"):
+    cli._save_production_session_artifact(
+      output_dir=tmp_path,
+      artifact_type=cli.FULL_EPOCH_CHECKPOINT,
+      completed_epochs=1,
+      target_epochs=2,
+      model_path=tmp_path / "base",
+      backbone_store=layer_only_store,
+      resident_store=gui_only_store,
+      resident_optimizer=FakeCheckpointOptimizer(),
+      tokenizer=FakeTokenizer(),
+      config=config_from_args(build_arg_parser().parse_args(["--dry-run"])),
+      dataset_fingerprint="test-dataset",
+    )
 
-  assert metadata.full_weight_coverage is False
-  assert metadata.verified is False
+  # 校验失败的目录只保留在隐藏 staging，不会占用正式 checkpoint 名称。
+  assert not (tmp_path / "epoch-000001").exists()
+  payload = json.loads(
+    (tmp_path / ".epoch-000001.incomplete" / "guipilot_production_manifest.json").read_text(encoding="utf-8")
+  )
+  assert payload["full_weight_coverage"] is False
+  assert payload["verified"] is False
 
 
 @dataclass
@@ -1032,8 +992,7 @@ class FakeResidentStats:
 class FakeQwenLoraResidentScheduleResult:
   metrics_path: str | None = None
   checkpoint_paths: tuple[str, ...] = ()
-  losses_by_step_segment: tuple[tuple[float, ...], ...] = ((0.5, 0.4, 0.3), (0.6, 0.5, 0.4))
-  step_results: tuple[object, ...] = (object(), object())
+  losses: tuple[float, ...] = (0.5, 0.4, 0.3, 0.6, 0.5, 0.4)
   cuda_peak_allocated_gb: float = 0.0
 
 
@@ -1047,8 +1006,65 @@ class FakeFullQwenStoreRoot(torch.nn.Module):
     self.qwen.model.language_model.layers = torch.nn.ModuleList([torch.nn.Linear(2, 2, bias=False)])
     self.qwen.model.visual = torch.nn.Linear(2, 2, bias=False)
     self.qwen.lm_head = torch.nn.Linear(2, 4, bias=False)
+    self.memory_encoder = torch.nn.Linear(2, 2, bias=False)
+    self.memory_bridge = torch.nn.Linear(2, 2, bias=False)
 
 
 class FakeTokenizer:
   def __len__(self) -> int:
     return 252926
+
+  def save_pretrained(self, model_dir: str) -> tuple[str, ...]:
+    path = Path(model_dir) / "tokenizer_config.json"
+    path.write_text(json.dumps({"tokenizer_class": "FakeTokenizer"}), encoding="utf-8")
+    return (str(path),)
+
+
+class FakeSessionCycler:
+  def __init__(self, samples, *, epoch_step_count: int | None = None) -> None:
+    self.samples = tuple(samples)
+    self.epoch_step_count = len(self.samples) if epoch_step_count is None else int(epoch_step_count)
+    self.dataset_fingerprint = "fake-session-dataset-v1"
+    self.seek_calls: list[int] = []
+
+  def seek_epoch_step(self, epoch_step: int) -> None:
+    self.seek_calls.append(int(epoch_step))
+
+
+def fake_resume_artifact(
+  artifact_dir: Path,
+  *,
+  config,
+  completed_epochs: int,
+  current_epoch_step: int,
+  epoch_steps: int,
+):
+  global_step = int(completed_epochs) * int(epoch_steps) + int(current_epoch_step)
+  return SimpleNamespace(
+    artifact_dir=artifact_dir,
+    completed_epochs=int(completed_epochs),
+    global_step=global_step,
+    weight_files=(artifact_dir / "model.safetensors.index.json",),
+    training_state={
+      "current_epoch_step": int(current_epoch_step),
+      "global_step": global_step,
+      "dataset_fingerprint": "fake-session-dataset-v1",
+      "epoch_steps_at_save": int(epoch_steps),
+      "micro_batch_size": int(config.sequence.micro_batch_size),
+      "max_context_tokens": int(config.sequence.max_context_tokens),
+      "lora_rank": int(config.lora_rank),
+      "supervision_policy": str(config.supervision_policy),
+      "history_turn_sample_ratio": float(config.history_turn_sample_ratio),
+      "gradient_accumulation_steps": int(config.schedule.gradient_accumulation_steps),
+    },
+  )
+
+
+class FakeCheckpointOptimizer:
+  checkpoint_step = 7
+
+  def checkpoint_state_tensor_views(self) -> dict[str, torch.Tensor]:
+    return {
+      "exp_avg.test": torch.zeros((2,), dtype=torch.float32),
+      "exp_avg_sq.test": torch.ones((2,), dtype=torch.float32),
+    }

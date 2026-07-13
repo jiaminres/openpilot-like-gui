@@ -28,23 +28,25 @@ from guipilot.models.qwen_lora import DEFAULT_QWEN36_QKV_LORA_RANK
 from guipilot.models.qwen_weight_mapping import DEFAULT_QWEN_WEIGHT_NAME_MAPPING
 from guipilot.training.config import DEFAULT_PINNED_FROZEN_PARAMETER_GB, TrainingRuntimeConfig
 from guipilot.training.production_checkpoint import (
-    FULL_EPOCH_CHECKPOINT as FULL_EPOCH_CHECKPOINT,
+    # 作为 cli 模块的 checkpoint 类型公共常量重导出，供 GUI 和测试调用。
+    FULL_EPOCH_CHECKPOINT,  # noqa: F401
     FULL_STEP_CHECKPOINT,
     ProductionCheckpointMetadata,
+    RESIDENT_OPTIMIZER_INDEX_FILENAME,
+    RESIDENT_OPTIMIZER_SHARD_PREFIX,
+    RESIDENT_OPTIMIZER_STATE_FORMAT,
+    RESIDENT_OPTIMIZER_STATE_VERSION,
     is_production_checkpoint_metadata_verified,
     load_production_checkpoint_manifest,
-    load_tensor_state_safetensors,
     production_checkpoint_dir,
     prune_previous_verified_step_checkpoints,
-    save_parameter_store_hf_folder,
+    save_named_tensor_state_hf_folder,
+    save_parameter_stores_hf_folder,
     save_production_checkpoint_manifest,
-    save_tensor_state_safetensors,
 )
-from guipilot.training.layers import parameter_layer_index
-from guipilot.training.parameter_store import CpuMasterParameterStore, ParameterSpec
+from guipilot.training.parameter_store import CpuMasterParameterStore
 from guipilot.training.qwen_lora_resident_training import (
-    restore_qwen_reusable_prefix_state,
-    snapshot_qwen_reusable_prefix_state,
+    CpuResidentNonBackboneOptimizer,
     train_qwen_lora_resident_schedule,
 )
 from guipilot.training.safetensors_manifest import build_safetensors_manifest
@@ -113,20 +115,19 @@ def _configure_training_logging(*, debug: bool = False) -> None:
     LOG.propagate = False
 
 
-def _format_loss_summary(loss_segments: tuple[tuple[float, ...], ...]) -> str:
+def _format_loss_summary(losses: tuple[float, ...]) -> str:
     # 最终日志只输出 loss 摘要，避免长训练结束时把全部 step loss 列表刷到 CLI。
-    flat = [float(loss) for segment in loss_segments for loss in segment]
+    values = [float(loss) for loss in losses]
     # 没有 loss 时返回空摘要，避免 min/max 在空列表上报错。
-    if not flat:
-        return "分段：0，步数：0"
-    # 返回跨全部 segment 的首尾和范围，便于判断整体收敛方向。
+    if not values:
+        return "步数：0"
+    # 返回整个连续训练 loop 的首尾和范围，便于判断整体收敛方向。
     return (
-        f"分段：{len(loss_segments)}，"
-        f"步数：{len(flat)}，"
-        f"首步：{flat[0]:.6f}，"
-        f"末步：{flat[-1]:.6f}，"
-        f"最低：{min(flat):.6f}，"
-        f"最高：{max(flat):.6f}"
+        f"步数：{len(values)}，"
+        f"首步：{values[0]:.6f}，"
+        f"末步：{values[-1]:.6f}，"
+        f"最低：{min(values):.6f}，"
+        f"最高：{max(values):.6f}"
     )
 
 
@@ -514,32 +515,13 @@ def _run_qwen_production_session_train_locked(config: TrainingRuntimeConfig) -> 
     # total_steps 是本次进程实际执行步数，受 max_steps 和剩余计划共同限制。
     total_steps = min(config.max_steps, planned_steps) if config.max_steps > 0 else planned_steps
 
-    # resident_training_state 保存 resident 训练参数和优化器状态，resume 时从 artifact 注入。
-    resident_training_state: dict[str, Any] = {}
-
-    # resume_artifact 存在时恢复 resident 参数/优化器状态。
-    if resume_artifact is not None:
-        resident_training_state.update(_resident_training_state_from_artifact(resume_artifact, dtype=dtype))
-
-    # initial_reusable_prefix_state 保存未完成 epoch 中可复用的 continuous cache prefix。
+    # KV cache 由当前参数版本和 session prefix 重建；checkpoint 不保存易失、版本敏感的运行期 cache。
     initial_reusable_prefix_state = None
-
-    # 只有 resume 到 epoch 中间时才需要恢复 cache state。
     if resume_artifact is not None and resume_epoch_step > 0:
-        # 从 artifact 读取 committed prefix KV/linear cache，避免从 epoch 开头重放。
-        initial_reusable_prefix_state = _load_reusable_prefix_state_from_artifact(
-            resume_artifact,
-            device=config.device,
-            max_context_tokens=config.sequence.max_context_tokens,
-            micro_batch_size=config.sequence.micro_batch_size,
-            cache_block_size_tokens=config.continuous_cache_block_size_tokens,
+        LOG.info(
+            "恢复训练 | KV 前缀将按当前参数重新计算 | 当前轮内步数：%d",
+            resume_epoch_step,
         )
-        # epoch 中间 resume 必须有 cache state，否则无法保证上下文语义连续。
-        if initial_reusable_prefix_state is None:
-            raise RuntimeError(
-                "resume artifact is inside an unfinished epoch but lacks qwen continuous cache state; "
-                "this artifact cannot resume without replaying the full historical prefix"
-            )
     # saved_artifacts 收集本次进程保存出的 checkpoint metadata。
     saved_artifacts: list[ProductionCheckpointMetadata] = []
 
@@ -547,8 +529,10 @@ def _run_qwen_production_session_train_locked(config: TrainingRuntimeConfig) -> 
             epoch: int,
             epoch_step: int,
             global_step: int,
-            reusable_prefix_state: object | None,
-            master_store: CpuMasterParameterStore,
+            backbone_store: CpuMasterParameterStore,
+            frozen_passthrough_store: CpuMasterParameterStore | None,
+            resident_store: CpuMasterParameterStore,
+            resident_optimizer: CpuResidentNonBackboneOptimizer,
     ) -> None:
         # 保存开始日志让 CLI 能看到 checkpoint 阶段已经启动。
         LOG.info(
@@ -563,7 +547,7 @@ def _run_qwen_production_session_train_locked(config: TrainingRuntimeConfig) -> 
             global_step,
             FULL_STEP_CHECKPOINT,
         )
-        # 写出完整模型目录、resident 状态和可选 reusable prefix cache。
+        # 直接从现有主干/resident CPU store 流式写出完整模型和 CPU AdamW moment。
         metadata = _save_production_session_artifact(
             output_dir=config.output_dir,
             artifact_type=FULL_STEP_CHECKPOINT,
@@ -573,11 +557,12 @@ def _run_qwen_production_session_train_locked(config: TrainingRuntimeConfig) -> 
             epoch_steps=epoch_steps,
             target_epochs=config.target_epochs,
             model_path=config.model_path,
-            master_store=master_store,
-            resident_training_state=resident_training_state,
+            backbone_store=backbone_store,
+            frozen_passthrough_store=frozen_passthrough_store,
+            resident_store=resident_store,
+            resident_optimizer=resident_optimizer,
             tokenizer=tokenizer,
             config=config,
-            reusable_prefix_state=reusable_prefix_state,
             lora_rank=config.lora_rank,
             dataset_fingerprint=cycler.dataset_fingerprint,
         )
@@ -673,14 +658,14 @@ def _run_qwen_production_session_train_locked(config: TrainingRuntimeConfig) -> 
         qat_routed_experts=config.qat_routed_experts,
         max_resident_parameter_bytes=_max_resident_parameter_bytes(config),
         pinned_frozen_parameter_bytes=_pinned_frozen_parameter_bytes(config),
-        resident_training_state=resident_training_state,
         epoch_steps=epoch_steps,
         initial_completed_epochs=completed_epochs,
         initial_epoch_step=resume_epoch_step,
         metrics_total_target_steps=target_steps,
         on_epoch_complete=None,
         fixed_step_save_interval_steps=config.full_save_interval_steps,
-        on_fixed_step_complete=on_fixed_step_complete if config.full_save_interval_steps > 0 else None,
+        # 即使固定间隔为 0，也在本次训练结束时保存最终可恢复参数状态。
+        on_fixed_step_complete=on_fixed_step_complete,
         initial_reusable_prefix_state=initial_reusable_prefix_state,
         continuous_cache_block_size_tokens=config.continuous_cache_block_size_tokens,
         lora_rank=config.lora_rank,
@@ -742,7 +727,7 @@ def _run_qwen_production_session_train_locked(config: TrainingRuntimeConfig) -> 
     )
 
     # 输出全局 loss 摘要和训练成功标记。
-    LOG.info("损失摘要 | %s", _format_loss_summary(result.losses_by_step_segment))
+    LOG.info("损失摘要 | %s", _format_loss_summary(result.losses))
     LOG.info("训练完成 | [qwen_production_session_train=ok]")
     # 成功完成生产训练，返回 0。
     return 0
@@ -755,46 +740,81 @@ def _save_production_session_artifact(
         completed_epochs: int,
         target_epochs: int,
         model_path: Path,
-        master_store: CpuMasterParameterStore,
-        resident_training_state: dict[str, Any],
+        backbone_store: CpuMasterParameterStore,
+        resident_store: CpuMasterParameterStore,
+        resident_optimizer: CpuResidentNonBackboneOptimizer,
         tokenizer: object,
         config: TrainingRuntimeConfig,
         current_epoch_step: int = 0,
         global_step: int = 0,
         epoch_steps: int | None = None,
-        reusable_prefix_state: object | None = None,
         lora_rank: int = DEFAULT_QWEN36_QKV_LORA_RANK,
         dataset_fingerprint: str,
+        frozen_passthrough_store: CpuMasterParameterStore | None = None,
 ) -> ProductionCheckpointMetadata:
-    artifact_dir = production_checkpoint_dir(
+    # published_artifact_dir 是训练恢复只会识别的正式 checkpoint 目录。
+    published_artifact_dir = production_checkpoint_dir(
         output_dir,
         completed_epochs=completed_epochs,
         artifact_type=artifact_type,
         global_step=global_step if artifact_type == FULL_STEP_CHECKPOINT else None,
     )
-    full_store = _build_full_production_parameter_store(master_store, resident_training_state)
+
+    # staging/backup 都使用隐藏前缀；写盘中断时不会被当作原生模型或可恢复 checkpoint。
+    artifact_dir = published_artifact_dir.with_name(f".{published_artifact_dir.name}.incomplete")
+    backup_dir = published_artifact_dir.with_name(f".{published_artifact_dir.name}.previous")
+    published_artifact_dir.parent.mkdir(parents=True, exist_ok=True)
+
+    # 上次若在目录交换中途退出，优先恢复旧正式 checkpoint。
+    if backup_dir.exists():
+        if not published_artifact_dir.exists():
+            backup_dir.replace(published_artifact_dir)
+        else:
+            shutil.rmtree(backup_dir)
+
+    # 同一步骤重试前清理旧 staging；正式 checkpoint 在新目录验证通过前保持不动。
+    if artifact_dir.exists():
+        shutil.rmtree(artifact_dir)
+
+    # 所有模型、优化器和 manifest 文件先写入 staging 目录。
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    # 模型权重直接引用现有 CPU store 分片写盘，不构造 100GB 级合并副本。
+    # model_stores 同时导出执行主干、未实例化冻结透传权重和 resident 训练权重。
+    # 透传 store 不存在时表示当前模型目录没有 MTP 等本地未实例化权重。
+    model_stores = (
+        (backbone_store, resident_store)
+        if frozen_passthrough_store is None
+        else (backbone_store, frozen_passthrough_store, resident_store)
+    )
     weight_files: list[Path] = list(
-        save_parameter_store_hf_folder(
+        save_parameter_stores_hf_folder(
             artifact_dir,
-            full_store,
+            model_stores,
             name_mapping=DEFAULT_QWEN_WEIGHT_NAME_MAPPING,
         )
     )
-    continuous_cache_state: dict[str, Any] | None = None
-    if reusable_prefix_state is not None:
-        cache_tensors, cache_metadata = snapshot_qwen_reusable_prefix_state(reusable_prefix_state)
-        cache_weights = save_tensor_state_safetensors(artifact_dir / "qwen_continuous_cache_state.safetensors",
-                                                      cache_tensors)
-        weight_files.append(cache_weights)
-        continuous_cache_state = {
-            **cache_metadata,
-            "file": cache_weights.name,
-        }
-    elif artifact_type == FULL_STEP_CHECKPOINT and current_epoch_step > 0:
-        raise RuntimeError("full step checkpoint inside an unfinished epoch requires reusable_prefix_state")
+
+    # CPU AdamW moment 使用独立 index/shard 原位导出，resume 时恢复到已分配 moment bucket。
+    optimizer_files = save_named_tensor_state_hf_folder(
+        artifact_dir,
+        resident_optimizer.checkpoint_state_tensor_views(),
+        index_filename=RESIDENT_OPTIMIZER_INDEX_FILENAME,
+        shard_prefix=RESIDENT_OPTIMIZER_SHARD_PREFIX,
+        metadata={
+            "optimizer_format": RESIDENT_OPTIMIZER_STATE_FORMAT,
+            "optimizer_version": RESIDENT_OPTIMIZER_STATE_VERSION,
+            "optimizer_step": resident_optimizer.checkpoint_step,
+        },
+    )
+    weight_files.extend(optimizer_files)
+
+    # 先复制 base 配置，再由真实扩展 tokenizer 覆盖 tokenizer 文件并同步最终 vocab_size。
     _copy_model_metadata_files(model_path, artifact_dir)
-    base_weight_coverage = _qwen_store_covers_base_manifest(model_path, full_store)
-    gui_weight_coverage = _store_has_required_gui_resident_weights(full_store)
+    tokenizer.save_pretrained(str(artifact_dir))
+    _sync_exported_config_vocab_size(artifact_dir, final_vocab_size=FINAL_VOCAB_SIZE)
+
+    base_weight_coverage = _qwen_stores_cover_base_manifest(model_path, model_stores)
+    gui_weight_coverage = _stores_have_required_gui_resident_weights(model_stores)
     full_weight_coverage = base_weight_coverage and gui_weight_coverage
     LOG.info(
         "检查点权重覆盖 | 原生模型：%s | GUI 扩展：%s | 完整：%s",
@@ -813,11 +833,8 @@ def _save_production_session_artifact(
         training_state={
             "completed_epochs": completed_epochs,
             "current_epoch_step": current_epoch_step,
-            "epoch_position_step": current_epoch_step,
-            "current_epoch_sequence_position": current_epoch_step,
             "epoch_steps_at_save": epoch_steps,
             "global_step": global_step,
-            "continuous_cache_state": continuous_cache_state,
             "lora_rank": int(lora_rank),
             "dataset_fingerprint": str(dataset_fingerprint),
             "micro_batch_size": int(config.sequence.micro_batch_size),
@@ -827,141 +844,42 @@ def _save_production_session_artifact(
             "gradient_accumulation_steps": int(config.schedule.gradient_accumulation_steps),
             "resident_bucket_slots": config.schedule.resident_bucket_slots,
             "checkpoint_recompute_layers": config.schedule.checkpoint_recompute_layers,
-            "optimizer_state_location": "cpu",
-            "qwen_parameter_count": full_store.summary().total_params,
-            "resident_parameter_count": int(resident_training_state.get("parameter_count", 0)),
+            "optimizer_state_location": RESIDENT_OPTIMIZER_INDEX_FILENAME,
+            "optimizer_step": resident_optimizer.checkpoint_step,
+            "qwen_parameter_count": sum(store.summary().total_params for store in model_stores),
+            "resident_parameter_count": resident_store.summary().total_params,
         },
         tokenizer=_tokenizer_manifest_info(tokenizer),
         base_model_path=model_path,
         final_vocab_size=FINAL_VOCAB_SIZE,
-        embedding_rows=_store_first_dim(full_store, "qwen.model.language_model.embed_tokens.weight"),
-        lm_head_rows=_store_first_dim(full_store, "qwen.lm_head.weight"),
+        embedding_rows=_stores_first_dim(model_stores, "qwen.model.language_model.embed_tokens.weight"),
+        lm_head_rows=_stores_first_dim(model_stores, "qwen.lm_head.weight"),
     )
-    return load_production_checkpoint_manifest(manifest_path.parent)
-
-
-def _build_full_production_parameter_store(
-        backbone_store: CpuMasterParameterStore,
-        resident_training_state: dict[str, Any],
-) -> CpuMasterParameterStore:
-    # tensors 先复制冻结主干 CPU bucket store；保存过程不能引用运行时可变 view。
-    tensors = {
-        name: backbone_store.tensor(name).detach().cpu().clone()
-        for name in backbone_store.names
-    }
-    # specs 与 tensors 同步，后续新增 resident 参数会补自己的 spec。
-    specs = {
-        name: ParameterSpec(
-            name=name,
-            shape=tuple(tensor.shape),
-            dtype=tensor.dtype,
-            numel=int(tensor.numel()),
-            layer_index=backbone_store.spec(name).layer_index,
-            pinned=False,
+    metadata = load_production_checkpoint_manifest(manifest_path.parent)
+    if not metadata.verified:
+        # 生产保存不能把不可恢复的部分 checkpoint 当作训练成功；失败 staging 不会占用正式目录名。
+        raise RuntimeError(
+            "Production checkpoint verification failed: "
+            f"path={metadata.artifact_dir} full_weight_coverage={metadata.full_weight_coverage}"
         )
-        for name, tensor in tensors.items()
-    }
-    # module_state 是 resident 训练参数快照，名字来自 _build_resident_non_backbone_modules 的 ModuleDict。
-    module_state = resident_training_state.get("module_state")
-    if not isinstance(module_state, dict):
-        module_state = {}
-    # 把 resident ModuleDict 名映射回完整 GuiVLAModel 参数名，然后并入同一个 full store。
-    for module_name, tensor in module_state.items():
-        if not isinstance(tensor, torch.Tensor):
-            continue
-        store_name = _resident_module_state_store_name(str(module_name))
-        cpu_tensor = tensor.detach().cpu().clone()
-        tensors[store_name] = cpu_tensor
-        specs[store_name] = ParameterSpec(
-            name=store_name,
-            shape=tuple(cpu_tensor.shape),
-            dtype=cpu_tensor.dtype,
-            numel=int(cpu_tensor.numel()),
-            layer_index=parameter_layer_index(store_name),
-            pinned=False,
-        )
-    # 重新打包成连续 bucket，导出顺序沿用参数执行顺序。
-    return CpuMasterParameterStore(tensors, specs)
 
+    # 新 checkpoint 已完整验证后才交换正式目录；旧目录先原子改名为 backup，便于交换失败时回滚。
+    if published_artifact_dir.exists():
+        published_artifact_dir.replace(backup_dir)
+    try:
+        artifact_dir.replace(published_artifact_dir)
+    except BaseException:
+        # 发布失败时恢复旧 checkpoint，避免同一步骤原有可恢复状态丢失。
+        if backup_dir.exists() and not published_artifact_dir.exists():
+            backup_dir.replace(published_artifact_dir)
+        raise
 
-def _resident_module_state_store_name(module_parameter_name: str) -> str:
-    # qwen_input_embeddings 对应完整模型中的 qwen.model.language_model.embed_tokens。
-    if module_parameter_name.startswith("qwen_input_embeddings."):
-        return "qwen.model.language_model.embed_tokens." + module_parameter_name.removeprefix(
-            "qwen_input_embeddings.")
-    # qwen_final_norm 对应完整模型中的 qwen.model.language_model.norm。
-    if module_parameter_name.startswith("qwen_final_norm."):
-        return "qwen.model.language_model.norm." + module_parameter_name.removeprefix("qwen_final_norm.")
-    # qwen_lm_head 对应完整模型中的 qwen.lm_head。
-    if module_parameter_name.startswith("qwen_lm_head."):
-        return "qwen.lm_head." + module_parameter_name.removeprefix("qwen_lm_head.")
-    # qwen_visual 对应完整模型中的 qwen.model.visual。
-    if module_parameter_name.startswith("qwen_visual."):
-        return "qwen.model.visual." + module_parameter_name.removeprefix("qwen_visual.")
-    # qwen_text_lora 的中间层 key 用双下划线编码原模块路径，这里恢复成完整模型参数名。
-    if module_parameter_name.startswith("qwen_text_lora."):
-        lora_name = module_parameter_name.removeprefix("qwen_text_lora.")
-        encoded_module_name, parameter_leaf = lora_name.rsplit(".", 1)
-        return f"{encoded_module_name.replace('__', '.')}.{parameter_leaf}"
-    # memory_encoder/memory_bridge 等 GUI 自有模块在 ModuleDict 与完整模型中共享前缀。
-    return module_parameter_name
+    # 新目录发布成功后，旧 checkpoint 才可以删除。
+    if backup_dir.exists():
+        shutil.rmtree(backup_dir)
 
-
-def _resident_training_state_from_artifact(
-        artifact: ProductionCheckpointMetadata,
-        *,
-        dtype: torch.dtype,
-) -> dict[str, Any]:
-    # 生产 artifact 的模型参数全部在 model.safetensors.index.json 指向的权重分片中。
-    # 当前没有独立 optimizer 状态文件时，训练 runtime 只需要从 model_path 权重目录恢复 resident 参数。
-    del artifact, dtype
-    return {}
-
-
-def _continuous_cache_file_from_artifact(artifact: ProductionCheckpointMetadata) -> Path | None:
-    cache_state = artifact.training_state.get("continuous_cache_state")
-    if isinstance(cache_state, dict):
-        raw_file = cache_state.get("file")
-        if raw_file:
-            path = artifact.artifact_dir / Path(str(raw_file))
-            if path.exists() and path.is_file():
-                return path
-    for path in artifact.weight_files:
-        if path.name == "qwen_continuous_cache_state.safetensors":
-            return path
-    return None
-
-
-def _load_reusable_prefix_state_from_artifact(
-        artifact: ProductionCheckpointMetadata,
-        *,
-        device: torch.device | str,
-        max_context_tokens: int,
-        micro_batch_size: int,
-        cache_block_size_tokens: int,
-) -> object | None:
-    cache_state = artifact.training_state.get("continuous_cache_state")
-    if not isinstance(cache_state, dict):
-        return None
-    cache_file = _continuous_cache_file_from_artifact(artifact)
-    if cache_file is None:
-        return None
-    if max_context_tokens <= 0:
-        raise ValueError("max_context_tokens must be positive")
-    if micro_batch_size <= 0:
-        raise ValueError("micro_batch_size must be positive")
-    if cache_block_size_tokens <= 0:
-        raise ValueError("cache_block_size_tokens must be positive")
-    tensors = load_tensor_state_safetensors(cache_file)
-    committed_blocks = max(1, int(cache_state.get("full_kv_committed_block_count", 1)))
-    max_context_blocks = (max_context_tokens + cache_block_size_tokens - 1) // cache_block_size_tokens
-    additional_full_kv_blocks = max(0, max_context_blocks * max(1, micro_batch_size) - committed_blocks)
-    return restore_qwen_reusable_prefix_state(
-        tensors,
-        cache_state,
-        device=device,
-        additional_full_kv_blocks=additional_full_kv_blocks,
-    )
+    # 重新从正式路径加载，确保返回给日志/清理逻辑的 artifact_dir 不指向 staging。
+    return load_production_checkpoint_manifest(published_artifact_dir)
 
 
 def _resume_epoch_position_from_artifact(
@@ -1068,13 +986,16 @@ def _validate_production_resume_training_state(
         )
 
 
-def _qwen_store_covers_base_manifest(model_path: Path, store: CpuMasterParameterStore) -> bool:
+def _qwen_stores_cover_base_manifest(
+        model_path: Path,
+        stores: tuple[CpuMasterParameterStore, ...],
+) -> bool:
     # manifest 只读取 name/shard 路由，用于检查导出权重是否覆盖 base 模型。
     manifest = build_safetensors_manifest(model_path, read_metadata=False)
     # mapping 把原生 Qwen 权重名映射到项目内部 qwen.* 参数名。
     mapping = DEFAULT_QWEN_WEIGHT_NAME_MAPPING
-    # store_names 是导出 full store 中已有的参数名集合。
-    store_names = set(store.names)
+    # store_names 是主干和 resident store 的参数名并集，不需要构造合并参数 store。
+    store_names = {name for store in stores for name in store.names}
     # 遍历 base manifest 中每个权重名。
     for name in manifest.names:
         # 原生 Qwen 权重名需要映射成 qwen.*；项目自有参数在导出目录中已经是内部名。
@@ -1088,9 +1009,9 @@ def _qwen_store_covers_base_manifest(model_path: Path, store: CpuMasterParameter
     return True
 
 
-def _store_has_required_gui_resident_weights(store: CpuMasterParameterStore) -> bool:
+def _stores_have_required_gui_resident_weights(stores: tuple[CpuMasterParameterStore, ...]) -> bool:
     # 完整生产目录必须包含 GUI 历史视觉编码器和 bridge，避免 resume 时重新随机初始化。
-    names = set(store.names)
+    names = {name for store in stores for name in store.names}
     # 只要 memory_encoder 和 memory_bridge 两类参数都存在，就满足 GUI resident 权重要求。
     return (
             any(name.startswith("memory_encoder.") for name in names)
@@ -1160,13 +1081,14 @@ def _tokenizer_manifest_info(tokenizer: object) -> dict[str, Any]:
     }
 
 
-def _store_first_dim(store: CpuMasterParameterStore, name: str) -> int | None:
-    # 参数不存在时返回 None，让 manifest 记录缺失而不是抛出内部异常。
-    if name not in set(store.names):
+def _stores_first_dim(stores: tuple[CpuMasterParameterStore, ...], name: str) -> int | None:
+    # 按 store 顺序查找目标参数；主干/resident 名空间必须互斥。
+    matches = tuple(store for store in stores if name in store.names)
+    if not matches:
         return None
-    # shape 是目标参数在 full store 中的实际形状。
-    shape = tuple(store.tensor(name).shape)
-    # 一维及以上参数返回第一维，标量返回 None。
+    if len(matches) != 1:
+        raise RuntimeError(f"parameter appears in multiple production stores: {name}")
+    shape = tuple(matches[0].tensor(name).shape)
     return int(shape[0]) if shape else None
 
 

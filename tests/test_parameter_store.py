@@ -84,23 +84,6 @@ def test_cpu_master_parameter_store_names_for_layers_and_sync_roundtrip():
   assert torch.allclose(store.tensor(names[0]), torch.full((2, 2), 5.0))
 
 
-def test_cpu_master_parameter_store_state_dict_validates_names():
-  model = FakeWrappedQwen()
-  store = CpuMasterParameterStore.from_model(model, dtype=torch.float32)
-  state = store.state_dict()
-  other = CpuMasterParameterStore.from_model(model, dtype=torch.float32)
-
-  other.load_state_dict(state)
-
-  state.pop(next(iter(state)))
-  try:
-    other.load_state_dict(state)
-  except ValueError as exc:
-    assert "missing" in str(exc)
-  else:
-    raise AssertionError("Expected load_state_dict to reject missing tensors")
-
-
 def test_cpu_master_parameter_store_replaces_meta_parameters():
   model = FakeWrappedQwen()
   meta_model = FakeWrappedQwen()

@@ -531,56 +531,12 @@ class CpuMasterParameterStore:
         )
 
     def pin_by_plan(self, plan: ParameterPinningPlan) -> ParameterPinningPlan:
-        # 连续 bucket store 必须按 bucket pin，保持所有参数 view 仍来自同一个数组。
-        if self._bucket_storages:
-            return _pin_buckets_by_plan(self, plan)
+        # 生产参数 store 必须具备连续 bucket storage，禁止退回逐参数 pinning。
+        if not self._bucket_storages:
+            raise RuntimeError("pin_by_plan requires a bucketed parameter store")
 
-        # pinned_bytes 只统计本次实际从 pageable 转为 pinned 的新增字节。
-        pinned_bytes = 0
-
-        # 按计划逐个参数执行 pin_memory。
-        for name in plan.names:
-            # 计划中的参数必须存在于当前 store。
-            if name not in self._tensors:
-                # 缺失参数说明 plan 和 store 不匹配。
-                raise KeyError(f"Parameter store missing tensor {name}")
-
-            # 取出当前 CPU master 张量。
-            tensor = self._tensors[name]
-
-            # pin_memory 只能作用在 CPU tensor 上。
-            if tensor.device.type != "cpu":
-                # 非 CPU 张量进入 host 参数 store 是严重状态错误。
-                raise RuntimeError(f"Cannot pin non-CPU tensor {name}")
-
-            # 已经 pinned 的张量不重复 pin。
-            if not tensor.is_pinned():
-                # 将 pageable CPU tensor 转换为 pinned CPU tensor。
-                tensor = tensor.pin_memory()
-
-                # 再次检查实际结果，避免 silent failure。
-                if not tensor.is_pinned():
-                    # 不能得到 pinned tensor 时，生产训练不应继续。
-                    raise RuntimeError(f"Failed to pin parameter tensor {name}")
-
-                # 用 pinned tensor 替换 store 内原引用。
-                self._tensors[name] = tensor
-
-            # spec 仍标记为未 pinned 时，说明本次是新增 pinned 覆盖。
-            if not self._specs[name].pinned:
-                # 累计新增 pinned 字节，用于实际执行结果汇报。
-                pinned_bytes += tensor.numel() * tensor.element_size()
-
-                # 用 replace 更新 frozen spec 的 pinned 状态。
-                self._specs[name] = replace(self._specs[name], pinned=True)
-
-        # 返回实际 pinning 结果，保留原计划的 skipped 信息。
-        return ParameterPinningPlan(
-            names=plan.names,
-            pinned_bytes=pinned_bytes,
-            skipped_names=plan.skipped_names,
-            skipped_bytes=plan.skipped_bytes,
-        )
+        # 以完整 bucket 为单位替换 pinned storage，并重建该 bucket 的全部参数 view。
+        return _pin_buckets_by_plan(self, plan)
 
     def load_to_model(
             self,
@@ -762,14 +718,17 @@ class CpuMasterParameterStore:
 
             # CPU bf16 --> GPU bf16
             # CPU byte bucket -> 设备 byte bucket；
-            self._copy_bucket_bytes_to_device_storage(
+            actual_h2d_source = self._copy_bucket_bytes_to_device_storage(
                 h2d_source_storage,
                 target_storage,
                 non_blocking=non_blocking,
             )
 
-            # 避免内存泄露
-            del h2d_source_storage
+            # 临时 cast/pageable staging 不能在 DMA 完成前释放；逐 bucket 等待同时限制 pinned 峰值为一个 bucket。
+            if target_device.type == "cuda" and non_blocking:
+                copy_complete = torch.cuda.Event()
+                copy_complete.record(torch.cuda.current_stream(target_device))
+                copy_complete.synchronize()
 
             # H2D 已提交后，把模型参数绑定到设备 bucket view。
             for target_spec in target_specs:
@@ -793,6 +752,9 @@ class CpuMasterParameterStore:
 
         # 保存设备 bucket storage 强引用；evict 时按 bucket 释放。
         self._materialized_bucket_storages[bucket_index] = target_storage
+
+        # copy event 完成前该局部引用一直存活；离开函数后临时 staging 才可回收。
+        del actual_h2d_source
 
     def _bucket_h2d_source_storage(
             self,
@@ -828,7 +790,7 @@ class CpuMasterParameterStore:
             target_storage: torch.Tensor,  # GPU
             *,
             non_blocking: bool,
-    ) -> None:
+    ) -> torch.Tensor:
         # 两端都必须是 uint8 flat storage，才能安全执行整段 byte copy。
         if source_storage.dtype != torch.uint8 or target_storage.dtype != torch.uint8:
             raise RuntimeError("Bucket byte copy requires uint8 source and target storages")
@@ -852,10 +814,13 @@ class CpuMasterParameterStore:
 
             # pinned staging -> 目标设备 bucket storage。
             target_storage.copy_(staging, non_blocking=non_blocking)
-            return
+            # 返回真正参与 H2D 的 staging，调用方负责把它保留到 CUDA copy 完成。
+            return staging
 
         # CPU 或 pinned CPU -> CUDA 都可以直接整段 copy。
         target_storage.copy_(source_storage, non_blocking=non_blocking)
+        # 直接路径返回原 source，统一交给调用方管理异步生命周期。
+        return source_storage
 
     def _fill_bucket_staging_storage(
             self,
@@ -965,26 +930,6 @@ class CpuMasterParameterStore:
                 continue
             if all(name in params and params[name].is_meta for name in bucket_names):
                 self._materialized_bucket_storages.pop(bucket_index, None)
-
-    def state_dict(self) -> dict[str, torch.Tensor]:
-        # 返回 CPU master 张量克隆，防止调用方修改内部存储。
-        return {name: tensor.clone() for name, tensor in self._tensors.items()}
-
-    def load_state_dict(self, state: dict[str, torch.Tensor]) -> None:
-        # missing 是当前 store 需要但 state 中没有的参数名。
-        missing = set(self._tensors) - set(state)
-        # unexpected 是 state 中多出来但当前 store 不管理的参数名。
-        unexpected = set(state) - set(self._tensors)
-        # checkpoint 参数集合必须和当前 store 完全一致。
-        if missing or unexpected:
-            # 集合不一致时不能部分加载，避免 CPU master 状态错位。
-            raise ValueError(
-                f"Parameter store state mismatch: missing={sorted(missing)} unexpected={sorted(unexpected)}")
-        # 逐个参数把 checkpoint 张量复制到当前 CPU master。
-        for name, tensor in state.items():
-            # tensor: checkpoint dtype/device -> 当前 master dtype/device，同形状 copy_。
-            self._tensors[name].copy_(tensor.to(dtype=self._tensors[name].dtype))
-
 
 def _pack_parameter_tensors_into_buckets(
         tensors: dict[str, torch.Tensor],

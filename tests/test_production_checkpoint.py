@@ -11,15 +11,18 @@ from guipilot.training.production_checkpoint import (
   FULL_PRODUCTION_MODEL,
   FULL_STEP_CHECKPOINT,
   find_latest_verified_production_checkpoint,
-  load_parameter_store_safetensors,
-  load_tensor_state_safetensors,
+  load_named_tensor_state_hf_folder,
   production_checkpoint_dir,
   prune_previous_verified_epoch_checkpoints,
   prune_previous_verified_step_checkpoints,
-  save_parameter_store_safetensors,
+  save_named_tensor_state_hf_folder,
+  save_parameter_store_hf_folder,
   save_production_checkpoint_manifest,
-  save_tensor_state_safetensors,
   verify_production_checkpoint_manifest,
+)
+from guipilot.training.safetensors_manifest import (
+  build_safetensors_manifest,
+  load_cpu_master_store_from_safetensors,
 )
 
 
@@ -36,17 +39,17 @@ def test_production_checkpoint_manifest_verifies_full_weight_files(tmp_path):
   model = TinyBackbone()
   store = CpuMasterParameterStore.from_model(model, dtype=torch.float32)
   artifact_dir = production_checkpoint_dir(tmp_path, completed_epochs=1)
-  weights = save_parameter_store_safetensors(artifact_dir / "model.safetensors", store)
+  weight_files = save_parameter_store_hf_folder(artifact_dir, store, max_shard_bytes=32)
 
   manifest = save_production_checkpoint_manifest(
     artifact_dir,
     artifact_type=FULL_EPOCH_CHECKPOINT,
     completed_epochs=1,
     target_epochs=3,
-    weight_files=[weights],
+    weight_files=weight_files,
     full_weight_coverage=True,
     training_state={
-      "current_epoch_sequence_position": 0,
+      "current_epoch_step": 0,
       "lora_rank": 1024,
       "resident_bucket_slots": 2,
       "checkpoint_recompute_layers": 1,
@@ -68,24 +71,32 @@ def test_production_checkpoint_manifest_verifies_full_weight_files(tmp_path):
   assert payload["global_step"] == 0
   assert payload["verified"] is True
   assert verify_production_checkpoint_manifest(manifest.parent) is True
-  restored = load_parameter_store_safetensors(weights)
+  restored = load_cpu_master_store_from_safetensors(
+    build_safetensors_manifest(artifact_dir),
+    dtype=torch.float32,
+    model_name_prefix="",
+  )
   assert restored.names == store.names
   assert torch.equal(restored.tensor(store.names[0]), store.tensor(store.names[0]))
 
 
-def test_save_parameter_store_safetensors_can_export_external_qwen_names(tmp_path):
+def test_save_parameter_store_hf_folder_can_export_external_qwen_names(tmp_path):
   model = nn.Module()
   model.qwen = nn.Module()
   model.qwen.lm_head = nn.Linear(2, 3, bias=False)
   store = CpuMasterParameterStore.from_model(model, dtype=torch.float32)
 
-  path = save_parameter_store_safetensors(
-    tmp_path / "qwen-external.safetensors",
+  model_dir = tmp_path / "qwen-external"
+  save_parameter_store_hf_folder(
+    model_dir,
     store,
     name_mapping=QwenWeightNameMapping(model_prefix="qwen."),
-    export_external_names=True,
   )
-  restored = load_parameter_store_safetensors(path)
+  restored = load_cpu_master_store_from_safetensors(
+    build_safetensors_manifest(model_dir),
+    dtype=torch.float32,
+    model_name_prefix="",
+  )
 
   assert restored.names == ("lm_head.weight",)
   assert torch.equal(restored.tensor("lm_head.weight"), store.tensor("qwen.lm_head.weight"))
@@ -96,39 +107,59 @@ def test_production_checkpoint_manifest_normalizes_relative_weight_paths(monkeyp
   model = TinyBackbone()
   store = CpuMasterParameterStore.from_model(model, dtype=torch.float32)
   artifact_dir = production_checkpoint_dir(Path("outputs/train/relative"), completed_epochs=1)
-  weights = save_parameter_store_safetensors(artifact_dir / "model.safetensors", store)
+  weight_files = save_parameter_store_hf_folder(artifact_dir, store)
 
   manifest = save_production_checkpoint_manifest(
     artifact_dir,
     artifact_type=FULL_EPOCH_CHECKPOINT,
     completed_epochs=1,
     target_epochs=1,
-    weight_files=[weights],
+    weight_files=weight_files,
     full_weight_coverage=True,
-    training_state={},
+    training_state={"current_epoch_step": 0},
     tokenizer={},
   )
 
   payload = json.loads(manifest.read_text(encoding="utf-8"))
-  assert payload["weight_files"] == ["model.safetensors"]
+  assert payload["weight_files"] == [
+    "model.safetensors.index.json",
+    "model-00001-of-00001.safetensors",
+  ]
   assert payload["verified"] is True
   assert verify_production_checkpoint_manifest(manifest.parent) is True
-  restored = load_parameter_store_safetensors(weights)
+  restored = load_cpu_master_store_from_safetensors(
+    build_safetensors_manifest(artifact_dir),
+    dtype=torch.float32,
+    model_name_prefix="",
+  )
   assert restored.names == store.names
 
 
-def test_tensor_state_safetensors_roundtrip(tmp_path):
-  path = save_tensor_state_safetensors(
-    tmp_path / "resident.safetensors",
+def test_named_tensor_state_hf_folder_roundtrip(tmp_path):
+  model_dir = tmp_path / "resident"
+  save_named_tensor_state_hf_folder(
+    model_dir,
     {
-      "memory_encoder": {"weight": torch.ones((2,), dtype=torch.float32)},
+      "memory_encoder.weight": torch.ones((2,), dtype=torch.float32),
       "memory_bridge.weight": torch.arange(3, dtype=torch.float32),
     },
+    index_filename="optimizer.safetensors.index.json",
+    shard_prefix="optimizer",
+    metadata={"optimizer_step": 7},
   )
 
-  restored = load_tensor_state_safetensors(path, dtype=torch.bfloat16)
+  restored = {
+    "memory_encoder.weight": torch.empty((2,), dtype=torch.bfloat16),
+    "memory_bridge.weight": torch.empty((3,), dtype=torch.bfloat16),
+  }
+  metadata = load_named_tensor_state_hf_folder(
+    model_dir,
+    restored,
+    index_filename="optimizer.safetensors.index.json",
+  )
 
   assert set(restored) == {"memory_encoder.weight", "memory_bridge.weight"}
+  assert metadata["optimizer_step"] == 7
   assert restored["memory_encoder.weight"].dtype == torch.bfloat16
   assert torch.equal(restored["memory_encoder.weight"].float(), torch.ones((2,), dtype=torch.float32))
   assert torch.equal(restored["memory_bridge.weight"].float(), torch.arange(3, dtype=torch.float32))
@@ -140,27 +171,76 @@ def test_production_checkpoint_manifest_rejects_missing_or_partial_weights(tmp_p
     artifact_type=FULL_EPOCH_CHECKPOINT,
     completed_epochs=1,
     target_epochs=1,
-    weight_files=["model.safetensors"],
+    weight_files=["model.safetensors.index.json"],
     full_weight_coverage=True,
-    training_state={},
+    training_state={"current_epoch_step": 0},
     tokenizer={},
   )
   partial_dir = tmp_path / "partial"
-  (partial_dir / "model.safetensors").parent.mkdir(parents=True, exist_ok=True)
-  (partial_dir / "model.safetensors").write_bytes(b"placeholder")
+  model = TinyBackbone()
+  store = CpuMasterParameterStore.from_model(model, dtype=torch.float32)
+  partial_weight_files = save_parameter_store_hf_folder(partial_dir, store)
   partial_manifest = save_production_checkpoint_manifest(
     partial_dir,
     artifact_type=FULL_EPOCH_CHECKPOINT,
     completed_epochs=1,
     target_epochs=1,
-    weight_files=["model.safetensors"],
+    weight_files=partial_weight_files,
     full_weight_coverage=False,
-    training_state={},
+    training_state={"current_epoch_step": 0},
     tokenizer={},
   )
 
   assert verify_production_checkpoint_manifest(missing_manifest.parent) is False
   assert verify_production_checkpoint_manifest(partial_manifest.parent) is False
+
+
+def test_production_checkpoint_manifest_rejects_corrupt_safetensors_header(tmp_path):
+  artifact_dir = tmp_path / "corrupt"
+  model = TinyBackbone()
+  store = CpuMasterParameterStore.from_model(model, dtype=torch.float32)
+  weight_files = save_parameter_store_hf_folder(artifact_dir, store)
+  shard_path = next(path for path in weight_files if path.suffix == ".safetensors")
+  shard_path.write_bytes(b"corrupt")
+
+  manifest = save_production_checkpoint_manifest(
+    artifact_dir,
+    artifact_type=FULL_EPOCH_CHECKPOINT,
+    completed_epochs=1,
+    target_epochs=1,
+    weight_files=weight_files,
+    full_weight_coverage=True,
+    training_state={"current_epoch_step": 0},
+    tokenizer={},
+  )
+
+  assert json.loads(manifest.read_text(encoding="utf-8"))["verified"] is False
+  assert verify_production_checkpoint_manifest(artifact_dir) is False
+
+
+def test_production_checkpoint_manifest_rejects_index_tensor_mismatch(tmp_path):
+  artifact_dir = tmp_path / "index-mismatch"
+  model = TinyBackbone()
+  store = CpuMasterParameterStore.from_model(model, dtype=torch.float32)
+  weight_files = save_parameter_store_hf_folder(artifact_dir, store)
+  index_path = artifact_dir / "model.safetensors.index.json"
+  index_payload = json.loads(index_path.read_text(encoding="utf-8"))
+  shard_name = next(iter(index_payload["weight_map"].values()))
+  index_payload["weight_map"]["unexpected.weight"] = shard_name
+  index_path.write_text(json.dumps(index_payload), encoding="utf-8")
+
+  manifest = save_production_checkpoint_manifest(
+    artifact_dir,
+    artifact_type=FULL_EPOCH_CHECKPOINT,
+    completed_epochs=1,
+    target_epochs=1,
+    weight_files=weight_files,
+    full_weight_coverage=True,
+    training_state={"current_epoch_step": 0},
+    tokenizer={},
+  )
+
+  assert verify_production_checkpoint_manifest(manifest.parent) is False
 
 
 def test_production_checkpoint_manifest_requires_artifact_directory(tmp_path):
@@ -258,15 +338,16 @@ def _write_verified_artifact(
     global_step=global_step if artifact_type == FULL_STEP_CHECKPOINT else None,
   )
   artifact_dir.mkdir(parents=True, exist_ok=True)
-  weights = artifact_dir / "model.safetensors"
-  weights.write_bytes(b"weights")
+  model = TinyBackbone()
+  store = CpuMasterParameterStore.from_model(model, dtype=torch.float32)
+  weight_files = save_parameter_store_hf_folder(artifact_dir, store)
   return save_production_checkpoint_manifest(
     artifact_dir,
     artifact_type=artifact_type,
     completed_epochs=completed_epochs,
     global_step=global_step,
     target_epochs=max(1, completed_epochs),
-    weight_files=[weights],
+    weight_files=weight_files,
     full_weight_coverage=True,
     training_state={"current_epoch_step": current_epoch_step},
     tokenizer={},

@@ -5,20 +5,19 @@ import shutil
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 import torch
-from safetensors import safe_open
+from safetensors import SafetensorError, safe_open
 from safetensors.torch import save_file
 
 from guipilot.models.qwen_weight_mapping import QwenWeightNameMapping
-from guipilot.training.layers import parameter_layer_index
-from guipilot.training.parameter_store import CpuMasterParameterStore, ParameterSpec
+from guipilot.training.parameter_store import CpuMasterParameterStore
 
 # 生产训练 artifact manifest 的格式标识。
 PRODUCTION_CHECKPOINT_FORMAT = "guipilot.production_training_artifact"
-# manifest schema 版本。
-PRODUCTION_CHECKPOINT_VERSION = 1
+# manifest schema 版本；v2 要求保存数据指纹和完整 resume 训练计划标识。
+PRODUCTION_CHECKPOINT_VERSION = 2
 # 完整 epoch 结束时保存的全量权重。
 FULL_EPOCH_CHECKPOINT = "full_epoch_checkpoint"
 # 固定 step 间隔保存的全量权重，用于中途暂停/崩溃 resume。
@@ -29,6 +28,14 @@ FULL_PRODUCTION_MODEL = "full_production_model"
 FULL_ARTIFACT_TYPES = {FULL_EPOCH_CHECKPOINT, FULL_STEP_CHECKPOINT, FULL_PRODUCTION_MODEL}
 # 生产导出默认 safetensors shard 上限；避免把 100GB 级模型一次塞进单个文件和内存字典。
 DEFAULT_HF_SHARD_MAX_BYTES = 4 * 1024 ** 3
+# resident CPU AdamW moment 使用独立 HF 风格 index，避免混入模型权重索引。
+RESIDENT_OPTIMIZER_INDEX_FILENAME = "optimizer.safetensors.index.json"
+# optimizer shard 文件名前缀。
+RESIDENT_OPTIMIZER_SHARD_PREFIX = "optimizer"
+# optimizer 状态格式标识。
+RESIDENT_OPTIMIZER_STATE_FORMAT = "guipilot.cpu_adamw_resident_non_backbone"
+# optimizer 状态 schema 版本。
+RESIDENT_OPTIMIZER_STATE_VERSION = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,46 +97,6 @@ def production_checkpoint_dir(
     return Path(output_dir) / f"{suffix}-{completed_epochs:06d}"
 
 
-def save_parameter_store_safetensors(
-        path: str | Path,
-        store: CpuMasterParameterStore,
-        *,
-        name_mapping: QwenWeightNameMapping | None = None,
-        export_external_names: bool = False,
-) -> Path:
-    # resolved 是目标 safetensors 路径。
-    resolved = Path(path)
-    # 不允许保存空 store。
-    if not store.names:
-        # 空权重文件不能用于 resume。
-        raise ValueError("cannot save an empty parameter store")
-    # tensors 是 CPU contiguous 参数副本；默认保持本地参数名，显式导出时映射回外部 Qwen 名。
-    tensors: dict[str, torch.Tensor] = {}
-    # 逐参数保存，方便检测映射后的重名。
-    for name in store.names:
-        # output_name 是 safetensors 中实际写出的 tensor 名。
-        output_name = (
-            name_mapping.external_name_from_model_parameter(name)
-            if export_external_names and name_mapping is not None
-            else name
-        )
-        # 映射后的重名会覆盖权重，必须直接拒绝。
-        if output_name in tensors:
-            raise ValueError(f"duplicate exported parameter name: {output_name}")
-        # 保存 CPU contiguous 副本。
-        tensors[output_name] = store.tensor(name).detach().cpu().contiguous()
-    # 确保父目录存在。
-    resolved.parent.mkdir(parents=True, exist_ok=True)
-    # tmp_path 用于原子写入。
-    tmp_path = resolved.with_suffix(resolved.suffix + ".tmp")
-    # 保存 safetensors 文件。
-    save_file(tensors, tmp_path, metadata={"format": "pt"})
-    # 原子替换目标路径。
-    tmp_path.replace(resolved)
-    # 返回最终路径。
-    return resolved
-
-
 def save_parameter_store_hf_folder(
         model_dir: str | Path,
         store: CpuMasterParameterStore,
@@ -137,11 +104,28 @@ def save_parameter_store_hf_folder(
         name_mapping: QwenWeightNameMapping | None = None,
         max_shard_bytes: int = DEFAULT_HF_SHARD_MAX_BYTES,
 ) -> tuple[Path, ...]:
+    # 单 store 入口复用多 store 流式导出；不会构造合并 store 或复制全量参数。
+    return save_parameter_stores_hf_folder(
+        model_dir,
+        (store,),
+        name_mapping=name_mapping,
+        max_shard_bytes=max_shard_bytes,
+    )
+
+
+def save_parameter_stores_hf_folder(
+        model_dir: str | Path,
+        stores: Iterable[CpuMasterParameterStore],
+        *,
+        name_mapping: QwenWeightNameMapping | None = None,
+        max_shard_bytes: int = DEFAULT_HF_SHARD_MAX_BYTES,
+) -> tuple[Path, ...]:
     # resolved_dir 是 HuggingFace 风格模型目录，权重分片和 index 都写在这里。
     resolved_dir = Path(model_dir)
-    # 不允许保存空 store。
-    if not store.names:
-        raise ValueError("cannot save an empty parameter store")
+    # stores 固定顺序；生产导出通常依次传冻结主干 store 和 resident 训练参数 store。
+    stores = tuple(stores)
+    if not stores or not any(store.names for store in stores):
+        raise ValueError("cannot save empty parameter stores")
     # shard 上限必须为正。
     if max_shard_bytes <= 0:
         raise ValueError("max_shard_bytes must be positive")
@@ -149,42 +133,45 @@ def save_parameter_store_hf_folder(
     resolved_dir.mkdir(parents=True, exist_ok=True)
     # mapping 为空时保持 store 内部名；生产 Qwen 导出会传 DEFAULT_QWEN_WEIGHT_NAME_MAPPING。
     mapping = name_mapping
-    # output_names 保存 store 参数名到 safetensors/HF 权重名的映射。
-    output_names: dict[str, str] = {}
+    # sources 只保存 (store, name) 引用，不复制任何参数 storage。
+    sources: list[tuple[CpuMasterParameterStore, str]] = []
+    # output_names 以 source 序号映射最终 safetensors/HF 权重名。
+    output_names: list[str] = []
     # seen_names 用于拒绝映射后的重名。
     seen_names: set[str] = set()
     # total_size 累计所有权重的原始字节数，写入 index metadata。
     total_size = 0
-    # shards 是按 max_shard_bytes 切好的 store 参数名分组。
-    shards: list[list[str]] = []
-    # current_names 是当前 shard 内参数名。
-    current_names: list[str] = []
+    # shards 是按 max_shard_bytes 切好的 source 序号分组。
+    shards: list[list[int]] = []
+    # current_indices 是当前 shard 内 source 序号。
+    current_indices: list[int] = []
     # current_bytes 是当前 shard 估计字节数。
     current_bytes = 0
-    # 按 store 的 bucket/执行顺序遍历，保持 index 和分片内部顺序稳定。
-    for name in store.names:
-        # output_name 是最终写入 safetensors 的 key；Qwen 参数剥离 qwen.，GUI 自有参数保持原名。
-        output_name = mapping.external_name_from_model_parameter(name) if mapping is not None else name
-        # safetensors key 不允许重复。
-        if output_name in seen_names:
-            raise ValueError(f"duplicate exported parameter name: {output_name}")
-        seen_names.add(output_name)
-        output_names[name] = output_name
-        # tensor_bytes 使用 CPU master 当前 dtype 估算。
-        tensor = store.tensor(name)
-        tensor_bytes = int(tensor.numel()) * int(tensor.element_size())
-        total_size += tensor_bytes
-        # 当前 shard 非空且加入该 tensor 会超限时，先关闭当前 shard。
-        if current_names and current_bytes + tensor_bytes > max_shard_bytes:
-            shards.append(current_names)
-            current_names = []
-            current_bytes = 0
-        # 单个 tensor 超过 max_shard_bytes 时允许单独成 shard。
-        current_names.append(name)
-        current_bytes += tensor_bytes
+    # 按传入 store 及其 bucket/执行顺序遍历，保持参数消费顺序稳定。
+    for store in stores:
+        for name in store.names:
+            # output_name 是最终写入 safetensors 的 key；Qwen 参数剥离 qwen.，GUI 自有参数保持原名。
+            output_name = mapping.external_name_from_model_parameter(name) if mapping is not None else name
+            if output_name in seen_names:
+                raise ValueError(f"duplicate exported parameter name: {output_name}")
+            seen_names.add(output_name)
+            source_index = len(sources)
+            sources.append((store, name))
+            output_names.append(output_name)
+            # tensor_bytes 使用现有 CPU master view 的真实 dtype 估算。
+            tensor = store.tensor(name)
+            tensor_bytes = int(tensor.numel()) * int(tensor.element_size())
+            total_size += tensor_bytes
+            if current_indices and current_bytes + tensor_bytes > max_shard_bytes:
+                shards.append(current_indices)
+                current_indices = []
+                current_bytes = 0
+            # 单个 tensor 超过 max_shard_bytes 时允许单独成 shard。
+            current_indices.append(source_index)
+            current_bytes += tensor_bytes
     # 写入最后一个 shard。
-    if current_names:
-        shards.append(current_names)
+    if current_indices:
+        shards.append(current_indices)
     # shard_count 用于生成 HuggingFace 常见文件名。
     shard_count = len(shards)
     # weight_map 记录每个 safetensors key 属于哪个 shard 文件。
@@ -192,14 +179,14 @@ def save_parameter_store_hf_folder(
     # written_paths 收集 index 和全部 shard 路径。
     written_paths: list[Path] = []
     # 逐 shard 保存，单次内存峰值受 max_shard_bytes 约束。
-    for shard_index, names in enumerate(shards, start=1):
+    for shard_index, source_indices in enumerate(shards, start=1):
         # 单 shard 也使用分片命名，保证所有导出目录格式一致。
         shard_name = f"model-{shard_index:05d}-of-{shard_count:05d}.safetensors"
         shard_path = resolved_dir / shard_name
         # tensors 是当前 shard 要写入的 CPU contiguous tensor 字典。
         tensors = {
-            output_names[name]: store.tensor(name).detach().cpu().contiguous()
-            for name in names
+            output_names[source_index]: sources[source_index][0].tensor(sources[source_index][1]).detach().cpu().contiguous()
+            for source_index in source_indices
         }
         # 更新 weight_map。
         for output_name in tensors:
@@ -215,7 +202,8 @@ def save_parameter_store_hf_folder(
             "total_size": total_size,
             "format": "pt",
         },
-        "weight_map": dict(sorted(weight_map.items())),
+        # 保留 CPU store 的执行顺序，resume 分桶后才能让 bucket N 的消费早于 bucket N+1。
+        "weight_map": weight_map,
     }
     # 写入 model.safetensors.index.json。
     index_path = resolved_dir / "model.safetensors.index.json"
@@ -224,108 +212,109 @@ def save_parameter_store_hf_folder(
     return (index_path, *written_paths)
 
 
-def save_tensor_state_safetensors(path: str | Path, state: dict[str, Any]) -> Path:
-    # resolved 是目标状态文件路径。
-    resolved = Path(path)
-    # tensors 是从嵌套 state 中拍平出来的 tensor 字典。
-    tensors = _flatten_tensor_state(state)
-    # 不允许保存空状态。
-    if not tensors:
-        # 空 cache/optimizer 状态没有 resume 价值。
-        raise ValueError("cannot save an empty tensor state")
-    # 确保父目录存在。
-    resolved.parent.mkdir(parents=True, exist_ok=True)
-    # tmp_path 用于原子写入。
-    tmp_path = resolved.with_suffix(resolved.suffix + ".tmp")
-    # 所有 tensor 保存前转 CPU contiguous。
-    save_file({name: tensor.detach().cpu().contiguous() for name, tensor in tensors.items()}, tmp_path,
-              metadata={"format": "pt"})
-    # 原子替换目标路径。
-    tmp_path.replace(resolved)
-    # 返回最终路径。
-    return resolved
+def save_named_tensor_state_hf_folder(
+        model_dir: str | Path,
+        named_tensors: Mapping[str, torch.Tensor],
+        *,
+        index_filename: str,
+        shard_prefix: str,
+        metadata: Mapping[str, Any],
+        max_shard_bytes: int = DEFAULT_HF_SHARD_MAX_BYTES,
+) -> tuple[Path, ...]:
+    # 该入口用于 optimizer moment 等已有 CPU tensor view，按 shard 写盘但不构造全量状态副本。
+    if not named_tensors:
+        raise ValueError("cannot save an empty named tensor state")
+    if max_shard_bytes <= 0:
+        raise ValueError("max_shard_bytes must be positive")
+    resolved_dir = Path(model_dir)
+    resolved_dir.mkdir(parents=True, exist_ok=True)
+
+    names = tuple(named_tensors)
+    shards: list[list[str]] = []
+    current_names: list[str] = []
+    current_bytes = 0
+    total_size = 0
+    for name in names:
+        tensor = named_tensors[name]
+        tensor_bytes = int(tensor.numel()) * int(tensor.element_size())
+        total_size += tensor_bytes
+        if current_names and current_bytes + tensor_bytes > max_shard_bytes:
+            shards.append(current_names)
+            current_names = []
+            current_bytes = 0
+        current_names.append(name)
+        current_bytes += tensor_bytes
+    if current_names:
+        shards.append(current_names)
+
+    shard_count = len(shards)
+    weight_map: dict[str, str] = {}
+    written_paths: list[Path] = []
+    for shard_index, shard_names in enumerate(shards, start=1):
+        shard_name = f"{shard_prefix}-{shard_index:05d}-of-{shard_count:05d}.safetensors"
+        shard_path = resolved_dir / shard_name
+        tensors = {
+            name: named_tensors[name].detach().cpu().contiguous()
+            for name in shard_names
+        }
+        for name in shard_names:
+            weight_map[name] = shard_name
+        tmp_path = shard_path.with_suffix(shard_path.suffix + ".tmp")
+        save_file(tensors, tmp_path, metadata={"format": "pt"})
+        tmp_path.replace(shard_path)
+        written_paths.append(shard_path)
+
+    index_payload = {
+        "metadata": {
+            **dict(metadata),
+            "total_size": total_size,
+            "format": "pt",
+        },
+        "weight_map": weight_map,
+    }
+    index_path = resolved_dir / index_filename
+    _atomic_json_save(index_payload, index_path)
+    return (index_path, *written_paths)
 
 
-def load_tensor_state_safetensors(path: str | Path, *, dtype: torch.dtype | None = None) -> dict[str, torch.Tensor]:
-    # resolved 是待读取 safetensors 路径。
-    resolved = Path(path)
-    # tensors 累积读取出的 tensor 状态。
-    tensors: dict[str, torch.Tensor] = {}
-    # safe_open 以 CPU 方式读取。
-    with safe_open(str(resolved), framework="pt", device="cpu") as handle:
-        # 按 key 排序保证读取顺序稳定。
-        for name in sorted(handle.keys()):
-            # tensor 是 CPU tensor。
-            tensor = handle.get_tensor(name)
-            # dtype 指定时进行转换。
-            if dtype is not None:
-                # 转换为调用方要求 dtype。
-                tensor = tensor.to(dtype=dtype)
-            # clone 断开 safetensors mmap/handle 生命周期。
-            tensors[name] = tensor.detach().cpu().clone()
-    # 状态文件不能为空。
-    if not tensors:
-        # 空文件或无 tensor 视为损坏。
-        raise ValueError(f"{resolved}: tensor state is empty")
-    # 返回 tensor 状态。
-    return tensors
+def load_named_tensor_state_hf_folder(
+        model_dir: str | Path,
+        targets: Mapping[str, torch.Tensor],
+        *,
+        index_filename: str,
+) -> dict[str, Any]:
+    # 目标 tensor 已由 runtime 分配；这里逐 shard 原位 copy，避免恢复时再持有一份完整 optimizer state。
+    index_path = Path(model_dir) / index_filename
+    payload = json.loads(index_path.read_text(encoding="utf-8"))
+    weight_map = payload.get("weight_map")
+    if not isinstance(weight_map, dict):
+        raise ValueError(f"{index_path}: weight_map must be an object")
+    expected_names = set(targets)
+    actual_names = set(str(name) for name in weight_map)
+    if expected_names != actual_names:
+        missing = sorted(expected_names - actual_names)
+        unexpected = sorted(actual_names - expected_names)
+        raise ValueError(f"optimizer state tensor names mismatch: missing={missing} unexpected={unexpected}")
 
-
-def load_parameter_store_safetensors(path: str | Path, *, dtype: torch.dtype | None = None) -> CpuMasterParameterStore:
-    # resolved 是参数 safetensors 文件路径。
-    resolved = Path(path)
-    # tensors 保存参数名到 CPU tensor。
-    tensors: dict[str, torch.Tensor] = {}
-    # specs 保存 CpuMasterParameterStore 需要的参数规格。
-    specs: dict[str, ParameterSpec] = {}
-    # 以 CPU 方式读取 safetensors。
-    with safe_open(str(resolved), framework="pt", device="cpu") as handle:
-        # 按 key 排序保持稳定。
-        for name in sorted(handle.keys()):
-            # tensor 是读取出的参数。
-            tensor = handle.get_tensor(name)
-            # dtype 指定时转换 dtype。
-            if dtype is not None:
-                # 转为目标 dtype。
-                tensor = tensor.to(dtype=dtype)
-            # clone 为普通 CPU tensor。
-            tensor = tensor.detach().cpu().clone()
-            # 保存 tensor。
-            tensors[name] = tensor
-            # 构造 ParameterSpec，layer_index 用参数名解析。
-            specs[name] = ParameterSpec(
-                name=name,
-                shape=tuple(tensor.shape),
-                dtype=tensor.dtype,
-                numel=tensor.numel(),
-                layer_index=parameter_layer_index(name),
-                pinned=False,
-            )
-    # 参数文件不能为空。
-    if not tensors:
-        # 空权重文件无法恢复模型。
-        raise ValueError(f"{resolved}: parameter store is empty")
-    # 返回 CPU master store。
-    return CpuMasterParameterStore(tensors, specs)
-
-
-def _flatten_tensor_state(state: dict[str, Any], *, prefix: str = "") -> dict[str, torch.Tensor]:
-    # output 保存拍平后的 tensor 字典。
-    output: dict[str, torch.Tensor] = {}
-    # 遍历当前层 state。
-    for key, value in state.items():
-        # name 是递归路径名。
-        name = f"{prefix}.{key}" if prefix else str(key)
-        # tensor 直接保存。
-        if isinstance(value, torch.Tensor):
-            # 保存 tensor 对象，调用方负责 detach/cpu。
-            output[name] = value
-        # dict 递归拍平。
-        elif isinstance(value, dict):
-            # 将子 dict 的 tensor 合并到 output。
-            output.update(_flatten_tensor_state(value, prefix=name))
-    # 返回拍平 tensor 字典。
-    return output
+    names_by_shard: dict[str, list[str]] = {}
+    for name, shard_name in weight_map.items():
+        names_by_shard.setdefault(str(shard_name), []).append(str(name))
+    with torch.no_grad():
+        for shard_name, shard_names in names_by_shard.items():
+            with safe_open(str(index_path.parent / shard_name), framework="pt", device="cpu") as handle:
+                for name in shard_names:
+                    target = targets[name]
+                    source = handle.get_tensor(name)
+                    if tuple(source.shape) != tuple(target.shape):
+                        raise ValueError(
+                            f"optimizer state shape mismatch for {name}: "
+                            f"source={tuple(source.shape)} target={tuple(target.shape)}"
+                        )
+                    target.copy_(source.to(dtype=target.dtype, device="cpu"))
+    metadata = payload.get("metadata", {})
+    if not isinstance(metadata, dict):
+        raise ValueError(f"{index_path}: metadata must be an object")
+    return dict(metadata)
 
 
 def save_production_checkpoint_manifest(
@@ -358,6 +347,9 @@ def save_production_checkpoint_manifest(
     if target_epochs <= 0:
         # 目标 epoch 为 0 无训练意义。
         raise ValueError("target_epochs must be positive")
+
+    # manifest v2 必须显式保存 epoch 内位置，resume 不再猜测旧字段。
+    _validate_training_state(training_state, context="production checkpoint training_state")
     # resolved_dir 是 artifact 目录。
     resolved_dir = Path(artifact_dir)
     # 确保 artifact 目录存在。
@@ -413,8 +405,8 @@ def load_production_checkpoint_manifest(path: str | Path) -> ProductionCheckpoin
     # artifact_dir 是 manifest 所在目录。
     artifact_dir = manifest_path.parent
 
-    # weight_files 转回 artifact_dir 下的绝对 Path。
-    weight_files = tuple(artifact_dir / Path(str(item)) for item in payload["weight_files"])
+    # weight_files 只允许解析到 artifact_dir 内，禁止绝对路径和 .. 路径逃逸。
+    weight_files = _resolve_manifest_weight_files(artifact_dir, payload["weight_files"])
 
     # 构造强类型 metadata。
     return ProductionCheckpointMetadata(
@@ -426,7 +418,7 @@ def load_production_checkpoint_manifest(path: str | Path) -> ProductionCheckpoin
         target_epochs=int(payload["target_epochs"]),
         weight_files=weight_files,
         full_weight_coverage=bool(payload.get("full_weight_coverage", False)),
-        verified=bool(payload.get("verified", False)) and _manifest_files_exist(artifact_dir, payload["weight_files"]),
+        verified=bool(payload.get("verified", False)) and _verify_weight_file_set(artifact_dir, weight_files),
         created_unix=float(payload.get("created_unix", 0.0)),
         training_state=dict(payload.get("training_state", {})),
         tokenizer=dict(payload.get("tokenizer", {})),
@@ -445,11 +437,6 @@ def is_production_checkpoint_metadata_verified(
         *,
         require_manifest_verified: bool = True,
 ) -> bool:
-    # require_manifest_verified=True 时必须要求 manifest 自身已经标记 verified。
-    if require_manifest_verified and not metadata.verified:
-        # 未完成最终写入或文件缺失时不可作为 resume artifact。
-        return False
-
     # artifact 类型必须在允许集合内。
     if metadata.artifact_type not in FULL_ARTIFACT_TYPES:
         # 未知类型不可验证通过。
@@ -465,8 +452,12 @@ def is_production_checkpoint_metadata_verified(
         # 没有权重文件不可用。
         return False
 
-    # 所有权重文件必须存在且为普通文件。
-    return all(path.exists() and path.is_file() for path in metadata.weight_files)
+    # 已落盘 manifest 必须同时带 verified 标记并通过加载阶段的 index/header 校验。
+    if require_manifest_verified:
+        return metadata.verified
+
+    # manifest 首次写入 verified=False 时，直接校验刚写完的 HF index/shard 集合。
+    return _verify_weight_file_set(metadata.artifact_dir, metadata.weight_files)
 
 
 def find_latest_verified_production_checkpoint(
@@ -529,18 +520,8 @@ def _production_checkpoint_progress_key(metadata: ProductionCheckpointMetadata) 
 
 
 def _metadata_current_epoch_step(metadata: ProductionCheckpointMetadata) -> int:
-    # 兼容 current_epoch_step 和旧名 epoch_position_step。
-    raw_value = metadata.training_state.get("current_epoch_step", metadata.training_state.get("epoch_position_step", 0))
-    # 尝试转为 int。
-    try:
-        # value 是 epoch 内 step。
-        value = int(raw_value)
-    # 坏值视为 0。
-    except (TypeError, ValueError):
-        # 返回 0 保持排序稳定。
-        return 0
-    # step 不允许为负。
-    return max(0, value)
+    # manifest v2 已强制包含非负 current_epoch_step，可直接用于 checkpoint 进度排序。
+    return int(metadata.training_state["current_epoch_step"])
 
 
 def prune_previous_verified_epoch_checkpoints(output_dir: str | Path, *, keep: ProductionCheckpointMetadata) -> tuple[
@@ -734,20 +715,122 @@ def _load_manifest_payload(manifest_path: Path) -> dict[str, Any]:
         # 非 list 无法稳定解析相对路径。
         raise ValueError(f"{manifest_path}: weight_files must be a list")
 
+    # training_state 必须是对象，并包含当前 schema 的明确 resume 位置。
+    _validate_training_state(
+        payload.get("training_state"),
+        context=f"{manifest_path}: training_state",
+    )
+
+    # tokenizer metadata 必须保持对象结构，避免加载后 dict(...) 产生歧义。
+    if not isinstance(payload.get("tokenizer"), dict):
+        raise ValueError(f"{manifest_path}: tokenizer must be an object")
+
     # 返回校验后的 payload。
     return payload
 
 
-def _manifest_files_exist(artifact_dir: Path, weight_files: Iterable[Any]) -> bool:
-    # 逐个检查 manifest 中列出的权重文件。
+def _validate_training_state(training_state: Any, *, context: str) -> None:
+    # v2 训练状态必须是 JSON object，且明确记录 epoch 内 step。
+    if not isinstance(training_state, dict):
+        raise ValueError(f"{context} must be an object")
+    if "current_epoch_step" not in training_state:
+        raise ValueError(f"{context} must contain current_epoch_step")
+
+    # current_epoch_step 必须是可精确解释的非负整数。
+    try:
+        current_epoch_step = int(training_state["current_epoch_step"])
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{context}.current_epoch_step must be an integer") from exc
+    if current_epoch_step < 0:
+        raise ValueError(f"{context}.current_epoch_step cannot be negative")
+
+
+def _resolve_manifest_weight_files(
+        artifact_dir: Path,
+        weight_files: Iterable[Any],
+) -> tuple[Path, ...]:
+    # artifact_root 是路径边界检查使用的绝对目录。
+    artifact_root = artifact_dir.resolve()
+    resolved_files: list[Path] = []
+    seen: set[Path] = set()
+
     for item in weight_files:
-        # path 是 artifact_dir 下的相对文件路径。
-        path = artifact_dir / Path(str(item))
-        # 文件必须存在且是普通文件。
-        if not path.exists() or not path.is_file():
-            # 任一缺失都表示 manifest 未验证。
+        # manifest 只保存可迁移的相对路径，不接受空值或绝对路径。
+        raw_path = Path(str(item))
+        if not str(item) or raw_path.is_absolute():
+            raise ValueError(f"manifest weight file must be a relative path: {item!r}")
+
+        # resolve 后必须仍位于 artifact 根目录内，阻止 .. 穿越。
+        resolved_path = (artifact_root / raw_path).resolve()
+        try:
+            resolved_path.relative_to(artifact_root)
+        except ValueError as exc:
+            raise ValueError(f"manifest weight file escapes artifact directory: {item!r}") from exc
+        if resolved_path in seen:
+            raise ValueError(f"manifest contains duplicate weight file: {item!r}")
+
+        seen.add(resolved_path)
+        resolved_files.append(resolved_path)
+
+    return tuple(resolved_files)
+
+
+def _verify_weight_file_set(artifact_dir: Path, weight_files: Iterable[Path]) -> bool:
+    # 生产模型必须由 model.safetensors.index.json 和其引用的 shard 构成；optimizer index 可并列存在。
+    files = tuple(Path(path).resolve() for path in weight_files)
+    if not files:
+        return False
+
+    artifact_root = artifact_dir.resolve()
+    listed_files = set(files)
+    index_files = tuple(path for path in files if path.name.endswith(".safetensors.index.json"))
+    shard_files = {path for path in files if path.suffix == ".safetensors"}
+    if artifact_root / "model.safetensors.index.json" not in listed_files:
+        return False
+    if len(index_files) + len(shard_files) != len(files):
+        return False
+
+    # expected_names_by_shard 来自全部 index，用于校验 shard header 没有缺项或额外 tensor。
+    expected_names_by_shard: dict[Path, set[str]] = {}
+    try:
+        for index_path in index_files:
+            if not index_path.is_file():
+                return False
+
+            index_payload = json.loads(index_path.read_text(encoding="utf-8"))
+            weight_map = index_payload.get("weight_map")
+            if not isinstance(weight_map, dict) or not weight_map:
+                return False
+
+            for tensor_name, raw_shard_name in weight_map.items():
+                if not isinstance(tensor_name, str) or not tensor_name:
+                    return False
+
+                # index 内的 shard 路径也必须保持在 artifact 目录，并且显式列入 manifest。
+                shard_path = _resolve_manifest_weight_files(artifact_root, (raw_shard_name,))[0]
+                if shard_path not in shard_files:
+                    return False
+                expected_names_by_shard.setdefault(shard_path, set()).add(tensor_name)
+
+        # manifest 不允许列出没有被任何 index 引用的孤立 shard。
+        if set(expected_names_by_shard) != shard_files:
             return False
-    # 全部文件存在。
+
+        for shard_path, expected_names in expected_names_by_shard.items():
+            if not shard_path.is_file():
+                return False
+
+            # safe_open 只解析 header；逐项 get_slice 校验 offset/shape/dtype 元数据，不读取完整 tensor。
+            with safe_open(str(shard_path), framework="pt", device="cpu") as handle:
+                if set(handle.keys()) != expected_names:
+                    return False
+                for tensor_name in expected_names:
+                    tensor_slice = handle.get_slice(tensor_name)
+                    tensor_slice.get_shape()
+                    tensor_slice.get_dtype()
+    except (OSError, UnicodeError, TypeError, ValueError, SafetensorError):
+        return False
+
     return True
 
 

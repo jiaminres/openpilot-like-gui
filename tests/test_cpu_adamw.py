@@ -318,16 +318,23 @@ def test_cpu_adamw_default_disables_extra_gradient_finite_scan():
   assert config.validate_gradients is False
 
 
-def test_cpu_adamw_state_dict_roundtrip():
+def test_cpu_adamw_restores_checkpoint_views_and_step_in_place():
   model = SingleParameterModel()
   store = CpuMasterParameterStore.from_model(model, dtype=torch.float32)
   optimizer = CpuAdamWStateStore(store, ["weight"])
   optimizer.apply_gradients({"weight": torch.ones(2, 2)})
-  state = optimizer.state_dict()
+  saved_views = {
+    name: tensor.clone()
+    for name, tensor in optimizer.state_tensor_views().items()
+  }
 
   restored = CpuAdamWStateStore(store, ["weight"])
-  restored.load_state_dict(state)
+  restored_views = restored.state_tensor_views()
+  for name, tensor in saved_views.items():
+    restored_views[name].copy_(tensor)
+  restored.restore_step(optimizer.step)
 
   assert restored.step == optimizer.step
   assert restored.state_tensor_count == 2
   assert restored.state_numel == 8
+  assert all(torch.equal(restored_views[name], tensor) for name, tensor in saved_views.items())

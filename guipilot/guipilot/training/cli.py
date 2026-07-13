@@ -54,6 +54,15 @@ LOG = logging.getLogger("guipilot.training")
 _CLI_LOG_HANDLER_MARKER = "_guipilot_training_cli_handler"
 
 
+class _CurrentStdoutHandler(logging.StreamHandler):
+    """每次 emit 都解析当前 sys.stdout，兼容 GUI/pytest 动态重定向。"""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        # pytest capsys 和 GUI 子进程包装器会替换并关闭旧 stdout，不能长期持有首次配置时的对象。
+        self.stream = sys.stdout
+        super().emit(record)
+
+
 class _ChineseTrainingLogFormatter(logging.Formatter):
     """把标准日志级别显示为中文，同时保留 LogRecord 的原始级别信息。"""
 
@@ -83,8 +92,8 @@ def _configure_training_logging(*, debug: bool = False) -> None:
             # 关闭 handler 释放对旧 stdout 的引用。
             handler.close()
 
-    # 新 handler 绑定当前 sys.stdout，保证 GUI 捕获的是本次子进程输出。
-    handler = logging.StreamHandler(sys.stdout)
+    # handler 在每次 emit 时读取当前 stdout，避免重定向对象关闭后继续写旧 stream。
+    handler = _CurrentStdoutHandler()
 
     # 标记 handler 来源，下一次重配日志时可以精准清理。
     setattr(handler, _CLI_LOG_HANDLER_MARKER, True)
@@ -118,23 +127,6 @@ def _format_loss_summary(loss_segments: tuple[tuple[float, ...], ...]) -> str:
         f"末步：{flat[-1]:.6f}，"
         f"最低：{min(flat):.6f}，"
         f"最高：{max(flat):.6f}"
-    )
-
-
-def _format_loss_segment_summary(index: int, losses: tuple[float, ...]) -> str:
-    # 每个固定保存 segment 输出一条短摘要，方便判断保存前后 loss 走势。
-    if not losses:
-        return f"分段：{index}，步数：0"
-    # values 转成 float list，保证格式化时不携带 tensor 或 numpy 标量类型。
-    values = [float(loss) for loss in losses]
-    # 返回当前 segment 的首尾和范围，用于定位某个保存区间的 loss 波动。
-    return (
-        f"分段：{index}，"
-        f"步数：{len(values)}，"
-        f"首步：{values[0]:.6f}，"
-        f"末步：{values[-1]:.6f}，"
-        f"最低：{min(values):.6f}，"
-        f"最高：{max(values):.6f}"
     )
 
 
@@ -499,22 +491,13 @@ def _run_qwen_production_session_train_locked(config: TrainingRuntimeConfig) -> 
         config=config,
     )
 
-    # 记录监督策略，便于复盘训练数据筛选口径。
+    # 汇总训练数据口径和规模，避免三个机器字段分散刷屏。
     LOG.info(
-        "训练监督策略：%s | [qwen_production_supervision_policy=%s]",
+        "训练数据准备完成 | 监督策略：%s | 样本数：%d | 每轮步数：%d",
         config.supervision_policy,
-        config.supervision_policy,
-    )
-
-    # 记录样本数量，确认 session 数据构造规模。
-    LOG.info(
-        "训练样本数：%d | [qwen_production_sample_count=%d]",
         len(cycler.samples),
-        len(cycler.samples),
+        epoch_steps,
     )
-
-    # 记录每轮 epoch 的 step 数，供 resume 和进度条对齐。
-    LOG.info("每轮训练步数：%d | [qwen_production_epoch_steps=%d]", epoch_steps, epoch_steps)
 
     # 从已验证 artifact 读取已完成 epoch 和当前 epoch 内真实 batch step；原生目录返回 (0, 0)。
     completed_epochs, resume_epoch_step = _resume_epoch_position_from_artifact(resume_artifact)
@@ -624,49 +607,40 @@ def _run_qwen_production_session_train_locked(config: TrainingRuntimeConfig) -> 
 
     # total_steps<=0 表示目标 epoch 已完成或 max_steps/planned_steps 没有剩余训练。
     if total_steps <= 0:
-        # 输出 session 目录，确认本次 noop 对应的数据源。
-        LOG.info("训练会话目录：%s", [str(path) for path in config.session_dirs])
-        # 输出 resume artifact 路径，没有 resume 时为 None。
+        # 汇总当前数据来源和样本规模，说明本次空运行对应的数据集。
         LOG.info(
-            "恢复检查点：%s",
+            "训练数据 | 会话目录：%s | 监督策略：%s | 样本数：%d | 每轮步数：%d",
+            [str(path) for path in config.session_dirs],
+            config.supervision_policy,
+            len(cycler.samples),
+            epoch_steps,
+        )
+
+        # 汇总恢复位置；行尾机器标签继续兼容 GUI 和既有自动化检查。
+        LOG.info(
+            "恢复进度 | 检查点：%s | 已完成轮次：%d | 当前轮内步数：%d | "
+            "[qwen_production_resume_completed_epochs=%d] "
+            "[qwen_production_resume_epoch_step=%d]",
             None if resume_artifact is None else resume_artifact.artifact_dir,
-        )
-        # 输出已完成 epoch，用于解释为什么无需训练。
-        LOG.info(
-            "已完成轮次：%d | [qwen_production_resume_completed_epochs=%d]",
             completed_epochs,
-            completed_epochs,
-        )
-        # 输出当前 epoch 内位置，用于解释 resume 进度。
-        LOG.info(
-            "当前轮内步数：%d | [qwen_production_resume_epoch_step=%d]",
             resume_epoch_step,
+            completed_epochs,
             resume_epoch_step,
         )
-        # 输出用户请求目标 epoch。
+
+        # 汇总目标与关键训练配置，便于判断为什么本次没有待执行步骤。
         LOG.info(
-            "目标训练轮数：%d | [qwen_production_target_epochs=%d]",
+            "训练计划 | 目标轮数：%d | 本次步数：0 | 保存间隔：%d 步 | LoRA 秩：%d | "
+            "KV 缓存块：%d Token | [qwen_production_target_epochs=%d] "
+            "[qwen_production_continuous_cache_block_size_tokens=%d]",
             config.target_epochs,
-            config.target_epochs,
-        )
-        # 输出监督策略，保证 noop 日志仍记录数据口径。
-        LOG.info("监督策略：%s", config.supervision_policy)
-        # 输出样本数，保证 noop 日志仍记录数据规模。
-        LOG.info("训练样本数：%d", len(cycler.samples))
-        # 输出 epoch_steps，便于核对 completed_epochs 折算。
-        LOG.info("每轮训练步数：%d", epoch_steps)
-        # 输出固定保存间隔，保证 noop 日志包含 checkpoint 配置。
-        LOG.info("完整检查点保存间隔：%d 步", config.full_save_interval_steps)
-        # 输出 LoRA rank，保证 noop 日志包含训练参数规模。
-        LOG.info("LoRA 秩：%d", config.lora_rank)
-        # 输出 KV block 粒度，保证 noop 日志包含 cache 配置。
-        LOG.info(
-            "KV 缓存块大小：%d Token | [qwen_production_continuous_cache_block_size_tokens=%d]",
+            config.full_save_interval_steps,
+            config.lora_rank,
             config.continuous_cache_block_size_tokens,
+            config.target_epochs,
             config.continuous_cache_block_size_tokens,
         )
-        # 明确本次请求训练步数为 0。
-        LOG.info("本次训练步数：0")
+
         # 当目标 epoch 已完成时给出明确提示。
         if completed_epochs >= config.target_epochs:
             LOG.info(
@@ -719,74 +693,56 @@ def _run_qwen_production_session_train_locked(config: TrainingRuntimeConfig) -> 
     # debug profile 开启时直接输出启动加训练总耗时。
     if profile_enabled:
         LOG.debug("训练计时 | 阶段：启动与训练总计 | 耗时：%.3f 秒", time.perf_counter() - profile_start)
-    # 输出实际参与训练的 session 目录。
-    LOG.info("训练会话目录：%s", [str(path) for path in config.session_dirs])
-    # 输出 resume artifact 路径。
+
+    # 汇总实际训练数据，便于核对本次运行的数据来源和规模。
     LOG.info(
-        "恢复检查点：%s",
+        "训练数据 | 会话目录：%s | 监督策略：%s | 样本数：%d | 每轮步数：%d",
+        [str(path) for path in config.session_dirs],
+        config.supervision_policy,
+        len(cycler.samples),
+        epoch_steps,
+    )
+
+    # 汇总训练开始前的恢复位置；机器标签用于兼容既有自动化检查。
+    LOG.info(
+        "恢复进度 | 检查点：%s | 已完成轮次：%d | 当前轮内步数：%d | "
+        "[qwen_production_resume_completed_epochs=%d] [qwen_production_resume_epoch_step=%d]",
         None if resume_artifact is None else resume_artifact.artifact_dir,
-    )
-    # 输出训练开始前已完成 epoch。
-    LOG.info(
-        "训练开始前已完成轮次：%d | [qwen_production_resume_completed_epochs=%d]",
         completed_epochs,
-        completed_epochs,
-    )
-    # 输出训练开始前 epoch 内位置。
-    LOG.info(
-        "训练开始前轮内步数：%d | [qwen_production_resume_epoch_step=%d]",
         resume_epoch_step,
+        completed_epochs,
         resume_epoch_step,
     )
-    # 输出目标 epoch。
+
+    # 汇总本次执行计划和核心训练配置。
     LOG.info(
-        "目标训练轮数：%d | [qwen_production_target_epochs=%d]",
+        "训练计划 | 目标轮数：%d | 本次步数：%d | 保存间隔：%d 步 | LoRA 秩：%d | "
+        "KV 缓存块：%d Token | [qwen_production_target_epochs=%d] "
+        "[qwen_production_continuous_cache_block_size_tokens=%d]",
         config.target_epochs,
-        config.target_epochs,
-    )
-    # 输出监督策略。
-    LOG.info("监督策略：%s", config.supervision_policy)
-    # 输出样本数量。
-    LOG.info("训练样本数：%d", len(cycler.samples))
-    # 输出 epoch step 数。
-    LOG.info("每轮训练步数：%d", epoch_steps)
-    # 输出固定保存间隔。
-    LOG.info("完整检查点保存间隔：%d 步", config.full_save_interval_steps)
-    # 输出 LoRA rank。
-    LOG.info("LoRA 秩：%d", config.lora_rank)
-    # 输出 continuous cache block 粒度。
-    LOG.info(
-        "KV 缓存块大小：%d Token | [qwen_production_continuous_cache_block_size_tokens=%d]",
+        total_steps,
+        config.full_save_interval_steps,
+        config.lora_rank,
         config.continuous_cache_block_size_tokens,
+        config.target_epochs,
         config.continuous_cache_block_size_tokens,
     )
-    # 输出本次实际请求训练 step 数。
-    LOG.info("本次训练步数：%d", total_steps)
-    # 输出 schedule 切出的 step segment 数。
-    LOG.info("训练分段数：%d", len(result.step_results))
-    # 输出 metrics JSONL 路径。
-    LOG.info("训练指标文件：%s", result.metrics_path)
-    # 输出本次保存出的 artifact 目录列表。
+
+    # 汇总指标文件和本次生成的 checkpoint，并保留原机器标签供 GUI 解析。
     artifact_paths = [str(item.artifact_dir) for item in saved_artifacts]
-    LOG.info(
-        "本次保存的训练检查点：%s | [qwen_production_saved_artifacts=%s]",
-        artifact_paths,
-        artifact_paths,
-    )
-    # 输出 artifact 校验结果列表。
     artifact_verified = [item.verified for item in saved_artifacts]
+    LOG.info("训练指标文件 | 路径：%s", result.metrics_path)
     LOG.info(
-        "训练检查点校验结果：%s | [qwen_production_saved_artifacts_verified=%s]",
+        "训练检查点汇总 | 目录：%s | 校验结果：%s | "
+        "[qwen_production_saved_artifacts=%s] [qwen_production_saved_artifacts_verified=%s]",
+        artifact_paths,
         artifact_verified,
+        artifact_paths,
         artifact_verified,
     )
-    # 输出全局 loss 摘要。
+
+    # 输出全局 loss 摘要和训练成功标记。
     LOG.info("损失摘要 | %s", _format_loss_summary(result.losses_by_step_segment))
-    # 逐 segment 输出 loss 摘要，便于定位某个保存周期。
-    for segment_index, segment_losses in enumerate(result.losses_by_step_segment):
-        # 每个 segment 一条日志，避免长列表刷屏。
-        LOG.info("分段损失 | %s", _format_loss_segment_summary(segment_index, segment_losses))
-    # 输出训练成功结束标记。
     LOG.info("训练完成 | [qwen_production_session_train=ok]")
     # 成功完成生产训练，返回 0。
     return 0

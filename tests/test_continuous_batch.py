@@ -49,6 +49,34 @@ def test_continuous_batch_plan_uses_shared_base_and_private_suffix_blocks():
   assert [sample.base_state_id for sample in plan.samples] == ["base-0", "base-0", "base-0"]
 
 
+def test_full_attention_kv_pool_rolls_back_allocator_when_block_clear_fails(monkeypatch):
+  pool = FullAttentionKVBlockPool(
+    FullAttentionKVCacheSpec(
+      layer_count=1,
+      block_count=2,
+      block_size_tokens=2,
+      kv_heads=1,
+      head_dim=2,
+      dtype=torch.float32,
+      device="cpu",
+    )
+  )
+  original_index_fill = torch.Tensor.index_fill_
+
+  def fail_pool_clear(tensor, dim, index, value):
+    if tensor.data_ptr() == pool.keys.data_ptr():
+      raise RuntimeError("clear failed")
+    return original_index_fill(tensor, dim, index, value)
+
+  monkeypatch.setattr(torch.Tensor, "index_fill_", fail_pool_clear)
+
+  with pytest.raises(RuntimeError, match="clear failed"):
+    pool.allocate(1)
+
+  assert pool.free_block_count == 2
+  assert pool.allocated_block_count == 0
+
+
 def test_continuous_batch_plan_rejects_cross_sample_working_block_overlap():
   base = BaseKVState(state_id="base-0", context_token_count=2)
   plan = build_continuous_batch_plan(
@@ -313,6 +341,30 @@ def test_full_attention_kv_block_pool_rejects_unallocated_blocks():
     pool.layer_block_view(layer_index=0, block_id=0)
   with pytest.raises(RuntimeError, match="exhausted"):
     pool.allocate(2)
+
+
+def test_full_attention_kv_block_pool_rejects_duplicate_ids_without_partial_release():
+  pool = FullAttentionKVBlockPool(
+    FullAttentionKVCacheSpec(
+      layer_count=1,
+      block_count=2,
+      block_size_tokens=2,
+      kv_heads=1,
+      head_dim=4,
+      dtype=torch.float32,
+      device="cpu",
+    )
+  )
+  blocks = pool.allocate(2)
+
+  with pytest.raises(ValueError, match="duplicate"):
+    pool.release((blocks[0], blocks[0]))
+  with pytest.raises(ValueError, match="duplicate"):
+    pool.validate_block_table((blocks[0], blocks[0]))
+
+  assert pool.allocated_block_count == 2
+  assert pool.free_block_count == 0
+  pool.release(blocks)
 
 
 def test_full_attention_kv_block_pool_rejects_sequence_over_block_capacity():
@@ -582,8 +634,8 @@ def test_qwen_continuous_cache_adapter_snapshots_and_restores_linear_states():
 
   adapter.restore_layers(snapshot)
 
-  assert linear_store.conv_states.data_ptr() != conv_data_ptr_before_restore
-  assert linear_store.recurrent_states.data_ptr() != recurrent_data_ptr_before_restore
+  assert linear_store.conv_states.data_ptr() == conv_data_ptr_before_restore
+  assert linear_store.recurrent_states.data_ptr() == recurrent_data_ptr_before_restore
   assert adapter.has_previous_state(0) is True
   assert torch.equal(adapter.layers[0].conv_states, torch.zeros((1, 6, 4), dtype=torch.bfloat16))
   assert torch.equal(adapter.layers[0].recurrent_states, torch.zeros((1, 3, 5, 7)))

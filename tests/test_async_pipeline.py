@@ -37,6 +37,24 @@ class CountingReadyEvent:
     self.wait_count += 1
 
 
+class FailingReadyEvent:
+  def wait(self):
+    raise RuntimeError("reuse event failed")
+
+
+class TwoParameterSource(nn.Module):
+  def __init__(self):
+    super().__init__()
+    self.weight = nn.Parameter(torch.ones((2, 2)))
+    self.bias = nn.Parameter(torch.ones((2,)))
+
+
+class WeightOnlyTarget(nn.Module):
+  def __init__(self):
+    super().__init__()
+    self.weight = nn.Parameter(torch.zeros((2, 2)))
+
+
 def test_layer_parameter_slot_pool_enforces_lifecycle_and_recycles():
   pool = LayerParameterSlotPool(bucket_slot_count=1)
 
@@ -247,6 +265,67 @@ def test_layer_parameter_transfer_pool_waits_for_reuse_event_before_h2d():
   assert second.slot.slot_id == first.slot.slot_id
   assert event.wait_count == 1
   assert torch.equal(target.model.language_model.layers[1].weight.detach(), torch.full((2, 2), 9.0))
+
+
+def test_layer_parameter_transfer_pool_returns_slot_when_reuse_wait_fails():
+  source = FakeWrappedQwen()
+  target = FakeWrappedQwen()
+  store = CpuMasterParameterStore.from_model(source, dtype=torch.float32)
+  bucket_index = store.bucket_indices_for_layers([0])[0]
+  pool = LayerParameterTransferPool(
+    target,
+    bucket_slot_count=1,
+    max_bucket_bytes=64,
+    device="cpu",
+  )
+
+  first = pool.load_bucket(store, bucket_index=bucket_index)
+  pool.wait_ready(first)
+  pool.release_loaded_slot(first.slot.slot_id, reuse_ready_event=FailingReadyEvent())
+
+  with pytest.raises(RuntimeError, match="reuse event failed"):
+    pool.load_bucket(store, bucket_index=bucket_index)
+
+  assert pool.free_parameter_slots == 1
+  recovered = pool.load_bucket(store, bucket_index=bucket_index)
+  assert recovered.slot.status == LayerSlotStatus.READY
+
+
+def test_layer_parameter_transfer_pool_binding_failure_is_atomic():
+  source = TwoParameterSource()
+  target = WeightOnlyTarget()
+  original_weight = target.weight
+  original_data_ptr = target.weight.data_ptr()
+  store = CpuMasterParameterStore.from_model(source, dtype=torch.float32)
+  pool = LayerParameterTransferPool(
+    target,
+    bucket_slot_count=1,
+    max_bucket_bytes=64,
+    device="cpu",
+  )
+
+  with pytest.raises(KeyError, match="bias"):
+    pool.load_bucket(store, bucket_index=0)
+
+  assert target.weight is original_weight
+  assert target.weight.data_ptr() == original_data_ptr
+  assert pool.free_parameter_slots == 1
+
+
+def test_layer_parameter_transfer_pool_close_releases_storage_references():
+  pool = LayerParameterTransferPool(
+    FakeWrappedQwen(),
+    bucket_slot_count=2,
+    max_bucket_bytes=64,
+    device="cpu",
+  )
+
+  pool.close()
+  pool.close()
+
+  assert pool._slot_storage == ()
+  assert pool._slot_storage_base is None
+  assert pool.staging_buffer is None
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for pinned direct H2D transfer")

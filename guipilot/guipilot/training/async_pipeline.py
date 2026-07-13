@@ -10,7 +10,6 @@ from typing import Protocol
 import torch
 from torch import nn
 
-from guipilot.training.layers import parameter_layer_index
 from guipilot.training.parameter_store import ParameterBucketTensorSpec
 
 
@@ -486,6 +485,9 @@ class LayerParameterTransferPool:
         # _slot_specs 记录每个已加载 slot 内参数 view 的规格。
         self._slot_specs: dict[int, tuple[StagedTensorSpec, ...]] = {}
 
+        # _closed 保证 transfer pool 的显存和 pinned storage 只释放一次。
+        self._closed = False
+
     @property
     def free_parameter_slots(self) -> int:
         # 返回可用于新 H2D 的参数 slot 数。
@@ -522,12 +524,15 @@ class LayerParameterTransferPool:
 
         # acquire 一个参数 bucket slot，并标记为 H2D_PENDING。
         slot = self.slot_pool.acquire_for_h2d(layer_index=layer_index, block=block)
-        # 如果该 slot 上次复用还挂着事件，则先等待事件完成。
-        self._wait_slot_reuse_event(slot.slot_id)
-        # storage 是目标设备上的 flat uint8 bucket slot，形状 [max_bucket_bytes]。
-        storage = self._slot_storage[slot.slot_id]
+        # copy 返回前保持 None；提交成功后异常清理必须等待 event 并归还 staging slot。
+        ready_event: ReadyEvent | None = None
+        staging_slot_id: int | None = None
         # 出错时必须释放 slot，避免 ring 死锁。
         try:
+            # 如果该 slot 上次复用还挂着事件，则先等待事件完成；失败也由本 try 归还参数 slot。
+            self._wait_slot_reuse_event(slot.slot_id)
+            # storage 是目标设备上的 flat uint8 bucket slot，形状 [max_bucket_bytes]。
+            storage = self._slot_storage[slot.slot_id]
             # 发起 CPU->device copy，可能走 direct pinned H2D 或 staging H2D。
             ready_event, staged_count, direct_count, staging_slot_id = self._copy_tensors_to_slot(
                 slot.slot_id,
@@ -556,8 +561,10 @@ class LayerParameterTransferPool:
                 staging_slot_id=staging_slot_id,
             )
         # 任何部分 copy 异常都要释放参数 bucket slot。
-        except Exception:
-            # 部分 copy 后 slot 内容不可信；直接归还，避免测试和训练死锁。
+        except BaseException:
+            # copy 已提交后必须先等 H2D 完成并归还 staging，不能让新请求覆盖仍在传输的 storage。
+            self._abort_failed_transfer(slot.slot_id, ready_event, staging_slot_id)
+            self._slot_specs.pop(slot.slot_id, None)
             self.release_loaded_slot(slot.slot_id, allow_h2d_pending=True)
             # 保留原异常。
             raise
@@ -595,12 +602,15 @@ class LayerParameterTransferPool:
         layer_index = int(bucket.layer_indices[0]) if bucket.layer_indices else None
         # acquire 一个参数 bucket slot，并标记为 H2D_PENDING。
         slot = self.slot_pool.acquire_for_h2d(layer_index=layer_index, block=block)
-        # 复用 slot 前等待上一次 kernel/reuse event 完成。
-        self._wait_slot_reuse_event(slot.slot_id)
-        # storage 是目标设备上的 flat uint8 bucket slot。
-        storage = self._slot_storage[slot.slot_id]
+        # copy 返回前保持 None；mark/bind 异常时需要按真实异步状态收尾。
+        ready_event: ReadyEvent | None = None
+        staging_slot_id: int | None = None
         # 出错时释放 slot。
         try:
+            # 复用 slot 前等待上一次 kernel/reuse event 完成；等待失败也必须归还参数 slot。
+            self._wait_slot_reuse_event(slot.slot_id)
+            # storage 是目标设备上的 flat uint8 bucket slot。
+            storage = self._slot_storage[slot.slot_id]
             # 从 CPU 连续 bucket storage 到 GPU slot 进行整段 H2D。
             ready_event, staged_count, direct_count, staging_slot_id = self._copy_bucket_storage_to_slot(
                 slot.slot_id,
@@ -629,8 +639,10 @@ class LayerParameterTransferPool:
                 staging_slot_id=staging_slot_id,
                 bucket_index=bucket_index,
             )
-        except Exception:
-            # 异常时释放 slot，避免 ring 泄漏。
+        except BaseException:
+            # 等待可能已提交的 H2D，再归还 staging/参数 slot，避免异步覆盖和 staging 泄漏。
+            self._abort_failed_transfer(slot.slot_id, ready_event, staging_slot_id)
+            self._slot_specs.pop(slot.slot_id, None)
             self.release_loaded_slot(slot.slot_id, allow_h2d_pending=True)
             raise
 
@@ -639,14 +651,24 @@ class LayerParameterTransferPool:
         specs = self._slot_specs[slot_id]
         # storage 是该 bucket slot 的目标设备 flat uint8 参数区。
         storage = self._slot_storage[slot_id]
-        # 逐参数替换模型中的 nn.Parameter。
+
+        # replacements 先完成全部路径解析、view 校验和 Parameter 构造；任一项失败时模型保持原状。
+        replacements: list[tuple[nn.Module, str, nn.Parameter]] = []
         for spec in specs:
             # _storage_view 返回按 dtype/shape 解释的参数 view。
-            _replace_model_parameter_with_view(
+            view = _storage_view(storage, spec)
+            owner, parameter_name, existing = _resolve_model_parameter_owner(
                 self.model,
                 spec.name,
-                _storage_view(storage, spec),
             )
+
+            # 新 Parameter 继承旧参数 requires_grad，并继续共享 bucket slot storage。
+            replacement = nn.Parameter(view, requires_grad=bool(existing.requires_grad))
+            replacements.append((owner, parameter_name, replacement))
+
+        # 全部 replacement 都准备完成后再提交，避免半绑定模型引用随后被回收的 slot。
+        for owner, parameter_name, replacement in replacements:
+            owner._parameters[parameter_name] = replacement
 
     def wait_ready(self, result: LayerParameterTransferResult) -> None:
         # 等待 H2D ready event 完成。
@@ -774,7 +796,9 @@ class LayerParameterTransferPool:
                 # 返回 ready event 和 copy 统计。
                 return ready_event, staged_count, direct_count, staging_slot_id
             # 异常路径释放 staging slot。
-            except Exception:
+            except BaseException:
+                # 前面的 H2D 可能已经进入专用 stream；异常清理前必须等它们停止读取 staging/slot。
+                stream.synchronize()
                 # 如果已经 acquire staging slot，需要归还。
                 if staging_slot_id is not None:
                     # 释放 staging slot。
@@ -880,7 +904,9 @@ class LayerParameterTransferPool:
                     # staging slot 需要等待 H2D 完成后释放。
                     self._register_staging_slot(slot_id, staging_slot_id, ready_event)
                 return ready_event, staged_count, direct_count, staging_slot_id
-            except Exception:
+            except BaseException:
+                # copy 后续步骤失败时，先等待已经提交到专用 stream 的 H2D，避免复用仍被读取的 storage。
+                stream.synchronize()
                 # 异常路径归还 staging slot。
                 if staging_slot_id is not None:
                     self._release_staging_slot(staging_slot_id)
@@ -931,8 +957,20 @@ class LayerParameterTransferPool:
         if result.staging_slot_id is None:
             # 无需释放。
             return
+        self._release_registered_staging_slot(
+            result.slot.slot_id,
+            result.staging_slot_id,
+            result.ready_event,
+        )
+
+    def _release_registered_staging_slot(
+            self,
+            slot_id: int,
+            staging_slot_id: int,
+            ready_event: ReadyEvent,
+    ) -> None:
         # key 必须和 register 时一致。
-        key = (result.slot.slot_id, result.staging_slot_id, id(result.ready_event))
+        key = (slot_id, staging_slot_id, id(ready_event))
         # 修改 active set 需要持锁。
         with self._staging_lock:
             # 如果 key 已被释放或不存在，直接返回。
@@ -942,7 +980,21 @@ class LayerParameterTransferPool:
             # 移除 active key。
             self._active_staging_keys.remove(key)
         # 将 staging slot 放回空闲队列。
-        self._release_staging_slot(result.staging_slot_id)
+        self._release_staging_slot(staging_slot_id)
+
+    def _abort_failed_transfer(
+            self,
+            slot_id: int,
+            ready_event: ReadyEvent | None,
+            staging_slot_id: int | None,
+    ) -> None:
+        # copy 尚未成功返回时，底层函数负责归还自己取得的 staging slot。
+        if ready_event is None:
+            return
+        # 已提交异步 copy 时先等待完成，随后才能复用 GPU 参数 slot 和 CPU staging slot。
+        ready_event.wait()
+        if staging_slot_id is not None:
+            self._release_registered_staging_slot(slot_id, staging_slot_id, ready_event)
 
     def _release_staging_slot(self, staging_slot_id: int) -> None:
         # 没有 staging 队列时无需处理。
@@ -970,6 +1022,44 @@ class LayerParameterTransferPool:
             )
         # 返回 staging buffer 的 dtype/shape view。
         return self.staging_buffer.storage[offset:end].view(spec.dtype).view(spec.shape)
+
+    def close(self) -> None:
+        # close 可由正常结束和异常 finally 重复调用。
+        if self._closed:
+            return
+
+        # H2D stream 上可能仍有已提交 copy；先同步后才能释放 staging 和 GPU ring。
+        if self.h2d_stream is not None:
+            self.h2d_stream.synchronize()
+
+        # 已释放参数 slot 可能仍带计算侧 reuse event，逐个等待后清空事件表。
+        with self._slot_reuse_lock:
+            reuse_events = tuple(self._slot_reuse_events.values())
+            self._slot_reuse_events.clear()
+        for event in reuse_events:
+            event.wait()
+
+        # manager.close() 必须先归还所有参数 slot；否则模型仍可能引用 ring 内参数。
+        busy_slots = tuple(
+            slot_id
+            for slot_id in range(self.bucket_slot_count)
+            if self.slot_pool.slot(slot_id).status not in (LayerSlotStatus.EMPTY, LayerSlotStatus.REUSABLE)
+        )
+        if busy_slots:
+            raise RuntimeError(f"Cannot close parameter transfer pool with active bucket slots: {busy_slots}")
+
+        # H2D 已同步，active staging 标记不再代表在途 DMA。
+        with self._staging_lock:
+            self._active_staging_keys.clear()
+
+        # 解除连续 GPU ring、参数 view 和 pinned staging 强引用。
+        self._slot_specs.clear()
+        self._slot_storage = ()
+        self._slot_storage_base = None
+        self.staging_buffer = None
+        self._empty_staging_slots = None
+        self.h2d_stream = None
+        self._closed = True
 
 
 def _build_staged_specs(tensors: Mapping[str, torch.Tensor]) -> tuple[StagedTensorSpec, ...]:
@@ -1051,7 +1141,10 @@ def _storage_view(storage: torch.Tensor, spec: StagedTensorSpec) -> torch.Tensor
     return storage[spec.offset_bytes:end].view(spec.dtype).view(spec.shape)
 
 
-def _replace_model_parameter_with_view(model: nn.Module, name: str, view: torch.Tensor) -> None:
+def _resolve_model_parameter_owner(
+        model: nn.Module,
+        name: str,
+) -> tuple[nn.Module, str, nn.Parameter]:
     # module 从根模型开始逐级定位参数所属子模块。
     module = model
     # 带点号的参数名需要先拆出 module path。
@@ -1072,7 +1165,8 @@ def _replace_model_parameter_with_view(model: nn.Module, name: str, view: torch.
         raise KeyError(f"{name} is not a direct parameter of {module.__class__.__name__}")
     # existing 是旧 nn.Parameter 或 None。
     existing = module._parameters[parameter_name]
-    # requires_grad 继承旧参数；旧值为 None 时默认可训练。
-    requires_grad = True if existing is None else bool(existing.requires_grad)
-    # 用目标设备 view 构造新的 nn.Parameter 并写回模块。
-    module._parameters[parameter_name] = nn.Parameter(view, requires_grad=requires_grad)
+    if existing is None:
+        raise KeyError(f"{name} is registered as an empty parameter")
+
+    # 返回参数归属模块和当前 Parameter；调用方在全部参数验证成功后统一替换。
+    return module, parameter_name, existing

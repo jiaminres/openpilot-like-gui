@@ -110,7 +110,6 @@ def test_generate_gui_action_from_prompt_passes_visual_memory_metadata():
   assert result.control_plan.controls[0].mouse_dx == 0
   assert model.memory_call_count == 5
   assert model.last_frame_indices == [[3, 4]]
-  assert model.last_dt_buckets is None
   assert model.last_history_shape == (1, 2, 12, 4, 4)
   assert model.last_pixel_values_shape == (1, 3, 2, 2)
 
@@ -181,14 +180,12 @@ class MemoryAwareScriptedLogitModel(ScriptedLogitModel):
     super().__init__(best_offsets)
     self.memory_call_count = 0
     self.last_frame_indices = None
-    self.last_dt_buckets = None
     self.last_history_shape = None
     self.last_pixel_values_shape = None
 
   def __call__(self, *, input_ids, attention_mask, logits_to_keep, history_clips, frame_indices, pixel_values):
     self.memory_call_count += 1
     self.last_frame_indices = frame_indices.detach().cpu().tolist()
-    self.last_dt_buckets = None
     self.last_history_shape = tuple(history_clips.shape)
     self.last_pixel_values_shape = tuple(pixel_values.shape)
     return super().__call__(input_ids=input_ids, attention_mask=attention_mask, logits_to_keep=logits_to_keep)

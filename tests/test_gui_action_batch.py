@@ -31,7 +31,6 @@ def test_gui_action_batch_cycler_loads_visual_memory_tensors(tmp_path):
   assert batch.history_clips.shape == (1, 2, 12, 2, 4)
   assert batch.history_clips.dtype == torch.uint8
   assert batch.frame_indices.tolist() == [[5, 6]]
-  assert batch.dt_buckets is None
   assert batch.pixel_values is not None
   assert batch.pixel_values.shape == (4, 1536)
   assert batch.pixel_values.dtype == torch.float32

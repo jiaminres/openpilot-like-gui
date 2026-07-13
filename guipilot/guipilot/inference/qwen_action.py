@@ -121,7 +121,7 @@ class QwenActionLogitsProvider:
 
   def _build_model_kwargs(self) -> dict[str, Any]:
     # reserved 是 provider 自己管理的模型参数，外部 static_model_kwargs 不能覆盖。
-    reserved = {"input_ids", "attention_mask", "logits_to_keep", "history_clips", "frame_indices", "dt_buckets"}
+    reserved = {"input_ids", "attention_mask", "logits_to_keep", "history_clips", "frame_indices"}
 
     # 检查外部 kwargs 是否试图覆盖 provider 管理参数。
     overlap = reserved.intersection(self.static_model_kwargs)

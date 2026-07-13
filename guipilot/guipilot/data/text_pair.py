@@ -77,8 +77,6 @@ class GuiTextPairBatch:
   history_clips: torch.Tensor | None = None
   # frame_indices 是历史视觉 slot 对应的原始帧序号，形状 [B, M]。
   frame_indices: torch.LongTensor | None = None
-  # dt_buckets 是旧训练器仍读取的历史时间分桶；新 session batch 固定不再生成该张量。
-  dt_buckets: torch.LongTensor | None = None
   # pixel_values 是当前 Qwen 原生图像输入，形状由 Qwen processor 决定。
   pixel_values: torch.Tensor | None = None
   # pixel_values_videos 是当前 Qwen 原生视频输入，形状由 Qwen processor 决定。
@@ -387,7 +385,6 @@ def build_continuous_suffix_batch(batch: GuiTextPairBatch) -> GuiTextPairBatch:
     target_chunk_starts=batch.target_chunk_starts,
     history_clips=suffix_history[0],
     frame_indices=suffix_history[1],
-    dt_buckets=suffix_history[2],
     pixel_values=batch.pixel_values,
     pixel_values_videos=batch.pixel_values_videos,
     image_grid_thw=batch.image_grid_thw,
@@ -474,7 +471,6 @@ def build_continuous_prefix_replay_batch(batch: GuiTextPairBatch) -> GuiTextPair
     target_chunk_starts=(0,),
     history_clips=prefix_history[0],
     frame_indices=prefix_history[1],
-    dt_buckets=prefix_history[2],
     pixel_values=None,
     pixel_values_videos=None,
     image_grid_thw=None,
@@ -605,15 +601,15 @@ def _slice_history_batch(
   start_lengths: tuple[int, ...],
   slice_lengths: tuple[int, ...],
   first_row_only: bool,
-) -> tuple[torch.Tensor | None, torch.LongTensor | None, torch.LongTensor | None]:
+) -> tuple[torch.Tensor | None, torch.LongTensor | None]:
   # 没有 history_clips 时，只允许请求 0 长度历史。
   if batch.history_clips is None:
     # 任意非 0 slice 都说明元数据和张量不一致。
     if any(int(length) > 0 for length in slice_lengths):
       # 缺少实际历史张量，不能切片。
       raise ValueError("history length metadata requires history_clips")
-    # 返回空历史张量、空帧序号和空时间分桶。
-    return None, None, None
+    # 返回空历史张量和空帧序号。
+    return None, None
   # batch_size 是输入行数 B。
   batch_size = int(batch.input_ids.shape[0])
   # start_lengths/slice_lengths 必须每行一个。
@@ -639,7 +635,7 @@ def _slice_history_batch(
   # 没有任何历史 slot 时返回空三元组。
   if max_len <= 0:
     # 调用方会跳过视觉 memory。
-    return None, None, None
+    return None, None
   # history_slots 是输入 history_clips 当前可用 slot 数 M_loaded。
   history_slots = int(batch.history_clips.shape[1])
   # 先逐行校验切片范围。
@@ -684,13 +680,7 @@ def _slice_history_batch(
       if batch.frame_indices is None
       else batch.frame_indices[0:1, relative_start : relative_start + length]
     )
-    # 旧 batch 提供 dt_buckets 时使用相同的 history slot 视图。
-    dt_buckets_view = (
-      None
-      if batch.dt_buckets is None
-      else batch.dt_buckets[0:1, relative_start : relative_start + length]
-    )
-    return clips_view, frame_indices_view, dt_buckets_view
+    return clips_view, frame_indices_view
   # clips 是输出历史视觉张量，形状 [B_out, M_out, *history_shape]。
   clips = torch.zeros(
     (len(rows), max_len, *tuple(batch.history_clips.shape[2:])),
@@ -699,15 +689,10 @@ def _slice_history_batch(
   )
   # frame_indices 输出默认为空。
   frame_indices = None
-  # dt_buckets 只为旧调用方保留，输入为空时输出也为空。
-  dt_buckets = None
   # 如果输入提供 frame_indices，则构造输出张量 [B_out, M_out]。
   if batch.frame_indices is not None:
     # padding slot 的 frame index 默认 0。
     frame_indices = torch.zeros((len(rows), max_len), dtype=batch.frame_indices.dtype, device=batch.frame_indices.device)
-  # 旧 batch 提供 dt_buckets 时创建对应输出张量。
-  if batch.dt_buckets is not None:
-    dt_buckets = torch.zeros((len(rows), max_len), dtype=batch.dt_buckets.dtype, device=batch.dt_buckets.device)
   # 逐行把请求的历史 slice 拷贝到输出张量。
   for output_row, source_row in enumerate(rows):
     # start 是全局历史起点。
@@ -728,11 +713,8 @@ def _slice_history_batch(
     if frame_indices is not None and batch.frame_indices is not None:
       # frame_indices 切片形状 [length]。
       frame_indices[output_row, :length].copy_(batch.frame_indices[source_row, relative_start : relative_start + length])
-    # 旧 dt_buckets 使用与视觉 slot 相同的切片范围。
-    if dt_buckets is not None and batch.dt_buckets is not None:
-      dt_buckets[output_row, :length].copy_(batch.dt_buckets[source_row, relative_start : relative_start + length])
-  # 返回连续内存布局的 history clips、帧序号和旧时间分桶。
-  return clips.contiguous(), frame_indices, dt_buckets
+  # 返回连续内存布局的 history clips 和对应帧序号。
+  return clips.contiguous(), frame_indices
 
 
 def _validate_token_ids(token_ids: Sequence[int], *, field_name: str) -> tuple[int, ...]:

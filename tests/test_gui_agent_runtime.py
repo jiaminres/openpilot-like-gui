@@ -46,7 +46,6 @@ def test_gui_agent_runtime_runs_two_online_steps_and_updates_action_history():
   assert second.events == ("MOVE dx=4 dy=0 duration=50ms",)
   assert model.last_history_shape == [1, 2, 12, 4, 8]
   assert model.last_frame_indices == [[0, 1]]
-  assert model.last_dt_buckets is None
 
 
 def test_gui_agent_runtime_can_disable_action_history():
@@ -74,14 +73,12 @@ class ScriptedRuntimeModel:
     self.call_index = 0
     self.last_history_shape = None
     self.last_frame_indices = None
-    self.last_dt_buckets = None
 
   def __call__(self, *, input_ids, attention_mask, logits_to_keep, history_clips, frame_indices):
     assert logits_to_keep == 1
     assert attention_mask.shape == input_ids.shape
     self.last_history_shape = list(history_clips.shape)
     self.last_frame_indices = frame_indices.detach().cpu().tolist()
-    self.last_dt_buckets = None
     logits = torch.full((1, 1, FINAL_VOCAB_SIZE), -1000.0, dtype=torch.float32)
     logits[0, 0, gui_token_id(self.best_offsets[self.call_index])] = 10.0
     self.call_index += 1

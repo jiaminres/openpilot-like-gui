@@ -115,7 +115,6 @@ def main(argv: list[str] | None = None) -> int:
     "model_call_count": handle.call_count,
     "last_history_shape": handle.last_history_shape,
     "last_frame_indices": handle.last_frame_indices,
-    "last_dt_buckets": handle.last_dt_buckets,
     "eval_gate": None if eval_gate is None else eval_gate.to_json_dict(),
   }
   if args.json_output:

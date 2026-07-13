@@ -50,11 +50,6 @@ class RuntimeModelHandle:
     # 测试用：查看最近一次传入模型的 frame_indices。
     return getattr(self.model, "last_frame_indices", None)
 
-  @property
-  def last_dt_buckets(self):
-    # 测试用：查看最近一次传入模型的 dt_buckets。
-    return getattr(self.model, "last_dt_buckets", None)
-
   def close(self) -> None:
     # 生产模型持有 resident manager，需要显式 close；脚本模型没有 close 时直接跳过。
     close = getattr(self.model, "close", None)
@@ -112,7 +107,6 @@ class ScriptedRuntimeModel:
     # 以下 last_* 字段仅供测试确认 runtime 是否传递了视觉 memory side metadata。
     self.last_history_shape = None
     self.last_frame_indices = None
-    self.last_dt_buckets = None
 
   @property
   def call_count(self) -> int:
@@ -131,7 +125,6 @@ class ScriptedRuntimeModel:
     # 记录传入的视觉历史和 side metadata，供测试断言。
     self.last_history_shape = list(history_clips.shape)
     self.last_frame_indices = frame_indices.detach().cpu().tolist()
-    self.last_dt_buckets = None
 
     # logits 形状为 [B=1, logits_to_keep=1, vocab]，默认全低分。
     logits = torch.full((1, 1, FINAL_VOCAB_SIZE), -1000.0, dtype=torch.float32, device=input_ids.device)
@@ -173,7 +166,6 @@ class GuiVLARuntimeModel:
     # last_* 字段记录最近一次调用的视觉 metadata。
     self.last_history_shape = None
     self.last_frame_indices = None
-    self.last_dt_buckets = None
 
     # _closed 防止 close 后继续使用已释放 resident manager。
     self._closed = False
@@ -215,10 +207,8 @@ class GuiVLARuntimeModel:
     # 读取并记录视觉历史 side metadata；真实 forward 仍通过 kwargs 原样传入。
     history_clips = kwargs.get("history_clips")
     frame_indices = kwargs.get("frame_indices")
-    dt_buckets = kwargs.get("dt_buckets")
     self.last_history_shape = list(history_clips.shape) if history_clips is not None else None
     self.last_frame_indices = frame_indices.detach().cpu().tolist() if frame_indices is not None else None
-    self.last_dt_buckets = dt_buckets.detach().cpu().tolist() if dt_buckets is not None else None
 
     # GuiVLAModel.forward 通过 resident_controller 按需加载/释放主干层。
     return self.model(

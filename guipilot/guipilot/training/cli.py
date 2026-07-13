@@ -484,8 +484,20 @@ def _run_qwen_production_session_train_locked(config: TrainingRuntimeConfig) -> 
     # metrics_path 是 GUI/CLI 读取训练过程指标的 JSONL 文件。
     metrics_path = config.metrics_jsonl or config.output_dir / "qwen-production-session-metrics.jsonl"
 
-    # epoch_steps 是按 micro batch 遍历一轮样本需要的 step 数。
-    epoch_steps = (len(cycler.samples) + config.sequence.micro_batch_size - 1) // config.sequence.micro_batch_size
+    # epoch_steps 来自 compact/session 分段后的真实 batch 计划，短 batch 也各占一个 step。
+    epoch_steps = cycler.epoch_step_count
+
+    # resume 只能恢复到完全相同的数据、token、batch 分段和训练结构，避免 cursor 或参数静默错位。
+    _validate_production_resume_training_state(
+        # resume_artifact 为 None 表示原生模型目录，校验函数会按从 0 训练处理。
+        resume_artifact,
+        # dataset_fingerprint 精确绑定样本内容、顺序、图像版本和分段 batch 计划。
+        dataset_fingerprint=cycler.dataset_fingerprint,
+        # epoch_steps 使用当前真实 batch 计划，用于拒绝旧 checkpoint 的轮内坐标。
+        epoch_steps=epoch_steps,
+        # config 提供会影响样本、参数形状和更新边界的生产训练配置。
+        config=config,
+    )
 
     # 记录监督策略，便于复盘训练数据筛选口径。
     LOG.info(
@@ -504,32 +516,11 @@ def _run_qwen_production_session_train_locked(config: TrainingRuntimeConfig) -> 
     # 记录每轮 epoch 的 step 数，供 resume 和进度条对齐。
     LOG.info("每轮训练步数：%d | [qwen_production_epoch_steps=%d]", epoch_steps, epoch_steps)
 
-    # 从 artifact 读取已完成 epoch 和当前 epoch 内 step。
+    # 从已验证 artifact 读取已完成 epoch 和当前 epoch 内真实 batch step；原生目录返回 (0, 0)。
     completed_epochs, resume_epoch_step = _resume_epoch_position_from_artifact(resume_artifact)
 
-    # 当旧 artifact 的 epoch_step 超过当前 epoch 长度时按当前数据规模重新折算。
-    if resume_epoch_step >= epoch_steps and epoch_steps > 0:
-        # 保存原 completed_epochs 供日志说明折算前后差异。
-        original_completed_epochs = completed_epochs
-        # 保存原 epoch_step 供日志说明折算前后差异。
-        original_resume_epoch_step = resume_epoch_step
-        # 把超出的 epoch_step 折算成额外 completed_epochs。
-        completed_epochs += resume_epoch_step // epoch_steps
-        # 保留当前 epoch 内剩余位置。
-        resume_epoch_step = resume_epoch_step % epoch_steps
-        # 输出折算日志，避免 resume 位置变化难以追踪。
-        LOG.info(
-            "恢复进度已按当前数据规模折算 | 已完成轮次：%d -> %d | 轮内步数：%d -> %d | "
-            "每轮步数：%d | [qwen_production_resume_epoch_step_normalized=True]",
-            original_completed_epochs,
-            completed_epochs,
-            original_resume_epoch_step,
-            resume_epoch_step,
-            epoch_steps,
-        )
-    # resume 到未完成 epoch 中间时，把 cycler 游标移动到对应样本位置。
-    if resume_epoch_step > 0 and hasattr(cycler, "_cursor"):
-        cycler._cursor = resume_epoch_step * config.sequence.micro_batch_size
+    # resume 位置按真实 batch step 定位，不能用 step * micro_batch_size 推导样本下标。
+    cycler.seek_epoch_step(resume_epoch_step)
 
     # planned_steps 是从当前 resume 位置到目标 epoch 还需要执行的 step 数。
     planned_steps = max(0, (config.target_epochs - completed_epochs) * epoch_steps - resume_epoch_step)
@@ -605,6 +596,7 @@ def _run_qwen_production_session_train_locked(config: TrainingRuntimeConfig) -> 
             config=config,
             reusable_prefix_state=reusable_prefix_state,
             lora_rank=config.lora_rank,
+            dataset_fingerprint=cycler.dataset_fingerprint,
         )
         # 保存 metadata 到列表，训练结束日志会汇总本进程生成的 artifact。
         saved_artifacts.append(metadata)
@@ -816,6 +808,7 @@ def _save_production_session_artifact(
         epoch_steps: int | None = None,
         reusable_prefix_state: object | None = None,
         lora_rank: int = DEFAULT_QWEN36_QKV_LORA_RANK,
+        dataset_fingerprint: str,
 ) -> ProductionCheckpointMetadata:
     artifact_dir = production_checkpoint_dir(
         output_dir,
@@ -870,6 +863,12 @@ def _save_production_session_artifact(
             "global_step": global_step,
             "continuous_cache_state": continuous_cache_state,
             "lora_rank": int(lora_rank),
+            "dataset_fingerprint": str(dataset_fingerprint),
+            "micro_batch_size": int(config.sequence.micro_batch_size),
+            "max_context_tokens": int(config.sequence.max_context_tokens),
+            "supervision_policy": str(config.supervision_policy),
+            "history_turn_sample_ratio": float(config.history_turn_sample_ratio),
+            "gradient_accumulation_steps": int(config.schedule.gradient_accumulation_steps),
             "resident_bucket_slots": config.schedule.resident_bucket_slots,
             "checkpoint_recompute_layers": config.schedule.checkpoint_recompute_layers,
             "optimizer_state_location": "cpu",
@@ -1012,18 +1011,105 @@ def _load_reusable_prefix_state_from_artifact(
 def _resume_epoch_position_from_artifact(
         artifact: ProductionCheckpointMetadata | None,
 ) -> tuple[int, int]:
+    # 原生 Qwen 目录没有训练进度，从第 0 epoch、第 0 step 开始。
     if artifact is None:
+        # 两个 0 分别表示没有完整 epoch、当前 epoch 也没有已完成 batch。
         return 0, 0
-    completed_epochs = max(0, int(getattr(artifact, "completed_epochs", 0) or 0))
-    state = getattr(artifact, "training_state", {}) or {}
-    if not isinstance(state, dict):
-        return completed_epochs, 0
-    raw_step = state.get("current_epoch_step", state.get("epoch_position_step", 0))
-    try:
-        current_epoch_step = int(raw_step)
-    except (TypeError, ValueError):
-        current_epoch_step = 0
-    return completed_epochs, max(0, current_epoch_step)
+
+    # production manifest 必须显式保存当前协议字段，不能猜测旧字段或静默归零。
+    # completed_epochs 来自 manifest 顶层，表示已经完整结束并提交的 epoch 数量。
+    completed_epochs = int(artifact.completed_epochs)
+
+    # current_epoch_step 来自 training_state，表示当前未完成 epoch 内已经提交的真实 batch 数量。
+    current_epoch_step = int(artifact.training_state["current_epoch_step"])
+
+    # epoch 进度是单调非负坐标，负值只能说明 checkpoint 内容损坏或写入协议错误。
+    if completed_epochs < 0 or current_epoch_step < 0:
+        # 不把损坏坐标截断到 0，否则可能从错误位置重复训练并覆盖参数。
+        raise ValueError("production checkpoint epoch progress cannot be negative")
+
+    # 返回值直接供训练计划计算剩余步数，并交给 cycler.seek_epoch_step 定位样本游标。
+    return completed_epochs, current_epoch_step
+
+
+def _validate_production_resume_training_state(
+        artifact: ProductionCheckpointMetadata | None,
+        *,
+        dataset_fingerprint: str,
+        epoch_steps: int,
+        config: TrainingRuntimeConfig,
+) -> None:
+    # 原生 Qwen 目录没有项目训练状态，从 0 训练时无需做 resume 对齐。
+    if artifact is None:
+        # None 是明确的全新训练路径，不是缺失或损坏的项目 checkpoint。
+        return
+
+    # state 是项目 checkpoint 保存的生产训练协议；缺字段时拒绝把旧格式猜成当前配置。
+    state = artifact.training_state
+
+    # expected 汇总所有会改变样本坐标、模型参数形状或优化器更新边界的恢复身份字段。
+    expected = {
+        # 数据指纹绑定样本内容、顺序、token、图像文件版本和 compact/batch 分段结果。
+        "dataset_fingerprint": str(dataset_fingerprint),
+        # 每轮真实 batch 数绑定 current_epoch_step 所在的坐标系。
+        "epoch_steps_at_save": int(epoch_steps),
+        # micro batch 大小会改变 batch 边界、共享 prefix 和 KV working block 布局。
+        "micro_batch_size": int(config.sequence.micro_batch_size),
+        # 最大上下文长度会改变 compact 时机、segment 编号和可复用 prefix。
+        "max_context_tokens": int(config.sequence.max_context_tokens),
+        # LoRA rank 决定训练参数形状，变化后旧权重和优化器状态无法对齐。
+        "lora_rank": int(config.lora_rank),
+        # 监督策略决定哪些 turn 形成训练样本，变化后样本游标语义不同。
+        "supervision_policy": str(config.supervision_policy),
+        # 历史抽样比例决定保留的 observation/action 链，变化后 token 与视觉历史都会改变。
+        "history_turn_sample_ratio": float(config.history_turn_sample_ratio),
+        # 梯度累积步数决定参数更新边界，变化后 global_step 对应的优化器状态不再等价。
+        "gradient_accumulation_steps": int(config.schedule.gradient_accumulation_steps),
+    }
+
+    # missing 收集 checkpoint 未保存的当前协议字段，避免后续比较触发含义不清的 KeyError。
+    missing = tuple(name for name in expected if name not in state)
+
+    if missing:
+        # 缺少任一身份字段都无法证明恢复坐标安全，因此拒绝继续训练。
+        raise RuntimeError(f"production checkpoint is missing resume identity fields: {missing}")
+
+    # 任一数据或结构字段变化都会改变样本 cursor/cache 坐标，必须从 0 开始新训练目录。
+    # mismatches 同时保留保存值和当前值，错误信息可直接指出具体配置差异。
+    mismatches = {
+        name: {"saved": state[name], "current": value}
+        for name, value in expected.items()
+        if state[name] != value
+    }
+
+    if mismatches:
+        # 不尝试自动折算 batch 或参数坐标，防止表面可运行但训练数据已经错位。
+        raise RuntimeError(f"production checkpoint does not match current training plan: {mismatches}")
+
+    # current_epoch_step 必须落在当前真实 batch 计划内；epoch 结束时保存值应已归零。
+    current_epoch_step = int(state["current_epoch_step"])
+
+    if current_epoch_step < 0 or current_epoch_step >= epoch_steps:
+        # 合法未完成 epoch 坐标是 [0, epoch_steps)；完整 epoch 应写入 completed_epochs 并把它归零。
+        raise RuntimeError(
+            "production checkpoint current_epoch_step is outside the saved epoch plan: "
+            f"step={current_epoch_step} epoch_steps={epoch_steps}"
+        )
+
+    # 顶层和 training_state 的进度必须一致，避免部分覆盖 manifest 被误用。
+    # saved_global_step 是训练状态内部记录的已提交总 batch 数。
+    saved_global_step = int(state["global_step"])
+
+    # expected_global_step 按完整 epoch 和当前轮内 step 重建唯一的全局 batch 坐标。
+    expected_global_step = int(artifact.completed_epochs) * epoch_steps + current_epoch_step
+
+    # manifest 顶层、training_state 和重建值三者必须完全一致，才能排除非原子或部分写入。
+    if artifact.global_step != saved_global_step or saved_global_step != expected_global_step:
+        # 任一值不一致都拒绝恢复，避免 checkpoint 参数版本与数据 cursor 发生偏移。
+        raise RuntimeError(
+            "production checkpoint global step is inconsistent: "
+            f"manifest={artifact.global_step} state={saved_global_step} expected={expected_global_step}"
+        )
 
 
 def _qwen_store_covers_base_manifest(model_path: Path, store: CpuMasterParameterStore) -> bool:

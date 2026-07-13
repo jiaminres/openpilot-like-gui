@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from guipilot.data.session_training import (
     SessionTrainingBatchCycler,
     SessionTrainingSample,
@@ -41,6 +43,41 @@ def test_session_training_cycler_precomputes_segment_bounded_epoch_plan(tmp_path
     assert cycler.max_batch_size == 2
     assert cycler.max_continuous_suffix_tokens == 5
     assert cycler._segment_stride == 3
+
+
+def test_session_training_cycler_seeks_by_real_segmented_batch_step(tmp_path: Path):
+    samples = tuple(
+        make_sample(
+            tmp_path,
+            index=index,
+            segment_id=segment_id,
+        )
+        for index, segment_id in enumerate((0, 0, 0, 1, 1, 2))
+    )
+    cycler = SessionTrainingBatchCycler(
+        samples=samples,
+        max_context_tokens=128,
+        micro_batch_size=2,
+    )
+
+    # 第 2 个 batch 位于 compact 后的样本 3，不能按 2 * micro_batch_size 推导成样本 4。
+    cycler._last_sample_indices = (0, 1)
+    cycler._last_batch_segment_id = 0
+    cycler.seek_epoch_step(2)
+
+    assert cycler._cursor == 3
+    assert cycler._last_sample_indices == ()
+    assert cycler._last_batch_segment_id is None
+
+    # 右端点表示本轮全部 batch 已消费，cursor 应落在样本序列末端哨兵。
+    cycler.seek_epoch_step(cycler.epoch_step_count)
+    assert cycler._cursor == len(samples)
+
+    # 负数和超过右端点的坐标都不能被取模或截断。
+    with pytest.raises(ValueError, match="epoch_step must be in"):
+        cycler.seek_epoch_step(-1)
+    with pytest.raises(ValueError, match="epoch_step must be in"):
+        cycler.seek_epoch_step(cycler.epoch_step_count + 1)
 
 
 def test_session_training_dataset_fingerprint_is_stable_and_binds_inputs(tmp_path: Path):

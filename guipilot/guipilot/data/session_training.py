@@ -489,11 +489,25 @@ class SessionTrainingBatchCycler:
 
     def seek_epoch_step(self, epoch_step: int) -> None:
         # resume 位置以真实 batch step 表达；直接乘 micro_batch_size 会在 compact 边界后错位。
+        # step 统一转换为整数，后续所有边界判断都使用 cycler 的 epoch batch 坐标。
         step = int(epoch_step)
+
+        # 合法范围是闭区间 [0, epoch_step_count]；右端点表示当前 epoch 已经全部消费。
         if step < 0 or step > self.epoch_step_count:
+            # 越界位置不存在对应 batch，不能通过取模或截断静默修正。
             raise ValueError(f"epoch_step must be in [0, {self.epoch_step_count}]")
-        self._cursor = len(self.samples) if step == self.epoch_step_count else self._epoch_batches[step][0]
+
+        if step == self.epoch_step_count:
+            # epoch 末端使用 len(samples) 作为哨兵，下一次读取时由既有 epoch 回绕逻辑进入新一轮。
+            self._cursor = len(self.samples)
+        else:
+            # 普通恢复位置直接取预规划 batch 的首样本下标，兼容 compact 边界产生的短 batch。
+            self._cursor = self._epoch_batches[step][0]
+
+        # seek 后旧批次下标不再代表当前游标位置，必须清空以免 metrics 或保存逻辑读取陈旧数据。
         self._last_sample_indices = ()
+
+        # seek 是新的 cache 连续性起点，清空旧 segment 记录以禁止跨恢复边界复用 prefix cache。
         self._last_batch_segment_id = None
 
     @classmethod

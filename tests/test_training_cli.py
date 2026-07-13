@@ -12,6 +12,50 @@ from guipilot.training.cli import build_arg_parser, config_from_args
 from guipilot.training.safetensors_manifest import build_safetensors_manifest, load_cpu_master_store_from_safetensors
 
 
+class FakeSessionCycler:
+  """提供生产 CLI 所依赖的最小 cycler 恢复协议。"""
+
+  def __init__(self, samples, *, epoch_step_count: int | None = None) -> None:
+    self.samples = tuple(samples)
+    self.epoch_step_count = len(self.samples) if epoch_step_count is None else int(epoch_step_count)
+    self.dataset_fingerprint = "fake-session-dataset-v1"
+    self.seek_calls: list[int] = []
+    self._cursor = 0
+
+  def seek_epoch_step(self, epoch_step: int) -> None:
+    self.seek_calls.append(int(epoch_step))
+    self._cursor = int(epoch_step)
+
+
+def fake_resume_artifact(
+  artifact_dir,
+  *,
+  config,
+  completed_epochs: int,
+  current_epoch_step: int,
+  epoch_steps: int,
+):
+  global_step = int(completed_epochs) * int(epoch_steps) + int(current_epoch_step)
+  return SimpleNamespace(
+    artifact_dir=artifact_dir,
+    completed_epochs=int(completed_epochs),
+    global_step=global_step,
+    weight_files=(artifact_dir / "model.safetensors.index.json",),
+    training_state={
+      "current_epoch_step": int(current_epoch_step),
+      "global_step": global_step,
+      "dataset_fingerprint": "fake-session-dataset-v1",
+      "epoch_steps_at_save": int(epoch_steps),
+      "micro_batch_size": int(config.sequence.micro_batch_size),
+      "max_context_tokens": int(config.sequence.max_context_tokens),
+      "lora_rank": int(config.lora_rank),
+      "supervision_policy": str(config.supervision_policy),
+      "history_turn_sample_ratio": float(config.history_turn_sample_ratio),
+      "gradient_accumulation_steps": int(config.schedule.gradient_accumulation_steps),
+    },
+  )
+
+
 def test_training_cli_defaults_match_confirmed_plan():
   args = build_arg_parser().parse_args(["--dry-run"])
   config = config_from_args(args)
@@ -263,10 +307,12 @@ def test_qwen_production_session_train_uses_shared_master_store(monkeypatch, tmp
     ]
   )
   config = config_from_args(args)
-  fake_artifact = SimpleNamespace(
-    artifact_dir=output_dir / "epoch-000001",
+  fake_artifact = fake_resume_artifact(
+    output_dir / "epoch-000001",
+    config=config,
     completed_epochs=1,
-    weight_files=(output_dir / "epoch-000001" / "model.safetensors.index.json",),
+    current_epoch_step=0,
+    epoch_steps=3,
   )
   captured = {}
 
@@ -275,7 +321,7 @@ def test_qwen_production_session_train_uses_shared_master_store(monkeypatch, tmp
   monkeypatch.setattr(
     cli,
     "build_session_training_cycler",
-    lambda *args, **kwargs: SimpleNamespace(samples=("a", "b", "c")),
+    lambda *args, **kwargs: FakeSessionCycler(("a", "b", "c")),
   )
 
   def fake_train(*args, **kwargs):
@@ -346,7 +392,7 @@ def test_qwen_production_session_train_passes_resident_parameter_limit(monkeypat
   monkeypatch.setattr(
     cli,
     "build_session_training_cycler",
-    lambda *args, **kwargs: SimpleNamespace(samples=("a",)),
+    lambda *args, **kwargs: FakeSessionCycler(("a",)),
   )
 
   def fake_train(*args, **kwargs):
@@ -384,19 +430,15 @@ def test_qwen_production_session_train_resumes_from_current_epoch_step(monkeypat
     ]
   )
   config = config_from_args(args)
-  fake_artifact = SimpleNamespace(
-    artifact_dir=output_dir / "step-000000100",
+  fake_artifact = fake_resume_artifact(
+    output_dir / "step-000000014",
+    config=config,
     completed_epochs=1,
-    weight_files=(output_dir / "step-000000100" / "model.safetensors.index.json",),
-    training_state={"current_epoch_step": 2, "global_step": 100},
+    current_epoch_step=2,
+    epoch_steps=12,
   )
 
-  class FakeCycler:
-    def __init__(self):
-      self.samples = tuple(range(12))
-      self._cursor = 0
-
-  fake_cycler = FakeCycler()
+  fake_cycler = FakeSessionCycler(range(12))
   captured = {}
 
   monkeypatch.setattr(cli, "_resolve_production_resume_artifact", lambda root: fake_artifact)
@@ -420,7 +462,7 @@ def test_qwen_production_session_train_resumes_from_current_epoch_step(monkeypat
   assert captured["initial_epoch_step"] == 2
   assert captured["initial_reusable_prefix_state"] == "restored-cache"
   assert captured["total_steps"] == 22
-  assert fake_cycler._cursor == 2
+  assert fake_cycler.seek_calls == [2]
 
 
 def test_qwen_production_session_train_noops_when_target_epoch_already_complete(monkeypatch, tmp_path, capsys):
@@ -443,11 +485,12 @@ def test_qwen_production_session_train_noops_when_target_epoch_already_complete(
     ]
   )
   config = config_from_args(args)
-  fake_artifact = SimpleNamespace(
-    artifact_dir=output_dir / "epoch-000002",
+  fake_artifact = fake_resume_artifact(
+    output_dir / "epoch-000002",
+    config=config,
     completed_epochs=2,
-    weight_files=(output_dir / "epoch-000002" / "model.safetensors.index.json",),
-    training_state={},
+    current_epoch_step=0,
+    epoch_steps=12,
   )
 
   monkeypatch.setattr(cli, "_resolve_production_resume_artifact", lambda root: fake_artifact)
@@ -456,7 +499,7 @@ def test_qwen_production_session_train_noops_when_target_epoch_already_complete(
   monkeypatch.setattr(
     cli,
     "build_session_training_cycler",
-    lambda *args, **kwargs: SimpleNamespace(samples=tuple(range(12)), _cursor=0),
+    lambda *args, **kwargs: FakeSessionCycler(range(12)),
   )
   monkeypatch.setattr(
     cli,
@@ -475,7 +518,7 @@ def test_qwen_production_session_train_noops_when_target_epoch_already_complete(
   assert "qwen_production_session_train=noop" in output
 
 
-def test_qwen_production_session_train_normalizes_resume_step_when_session_combo_shortens(monkeypatch, tmp_path, capsys):
+def test_qwen_production_session_train_rejects_changed_epoch_batch_plan(monkeypatch, tmp_path):
   session_dir = tmp_path / "session"
   output_dir = tmp_path / "out"
   args = build_arg_parser().parse_args(
@@ -495,13 +538,13 @@ def test_qwen_production_session_train_normalizes_resume_step_when_session_combo
     ]
   )
   config = config_from_args(args)
-  fake_artifact = SimpleNamespace(
-    artifact_dir=output_dir / "step-000000010",
-    completed_epochs=0,
-    weight_files=(output_dir / "step-000000010" / "model.safetensors.index.json",),
-    training_state={"current_epoch_step": 10, "global_step": 10},
+  fake_artifact = fake_resume_artifact(
+    output_dir / "step-000000010",
+    config=config,
+    completed_epochs=1,
+    current_epoch_step=0,
+    epoch_steps=10,
   )
-  captured = {}
 
   monkeypatch.setattr(cli, "_resolve_production_resume_artifact", lambda root: fake_artifact)
   monkeypatch.setattr(cli, "_resident_training_state_from_artifact", lambda artifact, *, dtype: {})
@@ -509,24 +552,18 @@ def test_qwen_production_session_train_normalizes_resume_step_when_session_combo
   monkeypatch.setattr(
     cli,
     "build_session_training_cycler",
-    lambda *args, **kwargs: SimpleNamespace(samples=tuple(range(5)), _cursor=0),
+    lambda *args, **kwargs: FakeSessionCycler(range(5)),
   )
 
-  def fake_train(*args, **kwargs):
-    captured.update(kwargs)
-    return FakeQwenLoraResidentScheduleResult(metrics_path=kwargs["metrics_jsonl_path"])
-
-  monkeypatch.setattr(cli, "train_qwen_lora_resident_schedule", fake_train)
+  monkeypatch.setattr(
+    cli,
+    "train_qwen_lora_resident_schedule",
+    lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("mismatched resume must not train")),
+  )
 
   cli._configure_training_logging(debug=config.debug_profile)
-  result = cli._run_qwen_production_session_train_locked(config)
-
-  output = capsys.readouterr().out
-  assert result == 0
-  assert captured["initial_completed_epochs"] == 2
-  assert captured["initial_epoch_step"] == 0
-  assert captured["total_steps"] == 5
-  assert "qwen_production_resume_epoch_step_normalized=True" in output
+  with pytest.raises(RuntimeError, match="does not match current training plan"):
+    cli._run_qwen_production_session_train_locked(config)
 
 
 def test_qwen_production_session_train_requires_cache_state_for_mid_epoch_resume(monkeypatch, tmp_path):
@@ -549,11 +586,12 @@ def test_qwen_production_session_train_requires_cache_state_for_mid_epoch_resume
     ]
   )
   config = config_from_args(args)
-  fake_artifact = SimpleNamespace(
-    artifact_dir=output_dir / "step-000000100",
+  fake_artifact = fake_resume_artifact(
+    output_dir / "step-000000014",
+    config=config,
     completed_epochs=1,
-    weight_files=(output_dir / "step-000000100" / "model.safetensors.index.json",),
-    training_state={"current_epoch_step": 2, "global_step": 100},
+    current_epoch_step=2,
+    epoch_steps=12,
   )
 
   monkeypatch.setattr(cli, "_resolve_production_resume_artifact", lambda root: fake_artifact)
@@ -563,7 +601,7 @@ def test_qwen_production_session_train_requires_cache_state_for_mid_epoch_resume
   monkeypatch.setattr(
     cli,
     "build_session_training_cycler",
-    lambda *args, **kwargs: SimpleNamespace(samples=tuple(range(12)), _cursor=0),
+    lambda *args, **kwargs: FakeSessionCycler(range(12)),
   )
 
   try:
@@ -602,7 +640,7 @@ def test_qwen_production_session_train_passes_micro_batch_size(monkeypatch, tmp_
 
   def fake_cycler(*args, **kwargs):
     captured["cycler_kwargs"] = kwargs
-    return SimpleNamespace(samples=tuple(range(5)))
+    return FakeSessionCycler(range(5), epoch_step_count=3)
 
   def fake_train(*args, **kwargs):
     captured["train_kwargs"] = kwargs
@@ -645,7 +683,7 @@ def test_qwen_production_session_train_omits_static_resource_profile(monkeypatch
   monkeypatch.setattr(
     cli,
     "build_session_training_cycler",
-    lambda *args, **kwargs: SimpleNamespace(samples=("a",)),
+    lambda *args, **kwargs: FakeSessionCycler(("a",)),
   )
   monkeypatch.setattr(
     cli,
@@ -689,7 +727,7 @@ def test_qwen_production_session_train_does_not_save_epoch_artifact(monkeypatch,
   monkeypatch.setattr(
     cli,
     "build_session_training_cycler",
-    lambda *args, **kwargs: SimpleNamespace(samples=("a", "b")),
+    lambda *args, **kwargs: FakeSessionCycler(("a", "b")),
   )
 
   def fake_train(*args, **kwargs):
@@ -739,7 +777,7 @@ def test_qwen_production_session_train_fixed_step_callback_saves_step_artifact(m
   monkeypatch.setattr(
     cli,
     "build_session_training_cycler",
-    lambda *args, **kwargs: SimpleNamespace(samples=tuple(range(20))),
+    lambda *args, **kwargs: FakeSessionCycler(range(20)),
   )
 
   def fake_train(*args, **kwargs):
@@ -806,6 +844,7 @@ def test_save_production_session_artifact_writes_verified_full_files(monkeypatch
     resident_training_state=resident_state,
     tokenizer=FakeTokenizer(),
     config=config_from_args(build_arg_parser().parse_args(["--dry-run"])),
+    dataset_fingerprint="test-dataset",
   )
 
   assert metadata.verified is True
@@ -866,6 +905,7 @@ def test_save_production_step_artifact_writes_continuous_cache_state(monkeypatch
     tokenizer=FakeTokenizer(),
     config=config_from_args(build_arg_parser().parse_args(["--dry-run"])),
     reusable_prefix_state=object(),
+    dataset_fingerprint="test-dataset",
   )
 
   cache_file = metadata.artifact_dir / "qwen_continuous_cache_state.safetensors"
@@ -904,6 +944,7 @@ def test_save_production_session_artifact_requires_non_layer_qwen_weights(monkey
     resident_training_state=resident_state,
     tokenizer=FakeTokenizer(),
     config=config_from_args(build_arg_parser().parse_args(["--dry-run"])),
+    dataset_fingerprint="test-dataset",
   )
 
   assert metadata.full_weight_coverage is False

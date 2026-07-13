@@ -2084,7 +2084,8 @@ def run_desktop_app(args: argparse.Namespace) -> None:
         except Exception as exc:
           self.training_process = None
           self.root.after(0, self._stop_training_metrics_poll)
-          self.root.after(0, lambda: self.training_status_text.set(f"训练命令失败: {exc}"))
+          # Python 会在 except 结束时清除 exc；把文本绑定进回调默认参数，避免 Tk 延迟执行时 NameError。
+          self.root.after(0, lambda message=str(exc): self.training_status_text.set(f"训练命令失败: {message}"))
           return
         self.training_process = None
         self.root.after(0, lambda: self._training_subprocess_finished(return_code, tuple(output)))

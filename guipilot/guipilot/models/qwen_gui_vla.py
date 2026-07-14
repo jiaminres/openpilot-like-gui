@@ -167,6 +167,46 @@ class GuiVLAModel(nn.Module):
         gui_config = GuiVLAModelConfig(qwen_model_path=model_path)
 
         # ------------------------------- 构造 Qwen 与 GUI 模块骨架 -------------------------------
+        # GuiVLAModel
+        # ├── qwen
+        # │   ├── model
+        # │   │   ├── visual
+        # │   │   │   ├── patch_embed.proj
+        # │   │   │   ├── pos_embed
+        # │   │   │   ├── blocks.<层号>
+        # │   │   │   │   ├── norm1 / norm2
+        # │   │   │   │   ├── attn.qkv / attn.proj
+        # │   │   │   │   └── mlp.linear_fc1 / mlp.linear_fc2
+        # │   │   │   └── merger.norm / merger.linear_fc1 / merger.linear_fc2
+        # │   │   └── language_model
+        # │   │       ├── embed_tokens
+        # │   │       ├── layers.<层号>
+        # │   │       │   ├── input_layernorm / post_attention_layernorm
+        # │   │       │   ├── self_attn
+        # │   │       │   │   ├── q_proj / k_proj / v_proj / o_proj
+        # │   │       │   │   └── q_norm / k_norm
+        # │   │       │   ├── linear_attn
+        # │   │       │   │   ├── in_proj_qkv / in_proj_z / in_proj_b / in_proj_a
+        # │   │       │   │   ├── conv1d / norm / out_proj
+        # │   │       │   │   └── dt_bias / A_log
+        # │   │       │   └── mlp
+        # │   │       │       ├── gate / experts
+        # │   │       │       └── shared_expert / shared_expert_gate
+        # │   │       └── norm
+        # │   └── lm_head
+        # ├── memory_encoder
+        # │   ├── stem
+        # │   ├── stage0.<层号> / down1 / stage1.<层号> / down2
+        # │   ├── stage2_pos / stage2.<层号> / down3
+        # │   ├── stage3_pos / stage3.<层号>
+        # │   └── out_norm / out_mlp
+        # └── memory_bridge
+        #     ├── norm / proj1 / proj2 / out_norm
+        #     ├── type_embedding
+        #     └── frame_index_embedding
+        # LoRA
+        # ├── qwen.model.language_model.layers.<层号>.self_attn.<q/k/v_proj>.lora_a / lora_b
+        # └── qwen.model.language_model.layers.<层号>.linear_attn.in_proj_qkv.lora_a / lora_b
         with init_empty_weights():
             # qwen 在 meta device 上创建，得到完整层级但不分配真实参数存储。
             qwen = build_local_qwen3_5_moe_from_model_path(

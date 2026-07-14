@@ -643,38 +643,93 @@ def _run_qwen_production_session_train_locked(config: TrainingRuntimeConfig) -> 
             LOG.debug("训练计时 | 阶段：启动总计 | 耗时：%.3f 秒", time.perf_counter() - profile_start)
         # noop 是正常完成，返回 0。
         return 0
+
     # 训练阶段计时从真正进入 schedule 前开始。
     stage_start = time.perf_counter()
+
     # train_qwen_lora_resident_schedule 是实际生产训练入口，cycler 在这里作为 text_pair_cycler 传入。
     result = train_qwen_lora_resident_schedule(
+        # ------------------------------- 模型与设备配置 -------------------------------
+        # model_path 是唯一模型目录；原生 Qwen 目录表示从头训练，项目导出目录表示恢复训练。
         model_path=config.model_path,
-        schedule=config.schedule,
-        total_steps=total_steps,
-        text_pair_cycler=cycler,
-        metrics_jsonl_path=metrics_path,
+
+        # device 是模型前向、KV cache 和 resident 参数 bucket 所在的训练设备。
         device=config.device,
+
+        # dtype 固定为生产训练使用的 bf16 计算和设备侧参数类型。
         dtype=dtype,
-        learning_rate=config.learning_rate,
+
+        # lora_rank 决定 Qwen qkv resident LoRA adapter 的秩和可训练参数规模。
+        lora_rank=config.lora_rank,
+
+        # qat_routed_experts 控制是否对路由专家启用 QAT materialize hook。
         qat_routed_experts=config.qat_routed_experts,
+
+        # ------------------------------- 训练调度与内存预算 -------------------------------
+        # schedule 保存 resident bucket slot、checkpoint 重算和梯度累积配置。
+        schedule=config.schedule,
+
+        # total_steps 是本次进程从恢复位置开始实际执行的训练 step 数。
+        total_steps=total_steps,
+
+        # learning_rate 是 resident CPU AdamW 优化器使用的学习率。
+        learning_rate=config.learning_rate,
+
+        # max_resident_parameter_bytes 是冻结主干参数允许占用的最大 GPU resident 容量。
         max_resident_parameter_bytes=_max_resident_parameter_bytes(config),
+
+        # pinned_frozen_parameter_bytes 是冻结主干 CPU bucket 允许 pinning 的字节预算。
         pinned_frozen_parameter_bytes=_pinned_frozen_parameter_bytes(config),
-        epoch_steps=epoch_steps,
-        initial_completed_epochs=completed_epochs,
-        initial_epoch_step=resume_epoch_step,
+
+        # ------------------------------- 训练数据与指标输出 -------------------------------
+        # text_pair_cycler 按预先分段的 session batch 计划提供连续训练数据。
+        text_pair_cycler=cycler,
+
+        # metrics_jsonl_path 是逐 step 训练指标 JSONL 的输出路径。
+        metrics_jsonl_path=metrics_path,
+
+        # metrics_total_target_steps 是跨恢复过程的总目标 step 数，用于计算完整训练进度。
         metrics_total_target_steps=target_steps,
+
+        # ------------------------------- Epoch 与恢复位置 -------------------------------
+        # epoch_steps 是 cycler 一个完整 epoch 对应的真实 batch 数。
+        epoch_steps=epoch_steps,
+
+        # initial_completed_epochs 是 checkpoint 已完整完成的 epoch 数。
+        initial_completed_epochs=completed_epochs,
+
+        # initial_epoch_step 是 checkpoint 在当前 epoch 内已经完成的真实 batch step 数。
+        initial_epoch_step=resume_epoch_step,
+
+        # ------------------------------- 检查点保存回调 -------------------------------
+        # 当前生产路径不在 epoch 边界使用独立保存回调，统一由固定 step 回调保存完整状态。
         on_epoch_complete=None,
+
+        # fixed_step_save_interval_steps 控制两个完整训练检查点之间的 step 间隔。
         fixed_step_save_interval_steps=config.full_save_interval_steps,
+
         # 即使固定间隔为 0，也在本次训练结束时保存最终可恢复参数状态。
         on_fixed_step_complete=on_fixed_step_complete,
+
+        # ------------------------------- Continuous KV Cache -------------------------------
+        # initial_reusable_prefix_state 是本进程启动时可复用的 committed prefix；恢复训练时当前固定为空。
         initial_reusable_prefix_state=initial_reusable_prefix_state,
+
+        # continuous_cache_block_size_tokens 是 full KV pool 每个 cache block 容纳的 token 数。
         continuous_cache_block_size_tokens=config.continuous_cache_block_size_tokens,
-        lora_rank=config.lora_rank,
+
+        # ------------------------------- 调试计时配置 -------------------------------
+        # profile_enabled 控制是否输出训练阶段和逐层调试计时。
         profile_enabled=config.debug_profile,
+
+        # profile_steps 限制逐 step profile 覆盖的训练步数，避免长期训练产生过量日志。
         profile_steps=config.profile_steps,
     )
+
     # debug profile 开启时直接输出纯训练 loop 耗时。
     if profile_enabled:
         LOG.debug("训练计时 | 阶段：训练循环 | 耗时：%.3f 秒", time.perf_counter() - stage_start)
+
     # debug profile 开启时直接输出启动加训练总耗时。
     if profile_enabled:
         LOG.debug("训练计时 | 阶段：启动与训练总计 | 耗时：%.3f 秒", time.perf_counter() - profile_start)

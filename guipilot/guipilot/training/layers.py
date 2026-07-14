@@ -63,67 +63,122 @@ def is_lora_parameter_name(name: str) -> bool:
 def set_trainability_for_lora_resident_training(model: nn.Module) -> TrainabilitySummary:
     """生产训练策略：冻结 Qwen base layer，只训练 LoRA 和非主干常驻参数。"""
 
-    # 以下计数用于生成训练参数分布摘要。
+    # ------------------------------- 初始化参数统计 -------------------------------
+    # total_params 累计完整模型全部 Parameter 的元素数。
     total_params = 0
+
+    # trainable_params 累计应用当前策略后 requires_grad=True 的元素数。
     trainable_params = 0
+
+    # backbone_params 累计 Qwen decoder layer 路径下的 base 参数和 LoRA 参数。
     backbone_params = 0
+
+    # trainable_backbone_params 累计主干路径下仍参与训练的 LoRA 参数。
     trainable_backbone_params = 0
+
+    # non_backbone_params 累计 decoder layer 之外的 embedding、视觉模块、lm_head 等参数。
     non_backbone_params = 0
+
+    # trainable_non_backbone_params 累计全部常驻 GPU 的非主干可训练参数。
     trainable_non_backbone_params = 0
+
+    # lora_params 累计挂载在 Qwen decoder layer 投影层中的 LoRA 参数。
     lora_params = 0
+
+    # trainable_lora_params 累计当前策略实际启用梯度的 LoRA 参数。
     trainable_lora_params = 0
+
+    # trainable_layers 记录至少包含一个 LoRA 参数的 decoder layer 下标。
     trainable_layers: set[int] = set()
 
+    # ------------------------------- 设置参数可训练性 -------------------------------
     # 遍历完整模型参数，根据路径决定 requires_grad。
     for name, parameter in model.named_parameters():
+        # count 是当前 Parameter 的元素数，不是占用字节数。
         count = parameter.numel()
 
+        # 每个参数无论是否训练都计入模型总参数量。
         total_params += count
 
+        # layer_index 从 qwen.model.language_model.layers.<index> 路径提取 decoder layer 下标。
         layer_index = parameter_layer_index(name)
 
+        # is_lora 通过参数名末尾的 lora_a/lora_b 判断 LoRA tensor。
         is_lora = is_lora_parameter_name(name)
 
+        # 没有 decoder layer 下标的参数统一归入非主干常驻模块。
         if layer_index is None:
             # 非主干模块直接训练，并常驻 GPU。
             parameter.requires_grad = True
 
+            # 当前参数计入非主干参数总量。
             non_backbone_params += count
 
+            # 非主干参数在当前策略下全部可训练。
             trainable_non_backbone_params += count
 
+            # 同步累计全模型可训练参数量。
             trainable_params += count
+
+            # 当前参数已经完成分类，不再进入主干分支。
             continue
 
+        # decoder layer 路径下的 base 参数和 LoRA 参数都计入主干参数总量。
         backbone_params += count
 
+        # 主干路径中只有 LoRA 参数允许训练。
         if is_lora:
             # LoRA adapter 位于 Qwen layer 路径下，但它是唯一可训练的主干侧 tensor。
             parameter.requires_grad = True
 
+            # 记录当前 LoRA 所属层；set 自动消除同层多个 LoRA tensor 的重复下标。
             trainable_layers.add(int(layer_index))
 
+            # LoRA 同时属于可训练主干参数。
             trainable_backbone_params += count
 
+            # LoRA 同步计入全模型可训练参数。
             trainable_params += count
 
+            # 记录全部 LoRA 参数元素数。
             lora_params += count
 
+            # 当前策略没有冻结任何 LoRA，因此全部计入可训练 LoRA。
             trainable_lora_params += count
+
+            # 当前 LoRA 参数已经完成分类，不进入 base 主干冻结分支。
             continue
 
         # Qwen base decoder-layer 参数冻结，但 forward/backward 计算仍需要 materialize。
         parameter.requires_grad = False
 
+    # ------------------------------- 返回参数分布摘要 -------------------------------
     # 返回本次 trainability 策略的统计结果。
     return TrainabilitySummary(
+        # 完整模型参数元素数。
         total_params=total_params,
+
+        # 当前策略下全部可训练参数元素数。
         trainable_params=trainable_params,
+
+        # Qwen decoder layer 路径下的参数元素数。
         backbone_params=backbone_params,
+
+        # Qwen decoder layer 路径下可训练的 LoRA 参数元素数。
         trainable_backbone_params=trainable_backbone_params,
+
+        # Qwen decoder layer 之外的参数元素数。
         non_backbone_params=non_backbone_params,
+
+        # 非主干常驻可训练参数元素数。
         trainable_non_backbone_params=trainable_non_backbone_params,
+
+        # 按升序输出包含可训练 LoRA 的 decoder layer 下标。
         trainable_layer_indices=tuple(sorted(trainable_layers)),
+
+        # 全部 LoRA 参数元素数。
         lora_params=lora_params,
+
+        # 当前策略实际启用梯度的 LoRA 参数元素数。
         trainable_lora_params=trainable_lora_params,
     )

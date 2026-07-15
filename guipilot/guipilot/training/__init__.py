@@ -1,12 +1,6 @@
 # training 包对外导出 resident 训练、continuous batch、checkpoint、metrics 和权重加载接口。
 from guipilot.training.async_pipeline import (
-  LayerParameterSlot,
-  LayerParameterSlotPool,
   LayerParameterTransferPool,
-  LayerParameterTransferResult,
-  LayerSlotStatus,
-  PinnedTensorStagingBuffer,
-  StagedTensorSpec,
 )
 from guipilot.training.config import TrainingRuntimeConfig
 from guipilot.training.continuous_batch import (
@@ -92,9 +86,10 @@ from guipilot.training.qwen_lora_resident_training import (
 from guipilot.training.resident_window import (
   ActiveResidentWindow,
   LayerWindowResidentManager,
-  MultiLayerWindowResidentManager,
+  ParameterBucketResidentManager,
+  ParameterBucketWindow,
   ResidentWindowStats,
-  build_qwen_safetensors_multi_resident_manager,
+  build_qwen_parameter_bucket_resident_manager,
   build_qwen_safetensors_resident_manager,
 )
 from guipilot.training.safetensors_manifest import (
@@ -111,9 +106,7 @@ from guipilot.training.schedule import (
   RESIDENT_COMPUTE_CHUNK_LAYERS,
   TrainingScheduleConfig,
   build_layer_windows,
-  estimate_prefetch_parameter_bucket_slots,
   estimate_resident_parameter_bucket_slots,
-  estimate_resident_parameter_slot_layers,
 )
 from guipilot.training.triton_runtime import ensure_triton_allocator_for_cuda
 
@@ -139,17 +132,14 @@ __all__ = [
   "CpuMasterParameterStore",
   "FullAttentionKVBlockPool",
   "FullAttentionKVCacheSpec",
-  "LayerParameterSlot",
-  "LayerParameterSlotPool",
   "LayerParameterTransferPool",
-  "LayerParameterTransferResult",
-  "LayerSlotStatus",
   "LayerWindow",
   "LayerWindowLoadPlan",
   "LayerWindowResidentManager",
   "LinearAttentionStateSpec",
   "LinearAttentionStateStore",
-  "MultiLayerWindowResidentManager",
+  "ParameterBucketResidentManager",
+  "ParameterBucketWindow",
   "ResidentParameterLoadStats",
   "ResidentParameterStore",
   "ParameterBucket",
@@ -158,7 +148,6 @@ __all__ = [
   "ParameterPinningPlan",
   "ParameterSpec",
   "ParameterStoreSummary",
-  "PinnedTensorStagingBuffer",
   "ProductionCheckpointMetadata",
   "QwenCacheLayerAdapter",
   "QwenCacheLayerSnapshot",
@@ -172,7 +161,6 @@ __all__ = [
   "SafetensorsManifestSummary",
   "SafetensorsModelManifest",
   "SafetensorsTensorEntry",
-  "StagedTensorSpec",
   "TrainabilitySummary",
   "TrainingMetricsJsonlWriter",
   "TrainingMetricsRecord",
@@ -184,15 +172,13 @@ __all__ = [
   "build_layer_windows",
   "build_qwen_continuous_cache_adapter",
   "build_qwen_continuous_cache_adapter_from_committed_state",
-  "build_qwen_safetensors_multi_resident_manager",
+  "build_qwen_parameter_bucket_resident_manager",
   "build_qwen_safetensors_resident_manager",
   "build_safetensors_manifest",
   "commit_qwen_cache_adapter_sample_working_state",
   "commit_qwen_cache_adapter_working_state",
   "ensure_triton_allocator_for_cuda",
-  "estimate_prefetch_parameter_bucket_slots",
   "estimate_resident_parameter_bucket_slots",
-  "estimate_resident_parameter_slot_layers",
   "find_latest_verified_production_checkpoint",
   "is_lora_parameter_name",
   "is_main_backbone_parameter",

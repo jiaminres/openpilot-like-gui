@@ -65,7 +65,6 @@ from guipilot.training.layers import (
     is_lora_parameter_name,
     set_trainability_for_lora_resident_training,
 )
-from guipilot.training.losses import qwen_causal_lm_loss
 from guipilot.training.metrics import TrainingMetricsJsonlWriter, TrainingMetricsRecord
 from guipilot.training.non_backbone import (
     ResidentParameterLoadStats,
@@ -81,20 +80,18 @@ from guipilot.training.production_checkpoint import (
     load_named_tensor_state_hf_folder,
 )
 from guipilot.training.resident_window import (
-    MultiLayerWindowResidentManager,
+    ParameterBucketResidentManager,
     ResidentWindowStats,
-    build_qwen_safetensors_multi_resident_manager,
+    build_qwen_parameter_bucket_resident_manager,
 )
 from guipilot.training.safetensors_manifest import (
     SafetensorsModelManifest,
-    build_safetensors_manifest,
     load_cpu_master_store_from_safetensors,
 )
 from guipilot.training.schedule import (
     LayerWindow,
     RESIDENT_COMPUTE_CHUNK_LAYERS,
     TrainingScheduleConfig,
-    estimate_prefetch_parameter_bucket_slots,
     estimate_resident_parameter_bucket_slots,
 )
 from guipilot.training.triton_runtime import ensure_triton_allocator_for_cuda
@@ -169,18 +166,26 @@ class BatchCycler(Protocol):
 
 
 class _ParameterBucketRuntime(Protocol):
+    # __enter__ 建立当前 layer chunk 的 bucket hook 和初始预取。
+    def __enter__(self) -> Any:
+        ...
+
+    # close 结束当前前向阶段；grad 重算时 backward hook 会继续管理仍被依赖的 bucket。
+    def close(self) -> None:
+        ...
+
     # ensure_module 确保该模块直接持有的参数 bucket 已经 H2D ready。
     def ensure_module(self, module: torch.nn.Module) -> None:
         ...
 
-    def saved_tensors_context(self):
+    # backward_bucket_lifetime 在 checkpoint 重算前向期间启用反向 bucket 生命周期。
+    def backward_bucket_lifetime(self):
         ...
 
 
-def _ensure_runtime_module(runtime: _ParameterBucketRuntime | None, module: torch.nn.Module) -> None:
-    # lazy bucket 模式下，手写 forward 可能直接读取 module 参数，必须显式等待。
-    if runtime is not None:
-        runtime.ensure_module(module)
+def _ensure_runtime_module(runtime: _ParameterBucketRuntime, module: torch.nn.Module) -> None:
+    # 生产手写 forward 直接读取 module 参数前，必须通过 bucket runtime 等待对应 H2D 完成。
+    runtime.ensure_module(module)
 
 
 @dataclass(frozen=True, slots=True)
@@ -289,7 +294,7 @@ class QwenLoraResidentTrainingRuntime:
     qat_post_materialize_hook: "RoutedExpertQATMaterializeHook | None"
 
     # backbone_resident_manager 负责冻结主干参数 bucket 的 H2D、prefetch 和 evict。
-    backbone_resident_manager: MultiLayerWindowResidentManager
+    backbone_resident_manager: ParameterBucketResidentManager
 
     # parameter_transfer_pool 持有冻结主干的连续 GPU bucket ring 和 CPU pinned staging ring。
     parameter_transfer_pool: LayerParameterTransferPool
@@ -508,11 +513,9 @@ def build_qwen_lora_resident_training_runtime(
 
         # 输出最终派生的 resident 配置，供 GUI/日志确认实际训练运行参数。
         LOG.info(
-            "训练调度 | 常驻参数上限：%s | 常驻 Bucket：%d | 当前 Bucket：1 | "
-            "预取 Bucket：%d | 检查点重算层数：%d",
+            "训练调度 | 常驻参数上限：%s | Bucket 槽位：%d | 检查点重算层数：%d",
             f"{max_resident_parameter_bytes / 1024 ** 3:.3f} GiB",
             estimate_resident_parameter_bucket_slots(resolved_schedule),
-            estimate_prefetch_parameter_bucket_slots(resolved_schedule),
             resolved_schedule.checkpoint_recompute_layers,
         )
 
@@ -554,14 +557,13 @@ def build_qwen_lora_resident_training_runtime(
         register_cleanup("parameter_transfer_pool", parameter_transfer_pool.close)
 
         # backbone_resident_manager 负责按运行 chunk materialize/evict 冻结 Qwen 层参数。
-        backbone_resident_manager = build_qwen_safetensors_multi_resident_manager(
+        backbone_resident_manager = build_qwen_parameter_bucket_resident_manager(
             training_model,
             model_path=resolved_model_path,
             model_manifest=resident_parameters.source_manifest,
             resolved_schedule=resolved_schedule,
             target_device=resolved_device,
-            parameter_dtype=dtype,
-            backbone_store_override=backbone_store,
+            backbone_store=backbone_store,
             post_materialize_hook=qat_post_materialize_hook,
             parameter_transfer_pool=parameter_transfer_pool,
         )
@@ -1108,7 +1110,6 @@ def run_qwen_lora_resident_training_loop(
                 "frozen_backbone_layers": schedule.num_layers,
                 "resident_chunk_layers": RESIDENT_COMPUTE_CHUNK_LAYERS,
                 "resident_bucket_slots": schedule.resident_bucket_slots,
-                "prefetch_bucket_slots": estimate_prefetch_parameter_bucket_slots(schedule),
                 "resident_chunk_count": len(schedule.windows()),
                 "seq_len": step.seq_len,
                 "batch_size": step.batch_size,
@@ -1541,10 +1542,10 @@ def _run_qwen_window_layers(
         attention_mask: torch.Tensor,
         text_position_ids: torch.Tensor | None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        parameter_runtime: _ParameterBucketRuntime,
         cache_params: Any | None = None,
         profiler: _TrainStepProfiler | None = None,
         profile_scope: str = "layers",
-        parameter_runtime: _ParameterBucketRuntime | None = None,
 ) -> torch.Tensor:
     # CUDA 路径确保 Triton allocator 已安装，避免算子分配走错误路径。
     if hidden_states.device.type == "cuda":
@@ -1604,7 +1605,7 @@ def _run_qwen_linear_attention_decoder_layer_read_only_cache(
         *,
         attention_mask: torch.Tensor | None,
         cache_params: Any,
-        parameter_runtime: _ParameterBucketRuntime | None = None,
+        parameter_runtime: _ParameterBucketRuntime,
 ) -> torch.Tensor:
     # residual 保存 layer 输入，形状 [B, T, hidden]。
     residual = hidden_states
@@ -1644,9 +1645,9 @@ def _run_qwen_gated_delta_net_read_only_cache(
         *,
         cache_params: Any,
         attention_mask: torch.Tensor | None,
+        parameter_runtime: _ParameterBucketRuntime,
         profiler: _TrainStepProfiler | None = None,
         stage_prefix: str | None = None,
-        parameter_runtime: _ParameterBucketRuntime | None = None,
 ) -> torch.Tensor:
     # 需要 Qwen linear attention padding mask helper；来源统一由项目 runtime adapter 管理。
     runtime = require_qwen3_5_moe_runtime()
@@ -1990,7 +1991,7 @@ def _qwen_l2norm(x: torch.Tensor, *, dim: int = -1, eps: float = 1e-6) -> torch.
 
 def _run_qwen_no_grad_chunks(
         *,
-        manager: MultiLayerWindowResidentManager,
+        manager: ParameterBucketResidentManager,
         text_model: torch.nn.Module,
         hidden_states: torch.Tensor,
         chunks: tuple[LayerWindow, ...],
@@ -2005,76 +2006,59 @@ def _run_qwen_no_grad_chunks(
     # output 是当前隐藏状态，形状 [B, T, hidden]。
     output = hidden_states
     # 逐个 no_grad chunk 执行前缀/只读层。
-    for chunk_index, chunk in enumerate(chunks):
-        # lazy_window 为 Megatron-like bucket runtime；None 表示走旧 eager window 路径。
-        lazy_window: _ParameterBucketRuntime | None = None
-        # materialize 当前 chunk 的参数到 GPU；lazy 路径只建立 bucket runtime，不一次性搬全窗口。
+    for chunk in chunks:
+        # parameter_runtime 按模块实际需要滚动传输连续参数 bucket。
+        parameter_runtime = manager.parameter_bucket_window(chunk)
+        # 进入当前 chunk 的 bucket runtime，只预取 slot ring 能容纳的最前部 bucket。
         with _profile_stage(profiler, f"layers.{profile_scope}.nograd.materialize"):
-            if bool(getattr(manager, "supports_lazy_parameter_buckets", False)):
-                lazy_context = manager.lazy_parameter_window(chunk)
-                # active 保存当前 chunk 的 resident 窗口句柄。
-                active = lazy_context.__enter__()
-                lazy_window = lazy_context
-            else:
-                # active 保存当前 chunk 的 resident 窗口句柄。
-                active = manager.materialize_layer_window(chunk)
-        # 预取后续 chunk 参数，与当前 chunk 计算尽量重叠；lazy 路径由 bucket hook 预取窗口内后续 bucket。
-        if lazy_window is None:
-            with _profile_stage(profiler, f"layers.{profile_scope}.nograd.prefetch"):
-                # current_index 告诉 prefetcher 从哪个 chunk 后面开始看。
-                _prefetch_future_chunks(manager, chunks, current_index=chunk_index, profiler=profiler,
-                                        profile_scope=profile_scope)
-        # 有些 cache 在 no_grad replay 后需要恢复，避免 checkpoint 重算二次写 cache。
-        with _profile_stage(profiler, f"layers.{profile_scope}.nograd.cache_snapshot"):
-            # cache_snapshot 保存当前 chunk 涉及层的 cache 状态。
-            cache_snapshot = (
-                _snapshot_qwen_cache_layers_for_checkpoint(cache_params, chunk.layer_indices)
-                if restore_cache_after_forward
-                else None
-            )
-        # no_grad 前向不会保存激活，适合训练窗口之前的冻结层。
-        with torch.no_grad():
-            # try/finally 确保需要时恢复 cache。
-            try:
-                # 执行当前 chunk 的层前向。
-                with _profile_stage(profiler, f"layers.{profile_scope}.nograd.compute"):
-                    # output 形状保持 [B, T, hidden]。
-                    output = _run_qwen_window_layers(
-                        text_model,
-                        output,
-                        window=chunk,
-                        attention_mask=attention_mask,
-                        text_position_ids=text_position_ids,
-                        position_embeddings=position_embeddings,
-                        cache_params=cache_params,
-                        profiler=profiler,
-                        profile_scope=f"layers.{profile_scope}.nograd",
-                        parameter_runtime=lazy_window,
-                    )
-            finally:
-                # 如果要求恢复 cache，则把 snapshot 写回。
-                if restore_cache_after_forward:
-                    # 恢复 cache 避免 no_grad replay 改变外部 cache 状态。
-                    with _profile_stage(profiler, f"layers.{profile_scope}.nograd.cache_restore"):
-                        # snapshot 可能为 None，helper 内部处理。
-                        _restore_qwen_cache_layers_after_checkpoint(cache_params, cache_snapshot)
-        # no_grad 输出要 detach，截断前缀计算图。
-        output = output.detach()
-        # 驱逐当前 chunk 参数。
-        with _profile_stage(profiler, f"layers.{profile_scope}.nograd.evict"):
-            if lazy_window is not None:
-                close = getattr(lazy_window, "close")
-                close()
-            else:
-                # active.window.index 是 resident manager 中的窗口编号。
-                manager.evict_window(active.window.index)
+            parameter_runtime.__enter__()
+        try:
+            # 有些 cache 在 no_grad replay 后需要恢复，避免 checkpoint 重算二次写 cache。
+            with _profile_stage(profiler, f"layers.{profile_scope}.nograd.cache_snapshot"):
+                # cache_snapshot 保存当前 chunk 涉及层的 cache 状态。
+                cache_snapshot = (
+                    _snapshot_qwen_cache_layers_for_checkpoint(cache_params, chunk.layer_indices)
+                    if restore_cache_after_forward
+                    else None
+                )
+            # no_grad 前向不会保存激活，适合训练窗口之前的冻结层。
+            with torch.no_grad():
+                # try/finally 确保需要时恢复 cache。
+                try:
+                    # 执行当前 chunk 的层前向。
+                    with _profile_stage(profiler, f"layers.{profile_scope}.nograd.compute"):
+                        # output 形状保持 [B, T, hidden]。
+                        output = _run_qwen_window_layers(
+                            text_model,
+                            output,
+                            window=chunk,
+                            attention_mask=attention_mask,
+                            text_position_ids=text_position_ids,
+                            position_embeddings=position_embeddings,
+                            cache_params=cache_params,
+                            profiler=profiler,
+                            profile_scope=f"layers.{profile_scope}.nograd",
+                            parameter_runtime=parameter_runtime,
+                        )
+                finally:
+                    # 如果要求恢复 cache，则把 snapshot 写回。
+                    if restore_cache_after_forward:
+                        # 恢复 cache 避免 no_grad replay 改变外部 cache 状态。
+                        with _profile_stage(profiler, f"layers.{profile_scope}.nograd.cache_restore"):
+                            _restore_qwen_cache_layers_after_checkpoint(cache_params, cache_snapshot)
+            # no_grad 输出要 detach，截断前缀计算图。
+            output = output.detach()
+        finally:
+            # 正常或异常退出都必须解除参数 view、hook 并归还 transfer slot。
+            with _profile_stage(profiler, f"layers.{profile_scope}.nograd.evict"):
+                parameter_runtime.close()
     # 返回只读前缀/后缀处理后的隐藏状态。
     return output
 
 
 def _run_qwen_checkpointed_chunks(
         *,
-        manager: MultiLayerWindowResidentManager,
+        manager: ParameterBucketResidentManager,
         text_model: torch.nn.Module,
         hidden_states: torch.Tensor,
         segments: tuple[LayerWindow, ...],
@@ -2082,151 +2066,32 @@ def _run_qwen_checkpointed_chunks(
         text_position_ids: torch.Tensor | None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         resident_chunk_layers: int,
-        keep_resident_on_grad: bool,
         cache_params: Any | None = None,
         profiler: _TrainStepProfiler | None = None,
         profile_scope: str = "checkpoint",
-        use_checkpoint: bool = True,
 ) -> torch.Tensor:
     # output 是当前隐藏状态，形状 [B, T, hidden]。
     output = hidden_states
     # 逐个 segment 运行，segment 通常由 checkpoint_recompute_layers 决定。
     for segment in segments:
-        # 某些 linear attention cache 不是 checkpoint-safe，不能走重算路径。
-        cache_forces_no_checkpoint = (
-                cache_params is not None
-                and "linear_attention" in segment.layer_types
-                and not bool(getattr(cache_params, "checkpoint_safe", False))
-        )
-        # 关闭 checkpoint 或 cache 不安全时直接前向。
-        if not use_checkpoint or cache_forces_no_checkpoint:
-            # 该路径会保留必要激活或要求 keep_resident_on_grad。
-            output = _run_qwen_grad_window_without_checkpoint(
-                manager=manager,
-                text_model=text_model,
-                hidden_states=output,
-                window=segment,
-                attention_mask=attention_mask,
-                text_position_ids=text_position_ids,
-                position_embeddings=position_embeddings,
+        # 生产训练固定使用 activation checkpoint；forward 释放 bucket，backward 按需重算并滚动复用 slot。
+        output = checkpoint(
+            _CheckpointedQwenWindow(
+                manager,
+                text_model,
+                segment,
+                attention_mask,
+                text_position_ids,
+                position_embeddings,
                 resident_chunk_layers=resident_chunk_layers,
-                keep_resident_on_grad=keep_resident_on_grad,
                 cache_params=cache_params,
                 profiler=profiler,
                 profile_scope=profile_scope,
-            )
-        else:
-            # activation checkpoint 路径：forward 不存中间激活，backward 重算 segment。
-            output = checkpoint(
-                _CheckpointedQwenWindow(
-                    manager,
-                    text_model,
-                    segment,
-                    attention_mask,
-                    text_position_ids,
-                    position_embeddings,
-                    resident_chunk_layers=resident_chunk_layers,
-                    keep_resident_on_grad=keep_resident_on_grad,
-                    cache_params=cache_params,
-                    profiler=profiler,
-                    profile_scope=profile_scope,
-                ),
-                output,
-                use_reentrant=True,
-            )
-    # 返回所有 segment 后的隐藏状态。
-    return output
-
-
-def _run_qwen_grad_window_without_checkpoint(
-        *,
-        manager: MultiLayerWindowResidentManager,
-        text_model: torch.nn.Module,
-        hidden_states: torch.Tensor,
-        window: LayerWindow,
-        attention_mask: torch.Tensor,
-        text_position_ids: torch.Tensor | None,
-        position_embeddings: tuple[torch.Tensor, torch.Tensor],
-        resident_chunk_layers: int,
-        keep_resident_on_grad: bool,
-        cache_params: Any | None,
-        profiler: _TrainStepProfiler | None = None,
-        profile_scope: str = "grad_window",
-) -> torch.Tensor:
-    # output 是当前隐藏状态，形状 [B, T, hidden]。
-    output = hidden_states
-    # resident_chunks 是 window 内按 resident_chunk_layers 继续切分的小 chunk。
-    resident_chunks = _local_layer_span_chunks(
-        parent=window,
-        chunk_size=resident_chunk_layers,
-    )
-    # 逐个 resident chunk materialize/compute/evict。
-    for chunk_index, chunk in enumerate(resident_chunks):
-        # mode 用于 profile 区分 forward/no_grad 与 backward 重算。
-        mode = "grad" if torch.is_grad_enabled() else "nograd"
-        # lazy_window 为 bucket runtime；keep_resident_on_grad 需要跨 forward/backward 保留，暂走 eager 路径。
-        lazy_window: _ParameterBucketRuntime | None = None
-        use_lazy_window = bool(getattr(manager, "supports_lazy_parameter_buckets", False)) and not keep_resident_on_grad
-        # materialize 当前 resident chunk；lazy 路径只建立 runtime，按模块需求搬 bucket。
-        with _profile_stage(profiler, f"layers.{profile_scope}.{mode}.materialize"):
-            if use_lazy_window:
-                lazy_context = manager.lazy_parameter_window(chunk)
-                # active 保存当前 chunk 的窗口资源。
-                active = lazy_context.__enter__()
-                lazy_window = lazy_context
-            else:
-                # active 保存当前 chunk 的窗口资源。
-                active = manager.materialize_layer_window(chunk)
-        # 预取后续 resident chunk；lazy 路径在窗口内按 bucket 预取。
-        if lazy_window is None:
-            with _profile_stage(profiler, f"layers.{profile_scope}.{mode}.prefetch"):
-                # 预取距离由 manager/transfer pool 控制。
-                _prefetch_future_chunks(manager, resident_chunks, current_index=chunk_index, profiler=profiler,
-                                        profile_scope=profile_scope)
-        # CUDA grad 且不保持 resident 时禁止进入 save_on_cpu 慢路径。
-        if torch.is_grad_enabled() and not keep_resident_on_grad and output.device.type == "cuda":
-            # 生产训练要求通过 checkpoint-safe cache 或保持 resident 避免慢速路径。
-            raise RuntimeError(
-                "CUDA grad execution reached the save_on_cpu slow path; "
-                "use checkpoint-safe cache replay or keep the layer resident instead"
-            )
-        # lazy bucket 的 grad-enabled forward 使用 saved_tensors_hooks 保存 bucket token。
-        saved_tensor_context = (
-            lazy_window.saved_tensors_context()
-            if lazy_window is not None and torch.is_grad_enabled()
-            else nullcontext()
+            ),
+            output,
+            use_reentrant=True,
         )
-        # try/finally 确保计算异常时也能按策略 evict。
-        try:
-            # 进入保存张量上下文。
-            with saved_tensor_context:
-                # 执行当前 chunk 前向。
-                with _profile_stage(profiler, f"layers.{profile_scope}.{mode}.compute"):
-                    # output 形状保持 [B, T, hidden]。
-                    output = _run_qwen_window_layers(
-                        text_model,
-                        output,
-                        window=chunk,
-                        attention_mask=attention_mask,
-                        text_position_ids=text_position_ids,
-                        position_embeddings=position_embeddings,
-                        cache_params=cache_params,
-                        profiler=profiler,
-                        profile_scope=f"layers.{profile_scope}.{mode}",
-                        parameter_runtime=lazy_window,
-                    )
-        finally:
-            # 不需要保持 resident 到 backward 时，前向后立即驱逐参数。
-            if not keep_resident_on_grad:
-                # evict 当前 active window。
-                with _profile_stage(profiler, f"layers.{profile_scope}.{mode}.evict"):
-                    if lazy_window is not None:
-                        close = getattr(lazy_window, "close")
-                        close()
-                    else:
-                        # 驱逐后参数需要通过 checkpoint 重算或梯度捕获保证训练语义。
-                        manager.evict_window(active.window.index)
-    # 返回当前 window 处理后的隐藏状态。
+    # 返回所有 segment 后的隐藏状态。
     return output
 
 
@@ -2292,65 +2157,24 @@ def _local_layer_span_chunks(*, parent: LayerWindow, chunk_size: int) -> tuple[L
     return tuple(chunks)
 
 
-def _resolve_resident_and_recompute_layers(
-        *,
-        resident_bucket_slots: int | None,
-        checkpoint_recompute_layers: int | None,
-) -> tuple[int, int]:
-    # resident 使用内部派生的 GPU bucket slot 上限。
-    resident = resident_bucket_slots
-
-    # recompute 使用内部派生的 checkpoint_recompute_layers。
-    recompute = checkpoint_recompute_layers
-
-    # resident 默认使用 TrainingScheduleConfig 中的 bucket slot 上限。
-    resident = TrainingScheduleConfig().resident_bucket_slots if resident is None else resident
-
-    # checkpoint recompute 默认 4 层。
-    recompute = 4 if recompute is None else recompute
-
-    # resident bucket slot 必须为正。
-    if resident <= 0:
-        # 0 个 slot 无法 materialize 当前计算 bucket。
-        raise ValueError("resident_bucket_slots must be positive")
-
-    # recompute 必须为正。
-    if recompute <= 0:
-        # 0 层 checkpoint segment 无法调度。
-        raise ValueError("checkpoint_recompute_layers must be positive")
-    # 返回解析后的 resident bucket slot 数和 recompute 层数。
-    return resident, recompute
-
-
 def load_frozen_backbone_store_from_source(
         *,
         training_model: torch.nn.Module,
         model_path: Path,
         dtype: torch.dtype,
-        model_manifest: SafetensorsModelManifest | None = None,
+        model_manifest: SafetensorsModelManifest,
 ) -> tuple[CpuMasterParameterStore, CpuMasterParameterStore | None, ResidentWindowStats]:
-    """加载冻结 decoder 主干及仅供导出的 passthrough 权重，并优先复用既有 manifest。"""
+    """使用 Runtime 已解析的 manifest 加载冻结 decoder 主干和导出透传权重。"""
 
     # resolved_model_path 是用于权重读取和 manifest 一致性校验的规范化模型目录。
     resolved_model_path = Path(model_path)
 
-    # 外部传入 manifest 时必须与 model_path 指向同一目录，禁止把两套模型权重静默混用。
-    if (
-            model_manifest is not None
-            and model_manifest.model_path.resolve(strict=False) != resolved_model_path.resolve(strict=False)
-    ):
+    # manifest 必须与 model_path 指向同一目录，禁止把两套模型权重静默混用。
+    if model_manifest.model_path.resolve(strict=False) != resolved_model_path.resolve(strict=False):
         raise ValueError(
             "model_manifest does not belong to model_path: "
             f"manifest={model_manifest.model_path} model_path={resolved_model_path}"
         )
-
-    # model_path 是唯一权重来源：原生 Qwen 目录表示从 0 训练，项目导出目录表示 resume。
-    # model_manifest 通常来自 resident 参数首次加载；独立调用时才读取一次 index/header 作为兜底。
-    resolved_manifest = (
-        model_manifest
-        if model_manifest is not None
-        else build_safetensors_manifest(resolved_model_path)
-    )
 
     # load_started_at 只统计真实权重读取和连续 CPU bucket 打包，不重复计算已复用的 manifest 扫描。
     load_started_at = perf_counter()
@@ -2363,7 +2187,7 @@ def load_frozen_backbone_store_from_source(
     backbone_entry_names = tuple(
         # entry.name 保留外部 safetensors 原始参数名，后续 loader 再映射为 GuiVLAModel 内部参数名。
         entry.name
-        for entry in resolved_manifest.entries.values()
+        for entry in model_manifest.entries.values()
         if entry.layer_index is not None and not is_lora_parameter_name(entry.name)
     )
 
@@ -2375,7 +2199,7 @@ def load_frozen_backbone_store_from_source(
     # 它们不进入 GPU resident manager、pinning 或 optimizer，只在 CPU 中原样保留供 checkpoint 导出。
     passthrough_entry_names = tuple(
         entry.name
-        for entry in resolved_manifest.entries.values()
+        for entry in model_manifest.entries.values()
         if (
                 entry.layer_index is None
                 and not is_lora_parameter_name(entry.name)
@@ -2387,7 +2211,7 @@ def load_frozen_backbone_store_from_source(
     # 将筛出的冻结主干参数加载进连续 CPU bucket store。
     # dtype 通常为 bf16；冻结主干不维护 optimizer master/moment，只负责 H2D 推理/反向重算读取。
     backbone_store = load_cpu_master_store_from_safetensors(
-        resolved_manifest,
+        model_manifest,
         names=backbone_entry_names,
         dtype=dtype,
         model_name_prefix="qwen.",
@@ -2396,7 +2220,7 @@ def load_frozen_backbone_store_from_source(
     # 未实例化的冻结权重使用独立连续 store，避免与最后一个 decoder layer 混入同一 H2D bucket。
     frozen_passthrough_store = (
         load_cpu_master_store_from_safetensors(
-            resolved_manifest,
+            model_manifest,
             names=passthrough_entry_names,
             dtype=dtype,
             model_name_prefix="qwen.",
@@ -2789,7 +2613,7 @@ def _max_parameter_bucket_bytes(backbone_store: CpuMasterParameterStore) -> int:
 class _CheckpointedQwenWindow:
     def __init__(
             self,
-            manager: MultiLayerWindowResidentManager,
+            manager: ParameterBucketResidentManager,
             text_model: torch.nn.Module,
             window: LayerWindow,
             attention_mask: torch.Tensor,
@@ -2797,7 +2621,6 @@ class _CheckpointedQwenWindow:
             position_embeddings: tuple[torch.Tensor, torch.Tensor],
             *,
             resident_chunk_layers: int,
-            keep_resident_on_grad: bool = False,
             cache_params: Any | None = None,
             profiler: _TrainStepProfiler | None = None,
             profile_scope: str = "checkpoint",
@@ -2816,8 +2639,6 @@ class _CheckpointedQwenWindow:
         self.position_embeddings = position_embeddings
         # resident_chunk_layers 是重算时每次驻留的层数。
         self.resident_chunk_layers = resident_chunk_layers
-        # keep_resident_on_grad 控制 backward 重算后是否保持参数到梯度使用完。
-        self.keep_resident_on_grad = keep_resident_on_grad
         # cache_params 是 Qwen cache adapter。
         self.cache_params = cache_params
         # profiler 记录阶段耗时。
@@ -2834,48 +2655,37 @@ class _CheckpointedQwenWindow:
             chunk_size=self.resident_chunk_layers,
         )
         # 逐个 resident chunk 执行重算/前向。
-        for chunk_index, chunk in enumerate(resident_chunks):
+        for chunk in resident_chunks:
             # mode 区分 forward no_grad 阶段和 backward grad 重算阶段。
             mode = "grad" if torch.is_grad_enabled() else "nograd"
-            # lazy_window 为 bucket runtime；grad 阶段要求保留 resident 时保持旧 eager 语义。
-            lazy_window: _ParameterBucketRuntime | None = None
-            use_lazy_window = bool(getattr(self.manager, "supports_lazy_parameter_buckets", False)) and not (
-                    torch.is_grad_enabled() and self.keep_resident_on_grad
-            )
-            # materialize 当前 chunk；lazy 路径只建立 runtime。
+            # parameter_runtime 是当前 chunk 唯一的 lazy bucket 调度上下文。
+            parameter_runtime = self.manager.parameter_bucket_window(chunk)
+            # 进入 runtime 时只提交 slot ring 当前可容纳的 bucket，不等待整层参数。
             with _profile_stage(self.profiler, f"layers.{self.profile_scope}.{mode}.materialize"):
-                if use_lazy_window:
-                    lazy_context = self.manager.lazy_parameter_window(chunk)
-                    # active 是当前 resident 窗口句柄。
-                    active = lazy_context.__enter__()
-                    lazy_window = lazy_context
-                else:
-                    # active 是当前 resident 窗口句柄。
-                    active = self.manager.materialize_layer_window(chunk)
-            # 预取后续 chunk；lazy 路径在窗口内按 bucket 预取。
-            if lazy_window is None:
-                with _profile_stage(self.profiler, f"layers.{self.profile_scope}.{mode}.prefetch"):
-                    # 预取只 enqueue，不阻塞当前计算。
-                    _prefetch_future_chunks(
-                        self.manager,
-                        resident_chunks,
-                        current_index=chunk_index,
-                        profiler=self.profiler,
-                        profile_scope=self.profile_scope,
-                    )
-            # checkpoint 重算可能再次写 cache，因此先 snapshot。
-            with _profile_stage(self.profiler, f"layers.{self.profile_scope}.{mode}.cache_snapshot"):
-                # snapshot 只覆盖当前 chunk 涉及层。
-                cache_snapshot = _snapshot_qwen_cache_layers_for_checkpoint(self.cache_params, chunk.layer_indices)
-            # try/finally 确保 cache restore 和 evict。
+                parameter_runtime.__enter__()
+            # cache_snapshot_created 区分“尚未完成 snapshot”和“无 cache 时合法返回 None”。
+            cache_snapshot_created = False
+            cache_snapshot: Any | None = None
             try:
-                saved_tensor_context = (
-                    lazy_window.saved_tensors_context()
-                    if lazy_window is not None and torch.is_grad_enabled()
+                # checkpoint 重算可能再次写 cache，因此先 snapshot。
+                with _profile_stage(self.profiler, f"layers.{self.profile_scope}.{mode}.cache_snapshot"):
+                    # snapshot 只覆盖当前 chunk 涉及层。
+                    cache_snapshot = _snapshot_qwen_cache_layers_for_checkpoint(
+                        self.cache_params,
+                        chunk.layer_indices,
+                    )
+                    cache_snapshot_created = True
+                # grad 重算期间启用 backward hook 生命周期；首次 no_grad forward 不需要保留 bucket。
+                backward_bucket_context = (
+                    parameter_runtime.backward_bucket_lifetime()
+                    if torch.is_grad_enabled()
                     else nullcontext()
                 )
                 # 执行当前 chunk 前向。
-                with saved_tensor_context, _profile_stage(self.profiler, f"layers.{self.profile_scope}.{mode}.compute"):
+                with backward_bucket_context, _profile_stage(
+                        self.profiler,
+                        f"layers.{self.profile_scope}.{mode}.compute",
+                ):
                     # output 形状保持 [B, T, hidden]。
                     output = _run_qwen_window_layers(
                         self.text_model,
@@ -2887,23 +2697,19 @@ class _CheckpointedQwenWindow:
                         cache_params=self.cache_params,
                         profiler=self.profiler,
                         profile_scope=f"layers.{self.profile_scope}.{mode}",
-                        parameter_runtime=lazy_window,
+                        parameter_runtime=parameter_runtime,
                     )
             finally:
-                # 恢复 cache 到 checkpoint forward 前状态，避免重算副作用。
-                with _profile_stage(self.profiler, f"layers.{self.profile_scope}.{mode}.cache_restore"):
-                    # cache_snapshot 由 snapshot helper 生成。
-                    _restore_qwen_cache_layers_after_checkpoint(self.cache_params, cache_snapshot)
-                # 如果当前不是 grad 阶段保持 resident，则驱逐 chunk 参数。
-                if not (torch.is_grad_enabled() and self.keep_resident_on_grad):
-                    # evict 当前 active window。
+                try:
+                    # snapshot 成功后恢复 cache，避免 checkpoint forward/recompute 产生重复写入。
+                    if cache_snapshot_created:
+                        with _profile_stage(self.profiler, f"layers.{self.profile_scope}.{mode}.cache_restore"):
+                            _restore_qwen_cache_layers_after_checkpoint(self.cache_params, cache_snapshot)
+                finally:
+                    # cache restore 自身报错时也必须归还参数资源。
+                    # no_grad forward 立即释放；grad 重算保留 backward 尚需 bucket 并让 hook 逐步归还。
                     with _profile_stage(self.profiler, f"layers.{self.profile_scope}.{mode}.evict"):
-                        if lazy_window is not None:
-                            close = getattr(lazy_window, "close")
-                            close()
-                        else:
-                            # 参数会在需要时由 checkpoint 重算重新 materialize。
-                            self.manager.evict_window(active.window.index)
+                        parameter_runtime.close()
         # 返回 checkpoint segment 输出。
         return output
 
@@ -3228,42 +3034,6 @@ def _read_only_qwen_training_cache(cache_params: Any | None) -> Any | None:
         return cache_params
     # 包装成 read-only cache，避免训练 suffix forward 写回 committed state。
     return _ReadOnlyQwenTrainingCache(cache_params)
-
-
-def _prefetch_future_chunks(
-        manager: MultiLayerWindowResidentManager,
-        chunks: Sequence[LayerWindow],
-        *,
-        current_index: int,
-        profiler: _TrainStepProfiler | None = None,
-        profile_scope: str = "prefetch",
-) -> None:
-    # manager 未开启 prefetch 时直接返回。
-    if not manager.prefetch_enabled:
-        # 同步 materialize 路径不做预取。
-        return
-    # remaining_slots 是除当前计算 bucket 外还能用于 future prefetch 的 bucket slot 数。
-    remaining_slots = estimate_prefetch_parameter_bucket_slots(manager.schedule)
-    # 从当前 chunk 之后开始看未来 chunk。
-    for future in chunks[current_index + 1:]:
-        # 未来 chunk 超过可预取 slot 预算时停止。
-        if future.size > remaining_slots:
-            # 避免预取距离过远占满 GPU slot。
-            return
-        # 空闲参数 slot 必须能容纳完整 future chunk，否则 block=False 路径会在中途 acquire 时阻塞。
-        if manager.free_parameter_transfer_slots < future.size:
-            # 等当前计算释放 slot 后下一轮再预取，保持 Megatron 式 bucket 级 overlap 语义。
-            return
-        # enqueue 未来 chunk 的非阻塞 H2D。
-        with _profile_stage(profiler, f"layers.{profile_scope}.prefetch_enqueue"):
-            # block=False 表示只提交传输任务。
-            manager.prefetch_layer_window(future, block=False)
-        # 扣减已预取 bucket slot 数。
-        remaining_slots -= future.size
-        # 预算耗尽则停止。
-        if remaining_slots <= 0:
-            # 不再预取更远 chunk。
-            return
 
 
 @dataclass(frozen=True, slots=True)
@@ -3736,7 +3506,7 @@ def _select_qwen_continuous_safe_commit_boundary(
 def prepare_qwen_session_continuous_cache_training_batch(
         *,
         model: GuiVLAModel,
-        manager: MultiLayerWindowResidentManager,
+        manager: ParameterBucketResidentManager,
         schedule: TrainingScheduleConfig,
         batch: GuiTextPairBatch,
         cache_block_size_tokens: int,
@@ -4446,7 +4216,7 @@ def _pad_continuous_suffix_batch_for_sdpa_alignment(
 def run_qwen_detached_replay_to_cache(
         *,
         model: GuiVLAModel,
-        manager: MultiLayerWindowResidentManager,
+        manager: ParameterBucketResidentManager,
         schedule: TrainingScheduleConfig,
         batch: GuiTextPairBatch,
         cache_block_size_tokens: int,
@@ -4994,7 +4764,7 @@ class CpuResidentOptimizer:
 def qwen_train_step_once(
         *,
         model: GuiVLAModel,
-        manager: MultiLayerWindowResidentManager,
+        manager: ParameterBucketResidentManager,
         schedule: TrainingScheduleConfig,
         checkpoint_recompute_layers: int,
         device: torch.device,
@@ -5075,9 +4845,8 @@ def qwen_train_step_once(
 
     # all_layer_types 由 runtime 初始化阶段缓存，训练热路径不再重复读取层配置。
     all_layer_types = tuple(str(layer_type) for layer_type in all_layer_types)
-    # checkpoint_segment_layers 受可用 resident bucket slot 上限约束。
-    # grad recompute 阶段由 module backward hook 在反向结束后释放 bucket，因此 segment 可以大于单层。
-    checkpoint_segment_layers = min(checkpoint_recompute_layers, estimate_resident_parameter_bucket_slots(schedule))
+    # checkpoint_recompute_layers 已在 Runtime 构建时按“每层最大 bucket 数 × segment 层数”收紧到 slot 容量。
+    checkpoint_segment_layers = checkpoint_recompute_layers
     # backbone_segments 覆盖完整 Qwen 文本主干；base 参数冻结，LoRA 参数通过 autograd 训练。
     backbone_segments = _layer_span_chunks(
         start=0,
@@ -5099,7 +4868,6 @@ def qwen_train_step_once(
             text_position_ids=text_position_ids,
             position_embeddings=position_embeddings,
             resident_chunk_layers=RESIDENT_COMPUTE_CHUNK_LAYERS,
-            keep_resident_on_grad=False,
             cache_params=training_cache_params,
             profiler=profiler,
             profile_scope="backbone",
@@ -5533,11 +5301,6 @@ def _optimizer_state_tensor_count(optimizer: "CpuResidentOptimizer") -> int:
 def _optimizer_state_numel(optimizer: "CpuResidentOptimizer") -> int:
     # 生产 resident optimizer 直接维护状态元素数，避免递归构造完整 state_dict。
     return int(optimizer.state_numel)
-
-
-def _masked_causal_lm_loss(logits: torch.Tensor, labels: torch.Tensor, *, ignore_index: int = -100) -> torch.Tensor:
-    # 兼容旧测试和内部调用名；实际 loss 语义统一收敛到项目内 Qwen causal LM helper。
-    return qwen_causal_lm_loss(logits, labels, ignore_index=ignore_index)
 
 
 def _masked_causal_lm_loss_from_hidden(

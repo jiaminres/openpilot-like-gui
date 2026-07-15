@@ -1,12 +1,11 @@
-﻿import pytest
-import torch
+﻿import torch
 from torch import nn
 
 from guipilot.training import (
   CpuMasterParameterStore,
   LayerParameterTransferPool,
   LayerWindowResidentManager,
-  MultiLayerWindowResidentManager,
+  ParameterBucketResidentManager,
   TrainingScheduleConfig,
 )
 from guipilot.training.safetensors_manifest import LayerWindowLoadPlan
@@ -163,13 +162,14 @@ def test_resident_manager_can_materialize_with_parameter_transfer_slots():
   assert active.transfer_pool is not None
   assert len(active.transfer_results) == 1
   assert torch.equal(parameter.detach(), torch.full((2, 2), 6.0))
-  assert parameter.detach().data_ptr() == active.transfer_pool.slot_view(
-    active.transfer_results[0].slot.slot_id,
-    active.transfer_results[0].specs[0],
-  ).data_ptr()
+  result = active.transfer_results[0]
+  slot_storage = active.transfer_pool._slot_storage[result.slot.slot_id]
+  parameter_offset = result.specs[0].offset_bytes
+  assert parameter.detach().data_ptr() == slot_storage.data_ptr() + parameter_offset
 
   manager.evict_active()
   assert dict(target.named_parameters())[name].is_meta is True
+  assert active.transfer_pool._closed is True
 
 
 def test_resident_manager_reuses_shared_parameter_transfer_slot_after_evict():
@@ -291,128 +291,7 @@ def test_resident_manager_runs_post_materialize_hook_on_working_copy_only():
   assert not torch.allclose(active.store.tensor(name), torch.full((2, 2), 7.0))
 
 
-def test_multi_resident_manager_keeps_multiple_windows_resident():
-  source = FakeWrappedQwen()
-  target = FakeWrappedQwen()
-  target.model.language_model.layers[0] = nn.Linear(2, 2, bias=False, device="meta")
-  target.model.language_model.layers[1] = nn.Linear(2, 2, bias=False, device="meta")
-  manager = MultiLayerWindowResidentManager(target, make_schedule(), make_store_factory(source), device="cpu", dtype=torch.float32)
-
-  manager.materialize_window(0)
-  manager.materialize_window(1)
-
-  params = dict(target.named_parameters())
-  assert manager.active_windows == (0, 1)
-  assert params["model.language_model.layers.0.weight"].is_meta is False
-  assert params["model.language_model.layers.1.weight"].is_meta is False
-
-  manager.evict_window(1)
-
-  params = dict(target.named_parameters())
-  assert manager.active_windows == (0,)
-  assert params["model.language_model.layers.0.weight"].is_meta is False
-  assert params["model.language_model.layers.1.weight"].is_meta is True
-
-
-def test_multi_resident_manager_always_uses_parameter_transfer_slots():
-  source = FakeWrappedQwen()
-  target = FakeWrappedQwen()
-  with torch.no_grad():
-    source.model.language_model.layers[0].weight.fill_(2.0)
-    source.model.language_model.layers[1].weight.fill_(3.0)
-  manager = MultiLayerWindowResidentManager(
-    target,
-    make_schedule(),
-    make_store_factory(source),
-    device="cpu",
-    dtype=torch.float32,
-  )
-
-  first = manager.materialize_window(0)
-  second = manager.materialize_window(1)
-
-  assert first.transfer_pool is not None
-  assert second.transfer_pool is not None
-  assert torch.equal(dict(target.named_parameters())["model.language_model.layers.0.weight"].detach(), torch.full((2, 2), 2.0))
-  assert torch.equal(dict(target.named_parameters())["model.language_model.layers.1.weight"].detach(), torch.full((2, 2), 3.0))
-
-
-def test_multi_resident_manager_reuses_shared_parameter_transfer_slot_after_evict():
-  source = FakeWrappedQwen()
-  target = FakeWrappedQwen()
-  with torch.no_grad():
-    source.model.language_model.layers[0].weight.fill_(2.0)
-    source.model.language_model.layers[1].weight.fill_(3.0)
-    source.model.language_model.layers[2].weight.fill_(8.0)
-  transfer_pool = LayerParameterTransferPool(
-    target,
-    bucket_slot_count=2,
-    max_bucket_bytes=16,
-    device="cpu",
-  )
-  manager = MultiLayerWindowResidentManager(
-    target,
-    make_schedule(),
-    make_store_factory(source),
-    device="cpu",
-    dtype=torch.float32,
-    parameter_transfer_pool=transfer_pool,
-  )
-
-  first = manager.materialize_window(0)
-  second = manager.materialize_window(1)
-  first_slot_id = first.transfer_results[0].slot.slot_id
-  assert second.transfer_results[0].slot.slot_id != first_slot_id
-
-  manager.evict_window(0)
-  third = manager.materialize_window(2)
-
-  assert third.transfer_pool is transfer_pool
-  assert third.transfer_results[0].slot.slot_id == first_slot_id
-  assert torch.equal(
-    dict(target.named_parameters())["model.language_model.layers.2.weight"].detach(),
-    torch.full((2, 2), 8.0),
-  )
-
-
-def test_multi_resident_manager_prefetches_and_materializes_shared_slot():
-  source = FakeWrappedQwen()
-  target = FakeWrappedQwen()
-  with torch.no_grad():
-    source.model.language_model.layers[0].weight.fill_(9.0)
-  transfer_pool = LayerParameterTransferPool(
-    target,
-    bucket_slot_count=1,
-    max_bucket_bytes=16,
-    device="cpu",
-  )
-  manager = MultiLayerWindowResidentManager(
-    target,
-    make_schedule(),
-    make_store_factory(source),
-    device="cpu",
-    dtype=torch.float32,
-    parameter_transfer_pool=transfer_pool,
-  )
-
-  prefetched = manager.prefetch_layer_window(make_schedule().windows()[0])
-
-  assert manager.active_windows == ()
-  assert manager.prefetched_windows == (0,)
-  assert prefetched.transfer_pool is transfer_pool
-
-  active = manager.materialize_window(0)
-
-  assert active is prefetched
-  assert manager.active_windows == (0,)
-  assert manager.prefetched_windows == ()
-  assert torch.equal(
-    dict(target.named_parameters())["model.language_model.layers.0.weight"].detach(),
-    torch.full((2, 2), 9.0),
-  )
-
-
-def test_multi_resident_manager_lazy_bucket_window_rolls_forward_chain_to_slot_limit():
+def test_parameter_bucket_manager_rolls_no_grad_forward_with_one_slot():
   source = FakeTwoModuleWrappedQwen()
   target = FakeTwoModuleWrappedQwen(device="meta")
   with torch.no_grad():
@@ -425,16 +304,15 @@ def test_multi_resident_manager_lazy_bucket_window_rolls_forward_chain_to_slot_l
     device="cpu",
   )
   schedule = make_one_layer_schedule()
-  manager = MultiLayerWindowResidentManager(
+  manager = ParameterBucketResidentManager(
     target,
     schedule,
     make_bucket_store_factory(source),
     device="cpu",
-    dtype=torch.float32,
     parameter_transfer_pool=transfer_pool,
   )
 
-  with manager.lazy_parameter_window(schedule.windows()[0]) as active:
+  with manager.parameter_bucket_window(schedule.windows()[0]) as active:
     params = dict(target.named_parameters())
     assert len(active.transfer_results) == 1
     assert params["model.language_model.layers.0.first.weight"].is_meta is False
@@ -458,69 +336,75 @@ def test_multi_resident_manager_lazy_bucket_window_rolls_forward_chain_to_slot_l
   params = dict(target.named_parameters())
   assert params["model.language_model.layers.0.first.weight"].is_meta
   assert params["model.language_model.layers.0.second.weight"].is_meta
+  assert transfer_pool.free_parameter_slots == 1
 
 
-def test_multi_resident_manager_close_releases_prefetched_slot():
-  source = FakeWrappedQwen()
-  target = FakeWrappedQwen()
-  with torch.no_grad():
-    source.model.language_model.layers[1].weight.fill_(5.0)
+def test_parameter_bucket_manager_close_aborts_active_window():
+  source = FakeTwoModuleWrappedQwen()
+  target = FakeTwoModuleWrappedQwen(device="meta")
   transfer_pool = LayerParameterTransferPool(
     target,
     bucket_slot_count=1,
     max_bucket_bytes=16,
     device="cpu",
   )
-  manager = MultiLayerWindowResidentManager(
+  schedule = make_one_layer_schedule()
+  manager = ParameterBucketResidentManager(
     target,
-    make_schedule(),
-    make_store_factory(source),
+    schedule,
+    make_bucket_store_factory(source),
     device="cpu",
-    dtype=torch.float32,
     parameter_transfer_pool=transfer_pool,
   )
 
-  prefetched = manager.prefetch_layer_window(make_schedule().windows()[0])
-  slot_id = prefetched.transfer_results[0].slot.slot_id
+  runtime = manager.parameter_bucket_window(schedule.windows()[0])
+  runtime.__enter__()
+
+  assert transfer_pool.free_parameter_slots == 0
   manager.close()
-  active = manager.materialize_window(1)
 
-  assert manager.prefetched_windows == ()
-  assert active.transfer_results[0].slot.slot_id == slot_id
-  assert torch.equal(
-    dict(target.named_parameters())["model.language_model.layers.1.weight"].detach(),
-    torch.full((2, 2), 5.0),
-  )
+  params = dict(target.named_parameters())
+  assert transfer_pool.free_parameter_slots == 1
+  assert params["model.language_model.layers.0.first.weight"].is_meta
+  assert params["model.language_model.layers.0.second.weight"].is_meta
+  assert not target.model.language_model.layers[0].first._forward_pre_hooks
+  assert not target.model.language_model.layers[0].second._forward_pre_hooks
 
 
-def test_multi_resident_manager_prefetch_requires_shared_transfer_pool():
-  source = FakeWrappedQwen()
-  target = FakeWrappedQwen()
-  manager = MultiLayerWindowResidentManager(
+def test_parameter_bucket_manager_retains_slots_until_backward_finishes():
+  source = FakeTwoModuleWrappedQwen()
+  target = FakeTwoModuleWrappedQwen(device="meta")
+  for parameter in target.parameters():
+    parameter.requires_grad_(False)
+  with torch.no_grad():
+    source.model.language_model.layers[0].first.weight.fill_(2.0)
+    source.model.language_model.layers[0].second.weight.fill_(3.0)
+  transfer_pool = LayerParameterTransferPool(
     target,
-    make_schedule(),
-    make_store_factory(source),
+    bucket_slot_count=2,
+    max_bucket_bytes=16,
     device="cpu",
-    dtype=torch.float32,
   )
+  schedule = make_one_layer_schedule()
+  manager = ParameterBucketResidentManager(
+    target,
+    schedule,
+    make_bucket_store_factory(source),
+    device="cpu",
+    parameter_transfer_pool=transfer_pool,
+  )
+  runtime = manager.parameter_bucket_window(schedule.windows()[0])
 
-  with pytest.raises(RuntimeError, match="Layer prefetch requires"):
-    manager.prefetch_layer_window(make_schedule().windows()[0])
+  with runtime:
+    value = torch.eye(2, requires_grad=True)
+    with runtime.backward_bucket_lifetime():
+      output = target.model.language_model.layers[0](value)
 
+  assert transfer_pool.free_parameter_slots == 0
+  output.sum().backward()
 
-def test_multi_resident_manager_evict_except_keeps_train_window():
-  source = FakeWrappedQwen()
-  target = FakeWrappedQwen()
-  for index in range(3):
-    target.model.language_model.layers[index] = nn.Linear(2, 2, bias=False, device="meta")
-  manager = MultiLayerWindowResidentManager(target, make_schedule(), make_store_factory(source), device="cpu", dtype=torch.float32)
-
-  manager.materialize_window(0)
-  manager.materialize_window(1)
-  manager.materialize_window(2)
-
-  evicted = manager.evict_except({1})
-
-  assert tuple(stats.window_index for stats in evicted) == (0, 2)
-  assert manager.active_windows == (1,)
-  assert dict(target.named_parameters())["model.language_model.layers.1.weight"].is_meta is False
+  params = dict(target.named_parameters())
+  assert transfer_pool.free_parameter_slots == 2
+  assert value.grad is not None
+  assert params["model.language_model.layers.0.first.weight"].is_meta
+  assert params["model.language_model.layers.0.second.weight"].is_meta

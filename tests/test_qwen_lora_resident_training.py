@@ -1,5 +1,6 @@
 import pytest
 import torch
+from contextlib import nullcontext
 from torch.nn import functional as F
 from types import SimpleNamespace
 
@@ -8,17 +9,17 @@ from guipilot.data import GuiTextPairBatch
 from guipilot.data.text_pair import IGNORE_INDEX
 from guipilot.models.gui_tokens import GUI_FRAME_MEMORY_PAD_ID, gui_token_id
 from guipilot.training.metrics import load_training_metrics_jsonl
+from guipilot.training.losses import qwen_causal_lm_loss
 from guipilot.training.parameter_store import CpuMasterParameterStore
 from guipilot.training.production_checkpoint import save_parameter_store_hf_folder
+from guipilot.training.safetensors_manifest import build_safetensors_manifest
 from guipilot.training.schedule import TrainingScheduleConfig
 from guipilot.training.qwen_lora_resident_training import (
   CpuResidentOptimizer,
   _QwenTrainStepInternalResult,
   _layer_span_chunks,
   _local_layer_span_chunks,
-  _masked_causal_lm_loss,
   _masked_causal_lm_loss_from_hidden,
-  _prefetch_future_chunks,
   _pinned_transfer_buffer_account,
   prepare_resident_training,
   prepare_qwen_session_continuous_cache_training_batch,
@@ -222,6 +223,7 @@ def test_frozen_backbone_loader_separates_uninstantiated_qwen_weights(tmp_path):
     training_model=target,
     model_path=tmp_path,
     dtype=torch.float32,
+    model_manifest=build_safetensors_manifest(tmp_path),
   )
 
   assert backbone_store.names == ("qwen.model.language_model.layers.0.weight",)
@@ -324,7 +326,7 @@ def test_masked_causal_lm_loss_uses_shifted_target_tokens_only():
   )
   labels = torch.tensor([[-100, -100, 2, 3]])
 
-  loss = _masked_causal_lm_loss(logits, labels)
+  loss = qwen_causal_lm_loss(logits, labels)
   expected = F.cross_entropy(
     torch.stack((logits[0, 1], logits[0, 2])),
     torch.tensor([2, 3]),
@@ -386,7 +388,7 @@ def test_masked_causal_lm_loss_rejects_batches_without_supervised_tokens():
   labels = torch.full((1, 3), -100, dtype=torch.long)
 
   with pytest.raises(ValueError, match="no supervised token"):
-    _masked_causal_lm_loss(logits, labels)
+    qwen_causal_lm_loss(logits, labels)
 
 
 def test_masked_causal_lm_loss_from_hidden_matches_shifted_logits_on_cpu():
@@ -415,7 +417,7 @@ def test_masked_causal_lm_loss_from_hidden_matches_shifted_logits_on_cpu():
   labels = torch.tensor([[-100, -100, 2, 3]])
 
   loss = _masked_causal_lm_loss_from_hidden(hidden_states, lm_head, labels)
-  expected = _masked_causal_lm_loss(lm_head(hidden_states), labels)
+  expected = qwen_causal_lm_loss(lm_head(hidden_states), labels)
 
   assert torch.allclose(loss, expected)
 
@@ -443,105 +445,9 @@ def test_local_layer_span_chunks_use_parent_local_layer_types():
   assert [chunk.layer_types for chunk in chunks] == [("type_6",), ("type_7",), ("type_8",), ("type_9",)]
 
 
-def test_prefetch_future_chunks_respects_layer_distance_budget():
-  calls = []
-  chunks = _layer_span_chunks(
-    start=0,
-    end_exclusive=4,
-    chunk_size=1,
-    layer_types=("linear_attention",) * 4,
-  )
-  manager = SimpleNamespace(
-    prefetch_enabled=True,
-    free_parameter_transfer_slots=2,
-    schedule=TrainingScheduleConfig(
-      num_layers=4,
-      resident_bucket_slots=3,
-      layer_types=("linear_attention",) * 4,
-    ),
-    prefetch_layer_window=lambda window, *, block: calls.append((window.index, block)),
-  )
-
-  _prefetch_future_chunks(manager, chunks, current_index=0)
-
-  assert calls == [(1, False), (2, False)]
-
-
-def test_prefetch_future_chunks_skips_chunk_over_layer_distance_budget():
-  calls = []
-  chunks = _layer_span_chunks(
-    start=0,
-    end_exclusive=6,
-    chunk_size=3,
-    layer_types=("linear_attention",) * 6,
-  )
-  manager = SimpleNamespace(
-    prefetch_enabled=True,
-    free_parameter_transfer_slots=1,
-    schedule=TrainingScheduleConfig(
-      num_layers=6,
-      resident_bucket_slots=2,
-      layer_types=("linear_attention",) * 6,
-    ),
-    prefetch_layer_window=lambda window, *, block: calls.append((window.index, block)),
-  )
-
-  _prefetch_future_chunks(manager, chunks, current_index=0)
-
-  assert calls == []
-
-
-def test_prefetch_future_chunks_skips_when_parameter_ring_has_no_free_slot():
-  calls = []
-  chunks = _layer_span_chunks(
-    start=0,
-    end_exclusive=3,
-    chunk_size=1,
-    layer_types=("linear_attention",) * 3,
-  )
-  manager = SimpleNamespace(
-    prefetch_enabled=True,
-    free_parameter_transfer_slots=0,
-    schedule=TrainingScheduleConfig(
-      num_layers=3,
-      resident_bucket_slots=3,
-      layer_types=("linear_attention",) * 3,
-    ),
-    prefetch_layer_window=lambda window, *, block: calls.append((window.index, block)),
-  )
-
-  _prefetch_future_chunks(manager, chunks, current_index=0)
-
-  assert calls == []
-
-
-def test_prefetch_future_chunks_skips_when_parameter_ring_lacks_full_chunk_slots():
-  calls = []
-  chunks = _layer_span_chunks(
-    start=0,
-    end_exclusive=6,
-    chunk_size=3,
-    layer_types=("linear_attention",) * 6,
-  )
-  manager = SimpleNamespace(
-    prefetch_enabled=True,
-    free_parameter_transfer_slots=2,
-    schedule=TrainingScheduleConfig(
-      num_layers=6,
-      resident_bucket_slots=4,
-      layer_types=("linear_attention",) * 6,
-    ),
-    prefetch_layer_window=lambda window, *, block: calls.append((window.index, block)),
-  )
-
-  _prefetch_future_chunks(manager, chunks, current_index=0)
-
-  assert calls == []
-
-
 def test_checkpoint_segment_can_stream_smaller_resident_chunks():
   text_model = FakeQwenTextModel(layer_count=4)
-  manager = FakeMultiResidentManager()
+  manager = FakeParameterBucketResidentManager()
   hidden_states = torch.ones((1, 2, 3), requires_grad=True)
   attention_mask = torch.ones((1, 2), dtype=torch.long)
   text_position_ids = torch.arange(2, dtype=torch.long).view(1, -1)
@@ -562,51 +468,14 @@ def test_checkpoint_segment_can_stream_smaller_resident_chunks():
     text_position_ids=text_position_ids,
     position_embeddings=position_embeddings,
     resident_chunk_layers=1,
-    keep_resident_on_grad=True,
   )
   output.sum().backward()
 
-  first_forward_materialized = [event for event in manager.events if event[0] == "materialize" and event[1] is False]
-  backward_materialized = [event for event in manager.events if event[0] == "materialize" and event[1] is True]
-  evicted = [event for event in manager.events if event[0] == "evict"]
-  assert [event[2] for event in first_forward_materialized] == [(0,), (1,), (2,), (3,)]
-  assert [event[2] for event in backward_materialized] == [(0,), (1,), (2,), (3,)]
-  assert [event[2] for event in evicted] == [0, 1, 2, 3]
-
-
-def test_grad_chunks_can_disable_checkpoint_recompute_for_suffix_like_path():
-  text_model = FakeQwenTextModel(layer_count=3)
-  manager = FakeMultiResidentManager()
-  hidden_states = torch.ones((1, 2, 3), requires_grad=True)
-  attention_mask = torch.ones((1, 2), dtype=torch.long)
-  text_position_ids = torch.arange(2, dtype=torch.long).view(1, -1)
-  position_embeddings = (torch.zeros_like(hidden_states), torch.zeros_like(hidden_states))
-  segments = _layer_span_chunks(
-    start=0,
-    end_exclusive=3,
-    chunk_size=3,
-    layer_types=("linear_attention",) * 3,
-  )
-
-  output = _run_qwen_checkpointed_chunks(
-    manager=manager,
-    text_model=text_model,
-    hidden_states=hidden_states,
-    segments=segments,
-    attention_mask=attention_mask,
-    text_position_ids=text_position_ids,
-    position_embeddings=position_embeddings,
-    resident_chunk_layers=1,
-    keep_resident_on_grad=False,
-    use_checkpoint=False,
-  )
-  output.sum().backward()
-
-  materialized = [event for event in manager.events if event[0] == "materialize"]
-  evicted = [event for event in manager.events if event[0] == "evict"]
-  assert [event[2] for event in materialized] == [(0,), (1,), (2,)]
-  assert all(event[1] is True for event in materialized)
-  assert [event[2] for event in evicted] == [0, 1, 2]
+  no_grad_windows = [event[2] for event in manager.events if event[:2] == ("bucket_enter", False)]
+  grad_windows = [event[2] for event in manager.events if event[:2] == ("bucket_enter", True)]
+  assert no_grad_windows == [(0,), (1,), (2,), (3,)]
+  assert grad_windows == [(0,), (1,), (2,), (3,)]
+  assert len([event for event in manager.events if event[0] == "bucket_close"]) == 8
 
 
 def test_qwen_train_step_cleanup_default_avoids_aggressive_global_cleanup(monkeypatch):
@@ -675,6 +544,7 @@ def test_qwen_window_layer_runner_passes_cache_to_mask_and_layers():
     layer_types=("linear_attention", "linear_attention"),
   )[0]
   cache = object()
+  parameter_runtime = FakeParameterBucketResidentManager().parameter_bucket_window(window)
 
   _run_qwen_window_layers(
     text_model,
@@ -683,6 +553,7 @@ def test_qwen_window_layer_runner_passes_cache_to_mask_and_layers():
     attention_mask=attention_mask,
     text_position_ids=text_position_ids,
     position_embeddings=position_embeddings,
+    parameter_runtime=parameter_runtime,
     cache_params=cache,
   )
 
@@ -694,7 +565,7 @@ def test_qwen_window_layer_runner_passes_cache_to_mask_and_layers():
 def test_checkpointed_chunks_reject_full_attention_cache_without_replay_safe_snapshot_support(monkeypatch):
   text_model = FakeQwenTextModel(layer_count=1)
   text_model.layers[0].layer_type = "full_attention"
-  manager = FakeMultiResidentManager()
+  manager = FakeParameterBucketResidentManager()
   hidden_states = torch.ones((1, 2, 3), requires_grad=True)
   attention_mask = torch.ones((1, 2), dtype=torch.long)
   text_position_ids = torch.arange(2, dtype=torch.long).view(1, -1)
@@ -717,7 +588,6 @@ def test_checkpointed_chunks_reject_full_attention_cache_without_replay_safe_sna
       text_position_ids=text_position_ids,
       position_embeddings=position_embeddings,
       resident_chunk_layers=1,
-      keep_resident_on_grad=True,
       cache_params=object(),
     )
 
@@ -725,7 +595,7 @@ def test_checkpointed_chunks_reject_full_attention_cache_without_replay_safe_sna
 def test_checkpointed_chunks_snapshot_and_restore_replay_safe_full_attention_cache(monkeypatch):
   text_model = FakeQwenTextModel(layer_count=1)
   text_model.layers[0].layer_type = "full_attention"
-  manager = FakeMultiResidentManager()
+  manager = FakeParameterBucketResidentManager()
   hidden_states = torch.ones((1, 2, 3), requires_grad=True)
   attention_mask = torch.ones((1, 2), dtype=torch.long)
   text_position_ids = torch.arange(2, dtype=torch.long).view(1, -1)
@@ -748,7 +618,6 @@ def test_checkpointed_chunks_snapshot_and_restore_replay_safe_full_attention_cac
     text_position_ids=text_position_ids,
     position_embeddings=position_embeddings,
     resident_chunk_layers=1,
-    keep_resident_on_grad=True,
     cache_params=cache,
   )
   output.sum().backward()
@@ -758,45 +627,9 @@ def test_checkpointed_chunks_snapshot_and_restore_replay_safe_full_attention_cac
   assert text_model.layers[0].seen_past_key_values == [cache, cache]
 
 
-def test_checkpointed_chunks_runs_linear_attention_cache_without_checkpoint(monkeypatch):
-  text_model = FakeQwenTextModel(layer_count=1)
-  manager = FakeMultiResidentManager()
-  hidden_states = torch.ones((1, 2, 3), requires_grad=True)
-  attention_mask = torch.ones((1, 2), dtype=torch.long)
-  text_position_ids = torch.arange(2, dtype=torch.long).view(1, -1)
-  position_embeddings = (torch.zeros_like(hidden_states), torch.zeros_like(hidden_states))
-  segments = _layer_span_chunks(
-    start=0,
-    end_exclusive=1,
-    chunk_size=1,
-    layer_types=("linear_attention",),
-  )
-  cache = FakeReplaySafeCache()
-  monkeypatch.setattr(training_mod, "checkpoint", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("checkpoint called")))
-
-  output = _run_qwen_checkpointed_chunks(
-    manager=manager,
-    text_model=text_model,
-    hidden_states=hidden_states,
-    segments=segments,
-    attention_mask=attention_mask,
-    text_position_ids=text_position_ids,
-    position_embeddings=position_embeddings,
-    resident_chunk_layers=1,
-    keep_resident_on_grad=True,
-    cache_params=cache,
-  )
-  output.sum().backward()
-
-  assert cache.snapshot_calls == []
-  assert cache.restore_calls == []
-  assert text_model.mask_cache_args == [cache]
-  assert text_model.layers[0].seen_past_key_values == [cache]
-
-
 def test_checkpointed_chunks_allows_checkpoint_safe_linear_attention_cache():
   text_model = FakeQwenTextModel(layer_count=1)
-  manager = FakeMultiResidentManager()
+  manager = FakeParameterBucketResidentManager()
   hidden_states = torch.ones((1, 2, 3), requires_grad=True)
   attention_mask = torch.ones((1, 2), dtype=torch.long)
   text_position_ids = torch.arange(2, dtype=torch.long).view(1, -1)
@@ -819,7 +652,6 @@ def test_checkpointed_chunks_allows_checkpoint_safe_linear_attention_cache():
     text_position_ids=text_position_ids,
     position_embeddings=position_embeddings,
     resident_chunk_layers=1,
-    keep_resident_on_grad=True,
     cache_params=cache,
   )
   output.sum().backward()
@@ -832,7 +664,7 @@ def test_checkpointed_chunks_allows_checkpoint_safe_linear_attention_cache():
 
 def test_no_grad_chunks_can_restore_replay_safe_cache_after_forward():
   text_model = FakeQwenTextModel(layer_count=2)
-  manager = FakeMultiResidentManager()
+  manager = FakeParameterBucketResidentManager()
   hidden_states = torch.ones((1, 2, 3))
   attention_mask = torch.ones((1, 2), dtype=torch.long)
   text_position_ids = torch.arange(2, dtype=torch.long).view(1, -1)
@@ -862,9 +694,9 @@ def test_no_grad_chunks_can_restore_replay_safe_cache_after_forward():
   assert text_model.mask_cache_args == [cache, cache]
 
 
-def test_no_grad_chunks_use_lazy_parameter_bucket_runtime_when_available():
+def test_no_grad_chunks_always_use_parameter_bucket_runtime():
   text_model = FakeQwenTextModel(layer_count=1)
-  manager = FakeLazyMultiResidentManager()
+  manager = FakeParameterBucketResidentManager()
   hidden_states = torch.ones((1, 2, 3))
   attention_mask = torch.ones((1, 2), dtype=torch.long)
   text_position_ids = torch.arange(2, dtype=torch.long).view(1, -1)
@@ -886,12 +718,10 @@ def test_no_grad_chunks_use_lazy_parameter_bucket_runtime_when_available():
     position_embeddings=position_embeddings,
   )
 
-  assert not any(event[0] == "materialize" for event in manager.events)
-  assert not any(event[0] == "evict" for event in manager.events)
-  assert ("lazy_create", True, (0,)) in manager.events
-  assert ("lazy_enter", True, (0,)) in manager.events
-  assert ("lazy_close", True, 0) in manager.events
-  assert ("lazy_ensure_module", "FakeQwenLayer") in manager.events
+  assert ("bucket_create", True, (0,)) in manager.events
+  assert ("bucket_enter", True, (0,)) in manager.events
+  assert ("bucket_close", True, 0) in manager.events
+  assert ("bucket_ensure_module", "FakeQwenLayer") in manager.events
 
 
 def test_detached_replay_to_cache_commits_adapter_working_state(monkeypatch):
@@ -1983,7 +1813,7 @@ def test_runtime_build_failure_releases_owned_resources_without_masking_original
   )
   monkeypatch.setattr(
     training_mod,
-    "build_qwen_safetensors_multi_resident_manager",
+    "build_qwen_parameter_bucket_resident_manager",
     lambda *args, **kwargs: FakeManager(),
   )
   monkeypatch.setattr(
@@ -2027,7 +1857,7 @@ def test_qwen_train_loop_uses_shared_master_store_for_manager_and_optimizer(monk
     return fake_resident_parameter_store(model)
 
   def fake_build_manager(*args, **kwargs):
-    captured["backbone_store_override"] = kwargs["backbone_store_override"]
+    captured["backbone_store"] = kwargs["backbone_store"]
     captured["parameter_transfer_pool"] = kwargs["parameter_transfer_pool"]
     return FakeClosableManager()
 
@@ -2046,7 +1876,7 @@ def test_qwen_train_loop_uses_shared_master_store_for_manager_and_optimizer(monk
   patch_fake_lora_attachment(monkeypatch)
   monkeypatch.setattr(training_mod, "load_qwen_resident_parameters", fake_load_non_backbone)
   patch_fake_backbone_loader(monkeypatch, master_store)
-  monkeypatch.setattr(training_mod, "build_qwen_safetensors_multi_resident_manager", fake_build_manager)
+  monkeypatch.setattr(training_mod, "build_qwen_parameter_bucket_resident_manager", fake_build_manager)
   monkeypatch.setattr(training_mod, "qwen_train_step_once", fake_train_step)
   patch_fake_continuous_cache_prepare(monkeypatch)
 
@@ -2061,7 +1891,7 @@ def test_qwen_train_loop_uses_shared_master_store_for_manager_and_optimizer(monk
     ),
   )
 
-  assert captured["backbone_store_override"] is master_store
+  assert captured["backbone_store"] is master_store
   assert captured["parameter_transfer_pool"] is not None
   assert "cpu_optimizer" not in captured["train_step_kwargs"]
   assert torch.allclose(master_store.tensor(layer0_name), before)
@@ -2100,7 +1930,7 @@ def test_qwen_train_loop_can_pass_continuous_cache_adapter_to_train_step(monkeyp
   patch_fake_lora_attachment(monkeypatch)
   monkeypatch.setattr(training_mod, "load_qwen_resident_parameters", fake_load_non_backbone)
   patch_fake_backbone_loader(monkeypatch, master_store)
-  monkeypatch.setattr(training_mod, "build_qwen_safetensors_multi_resident_manager", fake_build_manager)
+  monkeypatch.setattr(training_mod, "build_qwen_parameter_bucket_resident_manager", fake_build_manager)
   monkeypatch.setattr(training_mod, "qwen_train_step_once", fake_train_step)
   patch_fake_continuous_cache_prepare(monkeypatch, adapter=fake_cache, captured=captured)
 
@@ -2145,7 +1975,7 @@ def test_qwen_train_loop_cleanup_failure_does_not_mask_training_error(monkeypatc
   patch_fake_backbone_loader(monkeypatch, master_store)
   monkeypatch.setattr(
     training_mod,
-    "build_qwen_safetensors_multi_resident_manager",
+    "build_qwen_parameter_bucket_resident_manager",
     lambda *args, **kwargs: FakeClosableManager(),
   )
 
@@ -2207,7 +2037,7 @@ def test_qwen_train_loop_always_trains_resident_non_backbone_without_history(mon
   patch_fake_lora_attachment(monkeypatch)
   monkeypatch.setattr(training_mod, "load_qwen_resident_parameters", fake_load_non_backbone)
   patch_fake_backbone_loader(monkeypatch, master_store)
-  monkeypatch.setattr(training_mod, "build_qwen_safetensors_multi_resident_manager", lambda *args, **kwargs: FakeClosableManager())
+  monkeypatch.setattr(training_mod, "build_qwen_parameter_bucket_resident_manager", lambda *args, **kwargs: FakeClosableManager())
   monkeypatch.setattr(training_mod, "qwen_train_step_once", fake_train_step)
   patch_fake_continuous_cache_prepare(monkeypatch)
 
@@ -2308,7 +2138,7 @@ def test_qwen_train_loop_prepares_nonzero_session_prefix_before_cache_train_step
   patch_fake_lora_attachment(monkeypatch)
   monkeypatch.setattr(training_mod, "load_qwen_resident_parameters", fake_load_non_backbone)
   patch_fake_backbone_loader(monkeypatch, master_store)
-  monkeypatch.setattr(training_mod, "build_qwen_safetensors_multi_resident_manager", lambda *args, **kwargs: FakeClosableManager())
+  monkeypatch.setattr(training_mod, "build_qwen_parameter_bucket_resident_manager", lambda *args, **kwargs: FakeClosableManager())
   monkeypatch.setattr(training_mod, "prepare_qwen_session_continuous_cache_training_batch", fake_prepare_cache_batch)
   monkeypatch.setattr(training_mod, "qwen_train_step_once", fake_train_step)
 
@@ -2383,7 +2213,7 @@ def test_qwen_train_loop_passes_qat_post_materialize_hook(monkeypatch, tmp_path)
   patch_fake_lora_attachment(monkeypatch)
   monkeypatch.setattr(training_mod, "load_qwen_resident_parameters", fake_load_non_backbone)
   monkeypatch.setattr(training_mod, "load_frozen_backbone_store_from_source", fake_load_frozen_backbone_store)
-  monkeypatch.setattr(training_mod, "build_qwen_safetensors_multi_resident_manager", fake_build_manager)
+  monkeypatch.setattr(training_mod, "build_qwen_parameter_bucket_resident_manager", fake_build_manager)
   monkeypatch.setattr(training_mod, "qwen_train_step_once", fake_train_step)
   patch_fake_continuous_cache_prepare(monkeypatch)
 
@@ -2441,7 +2271,7 @@ def test_qwen_train_loop_writes_profile_metrics_when_enabled(monkeypatch, tmp_pa
   patch_fake_lora_attachment(monkeypatch)
   monkeypatch.setattr(training_mod, "load_qwen_resident_parameters", fake_load_non_backbone)
   monkeypatch.setattr(training_mod, "load_frozen_backbone_store_from_source", fake_load_frozen_backbone_store)
-  monkeypatch.setattr(training_mod, "build_qwen_safetensors_multi_resident_manager", lambda *args, **kwargs: FakeClosableManager())
+  monkeypatch.setattr(training_mod, "build_qwen_parameter_bucket_resident_manager", lambda *args, **kwargs: FakeClosableManager())
   monkeypatch.setattr(training_mod, "qwen_train_step_once", fake_train_step)
   patch_fake_continuous_cache_prepare(monkeypatch)
 
@@ -2568,44 +2398,33 @@ class FakeBackboneParameterRoot(torch.nn.Module):
     )
 
 
-class FakeMultiResidentManager:
-  def __init__(self) -> None:
-    self.events = []
-    self.prefetch_enabled = False
-
-  def materialize_layer_window(self, window):
-    self.events.append(("materialize", torch.is_grad_enabled(), window.layer_indices))
-    return SimpleNamespace(window=window)
-
-  def evict_window(self, window_index):
-    self.events.append(("evict", torch.is_grad_enabled(), window_index))
-    return None
-
-
-class FakeLazyParameterRuntime:
+class FakeParameterBucketRuntime:
   def __init__(self, manager, window) -> None:
     self.manager = manager
     self.window = window
 
   def __enter__(self):
-    self.manager.events.append(("lazy_enter", torch.is_grad_enabled(), self.window.layer_indices))
+    self.manager.events.append(("bucket_enter", torch.is_grad_enabled(), self.window.layer_indices))
     return SimpleNamespace(window=self.window)
 
   def close(self) -> None:
-    self.manager.events.append(("lazy_close", torch.is_grad_enabled(), self.window.index))
+    self.manager.events.append(("bucket_close", torch.is_grad_enabled(), self.window.index))
 
   def ensure_module(self, module) -> None:
-    self.manager.events.append(("lazy_ensure_module", type(module).__name__))
+    self.manager.events.append(("bucket_ensure_module", type(module).__name__))
+
+  def backward_bucket_lifetime(self):
+    self.manager.events.append(("bucket_backward_lifetime", torch.is_grad_enabled(), self.window.layer_indices))
+    return nullcontext()
 
 
-class FakeLazyMultiResidentManager(FakeMultiResidentManager):
-  @property
-  def supports_lazy_parameter_buckets(self) -> bool:
-    return True
+class FakeParameterBucketResidentManager:
+  def __init__(self) -> None:
+    self.events = []
 
-  def lazy_parameter_window(self, window):
-    self.events.append(("lazy_create", torch.is_grad_enabled(), window.layer_indices))
-    return FakeLazyParameterRuntime(self, window)
+  def parameter_bucket_window(self, window):
+    self.events.append(("bucket_create", torch.is_grad_enabled(), window.layer_indices))
+    return FakeParameterBucketRuntime(self, window)
 
 
 class FakeReplaySafeCache:

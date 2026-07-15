@@ -1,4 +1,4 @@
-﻿import pytest
+import pytest
 import torch
 from torch.nn import functional as F
 from types import SimpleNamespace
@@ -20,10 +20,10 @@ from guipilot.training.qwen_lora_resident_training import (
   _masked_causal_lm_loss_from_hidden,
   _prefetch_future_chunks,
   _pinned_transfer_buffer_account,
-  _prepare_resident_non_backbone_training,
-  _prepare_qwen_session_continuous_cache_training_batch,
+  prepare_resident_non_backbone_training,
+  prepare_qwen_session_continuous_cache_training_batch,
   _run_qwen_checkpointed_chunks,
-  _run_qwen_detached_replay_to_cache,
+  run_qwen_detached_replay_to_cache,
   _run_qwen_no_grad_chunks,
   _run_qwen_window_layers,
   run_qwen_lora_resident_training_loop,
@@ -105,7 +105,7 @@ def patch_fake_continuous_cache_prepare(monkeypatch, *, adapter=None, captured=N
       safe_commit_boundary=None,
     )
 
-  monkeypatch.setattr(training_mod, "_prepare_qwen_session_continuous_cache_training_batch", fake_prepare)
+  monkeypatch.setattr(training_mod, "prepare_qwen_session_continuous_cache_training_batch", fake_prepare)
 
 
 class TinyResidentTrainableModule(torch.nn.Module):
@@ -134,7 +134,7 @@ def install_fake_schedule_runtime(monkeypatch):
     builds.append(kwargs)
     return runtime
 
-  monkeypatch.setattr(training_mod, "_build_qwen_lora_resident_training_runtime", fake_build_runtime)
+  monkeypatch.setattr(training_mod, "build_qwen_lora_resident_training_runtime", fake_build_runtime)
   return runtime, builds
 
 
@@ -155,7 +155,7 @@ def build_fake_qwen_lora_runtime(
     gradient_accumulation_steps=gradient_accumulation_steps,
     layer_types=("linear_attention",) * 4,
   )
-  return training_mod._build_qwen_lora_resident_training_runtime(
+  return training_mod.build_qwen_lora_resident_training_runtime(
     model_path=model_path,
     schedule=schedule,
     device=device,
@@ -186,7 +186,7 @@ def patch_fake_backbone_loader(monkeypatch, master_store: CpuMasterParameterStor
     )
     return master_store, None, stats
 
-  monkeypatch.setattr(training_mod, "_load_frozen_backbone_store_from_source", fake_load_frozen_backbone_store)
+  monkeypatch.setattr(training_mod, "load_frozen_backbone_store_from_source", fake_load_frozen_backbone_store)
 
 
 def test_frozen_backbone_loader_separates_uninstantiated_qwen_weights(tmp_path):
@@ -218,7 +218,7 @@ def test_frozen_backbone_loader_separates_uninstantiated_qwen_weights(tmp_path):
     torch.nn.Linear(2, 2, bias=False),
   ])
 
-  backbone_store, passthrough_store, stats = training_mod._load_frozen_backbone_store_from_source(
+  backbone_store, passthrough_store, stats = training_mod.load_frozen_backbone_store_from_source(
     model=target,
     model_path=tmp_path,
     dtype=torch.float32,
@@ -289,7 +289,7 @@ def patch_fake_lora_attachment(monkeypatch) -> None:
 
 
 def fake_resident_non_backbone_store(model: torch.nn.Module) -> SimpleNamespace:
-  resident_modules = training_mod._build_resident_non_backbone_modules(model)
+  resident_modules = training_mod.build_resident_non_backbone_modules(model)
   names = tuple(
     training_mod._resident_module_parameter_store_name(name)
     for name, parameter in resident_modules.named_parameters()
@@ -929,10 +929,10 @@ def test_detached_replay_to_cache_commits_adapter_working_state(monkeypatch):
     cache_params.update(key_states, key_states + 100, layer_idx=0)
     return kwargs["hidden_states"]
 
-  monkeypatch.setattr(training_mod, "_prepare_qwen_training_inputs", fake_prepare)
+  monkeypatch.setattr(training_mod, "prepare_qwen_training_inputs", fake_prepare)
   monkeypatch.setattr(training_mod, "_run_qwen_no_grad_chunks", fake_run_no_grad_chunks)
 
-  result = _run_qwen_detached_replay_to_cache(
+  result = run_qwen_detached_replay_to_cache(
     model=model,
     manager=FakeClosableManager(),
     schedule=TrainingScheduleConfig(
@@ -1014,9 +1014,9 @@ def test_prepare_session_continuous_cache_training_batch_replays_prefix_then_bui
       batch_size=1,
     )
 
-  monkeypatch.setattr(training_mod, "_run_qwen_detached_replay_to_cache", fake_replay)
+  monkeypatch.setattr(training_mod, "run_qwen_detached_replay_to_cache", fake_replay)
 
-  prepared = _prepare_qwen_session_continuous_cache_training_batch(
+  prepared = prepare_qwen_session_continuous_cache_training_batch(
     model=model,
     manager=FakeClosableManager(),
     schedule=TrainingScheduleConfig(
@@ -1103,9 +1103,9 @@ def test_prepare_session_continuous_cache_training_batch_accepts_prebuilt_delta_
     del kwargs
     raise AssertionError("prebuilt delta batch must not replay prefix")
 
-  monkeypatch.setattr(training_mod, "_run_qwen_detached_replay_to_cache", fail_replay)
+  monkeypatch.setattr(training_mod, "run_qwen_detached_replay_to_cache", fail_replay)
 
-  prepared = _prepare_qwen_session_continuous_cache_training_batch(
+  prepared = prepare_qwen_session_continuous_cache_training_batch(
     model=model,
     manager=FakeClosableManager(),
     schedule=TrainingScheduleConfig(
@@ -1205,9 +1205,9 @@ def test_prepare_session_continuous_cache_training_batch_reports_safe_commit_bou
       batch_size=1,
     )
 
-  monkeypatch.setattr(training_mod, "_run_qwen_detached_replay_to_cache", fake_replay)
+  monkeypatch.setattr(training_mod, "run_qwen_detached_replay_to_cache", fake_replay)
 
-  prepared = _prepare_qwen_session_continuous_cache_training_batch(
+  prepared = prepare_qwen_session_continuous_cache_training_batch(
     model=model,
     manager=FakeClosableManager(),
     schedule=TrainingScheduleConfig(
@@ -1298,9 +1298,9 @@ def test_prepare_session_continuous_cache_training_batch_reuses_prebuilt_delta_w
     del kwargs
     raise AssertionError("reusable prefix path must not replay the full prefix")
 
-  monkeypatch.setattr(training_mod, "_run_qwen_detached_replay_to_cache", fail_replay)
+  monkeypatch.setattr(training_mod, "run_qwen_detached_replay_to_cache", fail_replay)
 
-  prepared = _prepare_qwen_session_continuous_cache_training_batch(
+  prepared = prepare_qwen_session_continuous_cache_training_batch(
     model=model,
     manager=FakeClosableManager(),
     schedule=TrainingScheduleConfig(
@@ -1651,7 +1651,7 @@ def test_pad_continuous_suffix_batch_defaults_to_128_token_bucket():
 def test_resident_non_backbone_training_includes_native_visual_when_available():
   model = FakeGuiVLAWithNativeVisual()
   non_backbone = fake_resident_non_backbone_store(model)
-  resident_modules, optimizer = _prepare_resident_non_backbone_training(
+  resident_modules, optimizer = prepare_resident_non_backbone_training(
     model,
     device=torch.device("cpu"),
     dtype=torch.float32,
@@ -1687,7 +1687,7 @@ def test_resident_non_backbone_training_rejects_meta_gui_modules():
   model.memory_bridge = memory_bridge
 
   try:
-    _prepare_resident_non_backbone_training(
+    prepare_resident_non_backbone_training(
       model,
       device=torch.device("cpu"),
       dtype=torch.float32,
@@ -1958,22 +1958,22 @@ def test_runtime_build_failure_releases_owned_resources_without_masking_original
   )
   monkeypatch.setattr(
     training_mod,
-    "_prepare_resident_non_backbone_training",
+    "prepare_resident_non_backbone_training",
     lambda *args, **kwargs: (torch.nn.ModuleDict(), resident_optimizer),
   )
   monkeypatch.setattr(
     training_mod,
-    "_load_frozen_backbone_store_from_source",
+    "load_frozen_backbone_store_from_source",
     lambda **kwargs: (backbone_store, None, SimpleNamespace(total_params=1)),
   )
   monkeypatch.setattr(
     training_mod,
-    "_derive_schedule_from_resident_parameter_budget",
+    "derive_schedule_from_resident_parameter_budget",
     lambda schedule, *args, **kwargs: schedule,
   )
   monkeypatch.setattr(
     training_mod,
-    "_build_shared_parameter_transfer_pool",
+    "build_shared_parameter_transfer_pool",
     lambda *args, **kwargs: FailingTransferPool(),
   )
   monkeypatch.setattr(
@@ -1988,7 +1988,7 @@ def test_runtime_build_failure_releases_owned_resources_without_masking_original
   )
 
   with pytest.raises(RuntimeError, match="layer types failed"):
-    training_mod._build_qwen_lora_resident_training_runtime(
+    training_mod.build_qwen_lora_resident_training_runtime(
       model_path="fake-model",
       schedule=TrainingScheduleConfig(
         num_layers=2,
@@ -2042,7 +2042,7 @@ def test_qwen_train_loop_uses_shared_master_store_for_manager_and_optimizer(monk
   monkeypatch.setattr(training_mod, "load_qwen_non_backbone_resident", fake_load_non_backbone)
   patch_fake_backbone_loader(monkeypatch, master_store)
   monkeypatch.setattr(training_mod, "build_qwen_safetensors_multi_resident_manager", fake_build_manager)
-  monkeypatch.setattr(training_mod, "_qwen_train_step_once", fake_train_step)
+  monkeypatch.setattr(training_mod, "qwen_train_step_once", fake_train_step)
   patch_fake_continuous_cache_prepare(monkeypatch)
 
   runtime = build_fake_qwen_lora_runtime(gradient_accumulation_steps=3)
@@ -2096,7 +2096,7 @@ def test_qwen_train_loop_can_pass_continuous_cache_adapter_to_train_step(monkeyp
   monkeypatch.setattr(training_mod, "load_qwen_non_backbone_resident", fake_load_non_backbone)
   patch_fake_backbone_loader(monkeypatch, master_store)
   monkeypatch.setattr(training_mod, "build_qwen_safetensors_multi_resident_manager", fake_build_manager)
-  monkeypatch.setattr(training_mod, "_qwen_train_step_once", fake_train_step)
+  monkeypatch.setattr(training_mod, "qwen_train_step_once", fake_train_step)
   patch_fake_continuous_cache_prepare(monkeypatch, adapter=fake_cache, captured=captured)
 
   runtime = build_fake_qwen_lora_runtime()
@@ -2157,7 +2157,7 @@ def test_qwen_train_loop_cleanup_failure_does_not_mask_training_error(monkeypatc
     del device
     events.append("step_cleanup")
 
-  monkeypatch.setattr(training_mod, "_qwen_train_step_once", fail_train_step)
+  monkeypatch.setattr(training_mod, "qwen_train_step_once", fail_train_step)
   monkeypatch.setattr(training_mod, "_release_qwen_suffix_working_blocks", fail_working_block_release)
   monkeypatch.setattr(training_mod, "_qwen_train_step_cleanup", record_step_cleanup)
   patch_fake_continuous_cache_prepare(monkeypatch)
@@ -2203,7 +2203,7 @@ def test_qwen_train_loop_always_trains_resident_non_backbone_without_history(mon
   monkeypatch.setattr(training_mod, "load_qwen_non_backbone_resident", fake_load_non_backbone)
   patch_fake_backbone_loader(monkeypatch, master_store)
   monkeypatch.setattr(training_mod, "build_qwen_safetensors_multi_resident_manager", lambda *args, **kwargs: FakeClosableManager())
-  monkeypatch.setattr(training_mod, "_qwen_train_step_once", fake_train_step)
+  monkeypatch.setattr(training_mod, "qwen_train_step_once", fake_train_step)
   patch_fake_continuous_cache_prepare(monkeypatch)
 
   runtime = build_fake_qwen_lora_runtime()
@@ -2304,8 +2304,8 @@ def test_qwen_train_loop_prepares_nonzero_session_prefix_before_cache_train_step
   monkeypatch.setattr(training_mod, "load_qwen_non_backbone_resident", fake_load_non_backbone)
   patch_fake_backbone_loader(monkeypatch, master_store)
   monkeypatch.setattr(training_mod, "build_qwen_safetensors_multi_resident_manager", lambda *args, **kwargs: FakeClosableManager())
-  monkeypatch.setattr(training_mod, "_prepare_qwen_session_continuous_cache_training_batch", fake_prepare_cache_batch)
-  monkeypatch.setattr(training_mod, "_qwen_train_step_once", fake_train_step)
+  monkeypatch.setattr(training_mod, "prepare_qwen_session_continuous_cache_training_batch", fake_prepare_cache_batch)
+  monkeypatch.setattr(training_mod, "qwen_train_step_once", fake_train_step)
 
   runtime = build_fake_qwen_lora_runtime()
   result = run_qwen_lora_resident_training_loop(
@@ -2377,9 +2377,9 @@ def test_qwen_train_loop_passes_qat_post_materialize_hook(monkeypatch, tmp_path)
   monkeypatch.setattr(training_mod.GuiVLAModel, "from_config_on_meta", staticmethod(fake_from_config_on_meta))
   patch_fake_lora_attachment(monkeypatch)
   monkeypatch.setattr(training_mod, "load_qwen_non_backbone_resident", fake_load_non_backbone)
-  monkeypatch.setattr(training_mod, "_load_frozen_backbone_store_from_source", fake_load_frozen_backbone_store)
+  monkeypatch.setattr(training_mod, "load_frozen_backbone_store_from_source", fake_load_frozen_backbone_store)
   monkeypatch.setattr(training_mod, "build_qwen_safetensors_multi_resident_manager", fake_build_manager)
-  monkeypatch.setattr(training_mod, "_qwen_train_step_once", fake_train_step)
+  monkeypatch.setattr(training_mod, "qwen_train_step_once", fake_train_step)
   patch_fake_continuous_cache_prepare(monkeypatch)
 
   runtime = build_fake_qwen_lora_runtime(qat_routed_experts=True)
@@ -2435,9 +2435,9 @@ def test_qwen_train_loop_writes_profile_metrics_when_enabled(monkeypatch, tmp_pa
   monkeypatch.setattr(training_mod.GuiVLAModel, "from_config_on_meta", staticmethod(fake_from_config_on_meta))
   patch_fake_lora_attachment(monkeypatch)
   monkeypatch.setattr(training_mod, "load_qwen_non_backbone_resident", fake_load_non_backbone)
-  monkeypatch.setattr(training_mod, "_load_frozen_backbone_store_from_source", fake_load_frozen_backbone_store)
+  monkeypatch.setattr(training_mod, "load_frozen_backbone_store_from_source", fake_load_frozen_backbone_store)
   monkeypatch.setattr(training_mod, "build_qwen_safetensors_multi_resident_manager", lambda *args, **kwargs: FakeClosableManager())
-  monkeypatch.setattr(training_mod, "_qwen_train_step_once", fake_train_step)
+  monkeypatch.setattr(training_mod, "qwen_train_step_once", fake_train_step)
   patch_fake_continuous_cache_prepare(monkeypatch)
 
   runtime = build_fake_qwen_lora_runtime()

@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 # json 用于读取本地 safetensors index。
 import json
@@ -138,7 +138,7 @@ class GuiVLAModel(nn.Module):
             )
 
         # 逐 shard 读取本地 safetensors，并把 base Qwen 参数拷贝到刚构造出的模块图。
-        _load_local_qwen_safetensors_into_module(qwen, model_path)
+        load_local_qwen_safetensors_into_module(qwen, model_path)
         # 便利入口允许整体移动到一个明确设备；复杂分片仍交给训练 resident manager。
         if target_device is not None:
             qwen.to(device=target_device)
@@ -771,7 +771,7 @@ def _default_dtype(dtype: torch.dtype):
         torch.set_default_dtype(old_dtype)
 
 
-def _load_local_qwen_safetensors_into_module(qwen: nn.Module, model_path: str | Path) -> None:
+def load_local_qwen_safetensors_into_module(qwen: nn.Module, model_path: str | Path) -> None:
     # safe_open 流式读取 shard，避免一次性把所有权重读入一个大 dict。
     try:
         from safetensors import safe_open

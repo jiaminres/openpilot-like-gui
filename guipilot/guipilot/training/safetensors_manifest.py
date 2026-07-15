@@ -206,11 +206,11 @@ class SafetensorsModelManifest:
 
 
 def build_safetensors_manifest(model_path: str | Path, *, read_metadata: bool = True) -> SafetensorsModelManifest:
-    # model_path 指向 HuggingFace safetensors 模型目录。
-    model_path = Path(model_path)
+    # resolved_model_path 把 str | Path 输入统一收窄为静态类型明确的 Path。
+    resolved_model_path = Path(model_path)
 
     # index 文件记录每个 tensor 属于哪个 shard。
-    index_path = model_path / "model.safetensors.index.json"
+    index_path = resolved_model_path / "model.safetensors.index.json"
 
     # raw_index 是 HuggingFace 分片索引 JSON，核心字段是 weight_map 和可选 metadata。
     with index_path.open("r", encoding="utf-8") as f:
@@ -225,16 +225,16 @@ def build_safetensors_manifest(model_path: str | Path, *, read_metadata: bool = 
     # 先按 shard 分组，后续每个 shard 只打开一次。
     names_by_shard: dict[str, list[str]] = defaultdict(list)
 
-    # file_name --> [tensor列表]
     for name, shard in weight_map.items():
         # 同一个 shard 下的 tensor name 聚合到一起，减少 safe_open 次数。
+        # file_name --> [tensor列表]
         names_by_shard[shard].append(name)
 
     if read_metadata:
         # 读取每个 tensor 的 shape/dtype，但不加载完整 tensor 数据。
         for shard, names in names_by_shard.items():
             # safe_open 打开 shard 的 header/索引视图；device=cpu 只影响真正取 tensor 时的目标设备。
-            with safe_open(str(model_path / shard), framework="pt", device="cpu") as f:
+            with safe_open(str(resolved_model_path / shard), framework="pt", device="cpu") as f:
                 for name in names:
                     # tensor_slice 是 safetensors 的惰性切片句柄，持有文件内 offset/shape/dtype 元信息。
                     # 这里不执行 tensor_slice[:] 或 f.get_tensor(name)，所以不会把完整权重加载进内存。
@@ -266,7 +266,7 @@ def build_safetensors_manifest(model_path: str | Path, *, read_metadata: bool = 
 
     # entries 按模型执行顺序排列，后续连续 bucket 才能沿 forward 顺序滚动 H2D。
     return SafetensorsModelManifest(
-        model_path=model_path,
+        model_path=resolved_model_path,
         entries=_entries_in_execution_order(entries),
         metadata=raw_index.get("metadata", {})
     )
@@ -315,6 +315,8 @@ def _entries_in_execution_order(
 ) -> dict[str, SafetensorsTensorEntry]:
     # manifest 的插入顺序会传递到 ParameterSpec，再传递到连续 bucket 分组。
     # 因此这里必须按模型执行顺序排序，而不是按字符串名字排序。
+    # entries.items() 的每个 item 是 (参数名, SafetensorsTensorEntry) 二元组。
+    # item[1] 是参数元数据对象，执行顺序排序所需的 layer_index 和模块路径都来自它。
     ordered = sorted(
         entries.items(),
         key=lambda item: _entry_execution_order_key(item[1]),
@@ -333,7 +335,9 @@ def _parameter_execution_order_key(name: str, layer_index: int | None) -> tuple[
 
     # 主干参数先按数字 layer_index 排序，避免字符串排序把 layer.10 放到 layer.2 前面。
     if layer_index is not None:
+
         suffix = _layer_parameter_suffix(normalized_name, layer_index)
+
         return (
             # 10 表示主干 decoder layer 参数；非主干视觉/embedding 会排在它前后。
             10,
@@ -379,22 +383,28 @@ def _normalize_execution_order_name(name: str) -> str:
 def _layer_parameter_suffix(name: str, layer_index: int) -> str:
     # 取出 layer 内部的局部参数名，例如 self_attn.q_proj.weight。
     marker = f"model.language_model.layers.{layer_index}."
+
     if marker not in name:
         return name
+
     return name.split(marker, 1)[1]
 
 
 def _layer_parameter_execution_rank(layer_suffix: str) -> int:
     # layer 内部按 forward 访问顺序排列，bucket 链就能提前预取后续真正会用到的参数。
     for index, prefix in enumerate(_LAYER_PARAMETER_EXECUTION_PREFIXES):
+
         if layer_suffix.startswith(prefix):
+
             return index
+
     return len(_LAYER_PARAMETER_EXECUTION_PREFIXES)
 
 
 def _natural_key(value: str) -> tuple[object, ...]:
     # 自然排序把数字片段转成 int，例如 layer.10 会排在 layer.2 后面。
     parts = _NATURAL_PART_RE.split(value)
+
     return tuple(int(part) if part.isdigit() else part for part in parts)
 
 

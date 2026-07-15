@@ -128,11 +128,11 @@ def test_training_cli_requires_checkpoint_interval_at_gradient_boundary():
     config_from_args(args)
 
 
-def test_resolve_production_resume_artifact_uses_manifest_presence(tmp_path):
+def testresolve_production_resume_artifact_uses_manifest_presence(tmp_path):
   base_model_dir = tmp_path / "base-model"
   base_model_dir.mkdir()
 
-  assert cli._resolve_production_resume_artifact(base_model_dir) is None
+  assert cli.resolve_production_resume_artifact(base_model_dir) is None
 
   artifact_dir = tmp_path / "artifact"
   store = CpuMasterParameterStore.from_model(nn.Linear(2, 2), dtype=torch.float32)
@@ -149,14 +149,14 @@ def test_resolve_production_resume_artifact_uses_manifest_presence(tmp_path):
     tokenizer={},
   )
 
-  metadata = cli._resolve_production_resume_artifact(artifact_dir)
+  metadata = cli.resolve_production_resume_artifact(artifact_dir)
 
   assert metadata is not None
   assert metadata.artifact_dir == artifact_dir
   assert metadata.completed_epochs == 1
 
 
-def test_resolve_production_resume_artifact_rejects_unverified_manifest(tmp_path):
+def testresolve_production_resume_artifact_rejects_unverified_manifest(tmp_path):
   artifact_dir = tmp_path / "artifact"
   artifact_dir.mkdir()
   weight_file = artifact_dir / "model.safetensors.index.json"
@@ -174,7 +174,7 @@ def test_resolve_production_resume_artifact_rejects_unverified_manifest(tmp_path
   )
 
   try:
-    cli._resolve_production_resume_artifact(artifact_dir)
+    cli.resolve_production_resume_artifact(artifact_dir)
   except RuntimeError as exc:
     assert "manifest is not verified" in str(exc)
   else:
@@ -277,7 +277,7 @@ def test_qwen_production_session_train_uses_shared_master_store(monkeypatch, tmp
   )
   captured = {}
 
-  monkeypatch.setattr(cli, "_resolve_production_resume_artifact", lambda root: fake_artifact)
+  monkeypatch.setattr(cli, "resolve_production_resume_artifact", lambda root: fake_artifact)
   monkeypatch.setattr(cli, "load_qwen_tokenizer_for_gui", lambda model_path: object())
   monkeypatch.setattr(
     cli,
@@ -292,7 +292,7 @@ def test_qwen_production_session_train_uses_shared_master_store(monkeypatch, tmp
   monkeypatch.setattr(cli, "train_qwen_lora_resident_schedule", fake_train)
 
   cli._configure_training_logging(debug=config.debug_profile)
-  result = cli._run_qwen_production_session_train_locked(config)
+  result = cli.run_qwen_production_session_train_locked(config)
 
   output = capsys.readouterr().out
   assert result == 0
@@ -349,7 +349,7 @@ def test_qwen_production_session_train_passes_resident_parameter_limit(monkeypat
   monkeypatch.setattr(cli, "train_qwen_lora_resident_schedule", fake_train)
 
   cli._configure_training_logging(debug=config.debug_profile)
-  result = cli._run_qwen_production_session_train_locked(config)
+  result = cli.run_qwen_production_session_train_locked(config)
 
   assert result == 0
   assert "backbone_weight_path" not in captured
@@ -388,7 +388,7 @@ def test_qwen_production_session_train_resumes_from_current_epoch_step(monkeypat
   fake_cycler = FakeSessionCycler(range(12))
   captured = {}
 
-  monkeypatch.setattr(cli, "_resolve_production_resume_artifact", lambda root: fake_artifact)
+  monkeypatch.setattr(cli, "resolve_production_resume_artifact", lambda root: fake_artifact)
   monkeypatch.setattr(cli, "load_qwen_tokenizer_for_gui", lambda model_path: object())
   monkeypatch.setattr(cli, "build_session_training_cycler", lambda *args, **kwargs: fake_cycler)
 
@@ -399,7 +399,7 @@ def test_qwen_production_session_train_resumes_from_current_epoch_step(monkeypat
   monkeypatch.setattr(cli, "train_qwen_lora_resident_schedule", fake_train)
 
   cli._configure_training_logging(debug=config.debug_profile)
-  result = cli._run_qwen_production_session_train_locked(config)
+  result = cli.run_qwen_production_session_train_locked(config)
 
   assert result == 0
   assert captured["epoch_steps"] == 12
@@ -438,7 +438,7 @@ def test_qwen_production_session_train_noops_when_target_epoch_already_complete(
     epoch_steps=12,
   )
 
-  monkeypatch.setattr(cli, "_resolve_production_resume_artifact", lambda root: fake_artifact)
+  monkeypatch.setattr(cli, "resolve_production_resume_artifact", lambda root: fake_artifact)
   monkeypatch.setattr(cli, "load_qwen_tokenizer_for_gui", lambda model_path: object())
   monkeypatch.setattr(
     cli,
@@ -452,7 +452,7 @@ def test_qwen_production_session_train_noops_when_target_epoch_already_complete(
   )
 
   cli._configure_training_logging(debug=config.debug_profile)
-  result = cli._run_qwen_production_session_train_locked(config)
+  result = cli.run_qwen_production_session_train_locked(config)
 
   output = capsys.readouterr().out
   assert result == 0
@@ -490,7 +490,7 @@ def test_qwen_production_session_train_rejects_changed_epoch_batch_plan(monkeypa
     epoch_steps=10,
   )
 
-  monkeypatch.setattr(cli, "_resolve_production_resume_artifact", lambda root: fake_artifact)
+  monkeypatch.setattr(cli, "resolve_production_resume_artifact", lambda root: fake_artifact)
   monkeypatch.setattr(cli, "load_qwen_tokenizer_for_gui", lambda model_path: object())
   monkeypatch.setattr(
     cli,
@@ -506,7 +506,7 @@ def test_qwen_production_session_train_rejects_changed_epoch_batch_plan(monkeypa
 
   cli._configure_training_logging(debug=config.debug_profile)
   with pytest.raises(RuntimeError, match="does not match current training plan"):
-    cli._run_qwen_production_session_train_locked(config)
+    cli.run_qwen_production_session_train_locked(config)
 
 
 def test_qwen_production_session_train_replays_prefix_for_mid_epoch_resume(monkeypatch, tmp_path):
@@ -537,7 +537,7 @@ def test_qwen_production_session_train_replays_prefix_for_mid_epoch_resume(monke
     epoch_steps=12,
   )
 
-  monkeypatch.setattr(cli, "_resolve_production_resume_artifact", lambda root: fake_artifact)
+  monkeypatch.setattr(cli, "resolve_production_resume_artifact", lambda root: fake_artifact)
   monkeypatch.setattr(cli, "load_qwen_tokenizer_for_gui", lambda model_path: object())
   fake_cycler = FakeSessionCycler(range(12))
   captured = {}
@@ -553,7 +553,7 @@ def test_qwen_production_session_train_replays_prefix_for_mid_epoch_resume(monke
 
   monkeypatch.setattr(cli, "train_qwen_lora_resident_schedule", fake_train)
 
-  assert cli._run_qwen_production_session_train_locked(config) == 0
+  assert cli.run_qwen_production_session_train_locked(config) == 0
   assert captured["initial_reusable_prefix_state"] is None
   assert fake_cycler.seek_calls == [2]
 
@@ -596,7 +596,7 @@ def test_qwen_production_session_train_passes_micro_batch_size(monkeypatch, tmp_
   monkeypatch.setattr(cli, "train_qwen_lora_resident_schedule", fake_train)
 
   cli._configure_training_logging(debug=config.debug_profile)
-  result = cli._run_qwen_production_session_train_locked(config)
+  result = cli.run_qwen_production_session_train_locked(config)
 
   assert result == 0
   assert captured["cycler_kwargs"]["micro_batch_size"] == 2
@@ -638,7 +638,7 @@ def test_qwen_production_session_train_omits_static_resource_profile(monkeypatch
   )
 
   cli._configure_training_logging(debug=config.debug_profile)
-  result = cli._run_qwen_production_session_train_locked(config)
+  result = cli.run_qwen_production_session_train_locked(config)
 
   output = capsys.readouterr().out
   assert result == 0
@@ -685,10 +685,10 @@ def test_qwen_production_session_train_does_not_save_epoch_artifact(monkeypatch,
     return SimpleNamespace(artifact_dir=output_dir / "production-000001", verified=True)
 
   monkeypatch.setattr(cli, "train_qwen_lora_resident_schedule", fake_train)
-  monkeypatch.setattr(cli, "_save_production_session_artifact", fake_save)
+  monkeypatch.setattr(cli, "save_production_session_artifact", fake_save)
 
   cli._configure_training_logging(debug=config.debug_profile)
-  result = cli._run_qwen_production_session_train_locked(config)
+  result = cli.run_qwen_production_session_train_locked(config)
 
   output = capsys.readouterr().out
   assert result == 0
@@ -743,11 +743,11 @@ def test_qwen_production_session_train_fixed_step_callback_saves_step_artifact(m
     return SimpleNamespace(artifact_dir=output_dir / "step-000000010", verified=True)
 
   monkeypatch.setattr(cli, "train_qwen_lora_resident_schedule", fake_train)
-  monkeypatch.setattr(cli, "_save_production_session_artifact", fake_save)
+  monkeypatch.setattr(cli, "save_production_session_artifact", fake_save)
   monkeypatch.setattr(cli, "prune_previous_verified_step_checkpoints", lambda output_dir, *, keep: pruned.append((output_dir, keep)) or ())
 
   cli._configure_training_logging(debug=config.debug_profile)
-  result = cli._run_qwen_production_session_train_locked(config)
+  result = cli.run_qwen_production_session_train_locked(config)
 
   output = capsys.readouterr().out
   assert result == 0
@@ -765,7 +765,7 @@ def test_qwen_production_session_train_fixed_step_callback_saves_step_artifact(m
   assert "qwen_production_fixed_step_artifact=finished,epoch:0,epoch_step:10,step:10" in output
 
 
-def test_save_production_session_artifact_writes_verified_full_files(monkeypatch, tmp_path):
+def testsave_production_session_artifact_writes_verified_full_files(monkeypatch, tmp_path):
   model = FakeFullQwenStoreRoot()
   full_store = CpuMasterParameterStore.from_model(model, dtype=torch.float32)
   backbone_store = full_store.subset(name for name in full_store.names if ".layers." in name)
@@ -791,7 +791,7 @@ def test_save_production_session_artifact_writes_verified_full_files(monkeypatch
 
   monkeypatch.setattr(cli, "build_safetensors_manifest", lambda *args, **kwargs: fake_manifest)
 
-  metadata = cli._save_production_session_artifact(
+  metadata = cli.save_production_session_artifact(
     output_dir=tmp_path,
     artifact_type=cli.FULL_EPOCH_CHECKPOINT,
     completed_epochs=1,
@@ -839,7 +839,7 @@ def test_save_production_step_artifact_writes_optimizer_state_without_kv_cache(m
 
   monkeypatch.setattr(cli, "build_safetensors_manifest", lambda *args, **kwargs: fake_manifest)
 
-  metadata = cli._save_production_session_artifact(
+  metadata = cli.save_production_session_artifact(
     output_dir=tmp_path,
     artifact_type=cli.FULL_STEP_CHECKPOINT,
     completed_epochs=0,
@@ -875,7 +875,7 @@ def test_save_production_step_artifact_writes_optimizer_state_without_kv_cache(m
   assert torch.equal(targets["exp_avg_sq.test"], torch.ones((2,), dtype=torch.float32))
 
 
-def test_save_production_session_artifact_requires_non_layer_qwen_weights(monkeypatch, tmp_path):
+def testsave_production_session_artifact_requires_non_layer_qwen_weights(monkeypatch, tmp_path):
   model = FakeFullQwenStoreRoot()
   full_store = CpuMasterParameterStore.from_model(model, dtype=torch.float32)
   layer_only_names = [name for name in full_store.names if ".layers." in name]
@@ -888,7 +888,7 @@ def test_save_production_session_artifact_requires_non_layer_qwen_weights(monkey
   monkeypatch.setattr(cli, "build_safetensors_manifest", lambda *args, **kwargs: fake_manifest)
 
   with pytest.raises(RuntimeError, match="Production checkpoint verification failed"):
-    cli._save_production_session_artifact(
+    cli.save_production_session_artifact(
       output_dir=tmp_path,
       artifact_type=cli.FULL_EPOCH_CHECKPOINT,
       completed_epochs=1,

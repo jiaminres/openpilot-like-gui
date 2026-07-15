@@ -333,7 +333,7 @@ def main(argv: list[str] | None = None) -> int:
     # 同一个 output_dir 同时只允许一个训练进程写 checkpoint/metrics。
     with _production_training_output_lock(config.output_dir):
         # 持锁后进入唯一生产训练实现，避免初始化期间多个进程同时写输出。
-        return _run_qwen_production_session_train_locked(config)
+        return run_qwen_production_session_train_locked(config)
 
 
 @contextlib.contextmanager
@@ -428,7 +428,7 @@ def _process_exists(pid: int) -> bool:
     return True
 
 
-def _run_qwen_production_session_train_locked(config: TrainingRuntimeConfig) -> int:
+def run_qwen_production_session_train_locked(config: TrainingRuntimeConfig) -> int:
     # 生产训练当前固定使用 bf16 作为设备侧模型和 KV cache dtype。
     dtype = torch.bfloat16
 
@@ -442,7 +442,7 @@ def _run_qwen_production_session_train_locked(config: TrainingRuntimeConfig) -> 
     profile_enabled = config.debug_profile
 
     # resume_artifact 若存在，说明 model_path 目录包含项目训练状态。
-    resume_artifact = _resolve_production_resume_artifact(config.model_path)
+    resume_artifact = resolve_production_resume_artifact(config.model_path)
 
     # debug profile 开启时直接输出训练状态识别耗时。
     if profile_enabled:
@@ -481,7 +481,7 @@ def _run_qwen_production_session_train_locked(config: TrainingRuntimeConfig) -> 
     epoch_steps = cycler.epoch_step_count
 
     # resume 只能恢复到完全相同的数据、token、batch 分段和训练结构，避免 cursor 或参数静默错位。
-    _validate_production_resume_training_state(
+    validate_production_resume_training_state(
         # resume_artifact 为 None 表示原生模型目录，校验函数会按从 0 训练处理。
         resume_artifact,
         # dataset_fingerprint 精确绑定样本内容、顺序、图像版本和分段 batch 计划。
@@ -501,7 +501,7 @@ def _run_qwen_production_session_train_locked(config: TrainingRuntimeConfig) -> 
     )
 
     # 从已验证 artifact 读取已完成 epoch 和当前 epoch 内真实 batch step；原生目录返回 (0, 0)。
-    completed_epochs, resume_epoch_step = _resume_epoch_position_from_artifact(resume_artifact)
+    completed_epochs, resume_epoch_step = resume_epoch_position_from_artifact(resume_artifact)
 
     # resume 位置按真实 batch step 定位，不能用 step * micro_batch_size 推导样本下标。
     cycler.seek_epoch_step(resume_epoch_step)
@@ -548,7 +548,7 @@ def _run_qwen_production_session_train_locked(config: TrainingRuntimeConfig) -> 
             FULL_STEP_CHECKPOINT,
         )
         # 直接从现有主干/resident CPU store 流式写出完整模型和 CPU AdamW moment。
-        metadata = _save_production_session_artifact(
+        metadata = save_production_session_artifact(
             output_dir=config.output_dir,
             artifact_type=FULL_STEP_CHECKPOINT,
             completed_epochs=epoch,
@@ -788,7 +788,7 @@ def _run_qwen_production_session_train_locked(config: TrainingRuntimeConfig) -> 
     return 0
 
 
-def _save_production_session_artifact(
+def save_production_session_artifact(
         *,
         output_dir: Path,
         artifact_type: str,
@@ -937,7 +937,7 @@ def _save_production_session_artifact(
     return load_production_checkpoint_manifest(published_artifact_dir)
 
 
-def _resume_epoch_position_from_artifact(
+def resume_epoch_position_from_artifact(
         artifact: ProductionCheckpointMetadata | None,
 ) -> tuple[int, int]:
     # 原生 Qwen 目录没有训练进度，从第 0 epoch、第 0 step 开始。
@@ -961,7 +961,7 @@ def _resume_epoch_position_from_artifact(
     return completed_epochs, current_epoch_step
 
 
-def _validate_production_resume_training_state(
+def validate_production_resume_training_state(
         artifact: ProductionCheckpointMetadata | None,
         *,
         dataset_fingerprint: str,
@@ -1147,7 +1147,7 @@ def _stores_first_dim(stores: tuple[CpuMasterParameterStore, ...], name: str) ->
     return int(shape[0]) if shape else None
 
 
-def _resolve_production_resume_artifact(path: str | Path | None) -> ProductionCheckpointMetadata | None:
+def resolve_production_resume_artifact(path: str | Path | None) -> ProductionCheckpointMetadata | None:
     # path 为空表示没有模型目录，也就没有可恢复训练状态。
     if path is None:
         return None

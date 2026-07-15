@@ -340,7 +340,7 @@ class _QwenLoraResidentTrainingRuntime:
             raise RuntimeError(f"Training runtime cleanup failed: {failed_stages}") from cleanup_errors[0][1]
 
 
-def _build_qwen_lora_resident_training_runtime(
+def build_qwen_lora_resident_training_runtime(
         *,
         model_path: str | Path,
         schedule: TrainingScheduleConfig,
@@ -370,7 +370,7 @@ def _build_qwen_lora_resident_training_runtime(
         torch.cuda.reset_peak_memory_stats(resolved_device)
 
     # build_cleanup 只在 runtime 构造失败时执行；成功后通过 pop_all 把资源所有权交给 runtime。
-    with ExitStack() as build_cleanup:
+    with (ExitStack() as build_cleanup):
         def register_cleanup(name: str, callback: Callable[[], None]) -> None:
             # 构建失败的清理不能覆盖原始初始化异常，因此单项失败只写日志并继续。
             def run_cleanup() -> None:
@@ -416,7 +416,7 @@ def _build_qwen_lora_resident_training_runtime(
         # ------------------- 构建训练参数优化器(包括H2D stage 和 梯度stage) ----------------------------------
 
         # 非主干模块默认训练，并复用加载阶段创建的 CPU master store。
-        resident_non_backbone_modules, resident_non_backbone_optimizer = _prepare_resident_non_backbone_training(
+        resident_non_backbone_modules, resident_non_backbone_optimizer = prepare_resident_non_backbone_training(
             model,
             device=resolved_device,
             dtype=dtype,
@@ -437,7 +437,7 @@ def _build_qwen_lora_resident_training_runtime(
         # ------------------- 加载冻结参数到CPU -----------------------------------
         # backbone_store 在 runtime 内部加载，外层只传 resume/base 来源，不提前创建主干 store。
         backbone_store, frozen_passthrough_store, backbone_resident_stats = (
-            _load_frozen_backbone_store_from_source(
+            load_frozen_backbone_store_from_source(
                 model=model,
                 model_path=model_path,
                 dtype=dtype,
@@ -447,7 +447,7 @@ def _build_qwen_lora_resident_training_runtime(
         # ------------------- 设置schedule中最大常驻slot ----------------------------
 
         # 根据真实 CPU bucket 布局和用户显存预算推导 resident bucket slot 与 checkpoint 重算粒度。
-        schedule = _derive_schedule_from_resident_parameter_budget(
+        schedule = derive_schedule_from_resident_parameter_budget(
             schedule,
             backbone_store,
             max_resident_parameter_bytes=max_resident_parameter_bytes,
@@ -474,26 +474,26 @@ def _build_qwen_lora_resident_training_runtime(
 
         # CUDA 训练在 runtime 内部对冻结主干 CPU bucket store 做 pinned host 参数规划。
         if resolved_device.type == "cuda":
-            pinned_host_param_budget = _resolve_pinned_host_parameter_budget(
+            pinned_host_param_budget = resolve_pinned_host_parameter_budget(
                 backbone_store,
                 schedule,
                 resident_optimizer=resident_non_backbone_optimizer,
                 pinned_frozen_parameter_bytes=pinned_frozen_parameter_bytes,
             )
 
-            _apply_pinned_host_parameter_plan(
+            apply_pinned_host_parameter_plan(
                 backbone_store,
                 schedule,
                 pinned_host_param_budget
             )
 
         # qat_hook 用于 routed expert QAT materialize 后处理。
-        qat_hook = _build_routed_expert_qat_post_materialize_hook() if qat_routed_experts else None
+        qat_hook = build_routed_expert_qat_post_materialize_hook() if qat_routed_experts else None
 
         # --------------- 构建冻结参数H2D CPU stage 和 GPU slot --------------------
 
         # parameter_transfer_pool 是共享 H2D 参数 staging/prefetch slot，整个 schedule 生命周期复用。
-        parameter_transfer_pool = _build_shared_parameter_transfer_pool(
+        parameter_transfer_pool = build_shared_parameter_transfer_pool(
             model,
             backbone_store,
             schedule=schedule,
@@ -789,7 +789,7 @@ def run_qwen_lora_resident_training_loop(
             with step_profile.stage("continuous_cache_prepare"):
 
                 # prepared_cache_batch 包含 suffix batch、cache adapter 和 safe commit 边界。
-                prepared_cache_batch = _prepare_qwen_session_continuous_cache_training_batch(
+                prepared_cache_batch = prepare_qwen_session_continuous_cache_training_batch(
                     model=model,
                     manager=manager,
                     schedule=schedule,
@@ -868,7 +868,7 @@ def run_qwen_lora_resident_training_loop(
             # 训练 step 和释放 cache block 必须成对执行。
             try:
                 # 执行一次 Qwen 训练 step，返回 loss、梯度桶、profile 等内部结果。
-                step = _qwen_train_step_once(
+                step = qwen_train_step_once(
                     model=model,
                     manager=manager,
                     schedule=schedule,
@@ -989,7 +989,7 @@ def run_qwen_lora_resident_training_loop(
             train_step_seconds = perf_counter() - train_step_started
             # step_seconds 是本 iteration 总耗时。
             step_seconds = perf_counter() - step_iteration_started
-            # train_step_profile 是 _qwen_train_step_once 内部 profile。
+            # train_step_profile 是 qwen_train_step_once 内部 profile。
             train_step_profile = step.profile if isinstance(step.profile, dict) else {}
             # train_step_stage_seconds 是训练 step 内部各阶段耗时。
             train_step_stage_seconds = train_step_profile.get("stage_seconds", {}) if train_step_profile else {}
@@ -1320,7 +1320,7 @@ def train_qwen_lora_resident_schedule(
     last_step_completed_accumulation = False
 
     # schedule_runtime 承载模型、参数 store、resident manager 和 optimizer，整个训练任务只初始化一次。
-    schedule_runtime = _build_qwen_lora_resident_training_runtime(
+    schedule_runtime = build_qwen_lora_resident_training_runtime(
         model_path=model_path,
         schedule=schedule,
         device=device,
@@ -2270,7 +2270,7 @@ def _resolve_resident_and_recompute_layers(
     return resident, recompute
 
 
-def _load_frozen_backbone_store_from_source(
+def load_frozen_backbone_store_from_source(
         *,
         model: torch.nn.Module,
         model_path: Path,
@@ -2369,7 +2369,7 @@ def _load_frozen_backbone_store_from_source(
     )
 
 
-def _derive_schedule_from_resident_parameter_budget(
+def derive_schedule_from_resident_parameter_budget(
         base_schedule: TrainingScheduleConfig,
         master_store: CpuMasterParameterStore,
         *,
@@ -2498,7 +2498,7 @@ def _max_backbone_layer_bucket_count(master_store: CpuMasterParameterStore) -> i
     return max(buckets_by_layer.values())
 
 
-def _resolve_pinned_host_parameter_budget(
+def resolve_pinned_host_parameter_budget(
         master_store: CpuMasterParameterStore,
         schedule: TrainingScheduleConfig,
         *,
@@ -2607,7 +2607,7 @@ def _tensor_storage_bytes(storages: dict[int, torch.Tensor]) -> int:
     return int(sum(int(storage.numel()) * int(storage.element_size()) for storage in storages.values()))
 
 
-def _apply_pinned_host_parameter_plan(
+def apply_pinned_host_parameter_plan(
         master_store: CpuMasterParameterStore,
         schedule: TrainingScheduleConfig,
         pinned_host_param_budget_bytes: int,
@@ -2649,7 +2649,7 @@ def _gb_to_bytes(value: float) -> int:
     return int(value * 1024 ** 3)
 
 
-def _build_shared_parameter_transfer_pool(
+def build_shared_parameter_transfer_pool(
         model: torch.nn.Module,
         parameter_store: CpuMasterParameterStore,
         *,
@@ -3633,7 +3633,7 @@ def _select_qwen_continuous_safe_commit_boundary(
     )
 
 
-def _prepare_qwen_session_continuous_cache_training_batch(
+def prepare_qwen_session_continuous_cache_training_batch(
         *,
         model: GuiVLAModel,
         manager: MultiLayerWindowResidentManager,
@@ -3770,7 +3770,7 @@ def _prepare_qwen_session_continuous_cache_training_batch(
         (reserved_context_tokens + cache_block_size_tokens - 1) // cache_block_size_tokens - replay_full_kv_blocks,
     )
     # detached replay 将 prefix 前向写入 committed cache，不保留训练图。
-    replay = _run_qwen_detached_replay_to_cache(
+    replay = run_qwen_detached_replay_to_cache(
         model=model,
         manager=manager,
         schedule=schedule,
@@ -4343,7 +4343,7 @@ def _pad_continuous_suffix_batch_for_sdpa_alignment(
     )
 
 
-def _run_qwen_detached_replay_to_cache(
+def run_qwen_detached_replay_to_cache(
         *,
         model: GuiVLAModel,
         manager: MultiLayerWindowResidentManager,
@@ -4374,7 +4374,7 @@ def _run_qwen_detached_replay_to_cache(
     # seq_len 是需要 replay 到 cache 的 token 数 T。
     seq_len = int(input_ids.shape[1])
     # hidden_states 形状为 [1, T, hidden]，position_ids 是 Qwen/MRoPE 位置。
-    hidden_states, position_ids = _prepare_qwen_training_inputs(
+    hidden_states, position_ids = prepare_qwen_training_inputs(
         model,
         batch,
         input_ids=input_ids,
@@ -4859,7 +4859,7 @@ class CpuResidentNonBackboneOptimizer:
             target_storage.copy_(staging_bytes, non_blocking=True)
 
 
-def _qwen_train_step_once(
+def qwen_train_step_once(
         *,
         model: GuiVLAModel,
         manager: MultiLayerWindowResidentManager,
@@ -4919,7 +4919,7 @@ def _qwen_train_step_once(
     # prepare_inputs_embeds 阶段把 token、当前图像和历史视觉压缩合成 Qwen 输入 embedding。
     with profiler.stage("prepare_inputs_embeds"):
         # hidden_states 形状为 [B, T, hidden]；position_ids 是 Qwen 位置编码输入。
-        hidden_states, position_ids = _prepare_qwen_training_inputs(
+        hidden_states, position_ids = prepare_qwen_training_inputs(
             model,
             batch,
             input_ids=input_ids,
@@ -5085,7 +5085,7 @@ def _qwen_train_step_once(
     )
 
 
-def _prepare_qwen_training_inputs(
+def prepare_qwen_training_inputs(
         model: GuiVLAModel,
         batch: GuiTextPairBatch,
         *,
@@ -5194,7 +5194,7 @@ class _ResidentLoRAParameters(torch.nn.Module):
         self.lora_b = module.lora_b
 
 
-def _build_resident_non_backbone_modules(
+def build_resident_non_backbone_modules(
         model: GuiVLAModel,
 ) -> torch.nn.ModuleDict:
     # modules 收集需要常驻设备的非主干模块和 LoRA adapter。
@@ -5241,7 +5241,7 @@ def _build_resident_non_backbone_modules(
 
 
 def _resident_module_parameter_store_name(module_parameter_name: str) -> str:
-    # qwen_input_embeddings 是 _build_resident_non_backbone_modules 中给 embedding 取的 resident key。
+    # qwen_input_embeddings 是 build_resident_non_backbone_modules 中给 embedding 取的 resident key。
     if module_parameter_name.startswith("qwen_input_embeddings."):
         return "qwen.model.language_model.embed_tokens." + module_parameter_name.removeprefix(
             "qwen_input_embeddings.")
@@ -5268,7 +5268,7 @@ def _resident_module_parameter_store_name(module_parameter_name: str) -> str:
     return module_parameter_name
 
 
-def _prepare_resident_non_backbone_training(
+def prepare_resident_non_backbone_training(
         model: GuiVLAModel,
         *,
         device: torch.device,
@@ -5309,7 +5309,7 @@ def _prepare_resident_non_backbone_training(
     # --------------------- 构造训练module --------------------------
 
     # 构造需要 resident 训练的模块集合。
-    resident_non_backbone_modules = _build_resident_non_backbone_modules(model)
+    resident_non_backbone_modules = build_resident_non_backbone_modules(model)
 
     # 常驻集合统一迁移到训练设备；已由 non_backbone loader materialize 的模块通常是 no-op。
     # LoRA adapter 不经过 non_backbone safetensors loader，因此仍需要在这里随 ModuleDict 迁移。
@@ -5368,7 +5368,7 @@ class _RoutedExpertQATMaterializeHook:
         self.quantized_params += summary.quantized_params
 
 
-def _build_routed_expert_qat_post_materialize_hook(
+def build_routed_expert_qat_post_materialize_hook(
         config: W4A16QATConfig = W4A16QATConfig(),
 ) -> _RoutedExpertQATMaterializeHook:
     # 返回可传给 resident manager 的 materialize 后处理 hook。

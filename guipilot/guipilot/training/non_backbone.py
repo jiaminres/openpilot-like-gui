@@ -112,7 +112,8 @@ def load_non_backbone_resident_from_manifest(
     model_parameter_names = set(model_parameters)
 
     # mapping 将 safetensors 原始权重名映射到 GuiVLAModel 参数名。
-    mapping = name_mapping if name_mapping is not None else QwenWeightNameMapping(model_prefix=model_name_prefix)
+    mapping = name_mapping \
+        if name_mapping is not None else QwenWeightNameMapping(model_prefix=model_name_prefix)
 
     # selected 保存需要从官方/base safetensors 读取的原始 tensor 名。
     selected: list[str] = []

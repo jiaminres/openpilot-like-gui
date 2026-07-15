@@ -12,7 +12,7 @@ class QwenWeightNameMapping:
     model_prefix: str = "qwen."
 
     # qwen_visual_resident_prefix 是项目 resident ModuleDict/state_dict 中的视觉塔前缀。
-    # 例如 _build_resident_non_backbone_modules() 把 model.qwen.model.visual 挂成 modules["qwen_visual"]。
+    # 例如 build_resident_non_backbone_modules() 把 model.qwen.model.visual 挂成 modules["qwen_visual"]。
     # resident module state 中的名字是 qwen_visual.*，导出完整模型时要映射回 Qwen 参数名。
     qwen_visual_resident_prefix: str = "qwen_visual."
 

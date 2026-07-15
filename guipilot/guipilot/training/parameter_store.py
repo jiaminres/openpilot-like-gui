@@ -162,20 +162,27 @@ class CpuMasterParameterStore:
             pack_buckets: bool = True,
             bucket_max_bytes: int = DEFAULT_PARAMETER_BUCKET_MAX_BYTES,
     ):
+        # resolved_bucket_layout 是构造完成后必定存在的非空 bucket 布局。
+        resolved_bucket_layout: ParameterBucketLayout
+
         # 默认把 CPU master 参数打包成连续 bucket；subset 会关闭打包以共享父 store 的 view。
         if pack_buckets:
-            tensors, specs, bucket_layout, bucket_storages = (
+            tensors, specs, resolved_bucket_layout, bucket_storages = (
                 _pack_parameter_tensors_into_buckets(
                     tensors,
                     specs,
                     bucket_max_bytes=bucket_max_bytes,
                 ))
-        elif bucket_layout is None:
-            # 兼容非打包构造路径，仍生成 bucket 元数据便于调度查询。
-            bucket_layout = _build_external_parameter_bucket_layout(
-                tensors,
-                specs,
-                bucket_max_bytes=bucket_max_bytes,
+        else:
+            # subset 复用外部布局；未提供布局时只为现有 tensor 构建 offset 元数据。
+            resolved_bucket_layout = (
+                bucket_layout
+                if bucket_layout is not None
+                else _build_external_parameter_bucket_layout(
+                    tensors,
+                    specs,
+                    bucket_max_bytes=bucket_max_bytes,
+                )
             )
         # _tensors 持有 CPU 参数 view；生产路径中这些 view 指向 _bucket_storages。
         self._tensors = tensors
@@ -184,7 +191,7 @@ class CpuMasterParameterStore:
         self._specs = specs
 
         # _bucket_layout 描述参数 bucket 链和每个参数的 offset。
-        self._bucket_layout = bucket_layout
+        self._bucket_layout = resolved_bucket_layout
 
         # _bucket_storages 是连续 CPU 参数数组，每个参数都是其中一段 view。
         self._bucket_storages = bucket_storages
@@ -375,14 +382,14 @@ class CpuMasterParameterStore:
         buckets: list[ParameterBucket] = []
 
         # 第二遍构造 bucket，是为了能写入 prev/next bucket index。
-        for index, (names, layer_indices, tensor_specs, total_bytes) in enumerate(pending_buckets):
+        for index, (names, layer_indices, bucket_tensor_specs, total_bytes) in enumerate(pending_buckets):
             # 每个 ParameterBucket 记录本 bucket 参数名、层集合、tensor 切片和前后链接。
             buckets.append(
                 ParameterBucket(
                     index=index,
                     names=names,
                     layer_indices=layer_indices,
-                    tensor_specs=tensor_specs,
+                    tensor_specs=bucket_tensor_specs,
                     total_bytes=total_bytes,
                     prev_bucket_index=index - 1 if index > 0 else None,
                     next_bucket_index=index + 1 if index + 1 < len(pending_buckets) else None,
@@ -1025,7 +1032,7 @@ def _pack_parameter_tensors_into_buckets(
 
     # 构造带 prev/next 指针的 bucket 链。
     buckets: list[ParameterBucket] = []
-    for index, (names, layer_indices, tensor_specs, total_bytes) in enumerate(pending_buckets):
+    for index, (names, layer_indices, bucket_tensor_specs, total_bytes) in enumerate(pending_buckets):
         # 前后 bucket 指针用于链式 H2D/D2H 调度。
         prev_index = index - 1 if index > 0 else None
         next_index = index + 1 if index + 1 < len(pending_buckets) else None
@@ -1034,7 +1041,7 @@ def _pack_parameter_tensors_into_buckets(
                 index=index,
                 names=names,
                 layer_indices=layer_indices,
-                tensor_specs=tensor_specs,
+                tensor_specs=bucket_tensor_specs,
                 total_bytes=total_bytes,
                 prev_bucket_index=prev_index,
                 next_bucket_index=next_index,

@@ -512,7 +512,9 @@ def load_cpu_master_store_from_safetensors(
         # spec 只进入布局表，真实 tensor 仍由 extra_model_loaders 延迟提供。
         specs[model_name] = spec
 
+    # ------------------------------- 重建统一参数执行顺序 -------------------------------
     # extra_model_specs 是后补进来的 GUI 本地参数；合并后必须重新按执行顺序排列。
+    # 该顺序会直接决定连续 bucket 的布局和 H2D 滚动次序，不能沿用两个来源各自的插入顺序。
     specs = _specs_in_execution_order(specs)
 
     # ------------------------------- 定义逐 Tensor 填充函数 -------------------------------

@@ -487,14 +487,18 @@ def load_cpu_master_store_from_safetensors(
     # extra_model_loaders 与 extra_model_specs 同 key，负责在 bucket 填充阶段生成真实 CPU tensor。
     extra_model_loaders = {} if extra_model_loaders is None else dict(extra_model_loaders)
 
+    # spec_names/loader_names 显式保存两个映射的字符串键集合，避免 IDE 将 Mapping 本身误判为 set 元素。
+    spec_names: set[str] = set(extra_model_specs.keys())
+    loader_names: set[str] = set(extra_model_loaders.keys())
+
     # spec 存在但没有 loader 时，bucket 知道布局却没有数据来源，必须报错。
-    missing_loaders = sorted(set(extra_model_specs) - set(extra_model_loaders))
+    missing_loaders = sorted(spec_names.difference(loader_names))
 
     if missing_loaders:
         raise ValueError(f"extra_model_specs missing tensor loaders: {missing_loaders}")
 
     # loader 存在但没有 spec 时，bucket 无法为该 tensor 分配连续 storage，也必须报错。
-    unexpected_loaders = sorted(set(extra_model_loaders) - set(extra_model_specs))
+    unexpected_loaders = sorted(loader_names.difference(spec_names))
 
     if unexpected_loaders:
         raise ValueError(f"extra_model_loaders without specs: {unexpected_loaders}")

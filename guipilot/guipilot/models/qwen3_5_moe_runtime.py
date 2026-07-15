@@ -243,16 +243,16 @@ def _qwen_module_needs_device_transfer(module: torch.nn.Module, device: torch.de
 
 
 def qwen_layer_type(text_model: torch.nn.Module, layer_index: int) -> str:
-    """Return the attention layer type for one Qwen layer."""
+    """返回指定 Qwen decoder layer 的 attention 类型。"""
 
-    # layer_type 当前存放在每个 decoder layer 上。
+    # layers[layer_index].layer_type 由本地 Qwen 构图阶段写入，值为 full_attention 或 linear_attention。
     return str(text_model.layers[layer_index].layer_type)
 
 
 def qwen_layer_types(text_model: torch.nn.Module) -> tuple[str, ...]:
-    """Return all Qwen decoder layer types."""
+    """按 decoder layer 下标返回完整 attention 类型表。"""
 
-    # 统一收集 full_attention/linear_attention 标记，供 schedule/cache/chunk 使用。
+    # range(len(layers)) 保证结果下标与模型层下标严格一致，供 schedule、KV cache 和 chunk 调度复用。
     return tuple(qwen_layer_type(text_model, index) for index in range(len(text_model.layers)))
 
 

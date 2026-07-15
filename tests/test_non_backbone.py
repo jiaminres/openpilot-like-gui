@@ -6,7 +6,7 @@ from torch import nn
 
 from guipilot.models.qwen_lora import LoRALinear
 from guipilot.models.qwen_weight_mapping import QwenWeightNameMapping
-from guipilot.training import build_safetensors_manifest, load_non_backbone_resident_from_manifest
+from guipilot.training import build_safetensors_manifest, load_resident_parameters_from_manifest
 
 
 class FakeLanguageModel(nn.Module):
@@ -70,7 +70,7 @@ def test_load_non_backbone_resident_pads_extended_vocab_and_skips_layers(tmp_pat
   manifest = build_safetensors_manifest(tmp_path)
   model = FakeGuiRoot()
 
-  resident = load_non_backbone_resident_from_manifest(
+  resident = load_resident_parameters_from_manifest(
     model,
     manifest=manifest,
     device="cpu",
@@ -93,7 +93,7 @@ def test_load_non_backbone_resident_uses_qwen_name_mapping(tmp_path):
   manifest = build_safetensors_manifest(tmp_path)
   model = FakeLocalRoot()
 
-  resident = load_non_backbone_resident_from_manifest(
+  resident = load_resident_parameters_from_manifest(
     model,
     manifest=manifest,
     device="cpu",
@@ -112,7 +112,7 @@ def test_load_non_backbone_resident_initializes_missing_gui_local_modules(tmp_pa
   manifest = build_safetensors_manifest(tmp_path)
   model = FakeGuiLocalRoot()
 
-  resident = load_non_backbone_resident_from_manifest(
+  resident = load_resident_parameters_from_manifest(
     model,
     manifest=manifest,
     device="cpu",
@@ -139,7 +139,7 @@ def test_load_non_backbone_resident_initializes_missing_meta_lora(tmp_path):
   layer.self_attn.q_proj = LoRALinear(nn.Linear(2, 2, bias=False, device="meta"), rank=1)
   model.qwen.model.language_model.layers = nn.ModuleList([layer])
 
-  resident = load_non_backbone_resident_from_manifest(
+  resident = load_resident_parameters_from_manifest(
     model,
     manifest=manifest,
     device="cpu",

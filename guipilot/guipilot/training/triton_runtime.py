@@ -5,10 +5,10 @@ import torch
 
 def ensure_triton_allocator_for_cuda(device: torch.device | str) -> bool:
     # 统一解析 device，后续分支只判断标准 torch.device 类型。
-    resolved = torch.device(device)
+    resolved_device = torch.device(device)
 
     # 非 CUDA 训练不需要 Triton allocator，直接返回 False 表示未安装 allocator。
-    if resolved.type != "cuda":
+    if resolved_device.type != "cuda":
         # CPU 路径没有 CUDA allocator 语义，调用方可安全忽略。
         return False
 
@@ -52,7 +52,7 @@ def ensure_triton_allocator_for_cuda(device: torch.device | str) -> bool:
             raise ValueError("Triton allocator size cannot be negative")
         # torch.empty 只申请空间，不清零；workspace 内容应由 Triton kernel 自己写入。
         # 使用 int8 是为了让 tensor 长度与字节数一一对应：[size] 就是 size bytes。
-        return torch.empty((int(size),), device=resolved, dtype=torch.int8)
+        return torch.empty((int(size),), device=resolved_device, dtype=torch.int8)
 
     # 注册 allocator 后，Triton kernel 的临时显存分配会进入 PyTorch 管理的 CUDA tensor。
     # 这样可以减少 Triton/PyTorch 两套分配器互相不可见导致的统计缺口和碎片化风险。

@@ -12,7 +12,7 @@ from guipilot.models.gui_tokens import FINAL_VOCAB_SIZE, gui_token_id
 from guipilot.training import (
   TrainingScheduleConfig,
   build_qwen_safetensors_resident_manager,
-  load_qwen_non_backbone_resident,
+  load_qwen_resident_parameters,
 )
 
 
@@ -175,13 +175,13 @@ class GuiVLARuntimeModel:
       model_path=self.model_path,
     )
 
-    # 非主干参数常驻设备，包括 embedding/lm_head/视觉与 GUI 扩展模块等。
-    self.non_backbone = load_qwen_non_backbone_resident(
+    # resident_parameters 常驻设备，包括 embedding/lm_head、视觉模块与 GUI 扩展参数。
+    self.resident_parameters = load_qwen_resident_parameters(
       self.model,
       model_path=self.model_path,
       device=self.torch_device,
       dtype=dtype,
-      include_visual=False,
+      include_qwen_visual=False,
     )
 
     # 推理路径复用训练 resident manager；bucket slot 上限由 qwen_resident_chunk_layers 兼容映射。
@@ -224,10 +224,10 @@ class GuiVLARuntimeModel:
     # 先关闭主干 resident manager，释放按层驻留权重。
     self.resident_manager.close()
 
-    # 再从模型对象上 evict 非主干常驻参数，避免 runtime 结束后继续占用显存。
-    self.non_backbone.store.evict_from_model(
+    # 再从模型对象上 evict resident 参数，避免 runtime 结束后继续占用显存。
+    self.resident_parameters.store.evict_from_model(
       self.model,
-      self.non_backbone.names,
+      self.resident_parameters.names,
     )
 
     # 标记关闭状态，后续 __call__ 会直接报错。

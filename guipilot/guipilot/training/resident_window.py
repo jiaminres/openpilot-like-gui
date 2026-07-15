@@ -1060,7 +1060,7 @@ def build_qwen_safetensors_resident_manager(
     return LayerWindowResidentManager(
         model,
         schedule,
-        _qwen_store_factory(manifest, dtype=dtype),
+        _qwen_store_factory(manifest, parameter_dtype=dtype),
         device=device,
         dtype=dtype,
         post_materialize=post_materialize,
@@ -1069,27 +1069,56 @@ def build_qwen_safetensors_resident_manager(
 
 
 def build_qwen_safetensors_multi_resident_manager(
-        model: nn.Module,
+        training_model: nn.Module,
         *,
         model_path: str | Path = DEFAULT_QWEN36_LOCAL_PATH,
-        schedule: TrainingScheduleConfig = TrainingScheduleConfig(),
-        device: torch.device | str = "cuda",
-        dtype: torch.dtype = torch.bfloat16,
-        override_store: CpuMasterParameterStore | None = None,
-        post_materialize: PostMaterializeHook | None = None,
+        model_manifest: SafetensorsModelManifest | None = None,
+        resolved_schedule: TrainingScheduleConfig = TrainingScheduleConfig(),
+        target_device: torch.device | str = "cuda",
+        parameter_dtype: torch.dtype = torch.bfloat16,
+        backbone_store_override: CpuMasterParameterStore | None = None,
+        post_materialize_hook: PostMaterializeHook | None = None,
         parameter_transfer_pool: LayerParameterTransferPool | None = None,
 ) -> MultiLayerWindowResidentManager:
-    # manifest 描述 Qwen safetensors 参数布局。
-    manifest = build_safetensors_manifest(model_path)
+    """构造冻结 Qwen decoder layer 使用的多窗口 resident manager。
 
-    # 构造多窗口 resident manager。
+    生产 Runtime 会同时传入已解析 ``model_manifest``、完整 ``backbone_store_override``
+    和预分配 ``parameter_transfer_pool``，因此 manager 只创建当前窗口的 store view，
+    不重复扫描模型目录或读取权重 shard。
+    """
+
+    # resolved_model_path 统一用于 manifest 构建和外部 manifest 来源校验。
+    resolved_model_path = Path(model_path)
+
+    # 外部复用的 manifest 必须来自当前 model_path，避免 manager 的 load plan 与 CPU store 权重来源错位。
+    if (
+            model_manifest is not None
+            and model_manifest.model_path.resolve(strict=False) != resolved_model_path.resolve(strict=False)
+    ):
+        raise ValueError(
+            "model_manifest does not belong to model_path: "
+            f"manifest={model_manifest.model_path} model_path={resolved_model_path}"
+        )
+
+    # resolved_manifest 描述 Qwen safetensors 参数布局；Runtime 初始化通常复用 resident 参数加载得到的对象。
+    resolved_manifest = (
+        model_manifest
+        if model_manifest is not None
+        else build_safetensors_manifest(resolved_model_path)
+    )
+
+    # 构造多窗口 resident manager，并把参数来源、设备精度和 materialize hook 固定到整个生命周期。
     return MultiLayerWindowResidentManager(
-        model,
-        schedule,
-        _qwen_store_factory(manifest, dtype=dtype, override_store=override_store),
-        device=device,
-        dtype=dtype,
-        post_materialize=post_materialize,
+        training_model,
+        resolved_schedule,
+        _qwen_store_factory(
+            resolved_manifest,
+            parameter_dtype=parameter_dtype,
+            backbone_store_override=backbone_store_override,
+        ),
+        device=target_device,
+        dtype=parameter_dtype,
+        post_materialize=post_materialize_hook,
         parameter_transfer_pool=parameter_transfer_pool,
     )
 
@@ -1097,37 +1126,43 @@ def build_qwen_safetensors_multi_resident_manager(
 def _qwen_store_factory(
         manifest: SafetensorsModelManifest,
         *,
-        dtype: torch.dtype,
-        override_store: CpuMasterParameterStore | None = None,
+        parameter_dtype: torch.dtype,
+        backbone_store_override: CpuMasterParameterStore | None = None,
 ) -> WindowStoreFactory:
     # factory 延迟到具体 window materialize 时才加载对应层参数。
     def factory(window: LayerWindow) -> tuple[CpuMasterParameterStore, LayerWindowLoadPlan | None]:
-        # plan 描述该 window 需要从哪些 safetensors 文件读取哪些参数。
-        plan = manifest.load_plan_for_layers(window.layer_indices)
-        # override_store 用于 resume 或测试中优先使用已有 CPU master 参数。
-        if override_store is not None:
-            # override_names 是 override store 中覆盖当前 window 的参数名。
-            override_names = override_store.names_for_layers(window.layer_indices)
+        # window_load_plan 描述该 window 对应的 tensor 数量、参数量和原始 shard 文件。
+        window_load_plan = manifest.load_plan_for_layers(window.layer_indices)
+
+        # backbone_store_override 让生产 Runtime 复用已经加载的完整冻结主干 CPU bucket store。
+        if backbone_store_override is not None:
+            # override_parameter_names 是完整主干 store 中属于当前 window 的内部模型参数名。
+            override_parameter_names = backbone_store_override.names_for_layers(window.layer_indices)
+
             # 有覆盖参数时，必须完整覆盖该 window。
-            if override_names:
+            if override_parameter_names:
                 # partial overlap 会导致同一 window 参数来源混杂。
-                if len(override_names) != plan.tensor_count:
+                if len(override_parameter_names) != window_load_plan.tensor_count:
                     # 直接报错，要求调用方修正 checkpoint/store。
                     raise ValueError(
                         f"Override store partially overlaps resident window {window.layer_indices}: "
-                        f"override_tensors={len(override_names)} plan_tensors={plan.tensor_count}"
+                        f"override_tensors={len(override_parameter_names)} "
+                        f"plan_tensors={window_load_plan.tensor_count}"
                     )
-                # 返回 override store 的子集和原始 plan。
-                return override_store.subset(override_names), plan
+
+                # subset 只创建当前 window 可见 view，不复制完整主干 CPU storage。
+                return backbone_store_override.subset(override_parameter_names), window_load_plan
+
         # 没有 override 时从 safetensors 加载该窗口 CPU master。
-        store = load_cpu_master_store_from_safetensors(
+        window_store = load_cpu_master_store_from_safetensors(
             manifest,
             layer_indices=window.layer_indices,
-            dtype=dtype,
+            dtype=parameter_dtype,
             model_name_prefix="qwen.",
         )
-        # 返回 store 和 load plan。
-        return store, plan
+
+        # 返回新加载的 window store 和对应文件计划，manager 会据此生成加载统计。
+        return window_store, window_load_plan
 
     # 返回闭包给 resident manager。
     return factory

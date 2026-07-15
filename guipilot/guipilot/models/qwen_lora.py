@@ -35,7 +35,7 @@ class LoRALinear(nn.Module):
 
     def __init__(
             self,
-            linear: nn.Linear,
+            base_linear: nn.Linear,
             *,
             rank: int,
             alpha: float | None = None,
@@ -49,22 +49,24 @@ class LoRALinear(nn.Module):
             raise ValueError("LoRA rank must be positive")
 
         # 从原始 Linear 读取输入/输出维度，后续 forward 和参数初始化都依赖它们。
-        self.in_features = int(linear.in_features)
-        self.out_features = int(linear.out_features)
+        self.in_features = int(base_linear.in_features)
+        self.out_features = int(base_linear.out_features)
 
         # 复用原始 Parameter 对象，并保持局部名字不变：weight / bias。
-        self.weight = linear.weight
-        self.bias = linear.bias
+        self.weight = base_linear.weight
+        self.bias = base_linear.bias
 
         # LoRA 缩放遵循 alpha/rank 规则；alpha 默认等于 rank，此时初始缩放为 1。
         self.rank = int(rank)
 
+        # alpha 是 LoRA delta 的缩放分子，未指定时与 rank 相同。
         self.alpha = float(rank if alpha is None else alpha)
 
+        # scaling 在 forward 中乘到 LoRA 分支，避免 rank 改变时无控制地放大输出。
         self.scaling = self.alpha / float(self.rank)
 
         # LoRA 参数跟随 base weight 的 device；meta 构图时只注册形状，不提前分配真实 storage。
-        lora_device = linear.weight.device
+        lora_device = base_linear.weight.device
 
         # lora_a: [rank, in_features]，把输入 hidden 投影到低秩空间；设备侧默认 bf16。
         self.lora_a = nn.Parameter(torch.empty((self.rank, self.in_features), device=lora_device, dtype=lora_dtype))
@@ -145,14 +147,17 @@ def attach_qwen_text_qkv_lora(
     # layers 是 Qwen decoder layer 列表。
     layers = text_model.layers
 
-    # attached 收集成功挂载 LoRA 的模块全名。
-    attached: list[str] = []
+    # attached_module_names 收集成功挂载 LoRA 的完整模块路径。
+    attached_module_names: list[str] = []
 
+    # 按 decoder layer 原始顺序挂载 adapter，保持参数名和 resident bucket 排序稳定。
     for layer_index, layer in enumerate(layers):
         # full_attention 层暴露独立 q/k/v projection。
         if layer.layer_type == "full_attention":
+            # self_attn 持有 q_proj/k_proj/v_proj 三个独立 Linear。
             self_attn = layer.self_attn
 
+            # 三个输入投影都需要 LoRA，o_proj 保持冻结 base 参数。
             for projection_name in ("q_proj", "k_proj", "v_proj"):
                 _replace_linear_with_lora(
                     self_attn,
@@ -162,32 +167,39 @@ def attach_qwen_text_qkv_lora(
                         f"self_attn.{projection_name}"
                     ),
                     rank=rank,
-                    attached=attached,
+                    attached_module_names=attached_module_names,
                 )
+
+            # full_attention 已处理完成，不再进入 linear_attention 分支。
             continue
 
         # linear_attention 层使用一个 packed qkv projection：in_proj_qkv。
         if layer.layer_type == "linear_attention":
+            # linear_attn 持有打包后的 qkv 输入投影。
             linear_attn = layer.linear_attn
+
             _replace_linear_with_lora(
                 linear_attn,
                 "in_proj_qkv",
                 full_name=f"qwen.model.language_model.layers.{layer_index}.linear_attn.in_proj_qkv",
                 rank=rank,
-                attached=attached,
+                attached_module_names=attached_module_names,
             )
+
+            # linear_attention 已处理完成，继续下一层。
             continue
 
+        # 未识别 layer_type 无法确定 qkv 投影位置，禁止静默漏挂 LoRA。
         raise RuntimeError(f"Unsupported Qwen layer_type for LoRA attachment: {layer.layer_type}")
 
     # 没有任何目标模块说明模型结构不符合当前 LoRA 训练策略。
-    if not attached:
+    if not attached_module_names:
         raise RuntimeError("No Qwen text qkv projections were found for LoRA attachment")
 
     # 返回挂载摘要，调用方会把它写入 metrics 和训练配置记录。
     return QwenQkvLoRAAttachSummary(
         rank=int(rank),
-        module_names=tuple(attached),
+        module_names=tuple(attached_module_names),
         parameter_count=qwen_qkv_lora_parameter_count(model),
     )
 
@@ -198,7 +210,7 @@ def _replace_linear_with_lora(
         *,
         full_name: str,
         rank: int,
-        attached: list[str],
+        attached_module_names: list[str],
 ) -> None:
     # 目标属性必须是 nn.Linear，或者已经挂载过的 LoRALinear。
     projection = getattr(parent, attribute_name)
@@ -207,7 +219,8 @@ def _replace_linear_with_lora(
     if isinstance(projection, LoRALinear):
         if projection.rank != rank:
             raise ValueError(f"{full_name} already has LoRA rank {projection.rank}, requested {rank}")
-        attached.append(full_name)
+        # 同 rank 重入仍计入挂载摘要，保证摘要完整反映模型中的 LoRA 模块。
+        attached_module_names.append(full_name)
         return
 
     # 目标不是 Linear 说明模型结构和预期 qkv 投影不一致。
@@ -218,4 +231,4 @@ def _replace_linear_with_lora(
     setattr(parent, attribute_name, LoRALinear(projection, rank=rank))
 
     # 记录成功替换的完整模块名。
-    attached.append(full_name)
+    attached_module_names.append(full_name)

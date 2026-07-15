@@ -426,25 +426,26 @@ def load_cpu_master_store_from_safetensors(
         # 同时传入会让筛选语义不唯一，直接拒绝。
         raise ValueError("Specify either names or layer_indices, not both")
 
+    # ------------------------------- 选择 Manifest 条目 -------------------------------
     # 根据传入条件选择要加载的 manifest 条目。
-    # 用于训练常驻参数分支
     if names is not None:
         # names 分支用于精确加载若干 safetensors 原始 tensor 名。
-        selected = manifest.entries_for_names(names)
+        selected_entries = manifest.entries_for_names(names)
 
     elif layer_indices is not None:
         # layer_indices 分支用于加载指定 Qwen decoder layer 的全部参数。
-        selected = manifest.entries_for_layers(layer_indices)
+        selected_entries = manifest.entries_for_layers(layer_indices)
 
     else:
         # 不传筛选条件时加载整个 manifest。
-        selected = tuple(manifest.entries.values())
+        selected_entries = tuple(manifest.entries.values())
 
+    # ------------------------------- 构造连续 Store 布局 -------------------------------
     # specs 先描述最终 CPU bucket store 的参数布局，不保留全量临时 tensor dict。
     specs: dict[str, ParameterSpec] = {}
 
-    # mapping 负责 safetensors 原始名到模型参数名的转换。
-    mapping = name_mapping \
+    # weight_name_mapping 负责 safetensors 原始名到模型参数名的转换。
+    weight_name_mapping = name_mapping \
         if name_mapping is not None else QwenWeightNameMapping(model_prefix=model_name_prefix)
 
     # entries_by_model_name 让 bucket loader 可从模型参数名反查原始 safetensors entry。
@@ -453,23 +454,25 @@ def load_cpu_master_store_from_safetensors(
     # target_shapes_by_model_name 由模型 meta 参数提供，扩词表 padding 必须在 CPU master 创建时完成。
     target_shapes_by_model_name = {} if target_shapes_by_model_name is None else dict(target_shapes_by_model_name)
 
-    for entry in selected:
-        # model_name 是 CpuMasterParameterStore 内部使用的模型参数名。
-        model_name = entry.mapped_model_parameter_name(mapping)
+    # 按 manifest 执行顺序创建 ParameterSpec，保证后续连续 bucket 布局与 forward 顺序一致。
+    for entry in selected_entries:
+        # model_parameter_name 是 CpuMasterParameterStore 内部使用的完整模型参数名。
+        model_parameter_name = entry.mapped_model_parameter_name(weight_name_mapping)
 
         # 某些 manifest 条目可能已经是项目内部模型名；override 用于覆盖默认 qwen. 前缀映射。
         if model_name_overrides is not None and entry.name in model_name_overrides:
-            model_name = str(model_name_overrides[entry.name])
+            # override value 已经是最终模型参数名，不再经过 QwenWeightNameMapping。
+            model_parameter_name = str(model_name_overrides[entry.name])
 
-        # 保存 model_name -> entry 映射，供后面的 load_tensor 回调定位 shard 和原始 tensor 名。
-        entries_by_model_name[model_name] = entry
+        # 保存模型参数名 -> entry 映射，供 load_tensor 回调定位 shard 和原始 tensor 名。
+        entries_by_model_name[model_parameter_name] = entry
 
         # target_shape 是 CPU master bucket 最终采用的形状；默认沿用 safetensors 原始形状。
-        target_shape = tuple(target_shapes_by_model_name.get(model_name, entry.shape))
+        target_shape = tuple(target_shapes_by_model_name.get(model_parameter_name, entry.shape))
 
         # ParameterSpec 只描述目标连续 bucket 中的布局和 dtype，不持有真实权重数据。
-        specs[model_name] = ParameterSpec(
-            name=model_name,
+        specs[model_parameter_name] = ParameterSpec(
+            name=model_parameter_name,
             shape=target_shape,
             dtype=dtype,
             numel=_numel_from_shape(target_shape),
@@ -477,6 +480,7 @@ def load_cpu_master_store_from_safetensors(
             pinned=False,
         )
 
+    # ------------------------------- 合并本地参数 Loader -------------------------------
     # extra_model_specs 来自官方 safetensors 之外的项目自有参数，例如 memory_encoder/bridge。
     extra_model_specs = {} if extra_model_specs is None else dict(extra_model_specs)
 
@@ -507,31 +511,38 @@ def load_cpu_master_store_from_safetensors(
     # extra_model_specs 是后补进来的 GUI 本地参数；合并后必须重新按执行顺序排列。
     specs = _specs_in_execution_order(specs)
 
-    def load_tensor(model_name: str) -> torch.Tensor:
-        if model_name in extra_model_loaders:
-            return extra_model_loaders[model_name]().to(device="cpu", dtype=specs[model_name].dtype)
+    # ------------------------------- 定义逐 Tensor 填充函数 -------------------------------
+    def load_tensor(model_parameter_name: str) -> torch.Tensor:
+        # 项目自有参数和首次训练 LoRA 使用显式 loader，不访问 safetensors shard。
+        if model_parameter_name in extra_model_loaders:
+            return extra_model_loaders[model_parameter_name]().to(
+                device="cpu",
+                dtype=specs[model_parameter_name].dtype,
+            )
 
         # 每次只读取一个 safetensors tensor，直接写入连续 bucket 后释放临时引用。
-        entry = entries_by_model_name[model_name]
+        entry = entries_by_model_name[model_parameter_name]
 
         # safe_open 只打开当前 tensor 所在 shard；这里才真正读取权重数据。
         with safe_open(str(manifest.model_path / entry.shard_file), framework="pt", device="cpu") as f:
             # get_tensor 会把完整 tensor 载入 CPU；to(dtype) 对齐到 CPU master store 的保存 dtype。
-            source = f.get_tensor(entry.name).to(dtype=dtype)
+            source_tensor = f.get_tensor(entry.name).to(dtype=dtype)
 
         # source 形状与 spec 一致时可直接写入 CPU master bucket。
-        target_shape = tuple(specs[model_name].shape)
+        target_shape = tuple(specs[model_parameter_name].shape)
 
-        if tuple(source.shape) == target_shape:
-            return source
+        if tuple(source_tensor.shape) == target_shape:
+            # 同形状权重可直接写入预分配的连续 CPU bucket。
+            return source_tensor
 
         # 扩词表等首维 padding 在这里完成，后续 load_to_model 只允许同形状 bucket copy/cast。
         return _pad_first_dim_tensor_for_master(
-            source,
+            source_tensor,
             target_shape=target_shape,
-            model_name=model_name,
+            model_name=model_parameter_name,
         )
 
+    # ------------------------------- 分配并填充 CPU Bucket Store -------------------------------
     # CpuMasterParameterStore 根据 specs 先分配连续 bucket，再逐个调用 load_tensor 填充。
     return CpuMasterParameterStore.from_specs_and_tensor_loader(specs, load_tensor)
 

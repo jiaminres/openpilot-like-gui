@@ -68,9 +68,9 @@ from guipilot.training.layers import (
 from guipilot.training.losses import qwen_causal_lm_loss
 from guipilot.training.metrics import TrainingMetricsJsonlWriter, TrainingMetricsRecord
 from guipilot.training.non_backbone import (
-    NonBackboneLoadStats,
-    NonBackboneResidentStore,
-    load_qwen_non_backbone_resident,
+    ResidentParameterLoadStats,
+    ResidentParameterStore,
+    load_qwen_resident_parameters,
 )
 from guipilot.training.operators import require_training_operator_stack
 from guipilot.training.parameter_store import CpuMasterParameterStore
@@ -85,7 +85,11 @@ from guipilot.training.resident_window import (
     ResidentWindowStats,
     build_qwen_safetensors_multi_resident_manager,
 )
-from guipilot.training.safetensors_manifest import build_safetensors_manifest, load_cpu_master_store_from_safetensors
+from guipilot.training.safetensors_manifest import (
+    SafetensorsModelManifest,
+    build_safetensors_manifest,
+    load_cpu_master_store_from_safetensors,
+)
 from guipilot.training.schedule import (
     LayerWindow,
     RESIDENT_COMPUTE_CHUNK_LAYERS,
@@ -203,14 +207,14 @@ class QwenLoraResidentTrainingLoopResult:
     checkpoint_paths: tuple[Path, ...]
     # metrics_path 是训练 metrics JSONL 路径。
     metrics_path: Path | None
-    # non_backbone 是常驻非主干加载统计。
-    non_backbone: NonBackboneLoadStats
+    # resident_parameters 是 LoRA、Qwen 非主干模块和 GUI 自有模块的加载统计。
+    resident_parameters: ResidentParameterLoadStats
     # backbone_resident 是冻结主干 CPU master/resident 统计。
     backbone_resident: ResidentWindowStats
-    # prefix_window_count 是前缀只读窗口数量。
+    # resident_chunk_count 是本轮训练执行的冻结主干 resident chunk 数量。
     resident_chunk_count: int
-    # suffix_window_count 是后缀只读窗口数量。
-    # resident_update_params 是 resident 非主干更新参数元素数。
+
+    # resident_update_params 是 resident optimizer 最近一次更新的参数元素数。
     resident_update_params: int
     # resident_optimizer_state_tensors 是 resident optimizer 状态张量数。
     resident_optimizer_state_tensors: int
@@ -239,7 +243,9 @@ class QwenLoraResidentTrainingLoopResult:
 
 
 @dataclass(slots=True)
-class _QwenLoraResidentTrainingRuntime:
+class QwenLoraResidentTrainingRuntime:
+    """持有一次生产训练任务共享的模型、参数存储、优化器和 resident 传输资源。"""
+
     # model_path 是本次生产训练使用的 Qwen 模型目录。
     model_path: Path
 
@@ -249,7 +255,7 @@ class _QwenLoraResidentTrainingRuntime:
     # dtype 是设备侧模型参数和激活 dtype。
     dtype: torch.dtype
 
-    # schedule 是整个训练任务共享的 resident bucket/checkpoint 配置。
+    # schedule 是预算解析后的最终 resident bucket/checkpoint 配置。
     schedule: TrainingScheduleConfig
 
     # model 是已经挂载 LoRA 且加载 resident 非主干参数的 GUI VLA 模型。
@@ -261,14 +267,14 @@ class _QwenLoraResidentTrainingRuntime:
     # trainability 记录冻结主干、训练 LoRA 和非主干参数后的参数分布。
     trainability: TrainabilitySummary
 
-    # non_backbone 保存非主干 resident CPU master store 和加载统计。
-    non_backbone: NonBackboneResidentStore
+    # resident_parameters 保存 LoRA、Qwen 非主干模块和 GUI 自有模块的 CPU master store 与加载统计。
+    resident_parameters: ResidentParameterStore
 
-    # resident_non_backbone_modules 是需要训练并常驻设备的模块集合。
-    resident_non_backbone_modules: torch.nn.ModuleDict
+    # resident_trainable_modules 是需要训练并常驻设备的模块集合。
+    resident_trainable_modules: torch.nn.ModuleDict
 
-    # resident_non_backbone_optimizer 是 resident 参数对应的 CPU AdamW 优化器。
-    resident_non_backbone_optimizer: "CpuResidentNonBackboneOptimizer"
+    # resident_optimizer 是全部 resident 训练参数对应的 CPU AdamW 优化器。
+    resident_optimizer: "CpuResidentOptimizer"
 
     # backbone_store 是冻结 Qwen 主干的 CPU bucket store。
     backbone_store: CpuMasterParameterStore
@@ -276,20 +282,20 @@ class _QwenLoraResidentTrainingRuntime:
     # frozen_passthrough_store 保存本地模型不实例化但导出时必须原样保留的 Qwen 冻结权重，例如 MTP。
     frozen_passthrough_store: CpuMasterParameterStore | None
 
-    # backbone_resident_stats 是冻结主干 store 的加载统计。
-    backbone_resident_stats: ResidentWindowStats
+    # backbone_store_stats 是冻结主干 CPU bucket store 的加载统计。
+    backbone_store_stats: ResidentWindowStats
 
-    # qat_hook 是 routed expert materialize 后处理钩子；未启用 QAT 时为 None。
-    qat_hook: "_RoutedExpertQATMaterializeHook | None"
+    # qat_post_materialize_hook 是 routed expert materialize 后处理钩子；未启用 QAT 时为 None。
+    qat_post_materialize_hook: "RoutedExpertQATMaterializeHook | None"
 
-    # manager 负责冻结主干参数 bucket 的 H2D、prefetch 和 evict。
-    manager: MultiLayerWindowResidentManager
+    # backbone_resident_manager 负责冻结主干参数 bucket 的 H2D、prefetch 和 evict。
+    backbone_resident_manager: MultiLayerWindowResidentManager
 
     # parameter_transfer_pool 持有冻结主干的连续 GPU bucket ring 和 CPU pinned staging ring。
     parameter_transfer_pool: LayerParameterTransferPool
 
-    # all_layer_types 缓存每层 attention 类型，避免每个 segment 重复读取。
-    all_layer_types: tuple[str, ...]
+    # qwen_layer_types_by_index 按 decoder layer 下标缓存 attention 类型，避免每个 segment 重复读取。
+    qwen_layer_types_by_index: tuple[str, ...]
 
     # _closed 防止 schedule 和异常路径重复释放资源。
     _closed: bool = False
@@ -297,7 +303,9 @@ class _QwenLoraResidentTrainingRuntime:
     def close(self) -> None:
         # close 需要幂等，schedule 正常结束和异常 finally 都可能调用。
         if self._closed:
+            # 资源已经释放时直接返回，避免重复关闭线程池或释放同一个 transfer slot。
             return
+
         # 先标记关闭，避免异常清理路径再次进入并重复释放同一 storage。
         self._closed = True
 
@@ -307,12 +315,14 @@ class _QwenLoraResidentTrainingRuntime:
         def run_cleanup(name: str, callback: Callable[[], None]) -> None:
             # 每个清理动作独立执行，并保留原异常作为最终错误原因。
             try:
+                # callback 是一个无参数资源释放动作。
                 callback()
             except Exception as exc:
+                # 保存阶段名和原异常，继续释放后续相互独立的资源。
                 cleanup_errors.append((name, exc))
 
-        # manager 先释放冻结主干 active/prefetched 参数 bucket。
-        run_cleanup("resident_manager", self.manager.close)
+        # backbone_resident_manager 先释放冻结主干 active/prefetched 参数 bucket。
+        run_cleanup("resident_manager", self.backbone_resident_manager.close)
 
         # manager 归还全部 slot 后，释放连续 GPU ring 和 pinned staging ring。
         run_cleanup("parameter_transfer_pool", self.parameter_transfer_pool.close)
@@ -322,12 +332,15 @@ class _QwenLoraResidentTrainingRuntime:
             run_cleanup("cuda_synchronize", lambda: torch.cuda.synchronize(self.resolved_device))
 
         # CPU AdamW 线程池关闭后，不再有线程访问 master/moment storage。
-        run_cleanup("resident_optimizer", self.resident_non_backbone_optimizer.close)
+        run_cleanup("resident_optimizer", self.resident_optimizer.close)
 
         # 驱逐 resident 训练参数，释放 embedding/norm/lm_head/LoRA/视觉模块等显存。
         run_cleanup(
             "resident_parameters",
-            lambda: self.non_backbone.store.evict_from_model(self.model, self.non_backbone.names),
+            lambda: self.resident_parameters.store.evict_from_model(
+                self.model,
+                self.resident_parameters.names,
+            ),
         )
 
         if self.resolved_device.type == "cuda":
@@ -343,40 +356,73 @@ class _QwenLoraResidentTrainingRuntime:
 def build_qwen_lora_resident_training_runtime(
         *,
         model_path: str | Path,
-        schedule: TrainingScheduleConfig,
+        requested_schedule: TrainingScheduleConfig,
         device: torch.device | str,
         dtype: torch.dtype,
         learning_rate: float,
         qat_routed_experts: bool,
-        max_resident_parameter_bytes: int | None,
+        max_resident_parameter_bytes: int,
         lora_rank: int,
         pinned_frozen_parameter_bytes: int = DEFAULT_PINNED_FROZEN_PARAMETER_BYTES,
-) -> _QwenLoraResidentTrainingRuntime:
-    # schedule 必须先校验，后续 manager 和 checkpoint segment 都依赖它。
-    schedule.validate()
+) -> QwenLoraResidentTrainingRuntime:
+    """构造一次生产训练共享的模型、CPU master、优化器、传输池和冻结主干 manager。
 
-    # model_path 标准化为 Path。
-    model_path = Path(model_path)
+    ``requested_schedule`` 保存调用方请求的重算与梯度累积配置；函数会根据
+    ``max_resident_parameter_bytes`` 和真实冻结主干 bucket 布局派生最终 schedule。
+    ``pinned_frozen_parameter_bytes`` 只控制冻结参数锁页预算，不包含优化器已实际
+    分配的梯度与 reload staging storage。``lora_rank`` 控制 qkv adapter 宽度，
+    ``qat_routed_experts`` 决定是否在冻结 expert materialize 后执行 W4A16 fake quant。
+    """
+
+    # requested_schedule 保存调用方请求的层数、重算宽度和梯度累积配置；resident slot 稍后按真实预算派生。
+    requested_schedule.validate()
+
+    # learning_rate 必须在创建大模型和 CPU optimizer 之前完成校验，避免无效配置触发高成本初始化。
+    if learning_rate <= 0:
+        raise ValueError("learning_rate must be positive")
+
+    # lora_rank 决定每层新增参数形状，非正值无法构造有效 adapter。
+    if lora_rank <= 0:
+        raise ValueError("lora_rank must be positive")
+
+    # 生产路径要求显式给出正的冻结主干 GPU resident 容量，不提供自动预算分支。
+    if max_resident_parameter_bytes <= 0:
+        raise ValueError("max_resident_parameter_bytes must be positive")
+
+    # pinned 冻结参数预算允许为 0，但负数没有物理含义。
+    if pinned_frozen_parameter_bytes < 0:
+        raise ValueError("pinned_frozen_parameter_bytes cannot be negative")
+
+    # resolved_model_path 把 str | Path 统一为唯一模型目录对象，原生目录和 resume 目录使用同一语义。
+    resolved_model_path = Path(model_path)
 
     # resolved_device 标准化设备。
     resolved_device = _resolve_device(device)
 
-    # ---------------------- 核验算子 ----------------------------------------
+    # ------------------------------- 核验训练设备与算子 -------------------------------
 
     # CUDA 路径检查训练算子并重置显存统计；这是整个 schedule 生命周期的一次性操作。
     if resolved_device.type == "cuda":
+        # require_training_operator_stack 确认 flash-attn/Triton/Liger 等生产 CUDA 算子可用。
         require_training_operator_stack()
+
+        # 清理上一次同进程运行遗留的空闲 allocator block，避免影响本次初始化基线。
         torch.cuda.empty_cache()
+
+        # 峰值统计从本次 Runtime 生命周期重新计数。
         torch.cuda.reset_peak_memory_stats(resolved_device)
 
+    # ------------------------------- 注册构建失败清理栈 -------------------------------
     # build_cleanup 只在 runtime 构造失败时执行；成功后通过 pop_all 把资源所有权交给 runtime。
     with (ExitStack() as build_cleanup):
         def register_cleanup(name: str, callback: Callable[[], None]) -> None:
             # 构建失败的清理不能覆盖原始初始化异常，因此单项失败只写日志并继续。
             def run_cleanup() -> None:
                 try:
+                    # callback 释放当前阶段已经创建成功的资源。
                     callback()
                 except Exception:
+                    # 清理异常写日志但不向上抛出，保留真正的 Runtime 初始化异常。
                     LOG.exception("训练 Runtime 构建失败后的资源清理异常 | 阶段：%s", name)
 
             # ExitStack 按注册逆序执行，调用处按资源依赖顺序注册即可得到正确释放顺序。
@@ -386,23 +432,23 @@ def build_qwen_lora_resident_training_runtime(
             # 最先注册所以最后执行，确保参数引用解除后再归还 allocator 空闲块。
             register_cleanup("cuda_empty_cache", torch.cuda.empty_cache)
 
-        # --------------------- 构造meta模型 -------------------------------------
+        # ------------------------------- 构造 Meta 模型与 LoRA -------------------------------
 
         # 构造统一 meta 模型；Qwen、openpilot_like 视觉模块和 bridge 后续由加载/驻留流程整体 materialize。
-        model = GuiVLAModel.from_config_on_meta(model_path=model_path)
+        training_model = GuiVLAModel.from_config_on_meta(model_path=resolved_model_path)
 
         # 给 Qwen 文本主干的非 MoE qkv 投影挂载 resident LoRA adapter。
-        lora_summary = attach_qwen_text_qkv_lora(model, rank=lora_rank)
+        lora_attach_summary = attach_qwen_text_qkv_lora(training_model, rank=lora_rank)
 
         # 生产策略冻结 Qwen base 主干，只训练 LoRA 和非主干常驻参数。
-        trainability = set_trainability_for_lora_resident_training(model)
+        trainability_summary = set_trainability_for_lora_resident_training(training_model)
 
-        # -------------------- 初始化训练参数到CPU和GPU ---------------------------
+        # ------------------------------- 加载 Resident 训练参数 -------------------------------
 
-        # 加载非主干常驻参数到训练设备。
-        non_backbone = load_qwen_non_backbone_resident(
-            model,
-            model_path=model_path,
+        # 加载 LoRA、Qwen 非主干模块和 GUI 自有模块，并保留本次读取的 source manifest。
+        resident_parameters = load_qwen_resident_parameters(
+            training_model,
+            model_path=resolved_model_path,
             device=resolved_device,
             dtype=dtype,
         )
@@ -410,146 +456,152 @@ def build_qwen_lora_resident_training_runtime(
         # 构造失败时把已经 materialize 的 resident 参数恢复为 meta，立即释放其设备 storage。
         register_cleanup(
             "resident_parameters",
-            lambda: non_backbone.store.evict_from_model(model, non_backbone.names),
+            lambda: resident_parameters.store.evict_from_model(
+                training_model,
+                resident_parameters.names,
+            ),
         )
 
-        # ------------------- 构建训练参数优化器(包括H2D stage 和 梯度stage) ----------------------------------
+        # ------------------------------- 构建 Resident CPU 优化器 -------------------------------
 
         # 非主干模块默认训练，并复用加载阶段创建的 CPU master store。
-        resident_non_backbone_modules, resident_non_backbone_optimizer = prepare_resident_non_backbone_training(
-            model,
+        resident_trainable_modules, resident_optimizer = prepare_resident_training(
+            training_model,
             device=resolved_device,
             dtype=dtype,
             learning_rate=learning_rate,
-            parameter_store=non_backbone.store,
+            resident_parameter_store=resident_parameters.store,
         )
 
         # optimizer 可能持有线程池和 pinned gradient/reload storage，后续任一步失败都必须关闭。
-        register_cleanup("resident_optimizer", resident_non_backbone_optimizer.close)
+        register_cleanup("resident_optimizer", resident_optimizer.close)
 
         if resolved_device.type == "cuda":
             # 逆序执行时该同步位于 transfer pool 之后、optimizer 和 resident 参数之前。
             register_cleanup("cuda_synchronize", lambda: torch.cuda.synchronize(resolved_device))
 
         # 项目导出目录存在 optimizer index 时原位恢复 moment；原生 Qwen 目录没有该文件，AdamW 从 0 开始。
-        resident_non_backbone_optimizer.load_checkpoint_from_model_dir(model_path)
+        resident_optimizer.load_checkpoint_from_model_dir(resolved_model_path)
 
-        # ------------------- 加载冻结参数到CPU -----------------------------------
+        # ------------------------------- 加载冻结主干 CPU Store -------------------------------
         # backbone_store 在 runtime 内部加载，外层只传 resume/base 来源，不提前创建主干 store。
-        backbone_store, frozen_passthrough_store, backbone_resident_stats = (
+        backbone_store, frozen_passthrough_store, backbone_store_stats = (
             load_frozen_backbone_store_from_source(
-                model=model,
-                model_path=model_path,
+                training_model=training_model,
+                model_path=resolved_model_path,
                 dtype=dtype,
+                model_manifest=resident_parameters.source_manifest,
             )
         )
 
-        # ------------------- 设置schedule中最大常驻slot ----------------------------
+        # ------------------------------- 派生最终训练调度 -------------------------------
 
         # 根据真实 CPU bucket 布局和用户显存预算推导 resident bucket slot 与 checkpoint 重算粒度。
-        schedule = derive_schedule_from_resident_parameter_budget(
-            schedule,
-            backbone_store,
+        resolved_schedule = derive_schedule_from_resident_parameter_budget(
+            requested_schedule=requested_schedule,
+            backbone_store=backbone_store,
             max_resident_parameter_bytes=max_resident_parameter_bytes,
         )
 
         # 派生后再次校验，保证 manager 看到的是最终生产 schedule。
-        schedule.validate()
+        resolved_schedule.validate()
 
         # 输出最终派生的 resident 配置，供 GUI/日志确认实际训练运行参数。
         LOG.info(
             "训练调度 | 常驻参数上限：%s | 常驻 Bucket：%d | 当前 Bucket：1 | "
             "预取 Bucket：%d | 检查点重算层数：%d",
-            (
-                "未设置"
-                if max_resident_parameter_bytes is None
-                else f"{max_resident_parameter_bytes / 1024 ** 3:.3f} GiB"
-            ),
-            estimate_resident_parameter_bucket_slots(schedule),
-            estimate_prefetch_parameter_bucket_slots(schedule),
-            schedule.checkpoint_recompute_layers,
+            f"{max_resident_parameter_bytes / 1024 ** 3:.3f} GiB",
+            estimate_resident_parameter_bucket_slots(resolved_schedule),
+            estimate_prefetch_parameter_bucket_slots(resolved_schedule),
+            resolved_schedule.checkpoint_recompute_layers,
         )
 
-        # ------------------------- pinned 主干冻结参数 -----------------------------
+        # ------------------------------- 规划冻结主干锁页内存 -------------------------------
 
         # CUDA 训练在 runtime 内部对冻结主干 CPU bucket store 做 pinned host 参数规划。
         if resolved_device.type == "cuda":
-            pinned_host_param_budget = resolve_pinned_host_parameter_budget(
+            pinned_backbone_budget_bytes = resolve_pinned_host_parameter_budget(
                 backbone_store,
-                schedule,
-                resident_optimizer=resident_non_backbone_optimizer,
+                resolved_schedule=resolved_schedule,
+                resident_optimizer=resident_optimizer,
                 pinned_frozen_parameter_bytes=pinned_frozen_parameter_bytes,
             )
 
             apply_pinned_host_parameter_plan(
                 backbone_store,
-                schedule,
-                pinned_host_param_budget
+                resolved_schedule=resolved_schedule,
+                pinned_backbone_budget_bytes=pinned_backbone_budget_bytes,
             )
 
-        # qat_hook 用于 routed expert QAT materialize 后处理。
-        qat_hook = build_routed_expert_qat_post_materialize_hook() if qat_routed_experts else None
+        # qat_post_materialize_hook 只在 routed expert QAT 开启时创建，普通训练保持 None。
+        qat_post_materialize_hook = (
+            build_routed_expert_qat_post_materialize_hook()
+            if qat_routed_experts
+            else None
+        )
 
-        # --------------- 构建冻结参数H2D CPU stage 和 GPU slot --------------------
+        # ------------------------------- 构建冻结主干传输与驻留资源 -------------------------------
 
         # parameter_transfer_pool 是共享 H2D 参数 staging/prefetch slot，整个 schedule 生命周期复用。
         parameter_transfer_pool = build_shared_parameter_transfer_pool(
-            model,
+            training_model,
             backbone_store,
-            schedule=schedule,
-            device=resolved_device,
+            resolved_schedule=resolved_schedule,
+            target_device=resolved_device,
         )
 
         # pool 持有 GPU 参数 ring 和 pinned staging ring，manager 构造失败时也必须释放。
         register_cleanup("parameter_transfer_pool", parameter_transfer_pool.close)
 
-        # manager 负责按运行 chunk materialize/evict Qwen 层参数。
-        manager = build_qwen_safetensors_multi_resident_manager(
-            model,
-            model_path=model_path,
-            schedule=schedule,
-            device=resolved_device,
-            dtype=dtype,
-            override_store=backbone_store,
-            post_materialize=qat_hook,
+        # backbone_resident_manager 负责按运行 chunk materialize/evict 冻结 Qwen 层参数。
+        backbone_resident_manager = build_qwen_safetensors_multi_resident_manager(
+            training_model,
+            model_path=resolved_model_path,
+            model_manifest=resident_parameters.source_manifest,
+            resolved_schedule=resolved_schedule,
+            target_device=resolved_device,
+            parameter_dtype=dtype,
+            backbone_store_override=backbone_store,
+            post_materialize_hook=qat_post_materialize_hook,
             parameter_transfer_pool=parameter_transfer_pool,
         )
 
         # manager 可能持有 active/prefetched bucket，必须在 transfer pool 之前关闭。
-        register_cleanup("resident_manager", manager.close)
+        register_cleanup("resident_manager", backbone_resident_manager.close)
 
-        # all_layer_types 是所有 Qwen 层类型，训练 segment 反复使用。
-        all_layer_types = qwen_layer_types(model.qwen.model.language_model)
+        # qwen_layer_types_by_index 按层下标缓存 attention 类型，训练 segment 和 KV 规划反复使用。
+        qwen_layer_types_by_index = qwen_layer_types(training_model.qwen.model.language_model)
 
+        # ------------------------------- 交付 Runtime 资源所有权 -------------------------------
         # 构造可跨 segment 复用的训练 runtime。
-        runtime = _QwenLoraResidentTrainingRuntime(
-            model_path=model_path,
+        training_runtime = QwenLoraResidentTrainingRuntime(
+            model_path=resolved_model_path,
             resolved_device=resolved_device,
             dtype=dtype,
-            schedule=schedule,
-            model=model,
-            lora_summary=lora_summary,
-            trainability=trainability,
-            non_backbone=non_backbone,
-            resident_non_backbone_modules=resident_non_backbone_modules,
-            resident_non_backbone_optimizer=resident_non_backbone_optimizer,
+            schedule=resolved_schedule,
+            model=training_model,
+            lora_summary=lora_attach_summary,
+            trainability=trainability_summary,
+            resident_parameters=resident_parameters,
+            resident_trainable_modules=resident_trainable_modules,
+            resident_optimizer=resident_optimizer,
             backbone_store=backbone_store,
             frozen_passthrough_store=frozen_passthrough_store,
-            backbone_resident_stats=backbone_resident_stats,
-            qat_hook=qat_hook,
-            manager=manager,
+            backbone_store_stats=backbone_store_stats,
+            qat_post_materialize_hook=qat_post_materialize_hook,
+            backbone_resident_manager=backbone_resident_manager,
             parameter_transfer_pool=parameter_transfer_pool,
-            all_layer_types=all_layer_types,
+            qwen_layer_types_by_index=qwen_layer_types_by_index,
         )
 
         # runtime 已接管全部资源；退出 with 时不执行构建失败回调。
         build_cleanup.pop_all()
-        return runtime
+        return training_runtime
 
 
 def run_qwen_lora_resident_training_loop(
         *,
-        runtime: _QwenLoraResidentTrainingRuntime,
+        runtime: QwenLoraResidentTrainingRuntime,
         steps: int = 2,
         text_pair_cycler: BatchCycler,
         metrics_jsonl_path: str | Path,
@@ -624,23 +676,23 @@ def run_qwen_lora_resident_training_loop(
     # trainability 记录冻结主干、可训练 LoRA、可训练非主干参数的数量分布，主要用于 metrics。
     trainability = runtime.trainability
 
-    # non_backbone 保存非主干 resident 参数的 CPU bucket store、GPU materialize 状态和加载统计。
-    non_backbone = runtime.non_backbone
+    # resident_parameters 保存 LoRA、Qwen 非主干模块和 GUI 自有模块的 CPU store 与加载统计。
+    resident_parameters = runtime.resident_parameters
 
-    # resident_non_backbone_optimizer 管理 LoRA、embedding、lm_head、视觉塔等常驻训练参数的 CPU AdamW。
-    resident_non_backbone_optimizer = runtime.resident_non_backbone_optimizer
+    # resident_optimizer 管理 LoRA、embedding、lm_head、视觉塔等常驻训练参数的 CPU AdamW。
+    resident_optimizer = runtime.resident_optimizer
 
     # backbone_resident_stats 是冻结 Qwen decoder 主干 CPU bucket store 的加载统计，用于结果汇总。
-    backbone_resident_stats = runtime.backbone_resident_stats
+    backbone_resident_stats = runtime.backbone_store_stats
 
     # qat_hook 是 routed expert 参数 materialize 后的 QAT 处理钩子；默认未启用时为 None。
-    qat_hook = runtime.qat_hook
+    qat_hook = runtime.qat_post_materialize_hook
 
     # manager 管理冻结主干参数 bucket 的滚动 H2D、prefetch、materialize 和 evict。
-    manager = runtime.manager
+    manager = runtime.backbone_resident_manager
 
     # all_layer_types 缓存每个 Qwen decoder layer 的 attention 类型，供 cache/forward 路径复用。
-    all_layer_types = runtime.all_layer_types
+    all_layer_types = runtime.qwen_layer_types_by_index
 
     # checkpoint_recompute_layers 必须跟随 runtime.schedule，外部 runtime 可能使用不同于默认参数的重算配置。
     checkpoint_recompute_layers = schedule.checkpoint_recompute_layers
@@ -875,7 +927,7 @@ def run_qwen_lora_resident_training_loop(
                     checkpoint_recompute_layers=checkpoint_recompute_layers,
                     device=resolved_device,
                     batch=train_batch,
-                    resident_non_backbone_optimizer=resident_non_backbone_optimizer,
+                    resident_optimizer=resident_optimizer,
                     all_layer_types=all_layer_types,
                     cache_params=cache_params,
                     profile_enabled=step_profile.enabled,
@@ -1160,7 +1212,7 @@ def run_qwen_lora_resident_training_loop(
         losses=tuple(losses),
         checkpoint_paths=tuple(checkpoint_paths),
         metrics_path=Path(metrics_jsonl_path),
-        non_backbone=non_backbone.stats,
+        resident_parameters=resident_parameters.stats,
         backbone_resident=backbone_resident_stats,
         resident_chunk_count=len(
             _layer_span_chunks(
@@ -1170,9 +1222,9 @@ def run_qwen_lora_resident_training_loop(
                 layer_types=all_layer_types,
             )
         ),
-        resident_update_params=int(resident_non_backbone_optimizer.last_update.updated_params),
-        resident_optimizer_state_tensors=_optimizer_state_tensor_count(resident_non_backbone_optimizer),
-        resident_optimizer_state_numel=_optimizer_state_numel(resident_non_backbone_optimizer),
+        resident_update_params=int(resident_optimizer.last_update.updated_params),
+        resident_optimizer_state_tensors=_optimizer_state_tensor_count(resident_optimizer),
+        resident_optimizer_state_numel=_optimizer_state_numel(resident_optimizer),
         qat_materialized_tensors=0 if qat_hook is None else qat_hook.quantized_tensors,
         qat_materialized_params=0 if qat_hook is None else qat_hook.quantized_params,
         cuda_peak_allocated_bytes=_cuda_peak_allocated_bytes(resolved_device),
@@ -1192,7 +1244,7 @@ def train_qwen_lora_resident_schedule(
         dtype: torch.dtype = torch.bfloat16,
         learning_rate: float = 1e-4,
         qat_routed_experts: bool = False,
-        max_resident_parameter_bytes: int | None = None,
+        max_resident_parameter_bytes: int,
         pinned_frozen_parameter_bytes: int = DEFAULT_PINNED_FROZEN_PARAMETER_BYTES,
         epoch_steps: int | None = None,
         initial_completed_epochs: int = 0,
@@ -1203,7 +1255,7 @@ def train_qwen_lora_resident_schedule(
         on_fixed_step_complete: Callable[
                                     [int, int, int, CpuMasterParameterStore, CpuMasterParameterStore | None,
                                      CpuMasterParameterStore,
-                                     CpuResidentNonBackboneOptimizer], None
+                                     CpuResidentOptimizer], None
                                 ] | None = None,
         initial_reusable_prefix_state: _QwenReusableContinuousPrefixState | None = None,
         continuous_cache_block_size_tokens: int = 128,
@@ -1322,7 +1374,7 @@ def train_qwen_lora_resident_schedule(
     # schedule_runtime 承载模型、参数 store、resident manager 和 optimizer，整个训练任务只初始化一次。
     schedule_runtime = build_qwen_lora_resident_training_runtime(
         model_path=model_path,
-        schedule=schedule,
+        requested_schedule=schedule,
         device=device,
         dtype=dtype,
         learning_rate=learning_rate,
@@ -1380,8 +1432,8 @@ def train_qwen_lora_resident_schedule(
                 int(absolute_completed_step),
                 schedule_runtime.backbone_store,
                 schedule_runtime.frozen_passthrough_store,
-                schedule_runtime.non_backbone.store,
-                schedule_runtime.resident_non_backbone_optimizer,
+                schedule_runtime.resident_parameters.store,
+                schedule_runtime.resident_optimizer,
             )
             last_checkpoint_step = int(absolute_completed_step)
 
@@ -1434,8 +1486,8 @@ def train_qwen_lora_resident_schedule(
                 final_absolute_step,
                 schedule_runtime.backbone_store,
                 schedule_runtime.frozen_passthrough_store,
-                schedule_runtime.non_backbone.store,
-                schedule_runtime.resident_non_backbone_optimizer,
+                schedule_runtime.resident_parameters.store,
+                schedule_runtime.resident_optimizer,
             )
 
         # schedule 结果不持有大型 committed prefix cache，避免训练结束后延长 KV pool 生命周期。
@@ -2272,26 +2324,46 @@ def _resolve_resident_and_recompute_layers(
 
 def load_frozen_backbone_store_from_source(
         *,
-        model: torch.nn.Module,
+        training_model: torch.nn.Module,
         model_path: Path,
         dtype: torch.dtype,
+        model_manifest: SafetensorsModelManifest | None = None,
 ) -> tuple[CpuMasterParameterStore, CpuMasterParameterStore | None, ResidentWindowStats]:
-    # load_started 用于统计 runtime 内部加载主干 CPU bucket store 的耗时。
-    load_started = perf_counter()
+    """加载冻结 decoder 主干及仅供导出的 passthrough 权重，并优先复用既有 manifest。"""
+
+    # resolved_model_path 是用于权重读取和 manifest 一致性校验的规范化模型目录。
+    resolved_model_path = Path(model_path)
+
+    # 外部传入 manifest 时必须与 model_path 指向同一目录，禁止把两套模型权重静默混用。
+    if (
+            model_manifest is not None
+            and model_manifest.model_path.resolve(strict=False) != resolved_model_path.resolve(strict=False)
+    ):
+        raise ValueError(
+            "model_manifest does not belong to model_path: "
+            f"manifest={model_manifest.model_path} model_path={resolved_model_path}"
+        )
 
     # model_path 是唯一权重来源：原生 Qwen 目录表示从 0 训练，项目导出目录表示 resume。
-    # build_safetensors_manifest 只读取 index/header 元数据，不会把全部权重一次性载入内存。
-    manifest = build_safetensors_manifest(model_path)
+    # model_manifest 通常来自 resident 参数首次加载；独立调用时才读取一次 index/header 作为兜底。
+    resolved_manifest = (
+        model_manifest
+        if model_manifest is not None
+        else build_safetensors_manifest(resolved_model_path)
+    )
+
+    # load_started_at 只统计真实权重读取和连续 CPU bucket 打包，不重复计算已复用的 manifest 扫描。
+    load_started_at = perf_counter()
 
     # model_parameter_names 用于识别本地模型没有实例化、但完整导出仍必须保留的原生冻结权重。
-    model_parameter_names = set(dict(model.named_parameters()))
+    model_parameter_names = {name for name, _parameter in training_model.named_parameters()}
 
     # 冻结主干只包含 base decoder layer 参数；LoRA 虽然在 layer 路径下，但属于 resident 训练参数。
     # entry.layer_index 来自 safetensors 参数名解析，非 None 表示该参数属于 language_model.layers.N。
     backbone_entry_names = tuple(
         # entry.name 保留外部 safetensors 原始参数名，后续 loader 再映射为 GuiVLAModel 内部参数名。
         entry.name
-        for entry in manifest.entries.values()
+        for entry in resolved_manifest.entries.values()
         if entry.layer_index is not None and not is_lora_parameter_name(entry.name)
     )
 
@@ -2303,7 +2375,7 @@ def load_frozen_backbone_store_from_source(
     # 它们不进入 GPU resident manager、pinning 或 optimizer，只在 CPU 中原样保留供 checkpoint 导出。
     passthrough_entry_names = tuple(
         entry.name
-        for entry in manifest.entries.values()
+        for entry in resolved_manifest.entries.values()
         if (
                 entry.layer_index is None
                 and not is_lora_parameter_name(entry.name)
@@ -2314,8 +2386,8 @@ def load_frozen_backbone_store_from_source(
 
     # 将筛出的冻结主干参数加载进连续 CPU bucket store。
     # dtype 通常为 bf16；冻结主干不维护 optimizer master/moment，只负责 H2D 推理/反向重算读取。
-    store = load_cpu_master_store_from_safetensors(
-        manifest,
+    backbone_store = load_cpu_master_store_from_safetensors(
+        resolved_manifest,
         names=backbone_entry_names,
         dtype=dtype,
         model_name_prefix="qwen.",
@@ -2324,7 +2396,7 @@ def load_frozen_backbone_store_from_source(
     # 未实例化的冻结权重使用独立连续 store，避免与最后一个 decoder layer 混入同一 H2D bucket。
     frozen_passthrough_store = (
         load_cpu_master_store_from_safetensors(
-            manifest,
+            resolved_manifest,
             names=passthrough_entry_names,
             dtype=dtype,
             model_name_prefix="qwen.",
@@ -2333,25 +2405,31 @@ def load_frozen_backbone_store_from_source(
         else None
     )
 
-    # load_seconds 只覆盖 manifest 读取后的真实参数加载和 bucket 打包耗时。
-    load_seconds = perf_counter() - load_started
+    # load_seconds 只覆盖真实参数加载和 bucket 打包耗时。
+    load_seconds = perf_counter() - load_started_at
 
     # store.names 是内部模型参数名，例如 qwen.model.language_model.layers.0...。
     # 再次按 layer_index 过滤用于统计，防止未来 manifest 扩展时把非主干条目混入统计。
-    backbone_names = tuple(name for name in store.names if store.spec(name).layer_index is not None)
+    backbone_names = tuple(
+        name
+        for name in backbone_store.names
+        if backbone_store.spec(name).layer_index is not None
+    )
 
     if not backbone_names:
         # store 构建成功但没有主干参数，属于名称映射或 manifest 解析错误。
         raise ValueError("backbone parameter store has no Qwen layer tensors")
 
     # layer_indices 是本次冻结主干覆盖的真实 decoder layer 编号集合，用于 resident stats 和日志展示。
-    layer_indices = tuple(sorted({int(store.spec(name).layer_index) for name in backbone_names}))
+    layer_indices = tuple(
+        sorted({int(backbone_store.spec(name).layer_index) for name in backbone_names})
+    )
 
     # total_params 统计冻结主干参数量；LoRA 和非主干常驻参数不计入这里。
-    total_params = sum(int(store.spec(name).numel) for name in backbone_names)
+    total_params = sum(int(backbone_store.spec(name).numel) for name in backbone_names)
 
     # ResidentWindowStats 复用 resident window 的统计结构；冻结主干一次性加载 CPU store，所以 window_index 固定为 0。
-    return store, frozen_passthrough_store, ResidentWindowStats(
+    return backbone_store, frozen_passthrough_store, ResidentWindowStats(
         # window_index=0 表示这是全冻结主干 store 的加载统计，不是某个滚动训练窗口。
         window_index=0,
         # layer_indices 记录所有冻结 decoder layer，供上层日志确认覆盖范围。
@@ -2370,66 +2448,73 @@ def load_frozen_backbone_store_from_source(
 
 
 def derive_schedule_from_resident_parameter_budget(
-        base_schedule: TrainingScheduleConfig,
-        master_store: CpuMasterParameterStore,
+        requested_schedule: TrainingScheduleConfig,
+        backbone_store: CpuMasterParameterStore,
         *,
         max_resident_parameter_bytes: int,
 ) -> TrainingScheduleConfig:
-    # parameter_bucket_bytes 只统计冻结主干 bucket；resident 非主干参数走独立常驻训练路径。
-    parameter_bucket_bytes = [
-        master_store.bucket_storage(bucket.index).numel()
-        for bucket in master_store.bucket_layout.buckets
+    """根据冻结主干真实 bucket 布局，把字节预算解析为最终 resident 调度。"""
+
+    # backbone_bucket_sizes_bytes 只统计冻结主干 bucket；resident 训练参数走独立常驻路径。
+    backbone_bucket_sizes_bytes = [
+        # bucket storage 使用 uint8，numel 直接等于该 bucket 的字节数。
+        backbone_store.bucket_storage(bucket.index).numel()
+        for bucket in backbone_store.bucket_layout.buckets
+        # 只有带 decoder layer 的 bucket 才会占用冻结主干 GPU slot。
         if bucket.layer_indices
     ]
 
     # 没有主干 bucket 说明加载来源错误。
-    if not parameter_bucket_bytes:
+    if not backbone_bucket_sizes_bytes:
         raise RuntimeError("Cannot derive training schedule: master store has no backbone parameter buckets")
 
-    # 最大bucket的容量
-    max_bucket_bytes = max(parameter_bucket_bytes)
+    # largest_bucket_bytes 是统一 GPU slot/staging slot 至少需要容纳的最大单 bucket 字节数。
+    largest_bucket_bytes = max(backbone_bucket_sizes_bytes)
 
-    # 最粗layer的大小
-    max_current_layer_bytes = _max_backbone_layer_window_bytes(master_store, layer_count=1)
+    # largest_layer_bytes 是参数量最大的单个 decoder layer 的冻结参数总字节数。
+    largest_layer_bytes = _max_backbone_layer_window_bytes(backbone_store, layer_count=1)
 
     # 生产路径必须显式指定冻结主干最大常驻参数容量，不再允许 0/None 自动推导。
-    if max_resident_parameter_bytes is None or max_resident_parameter_bytes <= 0:
+    if max_resident_parameter_bytes <= 0:
         raise ValueError("max_resident_parameter_bytes must be positive")
 
     # 至少需要容纳一个当前 layer 的全部 bucket，否则当前层本身无法执行。
-    required_single_window_bytes = max(max_bucket_bytes, max_current_layer_bytes)
+    minimum_resident_window_bytes = max(largest_bucket_bytes, largest_layer_bytes)
 
     # 用户设置的最大常驻容量小于最低需求。
-    if max_resident_parameter_bytes < required_single_window_bytes:
+    if max_resident_parameter_bytes < minimum_resident_window_bytes:
         raise RuntimeError(
             "max resident parameter budget is smaller than one resident parameter window: "
-            f"budget={max_resident_parameter_bytes} required={required_single_window_bytes}"
+            f"budget={max_resident_parameter_bytes} required={minimum_resident_window_bytes}"
         )
 
     # 用最大 bucket 做保守换算，保证任意 resident slot 组合不超过用户预算。
-    resident_slots = max(1, max_resident_parameter_bytes // max_bucket_bytes)
+    resident_bucket_slots = max(1, max_resident_parameter_bytes // largest_bucket_bytes)
 
     # checkpoint segment 必须能容纳重算段内所有 bucket。
-    max_buckets_per_layer = _max_backbone_layer_bucket_count(master_store)
+    largest_layer_bucket_count = _max_backbone_layer_bucket_count(backbone_store)
 
-    # checkpoint_slot_layers 是当前 resident slot 数下最多能重算的层数。
-    checkpoint_slot_layers = max(1, resident_slots // max_buckets_per_layer)
+    # max_checkpoint_layers_by_slots 是当前 resident slot 数能够完整覆盖的最大重算层数。
+    max_checkpoint_layers_by_slots = max(1, resident_bucket_slots // largest_layer_bucket_count)
 
     # 最终 checkpoint 层数不超过用户配置，也不超过 slot 能力。
-    checkpoint_layers = max(1, min(base_schedule.checkpoint_recompute_layers, checkpoint_slot_layers))
+    resolved_checkpoint_recompute_layers = max(
+        1,
+        min(requested_schedule.checkpoint_recompute_layers, max_checkpoint_layers_by_slots),
+    )
 
     # 返回新的 schedule，保留 layer_types 和梯度累积配置。
     return TrainingScheduleConfig(
-        num_layers=base_schedule.num_layers,
-        resident_bucket_slots=int(resident_slots),
-        checkpoint_recompute_layers=checkpoint_layers,
-        gradient_accumulation_steps=base_schedule.gradient_accumulation_steps,
-        layer_types=base_schedule.layer_types,
+        num_layers=requested_schedule.num_layers,
+        resident_bucket_slots=int(resident_bucket_slots),
+        checkpoint_recompute_layers=resolved_checkpoint_recompute_layers,
+        gradient_accumulation_steps=requested_schedule.gradient_accumulation_steps,
+        layer_types=requested_schedule.layer_types,
     )
 
 
 def _max_backbone_layer_window_bytes(
-        master_store: CpuMasterParameterStore,
+        backbone_store: CpuMasterParameterStore,
         *,
         layer_count: int,
 ) -> int:
@@ -2443,16 +2528,16 @@ def _max_backbone_layer_window_bytes(
     # 注意这里按参数 tensor view 统计，而不是按底层 bucket storage 统计；
     # 目的是得到某个 layer 自身真实参数量，避免一个 bucket 跨层时把其它层也算进当前层。
     bytes_by_layer: dict[int, int] = {}
-    for name in master_store.names:
+    for name in backbone_store.names:
         # spec 保存参数的形状、dtype、numel 和从参数名解析出的 decoder layer 编号。
-        spec = master_store.spec(name)
+        spec = backbone_store.spec(name)
 
         if spec.layer_index is None:
             # 非 layer 参数不属于冻结主干执行窗口，例如 embedding/lm_head/视觉模块。
             continue
 
         # tensor 是 CPU master store 中该参数的 typed view，可能指向连续 bucket storage 的一段。
-        tensor = master_store.tensor(name)
+        tensor = backbone_store.tensor(name)
 
         # layer_index 是该参数所属的 decoder layer 编号。
         layer_index = int(spec.layer_index)
@@ -2483,65 +2568,73 @@ def _max_backbone_layer_window_bytes(
     return max_window_bytes
 
 
-def _max_backbone_layer_bucket_count(master_store: CpuMasterParameterStore) -> int:
+def _max_backbone_layer_bucket_count(backbone_store: CpuMasterParameterStore) -> int:
     # buckets_by_layer 统计每层被拆成多少个连续参数 bucket。
     buckets_by_layer: dict[int, int] = {}
 
-    for bucket in master_store.bucket_layout.buckets:
+    # 每个连续 bucket 可能包含一个或多个 decoder layer 的参数 view。
+    for bucket in backbone_store.bucket_layout.buckets:
+        # bucket.layer_indices 已去重；同一 bucket 对每个覆盖层各计一个所需 slot。
         for layer_index in bucket.layer_indices:
+            # 累加该层跨越的独立 bucket 数量。
             buckets_by_layer[int(layer_index)] = buckets_by_layer.get(int(layer_index), 0) + 1
 
     # 没有 bucket 说明 store 不是冻结主干 store。
     if not buckets_by_layer:
         raise RuntimeError("Cannot derive resident checkpoint span without backbone buckets")
 
+    # 返回最分散的单层 bucket 数，checkpoint 重算至少需要同时容纳这些 bucket。
     return max(buckets_by_layer.values())
 
 
 def resolve_pinned_host_parameter_budget(
-        master_store: CpuMasterParameterStore,
-        schedule: TrainingScheduleConfig,
+        backbone_store: CpuMasterParameterStore,
         *,
-        resident_optimizer: "CpuResidentNonBackboneOptimizer",
+        resolved_schedule: TrainingScheduleConfig,
+        resident_optimizer: "CpuResidentOptimizer",
         pinned_frozen_parameter_bytes: int,
 ) -> int:
+    """核算现有传输缓冲区，并返回可交给冻结参数 bucket pinning 的字节预算。"""
+
     # resident 梯度/reload buffer 已由 optimizer 实际分配，直接读取真实 storage 字节数。
-    transfer_account = _pinned_transfer_buffer_account(
-        master_store,
-        schedule,
+    transfer_buffer_account = _pinned_transfer_buffer_account(
+        backbone_store,
+        resolved_schedule=resolved_schedule,
         resident_optimizer=resident_optimizer,
     )
-    transfer_buffers = transfer_account.total_bytes
+    transfer_buffer_bytes = transfer_buffer_account.total_bytes
 
-    # loaded_host_param_bytes 是当前冻结主干 CPU bucket store 的总字节数。
-    loaded_host_param_bytes = sum(
-        master_store.tensor(name).numel() * master_store.tensor(name).element_size()
-        for name in master_store.names
+    # loaded_backbone_bytes 是当前冻结主干 CPU bucket store 的总字节数。
+    loaded_backbone_bytes = sum(
+        backbone_store.tensor(name).numel() * backbone_store.tensor(name).element_size()
+        for name in backbone_store.names
     )
 
     # 用户配置的 pinned 冻结参数预算不能为负；0 表示不 pin 冻结主干参数。
     if pinned_frozen_parameter_bytes < 0:
         raise ValueError("pinned_frozen_parameter_bytes cannot be negative")
 
-    # host_param_budget 严格采用 CLI 预算，并且最多覆盖当前实际冻结参数体积；不根据瞬时可用内存静默改值。
-    host_param_budget = min(loaded_host_param_bytes, int(pinned_frozen_parameter_bytes))
+    # pinned_backbone_budget_bytes 严格采用 CLI 预算，并且最多覆盖真实冻结参数体积。
+    pinned_backbone_budget_bytes = min(loaded_backbone_bytes, int(pinned_frozen_parameter_bytes))
 
     LOG.info(
         "锁页内存预算 | 冻结参数配置：%.3f GiB | 冻结参数实际：%.3f GiB | "
         "传输缓冲区：%.3f GiB",
         pinned_frozen_parameter_bytes / 1024 ** 3,
-        host_param_budget / 1024 ** 3,
-        transfer_buffers / 1024 ** 3,
+        pinned_backbone_budget_bytes / 1024 ** 3,
+        transfer_buffer_bytes / 1024 ** 3,
     )
 
     LOG.info(
         "锁页传输缓冲区 | 主干 H2D：%.3f GiB | 常驻梯度：%.3f GiB | "
         "常驻参数回载：%.3f GiB",
-        transfer_account.h2d_stage_bytes / 1024 ** 3,
-        transfer_account.resident_gradient_bytes / 1024 ** 3,
-        transfer_account.resident_reload_stage_bytes / 1024 ** 3,
+        transfer_buffer_account.h2d_stage_bytes / 1024 ** 3,
+        transfer_buffer_account.resident_gradient_bytes / 1024 ** 3,
+        transfer_buffer_account.resident_reload_stage_bytes / 1024 ** 3,
     )
-    return host_param_budget
+
+    # 返回真正交给冻结主干 bucket pinning 计划的字节预算。
+    return pinned_backbone_budget_bytes
 
 
 @dataclass(frozen=True, slots=True)
@@ -2564,30 +2657,30 @@ class _PinnedTransferBufferAccount:
 
 
 def _pinned_transfer_buffer_account(
-        master_store: CpuMasterParameterStore,
-        schedule: TrainingScheduleConfig,
+        backbone_store: CpuMasterParameterStore,
         *,
-        resident_optimizer: "CpuResidentNonBackboneOptimizer",
+        resolved_schedule: TrainingScheduleConfig,
+        resident_optimizer: "CpuResidentOptimizer",
 ) -> _PinnedTransferBufferAccount:
-    # bucket_sizes 按冻结主干 bucket 大小从大到小排序，用于估计 staging slot 峰值。
-    bucket_sizes = sorted(
+    # backbone_bucket_sizes_bytes 按冻结主干 bucket 大小从大到小排序，用于计算统一 staging ring。
+    backbone_bucket_sizes_bytes = sorted(
         (
-            master_store.bucket_storage(bucket.index).numel()
-            for bucket in master_store.bucket_layout.buckets
+            backbone_store.bucket_storage(bucket.index).numel()
+            for bucket in backbone_store.bucket_layout.buckets
             if bucket.layer_indices
         ),
         reverse=True,
     )
 
     # 生产路径必须存在冻结主干 bucket；没有 bucket 说明权重来源或 bucket layout 已损坏。
-    if not bucket_sizes:
+    if not backbone_bucket_sizes_bytes:
         raise RuntimeError("pinned transfer accounting requires frozen backbone parameter buckets")
 
-    # h2d_stage_slots 与 GPU resident bucket slots 固定 1:1。
-    h2d_stage_slots = estimate_resident_parameter_bucket_slots(schedule)
+    # h2d_staging_slot_count 与 GPU resident bucket slots 固定 1:1。
+    h2d_staging_slot_count = estimate_resident_parameter_bucket_slots(resolved_schedule)
 
     # transfer pool 实际分配统一槽宽 ring，因此总量严格等于最大 bucket 字节数乘 slot 数。
-    h2d_stage_bytes = max(bucket_sizes) * h2d_stage_slots
+    h2d_stage_bytes = max(backbone_bucket_sizes_bytes) * h2d_staging_slot_count
 
     # resident_gradient_bytes 直接读取 optimizer 已创建的梯度 bucket storage 字节数。
     resident_gradient_bytes = _tensor_storage_bytes(resident_optimizer.gradient_bucket_storages)
@@ -2595,6 +2688,7 @@ def _pinned_transfer_buffer_account(
     # resident_reload_stage_bytes 直接读取 optimizer 已创建的 reload staging bucket storage 字节数。
     resident_reload_stage_bytes = _tensor_storage_bytes(resident_optimizer.reload_staging_bucket_storages)
 
+    # 返回三类真实/即将分配的 pinned transfer storage 明细。
     return _PinnedTransferBufferAccount(
         h2d_stage_bytes=int(h2d_stage_bytes),
         resident_gradient_bytes=resident_gradient_bytes,
@@ -2608,39 +2702,43 @@ def _tensor_storage_bytes(storages: dict[int, torch.Tensor]) -> int:
 
 
 def apply_pinned_host_parameter_plan(
-        master_store: CpuMasterParameterStore,
-        schedule: TrainingScheduleConfig,
-        pinned_host_param_budget_bytes: int,
+        backbone_store: CpuMasterParameterStore,
+        *,
+        resolved_schedule: TrainingScheduleConfig,
+        pinned_backbone_budget_bytes: int,
 ) -> None:
-    # host_param_budget 是冻结主干参数允许 pin 的字节数。
-    host_param_budget = int(pinned_host_param_budget_bytes)
+    """按最终 layer 顺序把预算内冻结主干 bucket 转为 pinned CPU storage。"""
 
-    if host_param_budget <= 0:
+    # resolved_pinned_budget_bytes 把调用方预算标准化为整数，单位始终是字节。
+    resolved_pinned_budget_bytes = int(pinned_backbone_budget_bytes)
+
+    if resolved_pinned_budget_bytes <= 0:
+        # 0 预算表示冻结参数全部保持 pageable，但 transfer staging 仍由独立预算保证。
         LOG.info("冻结参数锁页结果 | 已锁页：0.000 GiB（0 个张量）| 未锁页：0.000 GiB（0 个张量）")
         return
 
     # pinned 优先级按 layer 顺序推进，匹配前向/反向执行顺序。
-    plan = master_store.plan_pinning_by_budget(
-        host_param_budget,
-        preferred_layer_indices=tuple(range(int(schedule.num_layers))),
+    pinning_plan = backbone_store.plan_pinning_by_budget(
+        resolved_pinned_budget_bytes,
+        preferred_layer_indices=tuple(range(int(resolved_schedule.num_layers))),
     )
 
     # pin_by_plan 将预算内 bucket storage 转成 pinned 内存；失败时提示用户显式降低 CLI 预算。
     try:
-        applied = master_store.pin_by_plan(plan)
+        applied_plan = backbone_store.pin_by_plan(pinning_plan)
     except RuntimeError as exc:
         raise RuntimeError(
             "Failed to allocate pinned frozen parameter buckets. "
             "Reduce --pinned-frozen-parameter-gb and restart training. "
-            f"requested_bytes={host_param_budget}"
+            f"requested_bytes={resolved_pinned_budget_bytes}"
         ) from exc
 
     LOG.info(
         "冻结参数锁页结果 | 已锁页：%.3f GiB（%d 个张量）| 未锁页：%.3f GiB（%d 个张量）",
-        applied.pinned_bytes / 1024 ** 3,
-        len(applied.names),
-        applied.skipped_bytes / 1024 ** 3,
-        len(applied.skipped_names),
+        applied_plan.pinned_bytes / 1024 ** 3,
+        len(applied_plan.names),
+        applied_plan.skipped_bytes / 1024 ** 3,
+        len(applied_plan.skipped_names),
     )
 
 
@@ -2650,40 +2748,42 @@ def _gb_to_bytes(value: float) -> int:
 
 
 def build_shared_parameter_transfer_pool(
-        model: torch.nn.Module,
-        parameter_store: CpuMasterParameterStore,
+        training_model: torch.nn.Module,
+        backbone_store: CpuMasterParameterStore,
         *,
-        schedule: TrainingScheduleConfig,
-        device: torch.device,
+        resolved_schedule: TrainingScheduleConfig,
+        target_device: torch.device,
 ) -> LayerParameterTransferPool:
-    # max_bucket_bytes 表示单个 Megatron 参数 bucket GPU slot/staging buffer 的最大容量。
-    max_bucket_bytes = _max_parameter_bucket_bytes(parameter_store)
+    """按最终 resident slot 数构造共享 GPU 参数 ring 和 1:1 CPU staging ring。"""
+
+    # largest_bucket_bytes 表示单个参数 bucket GPU slot/staging slot 必须容纳的最大字节数。
+    largest_bucket_bytes = _max_parameter_bucket_bytes(backbone_store)
 
     # 参数 store 必须包含主干层参数。
-    if max_bucket_bytes <= 0:
+    if largest_bucket_bytes <= 0:
         # 没有层参数无法分配 transfer pool。
         raise RuntimeError("Cannot build parameter transfer pool: parameter store has no backbone layer tensors")
 
-    # resident_bucket_slots 是冻结主干参数在 GPU 上允许同时常驻的最大 bucket slot 数，单位是 slot。
-    resident_bucket_slots = estimate_resident_parameter_bucket_slots(schedule)
+    # resident_bucket_slot_count 是冻结主干参数在 GPU 上允许同时常驻的最大 bucket slot 数。
+    resident_bucket_slot_count = estimate_resident_parameter_bucket_slots(resolved_schedule)
 
-    # 构造共享参数传输池，GPU resident slot 与 CPU H2D staging slot 都使用 resident_bucket_slots。
+    # 构造共享传输池，GPU resident slot 与 CPU H2D staging slot 统一使用同一 slot 数量。
     return LayerParameterTransferPool(
-        model,
-        bucket_slot_count=resident_bucket_slots,
-        max_bucket_bytes=max_bucket_bytes,
-        device=device,
+        training_model,
+        bucket_slot_count=resident_bucket_slot_count,
+        max_bucket_bytes=largest_bucket_bytes,
+        device=target_device,
     )
 
 
-def _max_parameter_bucket_bytes(parameter_store: CpuMasterParameterStore) -> int:
+def _max_parameter_bucket_bytes(backbone_store: CpuMasterParameterStore) -> int:
     # 生产路径必须使用连续 bucket store，H2D slot 容量以 bucket storage 为单位。
-    if not parameter_store.bucket_storages:
+    if not backbone_store.bucket_storages:
         # 没有 bucket storage 说明参数没有完成 Megatron 式连续分桶，不能继续训练。
         raise RuntimeError("parameter transfer pool requires bucketed CPU parameter storage")
 
     # bucket storage 是 uint8 flat storage，numel 即该 bucket 字节数。
-    return max((storage.numel() for storage in parameter_store.bucket_storages), default=0)
+    return max((storage.numel() for storage in backbone_store.bucket_storages), default=0)
 
 
 class _CheckpointedQwenWindow:
@@ -4446,28 +4546,28 @@ def run_qwen_detached_replay_to_cache(
     )
 
 
-class CpuResidentNonBackboneOptimizer:
-    """为常驻训练模块提供 CPU AdamW 更新路径。"""
+class CpuResidentOptimizer:
+    """用 CPU fp32 AdamW 更新常驻训练参数，并管理梯度接收与 H2D 回载缓冲区。"""
 
     def __init__(
             self,
-            module: torch.nn.Module,
+            resident_modules: torch.nn.Module,
             *,
             learning_rate: float,
-            parameter_store: CpuMasterParameterStore,
+            resident_parameter_store: CpuMasterParameterStore,
     ) -> None:
-        # module 是常驻 GPU 的 LoRA/非主干训练模块集合。
-        self.module = module
+        # resident_modules 是常驻训练设备的 LoRA、Qwen 非主干模块和 GUI 自有模块集合。
+        self.resident_modules = resident_modules
 
         # module_parameter_names 是 ModuleDict 内部参数名，可能与完整 GuiVLAModel 参数名不同。
         self.module_parameter_names = tuple(
-            name for name, parameter in module.named_parameters()
+            name for name, parameter in resident_modules.named_parameters()
             if parameter.requires_grad
         )
 
         # 没有可训练参数时，该 optimizer 没有实际意义。
         if not self.module_parameter_names:
-            raise ValueError("CpuResidentNonBackboneOptimizer requires trainable parameters")
+            raise ValueError("CpuResidentOptimizer requires trainable parameters")
 
         # store_name_by_module_name 把 ModuleDict 内部名映射到 CPU master store 使用的完整模型参数名。
         self.store_name_by_module_name = {
@@ -4481,6 +4581,7 @@ class CpuResidentNonBackboneOptimizer:
             for module_name, store_name in self.store_name_by_module_name.items()
         }
 
+        # 反向映射数量减少表示两个模块参数错误映射到了同一个 CPU store 名。
         if len(self.module_name_by_store_name) != len(self.store_name_by_module_name):
             raise RuntimeError("Resident parameter name mapping is not one-to-one")
 
@@ -4489,15 +4590,21 @@ class CpuResidentNonBackboneOptimizer:
                            for name in self.module_parameter_names)
 
         # 生产路径要求加载阶段的 store 已经包含 resident 非主干和 LoRA 全部训练参数。
-        missing = [name for name in self.names if name not in parameter_store.names]
-        if missing:
-            raise KeyError(f"Resident CPU master store missing parameters: {missing}")
+        missing_store_names = [
+            name
+            for name in self.names
+            if name not in resident_parameter_store.names
+        ]
+
+        if missing_store_names:
+            # 缺少任一 master 参数都会使 AdamW 或更新后 H2D reload 无法完成。
+            raise KeyError(f"Resident CPU master store missing parameters: {missing_store_names}")
 
         # 校验 CPU master store 形状与当前 resident GPU 参数一致。
-        self._validate_parameter_store_shapes(parameter_store)
+        self._validate_parameter_store_shapes(resident_parameter_store)
 
         # subset 共享外部 store 的 bucket view，不复制第二份 CPU master 参数。
-        self.parameter_store = parameter_store.subset(self.names)
+        self.parameter_store = resident_parameter_store.subset(self.names)
 
         # cpu_optimizer 维护每个参数的 AdamW m/v 状态。
         self.cpu_optimizer = CpuAdamWStateStore(
@@ -4551,8 +4658,13 @@ class CpuResidentNonBackboneOptimizer:
     def close(self) -> None:
         # close 是幂等资源收尾；参数和 moment storage 仍由所属 store 管理。
         if self._closed:
+            # CPU AdamW 线程池已经关闭时不重复执行 close。
             return
+
+        # 先关闭 CPU AdamW 内部线程池，确保没有后台任务继续访问 moment storage。
         self.cpu_optimizer.close()
+
+        # 标记关闭完成，供 Runtime 异常清理和 finally 重入判断。
         self._closed = True
 
     @property
@@ -4565,21 +4677,35 @@ class CpuResidentNonBackboneOptimizer:
         return self.cpu_optimizer.state_tensor_views()
 
     def load_checkpoint_from_model_dir(self, model_dir: str | Path) -> None:
+        # resolved_model_dir 把 str | Path 统一为 checkpoint 目录对象。
+        resolved_model_dir = Path(model_dir)
+
         # 原生 Qwen 目录没有 optimizer index，表示从 0 开始训练。
-        model_dir = Path(model_dir)
-        index_path = model_dir / RESIDENT_OPTIMIZER_INDEX_FILENAME
+        index_path = resolved_model_dir / RESIDENT_OPTIMIZER_INDEX_FILENAME
+
         if not index_path.exists():
+            # 没有 optimizer index 是原生模型目录的正常从 0 训练路径。
             return
+
+        # 按现有 moment view 原位加载 checkpoint，避免额外构造完整 optimizer state_dict。
         metadata = load_named_tensor_state_hf_folder(
-            model_dir,
+            resolved_model_dir,
             self.checkpoint_state_tensor_views(),
             index_filename=RESIDENT_OPTIMIZER_INDEX_FILENAME,
         )
+
+        # optimizer_format 防止把其它命名或布局的 tensor 文件误当成 resident AdamW 状态。
         if str(metadata.get("optimizer_format", "")) != RESIDENT_OPTIMIZER_STATE_FORMAT:
             raise ValueError(f"unsupported resident optimizer state format: {metadata.get('optimizer_format')!r}")
+
+        # optimizer_version 必须与当前状态字段协议一致。
         if int(metadata.get("optimizer_version", -1)) != RESIDENT_OPTIMIZER_STATE_VERSION:
             raise ValueError(f"unsupported resident optimizer state version: {metadata.get('optimizer_version')!r}")
+
+        # 恢复 AdamW step，保证 bias correction 与保存前连续。
         self.cpu_optimizer.restore_step(int(metadata.get("optimizer_step", -1)))
+
+        # last_update 只记录恢复后的 step，不伪造本进程尚未执行的参数更新数量。
         self.last_update = CpuAdamWUpdateSummary(
             updated_tensors=0,
             updated_params=0,
@@ -4590,11 +4716,11 @@ class CpuResidentNonBackboneOptimizer:
         # params 是当前可训练参数名到 GPU 参数的映射。
         params = self._named_parameters()
         # grad_d2h 阶段把 GPU 梯度拷到 CPU。
-        with (profiler.stage("resident_non_backbone_optimizer.grad_d2h") if profiler is not None else nullcontext()):
+        with (profiler.stage("resident_optimizer.grad_d2h") if profiler is not None else nullcontext()):
             # gradients 中每个张量形状与对应参数相同，实际 storage 来自复用的 CPU gradient_buffers。
             gradients = self._copy_gradients_to_cpu_buffers(params)
         # cpu_adam 阶段在 CPU 主参数和 m/v 上执行 AdamW。
-        with (profiler.stage("resident_non_backbone_optimizer.cpu_adam") if profiler is not None else nullcontext()):
+        with (profiler.stage("resident_optimizer.cpu_adam") if profiler is not None else nullcontext()):
             self.last_update = self.cpu_optimizer.apply_bucketed_gradients_parallel(
                 gradients,
                 gradient_bucket_storages=self.gradient_bucket_storages,
@@ -4603,7 +4729,7 @@ class CpuResidentNonBackboneOptimizer:
         if gradients:
             # reload_h2d 阶段把更新后的主参数写回 GPU 参数。
             with (profiler.stage(
-                    "resident_non_backbone_optimizer.reload_h2d") if profiler is not None else nullcontext()):
+                    "resident_optimizer.reload_h2d") if profiler is not None else nullcontext()):
                 # 只回灌本轮实际有梯度的参数 bucket，避免无梯度视觉/LoRA bucket 做无效 cast 和 H2D。
                 self._load_updated_parameters_to_module(gradients.keys())
         # 返回本次更新摘要。
@@ -4611,7 +4737,7 @@ class CpuResidentNonBackboneOptimizer:
 
     def _named_parameters(self) -> dict[str, torch.nn.Parameter]:
         # params 是 module 当前全部参数名到参数对象的映射。
-        params = dict(self.module.named_parameters())
+        params = dict(self.resident_modules.named_parameters())
 
         # 返回 CPU store 参数名到 GPU resident Parameter 的映射。
         return {
@@ -4619,13 +4745,19 @@ class CpuResidentNonBackboneOptimizer:
             for store_name, module_name in self.module_name_by_store_name.items()
         }
 
-    def _validate_parameter_store_shapes(self, parameter_store: CpuMasterParameterStore) -> None:
+    def _validate_parameter_store_shapes(self, resident_parameter_store: CpuMasterParameterStore) -> None:
         # 校验外部 CPU master store 的参数形状与当前 resident module 参数一致。
-        module_parameters = dict(self.module.named_parameters())
+        module_parameters = dict(self.resident_modules.named_parameters())
+
         for module_name, store_name in self.store_name_by_module_name.items():
+            # module_shape 是设备侧 resident Parameter 的目标形状。
             module_shape = tuple(module_parameters[module_name].shape)
-            store_shape = tuple(parameter_store.tensor(store_name).shape)
+
+            # store_shape 是 CPU master 中同名参数 view 的形状。
+            store_shape = tuple(resident_parameter_store.tensor(store_name).shape)
+
             if module_shape != store_shape:
+                # 形状不一致时禁止构造 optimizer，避免梯度 D2H 或 reload H2D 越界。
                 raise RuntimeError(
                     f"Resident parameter shape mismatch: module={module_name} store={store_name} "
                     f"module_shape={module_shape} store_shape={store_shape}"
@@ -4867,7 +4999,7 @@ def qwen_train_step_once(
         checkpoint_recompute_layers: int,
         device: torch.device,
         batch: GuiTextPairBatch,
-        resident_non_backbone_optimizer: CpuResidentNonBackboneOptimizer,
+        resident_optimizer: CpuResidentOptimizer,
         all_layer_types: Sequence[str],
         cache_params: Any | None = None,
         profile_enabled: bool | None = None,
@@ -4881,12 +5013,12 @@ def qwen_train_step_once(
     # 打开 anomaly 后 PyTorch 会在 backward 出错时保留更详细的图信息。
     if anomaly_enabled:
         torch.autograd.set_detect_anomaly(True, check_nan=False)
-    # resident non-backbone optimizer 是生产训练必需项，不能用 None 表示冻结非主干。
-    if resident_non_backbone_optimizer is None:
-        raise RuntimeError("resident non-backbone optimizer is required for production Qwen training")
+    # resident optimizer 是生产训练必需项，不能用 None 表示冻结 resident 参数。
+    if resident_optimizer is None:
+        raise RuntimeError("resident optimizer is required for production Qwen training")
     # 梯度累积窗口第一步才清空上一轮残留梯度；窗口内后续 micro-batch 保留已累积梯度。
     if reset_resident_gradients:
-        resident_non_backbone_optimizer.zero_grad(set_to_none=True)
+        resident_optimizer.zero_grad(set_to_none=True)
     # accumulation_scale 必须为正，用于描述当前梯度累积窗口的 micro-batch 数。
     accumulation_scale = int(gradient_accumulation_scale)
     if accumulation_scale <= 0:
@@ -5030,28 +5162,28 @@ def qwen_train_step_once(
     # 累积窗口中较早 micro-batch 可能已有梯度，即使当前行无监督也不能把它们清掉。
     has_accumulated_gradients = any(
         parameter.grad is not None
-        for group in resident_non_backbone_optimizer.param_groups
+        for group in resident_optimizer.param_groups
         for parameter in group["params"]
     )
     # 到达累积窗口末尾且存在任意累计梯度时执行一次参数更新。
     if apply_resident_optimizer and has_accumulated_gradients:
-        # resident_non_backbone_optimizer 阶段执行梯度 D2H、CPU AdamW 和 H2D reload。
-        with profiler.stage("resident_non_backbone_optimizer"):
-            resident_non_backbone_optimizer.step(profiler=profiler if profiler.enabled else None)
+        # resident_optimizer 阶段执行梯度 D2H、CPU AdamW 和 H2D reload。
+        with profiler.stage("resident_optimizer"):
+            resident_optimizer.step(profiler=profiler if profiler.enabled else None)
             # 标记本 step 已经完成一次参数更新。
             optimizer_step_applied = True
             # 统计可训练 resident 参数元素数。
             resident_update_params = sum(
                 parameter.numel()
-                for group in resident_non_backbone_optimizer.param_groups
+                for group in resident_optimizer.param_groups
                 for parameter in group["params"]
                 if parameter.requires_grad
             )
             # 更新后清空 resident 模块梯度。
-            resident_non_backbone_optimizer.zero_grad(set_to_none=True)
+            resident_optimizer.zero_grad(set_to_none=True)
     elif apply_resident_optimizer:
         # 整个累积窗口都没有监督 token 时不推进 Adam step，只在窗口边界清理状态。
-        resident_non_backbone_optimizer.zero_grad(set_to_none=True)
+        resident_optimizer.zero_grad(set_to_none=True)
     # cleanup 阶段主动删除大张量并清理 CUDA 缓存。
     with profiler.stage("cleanup"):
         # 删除 loss 引用。
@@ -5072,8 +5204,8 @@ def qwen_train_step_once(
     return _QwenTrainStepInternalResult(
         loss=loss_value,
         resident_update_params=resident_update_params,
-        resident_optimizer_state_tensors=_optimizer_state_tensor_count(resident_non_backbone_optimizer),
-        resident_optimizer_state_numel=_optimizer_state_numel(resident_non_backbone_optimizer),
+        resident_optimizer_state_tensors=_optimizer_state_tensor_count(resident_optimizer),
+        resident_optimizer_state_numel=_optimizer_state_numel(resident_optimizer),
         seq_len=seq_len,
         batch_size=batch_size,
         loss_skipped=not has_supervised_labels,
@@ -5194,15 +5326,15 @@ class _ResidentLoRAParameters(torch.nn.Module):
         self.lora_b = module.lora_b
 
 
-def build_resident_non_backbone_modules(
+def build_resident_trainable_modules(
         model: GuiVLAModel,
 ) -> torch.nn.ModuleDict:
-    # modules 收集需要常驻设备的非主干模块和 LoRA adapter。
-    modules: dict[str, torch.nn.Module] = {}
+    # resident_modules 收集需要常驻训练设备的 Qwen 非主干模块、GUI 模块和 LoRA adapter。
+    resident_modules: dict[str, torch.nn.Module] = {}
 
     # Qwen token embedding/final norm/lm_head 是输出 token 正确收敛所需的非主干参数。
     # 它们不在 decoder layer 轮转主干里，必须作为 resident 训练参数常驻。
-    modules.update(dict(_resident_qwen_text_modules(model)))
+    resident_modules.update(dict(_resident_qwen_text_modules(model)))
 
     # Qwen 文本 LoRA adapter 虽然挂在主干层路径下，但属于 resident 训练参数。
     lora_modules: dict[str, torch.nn.Module] = {}
@@ -5219,29 +5351,29 @@ def build_resident_non_backbone_modules(
     if lora_modules:
         # qwen_text_lora 下保存全部 LoRA 参数，不进入主干 safetensors store。
         # 外层 key 固定，内层 key 由原 module path 转换而来，便于保存和恢复 resident checkpoint。
-        modules["qwen_text_lora"] = torch.nn.ModuleDict(lora_modules)
+        resident_modules["qwen_text_lora"] = torch.nn.ModuleDict(lora_modules)
 
     # openpilot_like 历史视觉编码器和 bridge 默认参与生产训练。
     # memory_encoder 把历史帧压缩为 memory 向量，属于 GUI VLA 自有视觉参数。
-    modules["memory_encoder"] = model.memory_encoder
+    resident_modules["memory_encoder"] = model.memory_encoder
 
     # memory_bridge 把 openpilot_like memory 投影到 Qwen hidden token 空间，也属于必训 resident 参数。
-    modules["memory_bridge"] = model.memory_bridge
+    resident_modules["memory_bridge"] = model.memory_bridge
 
     # qwen_visual 是原生视觉 tower；真实 Qwen-VL 模型存在时默认参与生产训练。
-    modules["qwen_visual"] = model.qwen.model.visual
+    resident_modules["qwen_visual"] = model.qwen.model.visual
 
     # 至少需要一个模块，否则配置无效。
-    if not modules:
-        raise ValueError("At least one resident non-backbone module must be available")
+    if not resident_modules:
+        raise ValueError("At least one resident trainable module must be available")
 
     # ModuleDict 方便整体 to(device/dtype) 和 state_dict。
     # 后续 resident optimizer 通过参数名映射，把这些参数对齐到已有 CPU master store。
-    return torch.nn.ModuleDict(modules)
+    return torch.nn.ModuleDict(resident_modules)
 
 
 def _resident_module_parameter_store_name(module_parameter_name: str) -> str:
-    # qwen_input_embeddings 是 build_resident_non_backbone_modules 中给 embedding 取的 resident key。
+    # qwen_input_embeddings 是 build_resident_trainable_modules 中给 embedding 取的 resident key。
     if module_parameter_name.startswith("qwen_input_embeddings."):
         return "qwen.model.language_model.embed_tokens." + module_parameter_name.removeprefix(
             "qwen_input_embeddings.")
@@ -5260,84 +5392,100 @@ def _resident_module_parameter_store_name(module_parameter_name: str) -> str:
 
     # qwen_text_lora 的内层 key 把原模块路径中的点替换成双下划线；这里恢复为完整模型参数名。
     if module_parameter_name.startswith("qwen_text_lora."):
-        lora_name = module_parameter_name.removeprefix("qwen_text_lora.")
-        encoded_module_name, parameter_leaf = lora_name.rsplit(".", 1)
+        # encoded_lora_name 形如 qwen__model__...__q_proj.lora_a。
+        encoded_lora_name = module_parameter_name.removeprefix("qwen_text_lora.")
+
+        # encoded_module_name 是双下划线编码的原模块路径，parameter_leaf 是 lora_a 或 lora_b。
+        encoded_module_name, parameter_leaf = encoded_lora_name.rsplit(".", 1)
+
+        # 双下划线恢复为模型参数路径中的点号，得到 CPU master store 使用的完整名称。
         return f"{encoded_module_name.replace('__', '.')}.{parameter_leaf}"
 
     # memory_encoder/memory_bridge 等 GUI 自有模块在 ModuleDict 和完整模型中使用同一参数名前缀。
     return module_parameter_name
 
 
-def prepare_resident_non_backbone_training(
+def prepare_resident_training(
         model: GuiVLAModel,
         *,
         device: torch.device,
         dtype: torch.dtype,
         learning_rate: float,
-        parameter_store: CpuMasterParameterStore,
-) -> tuple[torch.nn.ModuleDict, CpuResidentNonBackboneOptimizer]:
-    # ---------------- 确认非主干参数已经加载完毕 ------------------
+        resident_parameter_store: CpuMasterParameterStore,
+) -> tuple[torch.nn.ModuleDict, CpuResidentOptimizer]:
+    """校验常驻参数已加载，并构造共享 CPU master store 的训练模块集合与 optimizer。"""
 
-    # qwen_text_modules 保存 Qwen 文本侧非主干模块。
-    qwen_text_modules = _resident_qwen_text_modules(model)
+    # ------------------------------- 确认 Resident 参数已经 Materialize -------------------------------
 
-    # Qwen 文本非主干已是必训集合，已选择模块不能仍在 meta 上。
-    for _, module in qwen_text_modules:
-        # meta 参数说明 non_backbone materialize 没有完成。
+    # resident_qwen_text_modules 保存 Qwen 文本侧需要常驻训练的 embedding/final norm/lm_head。
+    resident_qwen_text_modules = _resident_qwen_text_modules(model)
+
+    # Qwen 文本 resident 模块是必训集合，任一模块仍在 meta 上都说明参数加载未完成。
+    for module_name, module in resident_qwen_text_modules:
+        # meta 参数说明 resident parameter store 没有正确写入该模块。
         if _module_has_meta_parameters(module):
             # 不能为 meta 参数构造 CPU master 或优化器。
-            raise RuntimeError("Qwen text non-backbone modules must be materialized before resident training")
+            raise RuntimeError(
+                f"Qwen resident text module must be materialized before training: {module_name}"
+            )
 
     # openpilot_like 视觉模块属于常驻非主干训练集合，必须已经 materialize。
     if (_module_has_meta_parameters(model.memory_encoder)
             or _module_has_meta_parameters(model.memory_bridge)):
-        raise RuntimeError("GUI visual modules must be materialized before resident non-backbone training")
+        raise RuntimeError("GUI visual modules must be materialized before resident training")
 
     # qwen_visual 是 Qwen 原生视觉 tower，属于必训非主干集合，必须已经 materialize。
     qwen_visual = model.qwen.model.visual
 
     if _module_has_meta_parameters(qwen_visual):
-        raise RuntimeError("Qwen native visual module must be materialized before resident non-backbone training")
+        raise RuntimeError("Qwen native visual module must be materialized before resident training")
+
+    # modules_by_name 只构建一次完整模块索引，避免逐 LoRA layer 重扫整个大模型模块树。
+    modules_by_name = dict(model.named_modules())
 
     # LoRA adapter 参数必须是已 materialize 的 resident 参数，不能留在 meta。
     for module_name in iter_lora_module_names(model):
-        module = dict(model.named_modules())[module_name]
+        # module 是当前完整路径对应的 LoRALinear 包装层。
+        module = modules_by_name[module_name]
 
+        # lora_a/lora_b 任一仍为 meta 都无法参与 forward 或由 optimizer 更新。
         if module.lora_a.is_meta or module.lora_b.is_meta:
             raise RuntimeError(f"Qwen LoRA module must be materialized before resident training: {module_name}")
 
-    # --------------------- 构造训练module --------------------------
+    # ------------------------------- 构造 Resident 训练模块集合 -------------------------------
 
     # 构造需要 resident 训练的模块集合。
-    resident_non_backbone_modules = build_resident_non_backbone_modules(model)
+    resident_trainable_modules = build_resident_trainable_modules(model)
 
-    # 常驻集合统一迁移到训练设备；已由 non_backbone loader materialize 的模块通常是 no-op。
-    # LoRA adapter 不经过 non_backbone safetensors loader，因此仍需要在这里随 ModuleDict 迁移。
-    resident_non_backbone_modules.to(device=device, dtype=dtype)
+    # resident loader 已按目标设备 materialize 全部参数；这里统一确认 ModuleDict 的 device/dtype，通常是 no-op。
+    resident_trainable_modules.to(device=device, dtype=dtype)
 
     # requires_grad 应由 set_trainability_for_lora_resident_training 和参数构造阶段提前确定。
     # 这里只校验，不再次覆盖，避免隐藏训练参数分组错误。
-    for name, parameter in resident_non_backbone_modules.named_parameters():
+    for name, parameter in resident_trainable_modules.named_parameters():
+        # 任一 resident 参数被意外冻结都会造成优化器更新集合与 CPU master store 不一致。
         if not parameter.requires_grad:
             raise RuntimeError(f"Resident training parameter is frozen unexpectedly: {name}")
 
-    # ------------------- 构建优化器 --------------------------------
+    # ------------------------------- 构建 Resident CPU AdamW -------------------------------
 
-    # 使用 CPU AdamW 管理 resident 非主干参数更新。
-    optimizer = CpuResidentNonBackboneOptimizer(
-        resident_non_backbone_modules,
+    # 使用 CPU AdamW 管理全部 resident 参数更新，包括 LoRA、文本非主干和视觉模块。
+    resident_optimizer = CpuResidentOptimizer(
+        resident_trainable_modules,
         learning_rate=learning_rate,
-        parameter_store=parameter_store,
+        resident_parameter_store=resident_parameter_store,
     )
 
     # 初始化后清空梯度。
-    optimizer.zero_grad(set_to_none=True)
+    resident_optimizer.zero_grad(set_to_none=True)
 
     # 返回模块集合和对应 CPU optimizer。
-    return resident_non_backbone_modules, optimizer
+    return resident_trainable_modules, resident_optimizer
 
 
-class _RoutedExpertQATMaterializeHook:
+class RoutedExpertQATMaterializeHook:
+    """在冻结 routed expert 参数进入 GPU slot 后执行 W4A16 fake quant。"""
+
     def __init__(self, config: W4A16QATConfig = W4A16QATConfig()) -> None:
         # config 控制 W4A16 fake quant 的量化参数。
         self.config = config
@@ -5352,9 +5500,11 @@ class _RoutedExpertQATMaterializeHook:
         self.calls = 0
 
     def __call__(self, model: torch.nn.Module, window: LayerWindow, names: tuple[str, ...]) -> None:
+        # model 是已经把当前冻结参数窗口 materialize 到设备 slot 的完整 GUI VLA 模型。
         # window 当前未使用，hook 只依赖 materialized 参数名。
         del window
 
+        # names 是当前窗口实际进入设备的参数名；fake quant 只处理其中的 routed expert 权重。
         # 对 routed expert 参数原地 fake quant。
         summary = fake_quantize_routed_expert_parameters_inplace_(model, names, self.config)
 
@@ -5370,17 +5520,17 @@ class _RoutedExpertQATMaterializeHook:
 
 def build_routed_expert_qat_post_materialize_hook(
         config: W4A16QATConfig = W4A16QATConfig(),
-) -> _RoutedExpertQATMaterializeHook:
+) -> RoutedExpertQATMaterializeHook:
     # 返回可传给 resident manager 的 materialize 后处理 hook。
-    return _RoutedExpertQATMaterializeHook(config)
+    return RoutedExpertQATMaterializeHook(config)
 
 
-def _optimizer_state_tensor_count(optimizer: "CpuResidentNonBackboneOptimizer") -> int:
+def _optimizer_state_tensor_count(optimizer: "CpuResidentOptimizer") -> int:
     # 生产 resident optimizer 直接维护状态张量计数，读取属性不会展开或复制 moment。
     return int(optimizer.state_tensor_count)
 
 
-def _optimizer_state_numel(optimizer: "CpuResidentNonBackboneOptimizer") -> int:
+def _optimizer_state_numel(optimizer: "CpuResidentOptimizer") -> int:
     # 生产 resident optimizer 直接维护状态元素数，避免递归构造完整 state_dict。
     return int(optimizer.state_numel)
 
@@ -5485,17 +5635,19 @@ def _liger_fused_linear_cross_entropy(
 
 def _resolve_device(device: torch.device | str) -> torch.device:
     # 规范化调用方传入的 device。
-    resolved = torch.device(device)
+    resolved_device = torch.device(device)
+
     # CUDA 不可用时立即报错。
-    if resolved.type == "cuda" and not torch.cuda.is_available():
+    if resolved_device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA device was requested, but this Python environment has CPU-only torch")
 
     # CUDA 路径确保 Triton allocator 已安装。
-    if resolved.type == "cuda":
-        ensure_triton_allocator_for_cuda(resolved)
+    if resolved_device.type == "cuda":
+        # allocator 绑定必须先于任何 Runtime CUDA storage 分配。
+        ensure_triton_allocator_for_cuda(resolved_device)
 
     # 返回可用 device。
-    return resolved
+    return resolved_device
 
 
 def _cuda_peak_allocated_bytes(device: torch.device) -> int:

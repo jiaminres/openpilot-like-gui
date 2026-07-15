@@ -1,4 +1,3 @@
-import json
 import os
 from pathlib import Path
 
@@ -428,7 +427,7 @@ def test_training_step_time_lines_include_profile_top_stages():
         "stage_seconds": {
           "train_step.backward": 5.5,
           "batch_for_step": 0.2,
-          "resident_non_backbone_optimizer": 3.0,
+          "resident_optimizer": 3.0,
           "train_step.layers.train.grad.compute": 2.0,
         }
       },
@@ -437,7 +436,7 @@ def test_training_step_time_lines_include_profile_top_stages():
   )
 
   assert lines[0] == "step_time: total=12.35s train=10.00s"
-  assert lines[1] == "profile_top: train_step.backward=5.50s, resident_non_backbone_optimizer=3.00s"
+  assert lines[1] == "profile_top: train_step.backward=5.50s, resident_optimizer=3.00s"
   assert lines[2] == "layer_top: layers.train.grad.compute=2.00s"
 
 

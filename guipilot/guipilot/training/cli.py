@@ -46,7 +46,7 @@ from guipilot.training.production_checkpoint import (
 )
 from guipilot.training.parameter_store import CpuMasterParameterStore
 from guipilot.training.qwen_lora_resident_training import (
-    CpuResidentNonBackboneOptimizer,
+    CpuResidentOptimizer,
     train_qwen_lora_resident_schedule,
 )
 from guipilot.training.safetensors_manifest import build_safetensors_manifest
@@ -532,7 +532,7 @@ def run_qwen_production_session_train_locked(config: TrainingRuntimeConfig) -> i
             backbone_store: CpuMasterParameterStore,
             frozen_passthrough_store: CpuMasterParameterStore | None,
             resident_store: CpuMasterParameterStore,
-            resident_optimizer: CpuResidentNonBackboneOptimizer,
+            resident_optimizer: CpuResidentOptimizer,
     ) -> None:
         # 保存开始日志让 CLI 能看到 checkpoint 阶段已经启动。
         LOG.info(
@@ -797,7 +797,7 @@ def save_production_session_artifact(
         model_path: Path,
         backbone_store: CpuMasterParameterStore,
         resident_store: CpuMasterParameterStore,
-        resident_optimizer: CpuResidentNonBackboneOptimizer,
+        resident_optimizer: CpuResidentOptimizer,
         tokenizer: object,
         config: TrainingRuntimeConfig,
         current_epoch_step: int = 0,

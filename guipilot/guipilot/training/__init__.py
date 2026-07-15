@@ -50,10 +50,10 @@ from guipilot.training.metrics import (
   load_training_metrics_jsonl,
 )
 from guipilot.training.non_backbone import (
-  NonBackboneLoadStats,
-  NonBackboneResidentStore,
-  load_non_backbone_resident_from_manifest,
-  load_qwen_non_backbone_resident,
+  ResidentParameterLoadStats,
+  ResidentParameterStore,
+  load_qwen_resident_parameters,
+  load_resident_parameters_from_manifest,
 )
 from guipilot.training.parameter_store import (
   CpuMasterParameterStore,
@@ -150,8 +150,8 @@ __all__ = [
   "LinearAttentionStateSpec",
   "LinearAttentionStateStore",
   "MultiLayerWindowResidentManager",
-  "NonBackboneLoadStats",
-  "NonBackboneResidentStore",
+  "ResidentParameterLoadStats",
+  "ResidentParameterStore",
   "ParameterBucket",
   "ParameterBucketLayout",
   "ParameterBucketTensorSpec",
@@ -197,10 +197,10 @@ __all__ = [
   "is_lora_parameter_name",
   "is_main_backbone_parameter",
   "load_cpu_master_store_from_safetensors",
-  "load_non_backbone_resident_from_manifest",
+  "load_resident_parameters_from_manifest",
   "load_named_tensor_state_hf_folder",
   "load_production_checkpoint_manifest",
-  "load_qwen_non_backbone_resident",
+  "load_qwen_resident_parameters",
   "load_training_metrics_jsonl",
   "parameter_layer_index",
   "production_checkpoint_dir",

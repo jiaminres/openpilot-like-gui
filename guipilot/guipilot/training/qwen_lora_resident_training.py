@@ -1271,6 +1271,34 @@ def train_qwen_lora_resident_schedule(
         profile_enabled: bool = False,
         profile_steps: int | None = 3,
 ) -> QwenLoraResidentTrainingLoopResult:
+    """初始化一次生产 Runtime，并在单个连续 Loop 中完成训练、进度提交和 Checkpoint 回调。
+
+    调度层只负责训练任务生命周期，不直接实现单步 forward/backward：
+
+        校验入口与恢复坐标
+                |
+                v
+        构建唯一 QwenLoraResidentTrainingRuntime
+                |
+                v
+        运行唯一连续 Training Loop
+                |
+                +--> 每步校验绝对 Step 顺序
+                +--> 推进 Epoch 坐标
+                +--> 在完整梯度累积边界保存固定间隔 Checkpoint
+                |
+                v
+        补存训练终点 Checkpoint
+                |
+                v
+        丢弃易失 KV Prefix 引用并关闭 Runtime
+
+    单个连续 Loop 保证梯度累积、CPU Optimizer、Bucket Resident 状态和 reusable KV cache
+    不会因 Epoch 或保存边界被拆成多个函数调用。
+    """
+
+    # ------------------------------- 校验数据源与输出约束 -------------------------------
+
     # LoRA resident schedule 必须由真实 cycler 提供数据。
     if text_pair_cycler is None:
         # 不允许回退 synthetic 数据。
@@ -1285,6 +1313,8 @@ def train_qwen_lora_resident_schedule(
     if total_steps <= 0:
         # 0 step 没有训练意义。
         raise ValueError("total_steps must be positive")
+
+    # ------------------------------- 校验 Epoch 与恢复坐标 -------------------------------
 
     # epoch_steps 若提供必须为正。
     if epoch_steps is not None and epoch_steps <= 0:
@@ -1311,6 +1341,8 @@ def train_qwen_lora_resident_schedule(
         # 目标总步数不能为 0。
         raise ValueError("metrics_total_target_steps must be positive when provided")
 
+    # ------------------------------- 校验保存、Cache 与 Profile 配置 -------------------------------
+
     # fixed_step_save_interval_steps 不能为负。
     if fixed_step_save_interval_steps < 0:
         # 负保存间隔没有语义。
@@ -1330,6 +1362,8 @@ def train_qwen_lora_resident_schedule(
     if lora_rank <= 0:
         raise ValueError("lora_rank must be positive")
 
+    # ------------------------------- 校验训练 Schedule 约束 -------------------------------
+
     # 校验 schedule。
     schedule.validate()
 
@@ -1341,6 +1375,8 @@ def train_qwen_lora_resident_schedule(
         raise ValueError(
             "fixed_step_save_interval_steps must be divisible by schedule.gradient_accumulation_steps"
         )
+
+    # ------------------------------- 标准化路径与 Metrics 绝对坐标 -------------------------------
 
     # model_path 标准化为 Path。
     model_path = Path(model_path)
@@ -1364,20 +1400,19 @@ def train_qwen_lora_resident_schedule(
             metrics_total_target_steps or metrics_absolute_step_offset + int(total_steps)
     )
 
+    # ------------------------------- 初始化 Epoch 与保存状态 -------------------------------
+
     # current_completed_epochs 是训练开始时已完成 epoch 数。
     current_completed_epochs = int(initial_completed_epochs)
 
     # current_epoch_step 是当前 epoch 内位置。
     current_epoch_step = int(initial_epoch_step)
 
-    # last_checkpoint_step 防止训练终点恰好落在固定保存边界时重复写同一 artifact。
-    last_checkpoint_step: int | None = None
+    # current_run_completed_steps 是当前进程从启动或 resume 位置开始实际完成的训练 step 数。
+    # 它同时用于校验回调顺序、计算固定保存边界和确认连续 loop 是否完整报告全部 step。
+    current_run_completed_steps = 0
 
-    # observed_completed_steps 校验 loop 的逐 step 回调没有漏步、重复或乱序。
-    observed_completed_steps = 0
-
-    # last_step_completed_accumulation 记录最后一步是否结束了一个完整或最终短 accumulation window。
-    last_step_completed_accumulation = False
+    # ------------------------------- 构建唯一生产 Training Runtime -------------------------------
 
     # schedule_runtime 承载模型、参数 store、resident manager 和 optimizer，整个训练任务只初始化一次。
     schedule_runtime = build_qwen_lora_resident_training_runtime(
@@ -1392,16 +1427,20 @@ def train_qwen_lora_resident_schedule(
         lora_rank=lora_rank,
     )
 
+    # ------------------------------- 定义逐 Step 进度提交回调 -------------------------------
+
     def handle_schedule_step_complete(
             absolute_completed_step: int,
             accumulation_window_complete: bool,
     ) -> None:
         # 回调需要更新外层 epoch/checkpoint 状态。
-        nonlocal current_completed_epochs, current_epoch_step
-        nonlocal last_checkpoint_step, observed_completed_steps, last_step_completed_accumulation
+        nonlocal current_completed_epochs, current_epoch_step, current_run_completed_steps
+
+        # --------------------------- 校验并提交绝对 Step 顺序 ---------------------------
 
         # absolute_completed_step 必须与本次连续 loop 的下一步严格一致。
-        expected_step = metrics_absolute_step_offset + observed_completed_steps + 1
+        expected_step = metrics_absolute_step_offset + current_run_completed_steps + 1
+
         if int(absolute_completed_step) != expected_step:
             raise RuntimeError(
                 "training step callback is out of order: "
@@ -1409,24 +1448,29 @@ def train_qwen_lora_resident_schedule(
             )
 
         # 先提交本次调用内完成步数，后续固定保存间隔以 resume 起点为基准。
-        observed_completed_steps += 1
-        last_step_completed_accumulation = bool(accumulation_window_complete)
+        current_run_completed_steps += 1
+
+        # --------------------------- 推进 Epoch 内部坐标 ---------------------------
 
         # reached_epoch_boundary 标记当前 step 是否恰好结束一个 epoch。
         reached_epoch_boundary = False
+
         if epoch_steps is not None:
             # 每完成一个训练 step，当前 epoch 位置前进 1。
             current_epoch_step += 1
+
             if current_epoch_step >= epoch_steps:
                 # 单步回调最多跨一个 epoch 边界。
                 current_completed_epochs += 1
                 current_epoch_step = 0
                 reached_epoch_boundary = True
 
+        # --------------------------- 处理固定 Step Checkpoint ---------------------------
+
         # 固定保存按本次启动/resume 后新增 step 计数，保证与 accumulation 起点稳定对齐。
         reached_fixed_save_boundary = (
                 fixed_step_save_interval_steps > 0
-                and observed_completed_steps % fixed_step_save_interval_steps == 0
+                and current_run_completed_steps % fixed_step_save_interval_steps == 0
         )
         if reached_fixed_save_boundary and on_fixed_step_complete is not None:
             # interval 已要求可被 accumulation steps 整除；不在窗口末尾说明训练调度损坏。
@@ -1443,11 +1487,14 @@ def train_qwen_lora_resident_schedule(
                 schedule_runtime.resident_parameters.store,
                 schedule_runtime.resident_optimizer,
             )
-            last_checkpoint_step = int(absolute_completed_step)
+
+        # --------------------------- 通知 Epoch 完成事件 ---------------------------
 
         # epoch 通知不拆分训练 loop，也不改变梯度累积窗口。
         if reached_epoch_boundary and on_epoch_complete is not None:
             on_epoch_complete(current_completed_epochs)
+
+    # ------------------------------- 选择是否注册 Step Callback -------------------------------
 
     # 只有需要逐 step epoch/checkpoint 通知时才注册回调。
     step_callback = (
@@ -1456,38 +1503,82 @@ def train_qwen_lora_resident_schedule(
         else None
     )
 
+    # ------------------------------- 执行唯一连续 Training Loop -------------------------------
+
     try:
         # 整个 schedule 只运行一个连续 loop，梯度和 reusable cache 不再跨函数边界传递。
         loop_result = run_qwen_lora_resident_training_loop(
+            # --------------------------- Runtime 与执行步数 ---------------------------
+
+            # runtime 持有本次任务唯一的模型、CPU 参数 Store、Bucket Manager 和 Resident Optimizer。
             runtime=schedule_runtime,
+
+            # steps 是当前进程从启动或 resume 位置开始需要实际执行的训练 Step 数。
             steps=total_steps,
+
+            # --------------------------- 训练数据与 Metrics 坐标 ---------------------------
+
+            # text_pair_cycler 按生产顺序提供 Session Batch，并维护当前 Epoch 内的数据游标。
             text_pair_cycler=text_pair_cycler,
+
+            # metrics_jsonl_path 是逐 Step 训练指标的持久化文件。
             metrics_jsonl_path=metrics_path,
+
+            # metrics_run_name 标识该指标流来自 Resident Schedule 的唯一连续 Loop。
             metrics_run_name="qwen_lora_resident_schedule",
+
+            # resume 后追加已有 JSONL；从零训练时重新创建指标文件。
             metrics_append=metrics_absolute_step_offset > 0,
+
+            # metrics_step_offset 把本进程局部 Step 映射为跨 Epoch/Resume 的绝对 Step。
             metrics_step_offset=metrics_absolute_step_offset,
+
+            # metrics_epoch_steps 用于计算并输出当前 Epoch 内进度；None 表示不展示 Epoch 坐标。
             metrics_epoch_steps=epoch_steps,
+
+            # metrics_target_steps 是 GUI 进度条使用的完整训练目标 Step 数。
             metrics_target_steps=metrics_target_steps,
+
+            # --------------------------- Continuous KV Cache ---------------------------
+
+            # continuous_cache_block_size_tokens 决定 KV Pool 的固定 Token Block 粒度。
             continuous_cache_block_size_tokens=continuous_cache_block_size_tokens,
+
+            # initial_reusable_prefix_state 是恢复入口传入的可复用前缀；通常为 None 并由当前参数重新构建。
             initial_reusable_prefix_state=initial_reusable_prefix_state,
+
+            # --------------------------- Profile 与逐 Step 回调 ---------------------------
+
+            # profile_enabled 控制是否记录训练阶段耗时明细。
             profile_enabled=profile_enabled,
+
+            # profile_steps 限制 Profile 覆盖的前 N 个 Step；None 表示不限制。
             profile_steps=profile_steps,
+
+            # on_step_complete 推进 Epoch 坐标并触发固定间隔 Checkpoint；无需通知时为 None。
             on_step_complete=step_callback,
         )
 
-        if step_callback is not None and observed_completed_steps != total_steps:
+        # --------------------------- 校验逐 Step 回调完整性 ---------------------------
+
+        if step_callback is not None and current_run_completed_steps != total_steps:
             # callback 漏步会让 epoch 和 checkpoint 元数据落后于真实参数状态。
             raise RuntimeError(
                 "training loop did not report every completed step: "
-                f"reported={observed_completed_steps} expected={total_steps}"
+                f"reported={current_run_completed_steps} expected={total_steps}"
             )
 
-        # 非固定边界结束时仍保存最终状态；run loop 会把最终短 accumulation window 正常更新完。
-        final_absolute_step = metrics_absolute_step_offset + total_steps
-        if on_fixed_step_complete is not None and last_checkpoint_step != final_absolute_step:
-            if not last_step_completed_accumulation:
-                raise RuntimeError("final checkpoint requires a completed gradient accumulation window")
+        # --------------------------- 补存训练终点 Checkpoint ---------------------------
 
+        # 最终本进程步数落在固定保存间隔上时，该参数版本已经由逐 step 回调保存，无需记录额外 last 状态。
+        final_checkpoint_already_saved = (
+                fixed_step_save_interval_steps > 0
+                and current_run_completed_steps % fixed_step_save_interval_steps == 0
+        )
+
+        # 非固定边界结束时仍保存最终状态；连续 loop 成功返回前会完成最终短 accumulation window 的参数更新。
+        final_absolute_step = metrics_absolute_step_offset + total_steps
+        if on_fixed_step_complete is not None and not final_checkpoint_already_saved:
             on_fixed_step_complete(
                 current_completed_epochs,
                 current_epoch_step,
@@ -1498,9 +1589,14 @@ def train_qwen_lora_resident_schedule(
                 schedule_runtime.resident_optimizer,
             )
 
+        # --------------------------- 解除大型 KV Prefix 生命周期 ---------------------------
+
         # schedule 结果不持有大型 committed prefix cache，避免训练结束后延长 KV pool 生命周期。
         if isinstance(loop_result, QwenLoraResidentTrainingLoopResult):
             loop_result = replace(loop_result, final_reusable_prefix_state=None)
+
+    # ------------------------------- 关闭 Runtime 并处理清理异常 -------------------------------
+
     except BaseException:
         # 训练/保存异常是主错误；runtime 清理失败只记录，不能覆盖原始堆栈。
         try:
@@ -1511,6 +1607,8 @@ def train_qwen_lora_resident_schedule(
     else:
         # 正常结束时清理失败必须暴露给调用方。
         schedule_runtime.close()
+
+    # ------------------------------- 返回连续 Loop 结果 -------------------------------
 
     # schedule 不再包装单元素 segment 结果，直接返回唯一连续训练 loop 的结果。
     return loop_result

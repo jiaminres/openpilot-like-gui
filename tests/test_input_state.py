@@ -2,93 +2,44 @@
 
 import threading
 
-from guipilot.actions import GuiActionTokenController
-from guipilot.capture import (
-  GuiInputSnapshot,
-  WindowsInputStatePoller,
-  gui_action_tokens_from_input_snapshots,
-  nearest_dt_token_id,
-)
+from guipilot.capture import GuiInputSnapshot
 import guipilot.capture.input_state as input_state_module
-from guipilot.executor import DryRunKeyboardMouseExecutor
-from guipilot.models.gui_tokens import gui_token_id
 
 
-def test_input_snapshots_encode_noop_action():
-  previous = GuiInputSnapshot(timestamp_s=1.0, cursor_x=10, cursor_y=20)
-  current = GuiInputSnapshot(timestamp_s=1.05, cursor_x=10, cursor_y=20)
+def test_pressed_input_state_from_backend_recovers_holds_that_precede_raw_input_registration():
+  # Shift 和左键在消息窗口注册前已经按住，首个录制 snapshot 仍必须包含它们。
+  backend = FakeInputBackend(keys_down={0x10, 0x01}, cursor=(0, 0))
 
-  token_ids = gui_action_tokens_from_input_snapshots(previous, current)
-
-  assert token_ids == (
-    gui_token_id(4),
-    gui_token_id(4373),
-    gui_token_id(5),
+  keys_down, mouse_buttons_down = input_state_module.pressed_input_state_from_backend(
+    backend,
+    key_by_vk={0x10: "KEY_SHIFT", 0x41: "KEY_A"},
   )
 
+  assert keys_down == {"KEY_SHIFT"}
+  assert mouse_buttons_down == {"MOUSE_LEFT"}
 
-def test_input_snapshots_encode_relative_move_and_held_inputs():
-  previous = GuiInputSnapshot(timestamp_s=1.0, cursor_x=100, cursor_y=200)
-  current = GuiInputSnapshot(
-    timestamp_s=1.05,
-    cursor_x=112,
-    cursor_y=197,
-    keys_down=("gui_key_000", "gui_key_054"),
-    mouse_buttons_down=("left",),
+
+def test_raw_input_poller_registers_keyboard_and_mouse_on_one_ordered_message_thread(monkeypatch):
+  # 两类设备共用一个 Win32 消息队列，键盘/鼠标边缘才不会被两个 Python 线程重新排序。
+  registrations = []
+
+  def fake_message_loop(*, stop_event, ready_event, devices, **_kwargs):
+    registrations.append((devices, threading.get_ident()))
+    ready_event.set()
+    stop_event.wait(timeout=2.0)
+
+  monkeypatch.setattr(input_state_module.sys, "platform", "win32")
+  monkeypatch.setattr(input_state_module, "_run_raw_input_message_loop", fake_message_loop)
+
+  poller = input_state_module.WindowsRawInputStatePoller(
+    cursor_backend=FakeInputBackend(keys_down=set(), cursor=(0, 0)),
+    key_vk_map={},
   )
-
-  token_ids = gui_action_tokens_from_input_snapshots(previous, current, dt_ms=50)
-  plan = GuiActionTokenController().plan_tokens(token_ids)
-  control = plan.controls[0]
-
-  assert control.mouse_dx == 12
-  assert control.mouse_dy == -3
-  assert control.keys_down == ["gui_key_000", "gui_key_054"]
-  assert control.mouse_buttons_down == ["left"]
-
-  executor = DryRunKeyboardMouseExecutor()
-  executor.execute(control)
-  assert executor.drain() == [
-    "MOVE dx=12 dy=-3 duration=50ms",
-    "KEY_DOWN gui_key_000",
-    "KEY_DOWN gui_key_054",
-    "MOUSE_DOWN left",
-  ]
-
-
-def test_input_snapshots_encode_idle_held_inputs_without_motion():
-  previous = GuiInputSnapshot(timestamp_s=1.0, cursor_x=100, cursor_y=200)
-  current = GuiInputSnapshot(timestamp_s=1.05, cursor_x=100, cursor_y=200, keys_down=("gui_key_001",))
-
-  token_ids = gui_action_tokens_from_input_snapshots(previous, current, dt_ms=50)
-  plan = GuiActionTokenController().plan_tokens(token_ids)
-  control = plan.controls[0]
-
-  assert control.mouse_dx == 0
-  assert control.mouse_dy == 0
-  assert control.keys_down == ["gui_key_001"]
-
-
-def test_nearest_dt_token_id_uses_closest_bucket():
-  assert nearest_dt_token_id(49) == gui_token_id(4373)
-  assert nearest_dt_token_id(120) == gui_token_id(4375)
-
-
-def test_windows_input_state_poller_uses_backend_maps():
-  backend = FakeInputBackend(keys_down={65, 1}, cursor=(7, 9))
-  poller = WindowsInputStatePoller(
-    backend=backend,
-    key_vk_map={"gui_key_000": 65, "gui_key_001": 66},
-    mouse_button_vk_map={"left": 1, "right": 2},
-  )
-
-  snapshot = poller.snapshot(timestamp_s=12.5)
-
-  assert snapshot.timestamp_s == 12.5
-  assert snapshot.cursor_x == 7
-  assert snapshot.cursor_y == 9
-  assert snapshot.keys_down == ("gui_key_000",)
-  assert snapshot.mouse_buttons_down == ("left",)
+  try:
+    assert len(poller._started_threads) == 1
+    assert registrations == [(('keyboard', 'mouse'), poller._started_threads[0].ident)]
+  finally:
+    poller.close()
 
 
 def test_raw_input_dispatch_accepts_keyboard_buffer_smaller_than_mouse_union():
@@ -111,7 +62,34 @@ def test_raw_input_dispatch_accepts_keyboard_buffer_smaller_than_mouse_union():
     on_mouse=lambda **event: events.append(("mouse", event)),
   )
 
-  assert events == [("keyboard", {"vkey": 65, "flags": 0, "message": input_state_module._WM_KEYDOWN})]
+  assert events == [(
+    "keyboard",
+    {
+      "vkey": 65,
+      "make_code": 0,
+      "flags": 0,
+      "message": input_state_module._WM_KEYDOWN,
+    },
+  )]
+
+
+def test_raw_input_dispatch_rejects_short_second_read():
+  # 第二次读取返回字节数小于查询长度时，payload 不完整，不能解析出半个输入事件。
+  header = input_state_module._RAWINPUTHEADER()
+  header.dwType = input_state_module._RIM_TYPEKEYBOARD
+  keyboard = input_state_module._RAWKEYBOARD()
+  keyboard.VKey = 65
+  payload = bytes(header) + bytes(keyboard)
+  events = []
+
+  input_state_module._dispatch_raw_input(
+    ShortReadRawInputUser32(payload),
+    123,
+    on_keyboard=lambda **event: events.append(("keyboard", event)),
+    on_mouse=lambda **event: events.append(("mouse", event)),
+  )
+
+  assert events == []
 
 
 def test_raw_input_poller_accumulates_high_resolution_wheel_remainders():
@@ -125,9 +103,7 @@ def test_raw_input_poller_accumulates_high_resolution_wheel_remainders():
   poller.mouse_buttons_down = set()
   poller.wheel_raw_delta_x = 0
   poller.wheel_raw_delta_y = 0
-  poller.last_mouse_press_cursor = None
-  poller.last_mouse_press_buttons = ()
-  poller.last_mouse_press_event_count = 0
+  poller.pending_state_events = input_state_module.deque()
   poller.event_count = 0
   poller.keyboard_event_count = 0
   poller.mouse_event_count = 0
@@ -162,6 +138,230 @@ def test_raw_input_poller_accumulates_high_resolution_wheel_remainders():
   assert poller.wheel_raw_delta_y == 0
 
 
+def test_raw_input_poller_preserves_fast_mouse_press_and_release_edges():
+  # 手工构造不启动 Win32 窗口的 poller，只验证 Raw Input 状态队列。
+  poller = input_state_module.WindowsRawInputStatePoller.__new__(
+    input_state_module.WindowsRawInputStatePoller
+  )
+  poller.cursor_backend = FakeInputBackend(keys_down=set(), cursor=(17, 29))
+  poller.key_by_vk = {}
+  poller.keys_down = set()
+  poller.mouse_buttons_down = set()
+  poller.wheel_raw_delta_x = 0
+  poller.wheel_raw_delta_y = 0
+  poller.pending_state_events = input_state_module.deque()
+  poller.event_count = 0
+  poller.keyboard_event_count = 0
+  poller.mouse_event_count = 0
+  poller._error = None
+  poller._lock = threading.Lock()
+
+  # down/up 都发生在第一次 snapshot 前，旧实现只会看到最终空保持态。
+  poller._on_raw_mouse(
+    dx=0,
+    dy=0,
+    button_flags=input_state_module._RI_MOUSE_LEFT_BUTTON_DOWN,
+    button_data=0,
+  )
+  poller.cursor_backend.cursor = (31, 41)
+  poller._on_raw_mouse(
+    dx=0,
+    dy=0,
+    button_flags=input_state_module._RI_MOUSE_LEFT_BUTTON_UP,
+    button_data=0,
+  )
+  poller.cursor_backend.cursor = (99, 99)
+
+  pressed = poller.snapshot(timestamp_s=1.0)
+  released = poller.snapshot(timestamp_s=2.0)
+
+  assert pressed.mouse_buttons_down == ("MOUSE_LEFT",)
+  assert (pressed.cursor_x, pressed.cursor_y) == (17, 29)
+  assert released.mouse_buttons_down == ()
+  assert (released.cursor_x, released.cursor_y) == (31, 41)
+
+
+def test_raw_input_poller_keeps_canonical_modifier_pressed_until_both_physical_keys_release():
+  # 左右 Shift 映射到同一个训练 key，但释放其中一侧不能提前生成 canonical release。
+  poller = input_state_module.WindowsRawInputStatePoller.__new__(
+    input_state_module.WindowsRawInputStatePoller
+  )
+  poller.cursor_backend = FakeInputBackend(keys_down=set(), cursor=(0, 0))
+  poller.key_by_vk = {0x10: "KEY_SHIFT"}
+  poller.keys_down = set()
+  poller.physical_keys_down = {}
+  poller.mouse_buttons_down = set()
+  poller.wheel_raw_delta_x = 0
+  poller.wheel_raw_delta_y = 0
+  poller.pending_state_events = input_state_module.deque()
+  poller.event_count = 0
+  poller.keyboard_event_count = 0
+  poller.mouse_event_count = 0
+  poller._error = None
+  poller._lock = threading.Lock()
+
+  # 左 Shift 和右 Shift 使用不同扫描码，但输出协议都使用 KEY_SHIFT。
+  poller._on_raw_keyboard(vkey=0x10, make_code=0x2A, flags=0, message=input_state_module._WM_KEYDOWN)
+  poller._on_raw_keyboard(vkey=0x10, make_code=0x36, flags=0, message=input_state_module._WM_KEYDOWN)
+  poller._on_raw_keyboard(
+    vkey=0x10,
+    make_code=0x2A,
+    flags=input_state_module._RI_KEY_BREAK,
+    message=input_state_module._WM_KEYUP,
+  )
+
+  # 右 Shift 仍按住，所以队列里只有第一次 canonical press，没有 release。
+  assert poller.keys_down == {"KEY_SHIFT"}
+  assert len(poller.pending_state_events) == 1
+  assert poller.snapshot(timestamp_s=1.0).keys_down == ("KEY_SHIFT",)
+
+  poller._on_raw_keyboard(
+    vkey=0x10,
+    make_code=0x36,
+    flags=input_state_module._RI_KEY_BREAK,
+    message=input_state_module._WM_KEYUP,
+  )
+
+  assert poller.keys_down == set()
+  assert poller.snapshot(timestamp_s=2.0).keys_down == ()
+
+
+def test_raw_input_poller_releases_key_that_was_already_held_at_registration():
+  # 启动前按住的键没有对应 Raw Input keydown；首次 keyup 仍必须清除初始化保持态。
+  backend = FakeInputBackend(keys_down={0x10}, cursor=(0, 0))
+  poller = input_state_module.WindowsRawInputStatePoller.__new__(
+    input_state_module.WindowsRawInputStatePoller
+  )
+  poller.cursor_backend = backend
+  poller.key_by_vk = {0x10: "KEY_SHIFT"}
+  poller.keys_down = {"KEY_SHIFT"}
+  poller.physical_keys_down = {}
+  poller.mouse_buttons_down = set()
+  poller.wheel_raw_delta_x = 0
+  poller.wheel_raw_delta_y = 0
+  poller.pending_state_events = input_state_module.deque()
+  poller.event_count = 0
+  poller.keyboard_event_count = 0
+  poller.mouse_event_count = 0
+  poller._error = None
+  poller._lock = threading.Lock()
+
+  # Win32 在派发 keyup 时已经把异步保持态更新为未按下。
+  backend.keys_down.clear()
+  poller._on_raw_keyboard(
+    vkey=0x10,
+    make_code=0x2A,
+    flags=input_state_module._RI_KEY_BREAK,
+    message=input_state_module._WM_KEYUP,
+  )
+
+  assert poller.keys_down == set()
+  assert poller.snapshot(timestamp_s=1.0).keys_down == ()
+
+
+def test_raw_input_poller_discard_pending_events_keeps_only_current_hold_state():
+  # 初始化/暂停边界清理旧边缘后，应保留当前按住态并清除旧滚轮余数。
+  poller = input_state_module.WindowsRawInputStatePoller.__new__(
+    input_state_module.WindowsRawInputStatePoller
+  )
+  poller.cursor_backend = FakeInputBackend(keys_down=set(), cursor=(45, 67))
+  poller.keys_down = {"KEY_A"}
+  poller.mouse_buttons_down = {"MOUSE_LEFT"}
+  poller.wheel_raw_delta_x = 30
+  poller.wheel_raw_delta_y = -60
+  poller.pending_state_events = input_state_module.deque(
+    [
+      input_state_module.RawInputStateEvent(keys_down=(), mouse_buttons_down=()),
+      input_state_module.RawInputStateEvent(
+        keys_down=("KEY_A",),
+        mouse_buttons_down=("MOUSE_LEFT",),
+        wheel_delta_y=1,
+      ),
+    ]
+  )
+  poller._error = None
+  poller._lock = threading.Lock()
+
+  snapshot = poller.discard_pending_events(timestamp_s=3.0)
+
+  assert snapshot == GuiInputSnapshot(
+    timestamp_s=3.0,
+    cursor_x=45,
+    cursor_y=67,
+    keys_down=("KEY_A",),
+    mouse_buttons_down=("MOUSE_LEFT",),
+  )
+  assert not poller.pending_state_events
+  assert poller.wheel_raw_delta_x == 0
+  assert poller.wheel_raw_delta_y == 0
+
+
+def test_raw_input_poller_keeps_wheel_after_earlier_button_edge():
+  # 鼠标按下先发生、滚轮后发生且都早于 snapshot 时，两者仍必须按 FIFO 分属连续快照。
+  poller = input_state_module.WindowsRawInputStatePoller.__new__(
+    input_state_module.WindowsRawInputStatePoller
+  )
+  poller.cursor_backend = FakeInputBackend(keys_down=set(), cursor=(17, 29))
+  poller.key_by_vk = {}
+  poller.keys_down = set()
+  poller.mouse_buttons_down = set()
+  poller.wheel_raw_delta_x = 0
+  poller.wheel_raw_delta_y = 0
+  poller.pending_state_events = input_state_module.deque()
+  poller.event_count = 0
+  poller.keyboard_event_count = 0
+  poller.mouse_event_count = 0
+  poller._error = None
+  poller._lock = threading.Lock()
+
+  poller._on_raw_mouse(
+    dx=0,
+    dy=0,
+    button_flags=input_state_module._RI_MOUSE_LEFT_BUTTON_DOWN,
+    button_data=0,
+  )
+  poller._on_raw_mouse(
+    dx=0,
+    dy=0,
+    button_flags=input_state_module._RI_MOUSE_WHEEL,
+    button_data=120,
+  )
+
+  pressed = poller.snapshot(timestamp_s=1.0)
+  scrolled = poller.snapshot(timestamp_s=2.0)
+
+  assert pressed.mouse_buttons_down == ("MOUSE_LEFT",)
+  assert pressed.wheel_delta_y == 0
+  assert scrolled.mouse_buttons_down == ("MOUSE_LEFT",)
+  assert scrolled.wheel_delta_y == 1
+
+
+def test_raw_input_poller_close_can_retry_after_thread_timeout():
+  # 首次 join 超时不能把 poller 标记为 closed，否则稍后无法再次回收仍占用 Win32 资源的线程。
+  poller = input_state_module.WindowsRawInputStatePoller.__new__(
+    input_state_module.WindowsRawInputStatePoller
+  )
+  poller._closed = False
+  poller._stop_event = threading.Event()
+  thread = EventuallyStoppingThread()
+  poller._started_threads = [thread]
+
+  try:
+    poller.close()
+  except RuntimeError as exc:
+    assert "did not stop" in str(exc)
+  else:
+    raise AssertionError("first close must report the simulated thread timeout")
+
+  assert poller._closed is False
+  assert poller._stop_event.is_set()
+
+  # 第二次 close 再次 join；线程本轮退出后，closed 状态才可以发布。
+  poller.close()
+  assert poller._closed is True
+  assert thread.join_count == 2
+
+
 class FakeInputBackend:
   def __init__(self, *, keys_down, cursor):
     self.keys_down = set(keys_down)
@@ -174,6 +374,19 @@ class FakeInputBackend:
     return self.cursor
 
 
+class EventuallyStoppingThread:
+  name = "eventually-stopping-raw-input-thread"
+
+  def __init__(self):
+    self.join_count = 0
+
+  def join(self, timeout=None):
+    self.join_count += 1
+
+  def is_alive(self):
+    return self.join_count < 2
+
+
 class FakeRawInputUser32:
   def __init__(self, payload: bytes):
     self.payload = payload
@@ -183,3 +396,12 @@ class FakeRawInputUser32:
     if target:
       ctypes.memmove(target, self.payload, len(self.payload))
     return len(self.payload)
+
+
+class ShortReadRawInputUser32(FakeRawInputUser32):
+  def GetRawInputData(self, _lparam, _command, target, size_ptr, _header_size):
+    size_ptr._obj.value = len(self.payload)
+    if target:
+      ctypes.memmove(target, self.payload, len(self.payload) - 1)
+      return len(self.payload) - 1
+    return 0

@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 import math
+from numbers import Integral
 
 import numpy as np
 
@@ -87,16 +88,37 @@ def rgb_frames_to_yuv420_history_clips(frames: Sequence[np.ndarray]) -> np.ndarr
     # 至少需要一帧；第一帧会与自身配对。
     if not frames:
         raise ValueError("frames cannot be empty")
-    clips: list[np.ndarray] = []
 
-    # previous 初始化为第一帧，使 clip[0] 表示“无历史变化”的起始状态。
-    previous = frames[0]
-    for frame in frames:
-        # 每个 clip 都是 previous->current 的 12 通道 YUV420 表示。
-        clips.append(rgb_pair_to_yuv420_12ch(previous, frame))
-        previous = frame
+    # 首帧只转换一次；它同时构成起始 clip 的 previous/current 两半。
+    previous_yuv = rgb_to_yuv420_6ch(frames[0])
+
+    # 直接预分配最终连续数组，避免先常驻 clip list、再由 np.stack 复制整批数据的双倍峰值内存。
+    clips = np.empty(
+        (len(frames), previous_yuv.shape[0] * 2, *previous_yuv.shape[1:]),
+        dtype=previous_yuv.dtype,
+    )
+
+    # 第一帧与自身配对，表示“尚无历史变化”的起始状态。
+    clips[0, :6] = previous_yuv
+    clips[0, 6:] = previous_yuv
+
+    # 后续每个 RGB 帧只转换一次，并与上一帧已经计算好的 YUV 结果配对。
+    for frame_index in range(1, len(frames)):
+        current_yuv = rgb_to_yuv420_6ch(frames[frame_index])
+
+        # 所有帧必须保持相同尺寸；否则不能写入同一个历史视觉 batch。
+        if current_yuv.shape != previous_yuv.shape:
+            raise ValueError(
+                f"history frame shape {current_yuv.shape} differs from first frame shape {previous_yuv.shape}"
+            )
+
+        # 直接写入最终 storage 的前后 6 个通道，不再创建临时 12 通道 concatenate 结果。
+        clips[frame_index, :6] = previous_yuv
+        clips[frame_index, 6:] = current_yuv
+        previous_yuv = current_yuv
+
     # 输出 [M, 12, H/2, W/2]，M 是历史帧数量。
-    return np.stack(clips, axis=0)
+    return clips
 
 
 def rgb_frame_to_qwen_native_image_features(
@@ -218,6 +240,24 @@ def qwen_smart_resize(
         min_pixels: int = 32 * 32,
         max_pixels: int = 32 * 32 * 768,
 ) -> tuple[int, int]:
+    # 所有尺寸配置必须是真实整数；bool/float 会破坏倍数约束或造成隐式截断。
+    for field_name, field_value in (
+        ("height", height),
+        ("width", width),
+        ("factor", factor),
+        ("min_pixels", min_pixels),
+        ("max_pixels", max_pixels),
+    ):
+        if isinstance(field_value, bool) or not isinstance(field_value, Integral):
+            raise ValueError(f"{field_name} must be an integer")
+
+    # numpy integer 等 Integral 在计算前统一转为 Python int，保证 math/round 返回类型稳定。
+    height = int(height)
+    width = int(width)
+    factor = int(factor)
+    min_pixels = int(min_pixels)
+    max_pixels = int(max_pixels)
+
     # factor 通常是 patch_size * merge_size，输出高宽必须是它的倍数。
     if factor <= 0:
         raise ValueError("factor must be positive")
@@ -261,14 +301,19 @@ def qwen_smart_resize(
 
 
 def _validate_rgb_frame(frame: np.ndarray) -> np.ndarray:
-    # np.asarray 允许传入 PIL/列表等 array-like，但不强制 copy。
+    # np.asarray 不强制 copy；生产截图和图像加载路径都必须提供 uint8 RGB storage。
     array = np.asarray(frame)
     # RGB 图像必须是三维，并且最后一维为 3 个通道。
     if array.ndim != 3 or array.shape[2] != 3:
         raise ValueError("RGB frame must have shape H x W x 3")
-    # 只接受数值 dtype，避免字符串/object 数组进入图像计算。
-    if not np.issubdtype(array.dtype, np.integer) and not np.issubdtype(array.dtype, np.floating):
-        raise ValueError("RGB frame dtype must be numeric")
+
+    # 空高/宽无法形成视觉 patch 或 YUV420 平面，必须在进入后续计算前拒绝。
+    if array.shape[0] <= 0 or array.shape[1] <= 0:
+        raise ValueError("RGB frame height and width must be positive")
+
+    # 只接受 uint8 [0, 255]，避免 float [0, 1] 被再次除以 255 或宽整数越界后被静默裁剪。
+    if array.dtype != np.uint8:
+        raise ValueError("RGB frame dtype must be uint8")
     return array
 
 
@@ -283,12 +328,12 @@ def _resize_rgb_frame(frame: np.ndarray, height: int, width: int) -> np.ndarray:
     except ImportError as exc:
         raise RuntimeError("Pillow is required to resize Qwen native image inputs") from exc
 
-    # Pillow 输入必须是 uint8，因此先裁剪转换。
-    image = Image.fromarray(_clip_uint8(frame))
-
-    # BICUBIC 与 Qwen 视觉预处理常用重采样方式一致。
-    resized = image.resize((width, height), resample=Image.Resampling.BICUBIC)
-    return np.asarray(resized, dtype=np.uint8)
+    # 上游已严格校验 uint8 RGB，直接共享数组创建 Pillow 图像，避免 resize 前再复制一整帧。
+    with Image.fromarray(frame, mode="RGB") as image:
+        # BICUBIC 与 Qwen 视觉预处理常用重采样方式一致。
+        with image.resize((width, height), resample=Image.Resampling.BICUBIC) as resized:
+            # np.array(copy=True) 解除返回数组与 Pillow 像素 storage 的生命周期绑定。
+            return np.array(resized, dtype=np.uint8, copy=True)
 
 
 def _downsample_2x2(channel: np.ndarray) -> np.ndarray:

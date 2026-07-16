@@ -62,6 +62,17 @@ def test_rgb_to_yuv420_6ch_rejects_bad_shapes():
   with pytest.raises(ValueError, match="frames cannot be empty"):
     rgb_frames_to_yuv420_history_clips([])
 
+  # 生产视觉协议固定接收 uint8；float [0, 1] 不能被误当成 [0, 255] 再次归一化。
+  with pytest.raises(ValueError, match="dtype must be uint8"):
+    rgb_to_yuv420_6ch(np.zeros((2, 2, 3), dtype=np.float32))
+
+
+def test_qwen_smart_resize_rejects_non_integer_dimensions():
+  with pytest.raises(ValueError, match="height must be an integer"):
+    qwen_smart_resize(32.5, 64)
+  with pytest.raises(ValueError, match="factor must be an integer"):
+    qwen_smart_resize(32, 64, factor=True)
+
 
 def test_rgb_frame_to_qwen_native_image_features_builds_patch_tensor():
   frame = np.zeros((32, 32, 3), dtype=np.uint8)

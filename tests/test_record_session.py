@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -75,6 +76,53 @@ def test_record_session_default_interval_is_dnf_human_window(tmp_path):
   assert payload["recording_metrics"]["dt_max_ms"] == 130
 
 
+def test_record_session_resume_compares_normalized_task_text(tmp_path):
+  # session 元数据保存的是去空白任务；续录也必须用同一规范值比较，不能误报任务冲突。
+  output_dir = tmp_path / "session"
+  with RecordingSessionWriter(output_dir, interval_ms=130, source="screen") as writer:
+    writer.start_task("进图杀怪")
+
+  payload = recorder.run_recording_session(
+    _args(output_dir, max_steps=1, task="  进图杀怪  "),
+    frame_source=FakeFrameSource(width=16, height=8),
+    input_poller=SequenceInputPoller(
+      [GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0)]
+    ),
+    realtime=False,
+  )
+
+  assert payload["task_segments"] == [
+    {
+      "task_id": "task_000001",
+      "start_step": 0,
+      "end_step": 1,
+      "user_instruction": "进图杀怪",
+      "status": "achieved",
+      "color": "",
+      "notes": "",
+    }
+  ]
+
+
+def test_record_session_requires_explicit_task_when_resuming_active_segment(tmp_path):
+  # 崩溃遗留 active task 时，空任务续录不能把新帧静默归入旧任务区间。
+  output_dir = tmp_path / "session"
+  with RecordingSessionWriter(output_dir, interval_ms=130, source="screen") as writer:
+    writer.start_task("进图杀怪")
+
+  with pytest.raises(ValueError, match="provide the same --task"):
+    recorder.run_recording_session(
+      _args(output_dir, max_steps=1, task=""),
+      frame_source=FakeFrameSource(width=16, height=8),
+      input_poller=SequenceInputPoller(
+        [GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0)]
+      ),
+      realtime=False,
+    )
+
+  assert tuple(iter_recording_steps(output_dir)) == ()
+
+
 def test_record_session_viewport_aliases_define_normalized_coordinate_space(tmp_path):
   output_dir = tmp_path / "session"
 
@@ -141,6 +189,109 @@ def test_record_session_append_continues_timestamp_without_process_gap(tmp_path)
   assert [step["dt_ms"] for step in steps] == [0, 130, 130, 130]
 
 
+def test_next_recording_timestamp_ms_resolves_millisecond_rounding_collisions():
+  # 首帧保留真实候选值；后续相同或倒退的取整结果至少前进 1ms。
+  assert recorder.next_recording_timestamp_ms(0, previous_timestamp_ms=None) == 0
+  assert recorder.next_recording_timestamp_ms(10, previous_timestamp_ms=10) == 11
+  assert recorder.next_recording_timestamp_ms(9, previous_timestamp_ms=10) == 11
+  assert recorder.next_recording_timestamp_ms(25, previous_timestamp_ms=10) == 25
+
+
+def test_record_session_closes_internally_created_input_poller(tmp_path, monkeypatch):
+  output_dir = tmp_path / "session"
+  poller = ClosableSequenceInputPoller(
+    [
+      GuiInputSnapshot(timestamp_s=0.00, cursor_x=0, cursor_y=0),
+      GuiInputSnapshot(timestamp_s=0.13, cursor_x=1, cursor_y=1),
+    ]
+  )
+  monkeypatch.setattr(recorder, "_default_input_poller", lambda: poller)
+
+  recorder.run_recording_session(
+    _args(output_dir, max_steps=1, overwrite=True),
+    frame_source=FakeFrameSource(width=16, height=8),
+    realtime=False,
+  )
+
+  assert poller.closed is True
+
+
+def test_owned_input_poller_close_error_does_not_replace_recording_error():
+  class FailingClosePoller:
+    def close(self):
+      raise OSError("close failed")
+
+  with pytest.raises(ValueError, match="recording failed") as caught:
+    with recorder.owned_input_poller_lifetime(FailingClosePoller(), owned=True):
+      raise ValueError("recording failed")
+
+  assert any("input poller close also failed" in note for note in getattr(caught.value, "__notes__", ()))
+
+
+def test_recording_output_lock_rejects_a_second_writer_and_releases_kernel_lock(tmp_path):
+  # 同一 session 目录同时只能有一个录制进程，避免 PNG、JSONL 和 metadata 交叉写入。
+  output_dir = tmp_path / "session"
+
+  with recorder.recording_output_lock(output_dir):
+    assert (output_dir / "recording.lock").exists()
+    with pytest.raises(RuntimeError, match="already locked"):
+      with recorder.recording_output_lock(output_dir):
+        pass
+
+  # 锁文件可长期保留，真正所有权由随文件句柄自动释放的操作系统锁决定。
+  assert (output_dir / "recording.lock").exists()
+
+  # 上一个上下文退出后，同一目录可以立即重新取得锁。
+  with recorder.recording_output_lock(output_dir):
+    pass
+
+
+def test_recording_output_lock_reuses_unlocked_incomplete_lock_file(tmp_path):
+  # 崩溃残留空文件没有内核锁，下一次录制应直接复用，而不是永久阻塞该目录。
+  output_dir = tmp_path / "session"
+  output_dir.mkdir()
+  (output_dir / "recording.lock").write_text("", encoding="utf-8")
+
+  with recorder.recording_output_lock(output_dir):
+    # Windows 会阻止第二个文件句柄读取已锁定字节；能够进入上下文本身已经证明残留空文件可复用。
+    pass
+
+  # 锁释放后再读取诊断 payload，避免把 Windows 字节锁的共享读取限制误判成实现错误。
+  payload = json.loads((output_dir / "recording.lock").read_text(encoding="utf-8"))
+  assert payload["kind"] == "guipilot-production-recording"
+
+  assert (output_dir / "recording.lock").exists()
+
+
+def test_record_session_preserves_loop_error_when_async_writer_close_also_fails(tmp_path, monkeypatch):
+  # 清理失败不能覆盖截图线程的原始异常，否则现场只剩次生错误。
+  class FailingAsyncWriter:
+    def __init__(self, _writer, **_kwargs):
+      pass
+
+    def start(self):
+      pass
+
+    def close(self):
+      raise OSError("异步写入器关闭失败")
+
+  class FailingFrameSource:
+    def frame(self, step_index=0):
+      raise ValueError(f"截图失败：{step_index}")
+
+  monkeypatch.setattr(recorder, "AsyncRecordingStepWriter", FailingAsyncWriter)
+
+  with pytest.raises(ValueError, match="截图失败") as exc_info:
+    recorder.run_recording_session(
+      _args(tmp_path / "session", max_steps=1, overwrite=True),
+      frame_source=FailingFrameSource(),
+      input_poller=SequenceInputPoller([GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0)]),
+      realtime=False,
+    )
+
+  assert any("异步写入器关闭失败" in note for note in getattr(exc_info.value, "__notes__", ()))
+
+
 def test_record_session_control_file_pause_is_control_event_not_input_change(tmp_path):
   control_file = tmp_path / "control.json"
   control_file.write_text('{"command":"pause"}', encoding="utf-8")
@@ -187,6 +338,55 @@ def test_record_session_control_file_finish_is_process_control_not_input_change(
   assert control_action == "finish"
   assert observation["strategy"] == "control_finish_after_frame"
   assert not control_file.exists()
+
+
+def test_record_session_consumes_queued_control_commands_in_filename_order(tmp_path):
+  control_file = tmp_path / "control.json"
+  pause_path = tmp_path / "control.json.00000000000000000001.a.command"
+  resume_path = tmp_path / "control.json.00000000000000000002.b.command"
+  pause_path.write_text('{"command":"pause"}', encoding="utf-8")
+  resume_path.write_text('{"command":"resume"}', encoding="utf-8")
+
+  assert recorder._consume_control_file_command(control_file, allowed={"pause", "finish"}) == "pause"
+  assert recorder._consume_control_file_command(control_file, allowed={"resume", "finish"}) == "resume"
+  assert not pause_path.exists()
+  assert not resume_path.exists()
+
+
+def test_record_session_control_command_survives_claim_cleanup_failure(tmp_path, monkeypatch):
+  control_file = tmp_path / "control.json"
+  command_path = tmp_path / "control.json.00000000000000000001.a.command"
+  command_path.write_text('{"command":"pause"}', encoding="utf-8")
+  original_unlink = Path.unlink
+
+  def fail_claim_cleanup(path: Path, *args, **kwargs) -> None:
+    # 模拟 Windows 杀毒软件或索引器在读取后短暂占用已经认领的临时文件。
+    if path.name.endswith(".consuming"):
+      raise PermissionError("claim file is temporarily busy")
+    original_unlink(path, *args, **kwargs)
+
+  monkeypatch.setattr(Path, "unlink", fail_claim_cleanup)
+
+  assert recorder._consume_control_file_command(control_file, allowed={"pause", "finish"}) == "pause"
+  assert not command_path.exists()
+
+
+def test_record_session_preserves_and_consumes_only_current_control_generation(tmp_path):
+  control_file = tmp_path / "control.json"
+  stale_path = tmp_path / "control.json.old.0001.a.command"
+  current_path = tmp_path / "control.json.current.0002.b.command"
+  stale_path.write_text('{"command":"finish","generation":"old"}', encoding="utf-8")
+  current_path.write_text('{"command":"pause","generation":"current"}', encoding="utf-8")
+
+  recorder._clear_control_file(control_file, preserve_generation="current")
+
+  assert not stale_path.exists()
+  assert current_path.exists()
+  assert recorder._consume_control_file_command(
+    control_file,
+    allowed={"pause", "finish"},
+    control_generation="current",
+  ) == "pause"
 
 
 def test_sample_next_input_state_ignores_cursor_only_change_until_non_cursor_input():
@@ -264,6 +464,44 @@ def test_record_session_pause_until_resume_records_pause_segment(tmp_path):
   assert len(session["pause_segments"]) == 1
 
 
+def test_recording_loop_freezes_pause_boundary_before_writer_backpressure(tmp_path, monkeypatch):
+  # 模拟当前帧入队阻塞；这段等待必须进入 pause duration，不能泄漏到恢复后的训练 transition。
+  output_dir = tmp_path / "session"
+  control_file = tmp_path / "recorder-control.json"
+  original_write_step = recorder.AsyncRecordingStepWriter.write_step
+
+  def delayed_write_step(self, *args, **kwargs):
+    recorder.time.sleep(0.08)
+    return original_write_step(self, *args, **kwargs)
+
+  def request_pause(_poller, *, baseline, **_kwargs):
+    # pause 被主循环观察到后预置 resume，使暂停状态机在完成提交屏障后立即恢复。
+    control_file.write_text("resume", encoding="utf-8")
+    return baseline, {"strategy": "control_pause_after_frame", "changed": False}, "pause"
+
+  monkeypatch.setattr(recorder.AsyncRecordingStepWriter, "write_step", delayed_write_step)
+  monkeypatch.setattr(recorder, "_sample_or_poll_next_input_state", request_pause)
+
+  args = _args(output_dir, max_steps=1, overwrite=True)
+  args.control_file = control_file
+  payload = recorder.run_recording_session(
+    args,
+    frame_source=FakeFrameSource(width=16, height=8),
+    input_poller=SequenceInputPoller(
+      [
+        GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0),
+        GuiInputSnapshot(timestamp_s=0.1, cursor_x=0, cursor_y=0),
+      ]
+    ),
+    realtime=False,
+  )
+
+  session = load_recording_session(output_dir)
+  assert len(session["pause_segments"]) == 1
+  assert session["pause_segments"][0]["duration_ms"] >= 60
+  assert payload["recording_metrics"]["writer_queue_delay_max_ms"] >= 60
+
+
 def test_record_session_parser_no_longer_exposes_test_backend_switches(capsys):
   with pytest.raises(SystemExit) as exc_info:
     recorder.main(["--help"])
@@ -297,6 +535,117 @@ def test_wheel_interval_event_is_detected_only_on_the_new_snapshot():
   # 新 snapshot 携带非零增量时才触发当前 transition 的滚轮事件。
   assert recorder._snapshots_differ(idle, new_wheel) is True
   assert recorder._snapshot_has_non_cursor_input_change(idle, new_wheel) is True
+
+
+def test_validate_args_requires_control_file_for_generation(tmp_path):
+  # generation 只用于隔离 control file 队列，不能作为孤立 CLI 参数出现。
+  args = _args(tmp_path / "session")
+  args.control_generation = "generation-1"
+
+  with pytest.raises(ValueError, match="requires control-file"):
+    recorder._validate_args(args)
+
+
+@pytest.mark.parametrize("generation", ("", "bad generation", "../escape", "中文"))
+def test_validate_args_rejects_unsafe_control_generation(tmp_path, generation):
+  # generation 会进入文件名，生产 CLI 仅接受不会改变目录或 glob 语义的 ASCII 字符。
+  args = _args(tmp_path / "session")
+  args.control_file = tmp_path / "recording-control.json"
+  args.control_generation = generation
+
+  with pytest.raises(ValueError, match="ASCII letters"):
+    recorder._validate_args(args)
+
+
+@pytest.mark.parametrize(
+  ("field", "value", "message"),
+  (
+    ("max_steps", True, "max steps must be an integer"),
+    ("interval_ms", 130.5, "interval-ms must be an integer"),
+    ("input_poll_ms", "5", "input-poll-ms must be an integer"),
+    ("coordinate_reference_width", False, "coordinate reference width/height must be integers"),
+    ("capture_width", 16.5, "viewport coordinates and dimensions must be integers"),
+    ("task", None, "title, description, and task must be strings"),
+    ("overwrite", 1, "overwrite must be a boolean"),
+  ),
+)
+def test_validate_args_rejects_lossy_type_coercion(tmp_path, field, value, message):
+  args = _args(
+    tmp_path / "session",
+    max_steps=1,
+    left=0,
+    top=0,
+    capture_width=16,
+    capture_height=8,
+  )
+  setattr(args, field, value)
+
+  with pytest.raises(ValueError, match=message):
+    recorder._validate_args(args)
+
+
+def test_record_session_refuses_unconfirmed_dpi_coordinate_mode(tmp_path, monkeypatch):
+  # DPI awareness 失败时继续录制会让选框、截图和鼠标坐标使用不同单位，必须在创建 session 前停止。
+  monkeypatch.setattr(recorder, "configure_windows_dpi_awareness", lambda: False)
+
+  with pytest.raises(RuntimeError, match="DPI"):
+    recorder.run_recording_session(
+      _args(tmp_path / "session", max_steps=1),
+      frame_source=FakeFrameSource(width=16, height=8),
+      input_poller=SequenceInputPoller(
+        [GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0)]
+      ),
+      realtime=False,
+    )
+
+  assert not (tmp_path / "session").exists()
+
+
+@pytest.mark.parametrize("queue_size", (True, 1.5, "4"))
+def test_async_recording_writer_rejects_non_integer_queue_capacity(tmp_path, queue_size):
+  with RecordingSessionWriter(tmp_path / "session", overwrite=True) as writer:
+    with pytest.raises(ValueError, match="must be an integer"):
+      recorder.AsyncRecordingStepWriter(writer, max_queue_size=queue_size)
+
+
+def test_async_recording_writer_rejects_non_boolean_full_queue_policy(tmp_path):
+  with RecordingSessionWriter(tmp_path / "session", overwrite=True) as writer:
+    with pytest.raises(ValueError, match="fail_on_full must be a boolean"):
+      recorder.AsyncRecordingStepWriter(writer, fail_on_full=1)
+
+
+def test_async_recording_writer_can_fail_instead_of_waiting_on_full_queue(tmp_path):
+  # 不启动真实消费者，直接构造“线程存活且队列已满”的稳定状态，验证生产对齐保护分支。
+  with RecordingSessionWriter(tmp_path / "session", overwrite=True) as writer:
+    async_writer = recorder.AsyncRecordingStepWriter(
+      writer,
+      max_queue_size=1,
+      fail_on_full=True,
+    )
+    async_writer.started = True
+    async_writer.thread.is_alive = lambda: True
+    async_writer.queue.put_nowait(object())
+
+    with pytest.raises(RuntimeError, match="input/frame misalignment"):
+      async_writer.write_step(
+        frame=np.zeros((8, 16, 3), dtype=np.uint8),
+        input_snapshot=GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0),
+        timestamp_ms=0,
+        input_observation={"strategy": "test"},
+      )
+
+    # 测试直接操纵内部状态，手工恢复后再离开 writer context。
+    async_writer.started = False
+    async_writer.closed = True
+
+
+def test_async_recording_writer_cannot_restart_after_close(tmp_path):
+  with RecordingSessionWriter(tmp_path / "session", overwrite=True) as writer:
+    async_writer = recorder.AsyncRecordingStepWriter(writer)
+    async_writer.close()
+
+    with pytest.raises(RuntimeError, match="is closed"):
+      async_writer.start()
 
 
 def _args(
@@ -364,3 +713,12 @@ class SequenceInputPoller:
       wheel_delta_x=snapshot.wheel_delta_x,
       wheel_delta_y=snapshot.wheel_delta_y,
     )
+
+
+class ClosableSequenceInputPoller(SequenceInputPoller):
+  def __init__(self, snapshots):
+    super().__init__(snapshots)
+    self.closed = False
+
+  def close(self):
+    self.closed = True

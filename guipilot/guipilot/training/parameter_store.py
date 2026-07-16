@@ -136,15 +136,26 @@ class ParameterBucketLayout:
         )
 
     def bucket_indices_for_names(self, names: Iterable[str]) -> tuple[int, ...]:
+        # selected_names 固化调用方指定的参数名，并把后续成员判断降为 O(1)。
         selected_names = set(names)
+
+        # selected_bucket_indices 收集这些参数实际覆盖的 bucket 编号；同 bucket 内多个参数会自动去重。
         selected_bucket_indices = {
+            # spec.bucket_index 是当前参数在连续参数布局中所属的 bucket 编号。
             spec.bucket_index
+            # specs_by_name 保存布局内全部参数名到切片规格的映射。
             for name, spec in self.specs_by_name.items()
+            # 只选择调用方指定且确实存在于当前完整布局中的参数。
             if name in selected_names
         }
+
+        # 按 self.buckets 的生产执行顺序返回编号，不能直接返回无序 set。
         return tuple(
+            # bucket.index 是调度器和参数传输池使用的稳定 bucket 标识。
             bucket.index
+            # 遍历完整 bucket 链可以保留 forward/H2D 预取顺序。
             for bucket in self.buckets
+            # 过滤掉不包含任何目标参数的 bucket。
             if bucket.index in selected_bucket_indices
         )
 
@@ -433,12 +444,15 @@ class CpuMasterParameterStore:
     def subset(self, names: Iterable[str]) -> "CpuMasterParameterStore":
         # selected 固定调用方请求的参数名顺序。
         selected = tuple(names)
+
         # missing 检查请求参数是否都存在于当前 store。
         missing = [name for name in selected if name not in self._tensors]
+
         # 任何缺失都说明调用方窗口和 store 覆盖范围不一致。
         if missing:
             # 直接失败，避免返回不完整 subset。
             raise KeyError(f"Parameter store missing tensors: {missing}")
+
         # 构造只共享指定张量 view 和 spec 的子 store；不重新打包，避免断开全局 master buffer。
         subset = CpuMasterParameterStore(
             {name: self._tensors[name] for name in selected},
@@ -447,8 +461,10 @@ class CpuMasterParameterStore:
             bucket_storages=self._bucket_storages,
             pack_buckets=False,
         )
+
         # subset 必须共享父 store 的设备侧 bucket storage，否则 optimizer 无法整 bucket reload 到 GPU。
         subset._materialized_bucket_storages = self._materialized_bucket_storages
+
         return subset
 
     def tensor(self, name: str) -> torch.Tensor:
@@ -714,7 +730,7 @@ class CpuMasterParameterStore:
         target_storage = torch.empty(offset, dtype=torch.uint8, device=target_device)
 
         with torch.no_grad():
-            # CPU fp32 --> CPU bf16
+            # CPU fp32 --> CPU bf16 （函数结束后删除）
             # h2d_source_storage 是与设备 bucket byte layout 对齐的 CPU byte storage。
             h2d_source_storage = self._bucket_h2d_source_storage(
                 bucket_index,
@@ -725,7 +741,7 @@ class CpuMasterParameterStore:
 
             # CPU bf16 --> GPU bf16
             # CPU byte bucket -> 设备 byte bucket；
-            actual_h2d_source = self._copy_bucket_bytes_to_device_storage(
+            h2d_source_storage = self._copy_bucket_bytes_to_device_storage(
                 h2d_source_storage,
                 target_storage,
                 non_blocking=non_blocking,
@@ -760,8 +776,8 @@ class CpuMasterParameterStore:
         # 保存设备 bucket storage 强引用；evict 时按 bucket 释放。
         self._materialized_bucket_storages[bucket_index] = target_storage
 
-        # copy event 完成前该局部引用一直存活；离开函数后临时 staging 才可回收。
-        del actual_h2d_source
+        # h2d_source_storage 已更新为真正参与 DMA 的 source；copy 完成前保持强引用，随后释放临时 staging。
+        del h2d_source_storage
 
     def _bucket_h2d_source_storage(
             self,
@@ -826,6 +842,7 @@ class CpuMasterParameterStore:
 
         # CPU 或 pinned CPU -> CUDA 都可以直接整段 copy。
         target_storage.copy_(source_storage, non_blocking=non_blocking)
+
         # 直接路径返回原 source，统一交给调用方管理异步生命周期。
         return source_storage
 
@@ -937,6 +954,7 @@ class CpuMasterParameterStore:
                 continue
             if all(name in params and params[name].is_meta for name in bucket_names):
                 self._materialized_bucket_storages.pop(bucket_index, None)
+
 
 def _pack_parameter_tensors_into_buckets(
         tensors: dict[str, torch.Tensor],
@@ -1125,37 +1143,52 @@ def _parameter_bucket_groups_by_bytes(
 
     # groups 收集已经完成的 bucket，每个 bucket 是一组参数名。
     groups: list[tuple[str, ...]] = []
+
     # current_names 是正在填充的当前 bucket 参数名。
     current_names: list[str] = []
+
     # current_bytes 是当前 bucket 已占用的对齐后字节数。
     current_bytes = 0
+
     # 按 tensors 插入顺序扫描，保持参数在 bucket 链中的顺序稳定。
     for name, tensor in tensors.items():
         # item_size 是当前 tensor dtype 的单元素字节数。
         item_size = tensor.element_size()
+
         # 新 tensor 的起始位置按 item_size 对齐，保证后续可从 uint8 storage 建 typed view。
         aligned_offset = _align_to(current_bytes, item_size)
+
         # tensor_bytes 是当前 tensor 的真实数据字节数，不包含前面对齐 padding。
         tensor_bytes = tensor.numel() * item_size
+
         # next_bytes 是把当前 tensor 放进当前 bucket 后的总字节数。
         next_bytes = aligned_offset + tensor_bytes
+
         # 当前 bucket 非空且加入该 tensor 会超出上限时，先结束当前 bucket。
         if current_names and next_bytes > bucket_max_bytes:
             # 固化当前 bucket。
             groups.append(tuple(current_names))
+
             # 开启新 bucket。
             current_names = []
+
             current_bytes = 0
+
             # 新 bucket 第一个 tensor 从 offset 0 开始。
             aligned_offset = 0
+
             next_bytes = tensor_bytes
+
         # 把当前 tensor 放入当前 bucket。
         current_names.append(name)
+
         # 更新当前 bucket 占用字节数。
         current_bytes = next_bytes
+
     # 循环结束后，如果最后一个 bucket 非空，需要补充到结果里。
     if current_names:
         groups.append(tuple(current_names))
+
     # 返回不可变 tuple，避免调用方修改分桶结果。
     return tuple(groups)
 

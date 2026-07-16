@@ -239,6 +239,8 @@ def load_resident_parameters_from_manifest(
     # materialize_started_at 记录 resident 参数从 CPU master 写入目标设备的耗时起点。
     materialize_started_at = perf_counter()
 
+    # --------------------------- CPU store 参数 写入GPU ---------------------------
+
     # 把 LoRA、Qwen 非主干参数和 GUI 自有参数一次性 materialize 到训练设备。
     resident_store.load_to_model(
         model,

@@ -448,7 +448,7 @@ def build_qwen_lora_resident_training_runtime(
         # 生产策略冻结 Qwen base 主干，只训练 LoRA 和非主干常驻参数。
         trainability_summary = set_trainability_for_lora_resident_training(training_model)
 
-        # ------------------------------- 加载 Resident 训练参数 -------------------------------
+        # -------- 加载 Resident 训练参数, 包括CPU fp32 和 GPU bf16 -------------------------------
 
         # 加载 LoRA、Qwen 非主干模块和 GUI 自有模块，并保留本次读取的 source manifest。
         resident_parameters = load_qwen_resident_parameters(
@@ -470,6 +470,7 @@ def build_qwen_lora_resident_training_runtime(
         # ------------------------------- 构建 Resident CPU 优化器 -------------------------------
 
         # 非主干模块默认训练，并复用加载阶段创建的 CPU master store。
+        # 包括梯度CPU空间 和 主参数fp32 --> bf16 的 stage CPU空间
         resident_trainable_modules, resident_optimizer = prepare_resident_training(
             training_model,
             device=resolved_device,
@@ -489,6 +490,7 @@ def build_qwen_lora_resident_training_runtime(
         resident_optimizer.load_checkpoint_from_model_dir(resolved_model_path)
 
         # ------------------------------- 加载冻结主干 CPU Store -------------------------------
+
         # backbone_store 在 runtime 内部加载，外层只传 resume/base 来源，不提前创建主干 store。
         backbone_store, frozen_passthrough_store, backbone_store_stats = (
             load_frozen_backbone_store_from_source(
@@ -4376,17 +4378,20 @@ class CpuResidentOptimizer:
         # subset 共享外部 store 的 bucket view，不复制第二份 CPU master 参数。
         self.parameter_store = resident_parameter_store.subset(self.names)
 
-        # cpu_optimizer 维护每个参数的 AdamW m/v 状态。
+        # ------------------------------- 分配 CPU FP32 AdamW 动量状态 -------------------------------
+        # cpu_optimizer 为每个 resident 参数分配并维护 fp32 一阶动量 m 和二阶动量 v。
         self.cpu_optimizer = CpuAdamWStateStore(
             self.parameter_store,
             self.names,
             CpuAdamWConfig(learning_rate=learning_rate, weight_decay=0.0),
         )
 
+        # ------------------------------- 分配 CPU BF16 梯度接收区 -------------------------------
         # gradient_buffers 是 CPU 侧 bf16 梯度接收区，按参数名复用，避免 D2H 时把 bf16 梯度扩成 fp32 传输。
         self.gradient_buffers, self.gradient_bucket_storages = (
             self._allocate_gradient_buffers())
 
+        # ------------------------------- 分配 CPU BF16 H2D Reload Staging -------------------------------
         # reload_staging_buffers 是 CPU 侧 bf16 H2D staging；
         # CPU master fp32 先转 bf16，再传回 GPU resident 参数。
         self.reload_staging_buffers, self.reload_staging_bucket_storages = (
@@ -4622,6 +4627,7 @@ class CpuResidentOptimizer:
 
             # dtype_for_name 不允许返回 None；None 等价于丢失该参数 buffer，会破坏一比一 bucket 对应关系。
             missing_dtype_names = tuple(spec.name for spec in specs if dtype_by_name[spec.name] is None)
+
             if missing_dtype_names:
                 raise RuntimeError(
                     f"Resident bucket buffer dtype is missing: "
@@ -5223,6 +5229,18 @@ def prepare_resident_training(
     # ------------------------------- 构造 Resident 训练模块集合 -------------------------------
 
     # 构造需要 resident 训练的模块集合。
+    # resident_trainable_modules (ModuleDict)
+    # ├── qwen_input_embeddings
+    # ├── qwen_final_norm
+    # ├── qwen_lm_head
+    # ├── qwen_text_lora
+    # │   ├── qwen__...__self_attn__<q/k/v_proj>
+    # │   │   └── lora_a / lora_b
+    # │   └── qwen__...__linear_attn__in_proj_qkv
+    # │       └── lora_a / lora_b
+    # ├── memory_encoder
+    # ├── memory_bridge
+    # └── qwen_visual
     resident_trainable_modules = build_resident_trainable_modules(model)
 
     # resident loader 已按目标设备 materialize 全部参数；这里统一确认 ModuleDict 的 device/dtype，通常是 no-op。

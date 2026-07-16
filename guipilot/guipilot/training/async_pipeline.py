@@ -256,6 +256,13 @@ class LayerParameterTransferPool:
             max_bucket_bytes: int,
             device: torch.device | str = "cuda",
     ) -> None:
+        # ------------------------------- 校验 Slot 几何与目标设备 -------------------------------
+
+        # pool 使用两侧对称 ring：
+        # CPU pinned staging  [slot 0 | slot 1 | ... | slot N-1]
+        # GPU parameter ring  [slot 0 | slot 1 | ... | slot N-1]
+        # 两侧 slot 数量和单槽字节宽度完全一致，bucket 在同编号 staging/GPU slot 之间执行整段 H2D。
+
         # max_bucket_bytes 是单个参数 bucket slot 的最大字节容量。
         if max_bucket_bytes <= 0:
             # 非正容量无法分配 slot storage。
@@ -272,19 +279,27 @@ class LayerParameterTransferPool:
             # 不 fallback 到 CPU 参数 slot。
             raise RuntimeError("CUDA layer transfer pool requires CUDA-enabled torch")
 
+        # ------------------------------- 初始化 Bucket Slot 调度状态 -------------------------------
+
         # 保存单 bucket slot 字节容量。
+        # 所有 slot 统一采用最大 bucket 宽度，小 bucket 只使用 view 的前 bytes_used 字节。
         self.max_bucket_bytes = int(max_bucket_bytes)
 
         # slot_pool 管理参数 bucket slot 生命周期。
+        # 生命周期状态覆盖 FREE、H2D_PENDING、READY 和 IN_USE，避免未完成 H2D 的 slot 被提前复用。
         self.slot_pool = LayerParameterSlotPool(bucket_slot_count)
 
         # h2d_stream 在第一次 CUDA H2D 时创建，并由整个 pool 生命周期复用。
+        # 延迟创建避免 CPU 测试路径或尚未发生传输时提前初始化 CUDA stream。
         self.h2d_stream: torch.cuda.Stream | None = None
 
         # bucket_slot_count 是统一 slot 数：GPU resident slot 与 CPU H2D staging slot 固定 1:1。
         self.bucket_slot_count = int(bucket_slot_count)
 
+        # ------------------------------- 分配 CPU Pinned Staging Ring -------------------------------
+
         # CUDA 路径固定创建与 GPU bucket slot 1:1 的 CPU pinned staging ring。
+        # staging_buffer 是一整块连续 uint8 storage，总容量为单槽宽度乘 slot 数，后续按 slot_id 切片复用。
         self.staging_buffer: PinnedTensorStagingBuffer | None = (
             PinnedTensorStagingBuffer(
                 self.max_bucket_bytes * self.bucket_slot_count,
@@ -300,7 +315,10 @@ class LayerParameterTransferPool:
             # pageable staging 无法保证异步 H2D。
             raise RuntimeError("CUDA H2D staging buffer must be pinned")
 
+        # ------------------------------- 初始化 Staging Slot 并发状态 -------------------------------
+
         # _empty_staging_slots 是可用 staging 槽队列。
+        # Queue 同时提供线程安全和容量约束；异步 H2D 完成前对应 slot 不会重新入队。
         self._empty_staging_slots: Queue[int] | None = None
 
         # 有 staging_buffer 时初始化 staging ring。
@@ -314,18 +332,27 @@ class LayerParameterTransferPool:
                 self._empty_staging_slots.put(staging_slot_id)
 
         # _active_staging_keys 记录仍被异步 H2D event 占用的 staging slot。
+        # key 由 GPU slot、staging slot 和 ReadyEvent 身份组成，用于 completion callback 精确释放当前传输。
         self._active_staging_keys: set[tuple[int, int, int]] = set()
 
         # _staging_lock 保护 active staging 集合。
+        # H2D completion 可能从后台 callback 进入，因此不能依赖训练主线程串行访问。
         self._staging_lock = threading.Lock()
 
+        # ------------------------------- 初始化 GPU Slot 复用同步 -------------------------------
+
         # _slot_reuse_events 记录参数 slot 复用前需要等待的事件。
+        # forward/backward kernel 仍引用旧参数 view 时，下一次 H2D 必须先等待对应 ReadyEvent。
         self._slot_reuse_events: dict[int, ReadyEvent] = {}
 
         # _slot_reuse_lock 保护 reuse event 表。
+        # 参数调度线程和计算完成回调都可能更新该表。
         self._slot_reuse_lock = threading.Lock()
 
+        # ------------------------------- 分配连续 GPU Parameter Ring -------------------------------
+
         # _slot_storage_base 是目标设备上的连续参数 bucket ring，形状 [bucket_slot_count * max_bucket_bytes]。
+        # 只做一次大块分配可以减少 allocator 碎片，并保证所有参数 slot 拥有稳定的底层 storage 生命周期。
         self._slot_storage_base = torch.empty(
             self.max_bucket_bytes * self.bucket_slot_count,
             dtype=torch.uint8,
@@ -333,6 +360,7 @@ class LayerParameterTransferPool:
         )
 
         # _slot_storage 是从连续 ring 切出的每个 bucket slot view，形状为 bucket_slot_count 个 [max_bucket_bytes]。
+        # 每个 view 与 CPU staging ring 的同编号区间对应，但它们分别位于 CPU pinned memory 和目标设备。
         self._slot_storage = tuple(
             self._slot_storage_base[
                 slot_id * self.max_bucket_bytes: (slot_id + 1) * self.max_bucket_bytes
@@ -340,10 +368,14 @@ class LayerParameterTransferPool:
             for slot_id in range(bucket_slot_count)
         )
 
+        # ------------------------------- 初始化 Slot 元数据与关闭状态 -------------------------------
+
         # _slot_specs 记录每个已加载 slot 内参数 view 的规格。
+        # bind/evict 使用这里保存的 offset、shape 和 dtype 从 flat uint8 slot 重建模型 Parameter view。
         self._slot_specs: dict[int, tuple[StagedTensorSpec, ...]] = {}
 
         # _closed 保证 transfer pool 的显存和 pinned storage 只释放一次。
+        # close() 和异常清理路径可能重复进入，因此必须使用幂等标记。
         self._closed = False
 
     @property

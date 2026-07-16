@@ -745,13 +745,39 @@ def build_qwen_parameter_bucket_resident_manager(
         parameter_transfer_pool: LayerParameterTransferPool,
         post_materialize_hook: PostMaterializeHook | None = None,
 ) -> ParameterBucketResidentManager:
-    """从已加载主干 store 和共享 transfer pool 构造生产 bucket resident manager。
+    """构造冻结 Qwen 主干参数的生产级 Bucket 生命周期调度器。
 
-    manager 只创建当前窗口的 store view，不重复扫描模型目录、读取权重 shard，
-    也不允许临时 transfer pool 或按窗口重新加载参数。
+    本函数只绑定已经存在的 CPU 主干 Store、Manifest、GPU/CPU Transfer Ring 和训练模型，
+    构造期间不读取权重 Shard，也不执行 H2D。真正的参数传输发生在训练代码进入
+    ``manager.parameter_bucket_window(chunk)`` 后。
+
+    运行期数据流：
+
+        SafetensorsModelManifest ──校验 Layer Window Tensor 覆盖──┐
+                                                                 │
+        CPU backbone_store ──当前 Window 的零拷贝 Subset View────┤
+                                                                 ▼
+                                         ParameterBucketResidentManager
+                                                                 │
+                                           模块 Forward Pre-hook 按需预取
+                                                                 ▼
+        CPU Pinned Staging Ring  <── parameter_transfer_pool ──> GPU Parameter Slot Ring
+                                                                 │
+                                             等待 H2D Ready 并绑定参数 View
+                                                                 ▼
+                                                  Qwen Forward / Backward
+                                                                 │
+                                      最后一个消费者完成后 Evict 并回收 Slot
+                                                                 ▼
+                                              模型参数恢复 Meta Storage
+
+    Manager 负责决定何时预取、等待、绑定和释放 Bucket；Transfer Pool 只负责实际的
+    Staging、H2D 和 Slot 生命周期；Backbone Store 始终是冻结参数的 CPU 数据源。
     """
 
-    # resolved_model_path 统一用于 manifest 构建和外部 manifest 来源校验。
+    # ------------------------------- 校验 Manifest 权重来源 -------------------------------
+
+    # resolved_model_path 只用于来源一致性校验；本函数不会重新扫描该目录或打开 safetensors shard。
     resolved_model_path = Path(model_path)
 
     # manifest 必须来自当前 model_path，避免 load plan 与 CPU store 权重来源错位。
@@ -761,16 +787,28 @@ def build_qwen_parameter_bucket_resident_manager(
             f"manifest={model_manifest.model_path} model_path={resolved_model_path}"
         )
 
-    # 构造唯一 lazy bucket manager，并固定已加载参数来源、共享 slot ring 和 materialize hook。
+    # ------------------------------- 绑定生产调度依赖 -------------------------------
+
+    # store_factory 每次只为当前 LayerWindow 创建 backbone_store 的零拷贝 subset view，
+    # 同时利用 model_manifest 核验该窗口应包含的 tensor 数量，不重新读取任何权重数据。
+    window_store_factory = _qwen_backbone_store_factory(
+        model_manifest,
+        backbone_store=backbone_store,
+    )
+
+    # 构造 runtime 生命周期内唯一的 lazy bucket manager。
     return ParameterBucketResidentManager(
+        # training_model 的冻结主干参数会在 GPU Bucket 到达后绑定为 Slot 内的 typed view。
         training_model,
+        # resolved_schedule 定义 LayerWindow、Bucket Slot 数和 checkpoint 重算跨度。
         resolved_schedule,
-        _qwen_backbone_store_factory(
-            model_manifest,
-            backbone_store=backbone_store,
-        ),
+        # window_store_factory 提供当前窗口可见的 CPU 参数 view 和 Manifest load plan。
+        window_store_factory,
+        # target_device 是参数 Bucket 实际 materialize 的目标设备。
         device=target_device,
+        # post_materialize_hook 在 Bucket H2D 完成后执行可选 routed-expert QAT 处理。
         post_materialize=post_materialize_hook,
+        # parameter_transfer_pool 是跨所有窗口复用的 CPU staging ring 与 GPU parameter ring。
         parameter_transfer_pool=parameter_transfer_pool,
     )
 
@@ -804,18 +842,22 @@ def _qwen_backbone_store_factory(
         *,
         backbone_store: CpuMasterParameterStore,
 ) -> WindowStoreFactory:
+
     # 训练 factory 只从 Runtime 已加载的完整冻结主干 bucket store 创建零拷贝 subset。
     def factory(window: LayerWindow) -> tuple[CpuMasterParameterStore, LayerWindowLoadPlan | None]:
         # window_load_plan 用于核验当前层范围应包含的完整参数数量。
         window_load_plan = manifest.load_plan_for_layers(window.layer_indices)
+
         # parameter_names 是完整主干 store 中属于当前窗口的内部模型参数名。
         parameter_names = backbone_store.names_for_layers(window.layer_indices)
+
         # 生产路径不允许空窗口或部分覆盖，否则参数来源与模型执行层已经错位。
         if len(parameter_names) != window_load_plan.tensor_count:
             raise ValueError(
                 f"Backbone store does not fully cover resident window {window.layer_indices}: "
                 f"store_tensors={len(parameter_names)} plan_tensors={window_load_plan.tensor_count}"
             )
+
         # subset 只创建当前窗口可见 view，不复制完整主干 CPU bucket storage。
         return backbone_store.subset(parameter_names), window_load_plan
 

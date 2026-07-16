@@ -167,40 +167,88 @@ class SafetensorsModelManifest:
 
     def entries_by_shard(self, entries: Iterable[SafetensorsTensorEntry] | None = None) -> dict[
         str, list[SafetensorsTensorEntry]]:
+        # ------------------------------- 选择并按 Shard 聚合条目 -------------------------------
+
         # 将条目按 shard_file 分组，减少重复打开 safetensors 分片。
+        # entries=None 表示处理完整 manifest；显式传入 iterable 时只对调用方选择的子集分组。
+
+        # grouped 使用 shard 文件名作为 key，并保持输入 iterable 中各 tensor 条目的相对顺序。
         grouped: dict[str, list[SafetensorsTensorEntry]] = defaultdict(list)
+
+        # 对生成器和普通容器采用同一遍历路径，不提前复制完整条目集合。
         for entry in entries if entries is not None else self.entries.values():
+            # 同一 shard 内的条目放入同一个列表，后续 loader 可在一次 safe_open 中连续读取。
             grouped[entry.shard_file].append(entry)
+
+        # 返回普通 dict，避免把内部 defaultdict 的隐式建 key 行为暴露给调用方。
         return dict(grouped)
 
     def summary(self) -> SafetensorsManifestSummary:
+        # ------------------------------- 汇总完整 Manifest -------------------------------
+
         # 汇总全 manifest 参数量、字节量、主干参数量和 QAT 目标。
+
+        # total_params 累加所有 tensor 的元素数量，与 tensor dtype 无关。
         total_params = sum(entry.numel for entry in self.entries.values())
+
+        # total_bytes 按 safetensors 原始 dtype 的单元素字节数估算 checkpoint 数据体积。
         total_bytes = sum(entry.byte_size for entry in self.entries.values())
+
+        # backbone_params 只包含可解析到 decoder layer_index 的主干 tensor 元素数。
         backbone_params = sum(entry.numel for entry in self.entries.values() if entry.is_backbone)
+
+        # qat_entries 只保留 routed expert QAT 目标，供 tensor 数和参数量两项统计复用。
         qat_entries = [entry for entry in self.entries.values() if entry.is_qat_target]
+
+        # 返回不可变摘要；该对象只描述 manifest，不触发任何 shard tensor 数据加载。
         return SafetensorsManifestSummary(
+            # tensor_count 是索引中全部唯一 tensor name 的数量。
             tensor_count=len(self.entries),
+            # shard_count 是去重后的 safetensors 分片文件数量。
             shard_count=len(self.shard_files),
+            # total_params 是完整模型参数元素总数。
             total_params=total_params,
+            # total_bytes 是完整模型在源 checkpoint dtype 下的估算字节数。
             total_bytes=total_bytes,
+            # backbone_params 是冻结 decoder 主干参数元素数。
             backbone_params=backbone_params,
+            # qat_target_params 是全部 QAT 目标 tensor 的元素总数。
             qat_target_params=sum(entry.numel for entry in qat_entries),
+            # qat_target_tensors 是 QAT 目标 tensor 数量。
             qat_target_tensors=len(qat_entries),
         )
 
     def load_plan_for_layers(self, layer_indices: Iterable[int]) -> LayerWindowLoadPlan:
+        # ------------------------------- 固化目标 Layer Window -------------------------------
+
         # load plan 描述加载一组 Qwen layer 需要的 tensor 和 shard。
+
+        # indices 固化一次性 iterable，并保留调用方给出的 layer 顺序用于计划展示和调度检查。
         indices = tuple(layer_indices)
+
+        # entries 按 layer_index 从完整 manifest 中筛选，只包含该窗口实际需要读取的 tensor。
         entries = self.entries_for_layers(indices)
+
+        # qat_entries 是当前 layer window 内 routed expert QAT 后处理需要访问的 tensor 子集。
         qat_entries = [entry for entry in entries if entry.is_qat_target]
+
+        # ------------------------------- 构造 Layer Window 加载计划 -------------------------------
+
+        # 该计划只保存名称路由和规模统计，不打开 shard，也不分配 CPU/GPU 参数 storage。
         return LayerWindowLoadPlan(
+            # layer_indices 保留调用方请求的 decoder layer 下标序列。
             layer_indices=indices,
+            # tensor_count 是窗口内匹配到的 manifest tensor 数量。
             tensor_count=len(entries),
+            # shard_files 去重并排序，确保跨进程和多次构建得到稳定的文件打开顺序。
             shard_files=tuple(sorted({entry.shard_file for entry in entries})),
+            # total_params 是窗口内全部 tensor 的元素总数。
             total_params=sum(entry.numel for entry in entries),
+            # total_bytes 按源 checkpoint dtype 统计该窗口需要读取的总字节数。
             total_bytes=sum(entry.byte_size for entry in entries),
+            # qat_target_tensors 是窗口内 QAT 目标 tensor 数量。
             qat_target_tensors=len(qat_entries),
+            # qat_target_params 是窗口内 QAT 目标参数元素总数。
             qat_target_params=sum(entry.numel for entry in qat_entries),
         )
 

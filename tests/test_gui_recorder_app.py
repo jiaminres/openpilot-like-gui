@@ -1,7 +1,12 @@
+import json
 import os
+import threading
+from collections import OrderedDict
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 import scripts.gui_recorder_app as app
 from guipilot.capture import GuiInputSnapshot, RecordingSessionWriter, load_recording_session
@@ -14,8 +19,80 @@ def test_desktop_review_state_loads_session_stats(tmp_path):
 
   assert state.session_dir == session_dir
   assert state.stats["step_count"] == 3
+  assert state.stats["dt_min_ms"] == 130
   assert state.stats["dt_max_ms"] == 130
+  assert state.stats["dt_avg_ms"] == 130.0
   assert state.steps[0]["frame"]["path"] == "frames/frame_000000.png"
+
+
+def test_desktop_review_state_honors_pre_cancelled_load(tmp_path):
+  # 被更新请求替代的 worker 不能继续把完整 JSONL 载入内存。
+  session_dir = _write_session(tmp_path)
+  cancel_event = threading.Event()
+  cancel_event.set()
+
+  with pytest.raises(app.ReviewSessionLoadCancelled, match="载入已取消"):
+    app.load_desktop_review_state(session_dir, cancel_event=cancel_event)
+
+
+def test_failed_step_write_retry_merges_newer_edits_without_dropping_other_steps(tmp_path):
+  # 写盘失败期间同一 session 可能收到新编辑；失败批次和新批次必须逐 step 合并。
+  session_dir = tmp_path / "session"
+  pending = OrderedDict(
+    {
+      session_dir: {
+        2: {"step_index": 2, "value": "new-step-2"},
+        3: {"step_index": 3, "value": "new-step-3"},
+      },
+      tmp_path / "other": {0: {"step_index": 0}},
+    }
+  )
+
+  retry = app.prepend_failed_step_replacements(
+    pending,
+    session_dir,
+    {
+      1: {"step_index": 1, "value": "failed-step-1"},
+      2: {"step_index": 2, "value": "old-step-2"},
+    },
+  )
+
+  assert tuple(retry) == (session_dir, tmp_path / "other")
+  assert retry[session_dir] == {
+    1: {"step_index": 1, "value": "failed-step-1"},
+    2: {"step_index": 2, "value": "new-step-2"},
+    3: {"step_index": 3, "value": "new-step-3"},
+  }
+
+
+def test_pending_step_edit_recovery_roundtrip_applies_exact_file_version(tmp_path):
+  # 关闭阶段的 sidecar 在下次载入前恢复，成功后必须删除，不能重复覆盖 JSONL。
+  session_dir = _write_session(tmp_path)
+  state = app.load_desktop_review_state(session_dir)
+  replacement = dict(state.steps[1])
+  replacement["input_state"] = dict(replacement["input_state"])
+  replacement["input_state"]["keys_down"] = ["KEY_B"]
+
+  recovery_path = app.save_pending_step_edits_recovery(session_dir, {1: replacement})
+
+  assert recovery_path.exists()
+  assert app.restore_pending_step_edits(session_dir) is True
+  assert not recovery_path.exists()
+  assert app.load_desktop_review_state(session_dir).steps[1]["input_state"]["keys_down"] == ["KEY_B"]
+
+
+def test_pending_step_edit_recovery_rejects_changed_timeline(tmp_path):
+  # sidecar 生成后时间轴版本变化时不能自动覆盖，恢复文件必须原样保留供人工处理。
+  session_dir = _write_session(tmp_path)
+  state = app.load_desktop_review_state(session_dir)
+  recovery_path = app.save_pending_step_edits_recovery(session_dir, {1: state.steps[1]})
+  steps_path = session_dir / "steps.jsonl"
+  steps_path.write_text(steps_path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+
+  with pytest.raises(RuntimeError, match="发生变化"):
+    app.restore_pending_step_edits(session_dir)
+
+  assert recovery_path.exists()
 
 
 def test_derived_events_for_step_uses_state_differences(tmp_path):
@@ -25,7 +102,7 @@ def test_derived_events_for_step_uses_state_differences(tmp_path):
 
   assert "键盘 A 按下" in events
   assert "鼠标左键按下" in events
-  assert "鼠标移动 x=750 y=750" in events
+  assert "相对鼠标 dx=750 dy=750" in events
 
 
 def test_action_preview_switches_between_absolute_and_relative(tmp_path):
@@ -34,8 +111,8 @@ def test_action_preview_switches_between_absolute_and_relative(tmp_path):
   absolute = app.action_preview_for_step(state.steps, 0, action_space="absolute_pointer")
   relative = app.action_preview_for_step(state.steps, 0, action_space="relative_mouse")
 
-  assert "鼠标移动 x=750 y=750" in absolute
-  assert "鼠标移动 x=750 y=750" in relative
+  assert "绝对鼠标 x=750 y=750" in absolute
+  assert "相对鼠标 dx=750 dy=750" in relative
 
 
 def test_action_preview_absolute_uses_raw_cursor_values():
@@ -58,7 +135,28 @@ def test_action_preview_absolute_uses_raw_cursor_values():
 
   absolute = app.action_preview_for_step(steps, 0, action_space="absolute_pointer")
 
-  assert absolute == ("鼠标移动 x=-720 y=-634",)
+  assert absolute == ("绝对鼠标 x=-720 y=-634",)
+
+
+def test_action_preview_omits_unchanged_pointer_without_held_button():
+  steps = [
+    {"input_state": {"keys_down": [], "mouse_buttons_down": [], "cursor": {"x": 10, "y": 20}}},
+    {"input_state": {"keys_down": [], "mouse_buttons_down": [], "cursor": {"x": 10, "y": 20}}},
+  ]
+
+  assert app.action_preview_for_step(steps, 0, action_space="absolute_pointer") == ()
+
+
+def test_action_preview_repeats_pointer_while_mouse_button_is_held():
+  steps = [
+    {"input_state": {"keys_down": [], "mouse_buttons_down": ["MOUSE_LEFT"], "cursor": {"x": 10, "y": 20}}},
+    {"input_state": {"keys_down": [], "mouse_buttons_down": ["MOUSE_LEFT"], "cursor": {"x": 10, "y": 20}}},
+  ]
+
+  assert app.action_preview_for_step(steps, 0, action_space="absolute_pointer") == (
+    "鼠标左键保持",
+    "绝对鼠标 x=10 y=20",
+  )
 
 
 def test_action_preview_reads_wheel_delta_from_target_snapshot():
@@ -111,6 +209,89 @@ def test_gallery_keyframe_index_for_step_uses_nearest_keyframe():
   assert app.gallery_keyframe_index_for_step(keyframes, 14) == 1
   assert app.gallery_keyframe_index_for_step(keyframes, 16) == 2
   assert app.gallery_keyframe_index_for_step(keyframes, 99) == 3
+
+
+def test_clear_image_reference_collections_releases_all_photo_caches():
+  # MemoryError 收敛入口依赖此函数一次性清空所有可能继续持有 PhotoImage 的容器。
+  preload_queue = [4, 5]
+  player_cache = OrderedDict([(("frame.png", 100, 100), object())])
+  gallery_photos = [object()]
+  gallery_cache = OrderedDict([((1, 118, 74), object())])
+
+  app.clear_image_reference_collections(
+    player_preload_queue=preload_queue,
+    player_photo_cache=player_cache,
+    gallery_photos=gallery_photos,
+    gallery_photo_cache=gallery_cache,
+  )
+
+  assert preload_queue == []
+  assert player_cache == {}
+  assert gallery_photos == []
+  assert gallery_cache == {}
+
+
+def test_gallery_keyframe_indices_keeps_periodic_semantic_and_input_edges():
+  # 默认状态用于确认普通缓冲帧不会因为画廊名称叫“关键帧”而全部进入列表。
+  steps = [
+    {
+      "step_index": index,
+      "timestamp_ms": index * 100,
+      "input_state": {
+        "keys_down": [],
+        "mouse_buttons_down": [],
+        "cursor": {"x": 10, "y": 20},
+        "wheel_delta": {"dx": 0, "dy": 0},
+      },
+    }
+    for index in range(12)
+  ]
+
+  # step 2 -> 3 是按下边缘，step 3 -> 4 是释放边缘，因此 current observation 2/3 必须保留。
+  steps[3]["input_state"]["keys_down"] = ["KEY_A"]
+
+  # target step 6 保存 step 5 -> 6 区间的滚轮动作，因此关键 observation 是 step 5。
+  steps[6]["input_state"]["wheel_delta"] = {"dx": 0, "dy": 1}
+
+  session = {
+    # 任务区间左闭右开，画廊保留开始帧 8 和最后一帧 9。
+    "task_segments": [{"start_step": 8, "end_step": 10}],
+    # 非空 text intention 是关键帧；显式 empty 不提升普通帧。
+    "frame_intent_overrides": {
+      "7": {"mode": "empty", "text": ""},
+      "10": {"mode": "text", "text": "打开背包"},
+    },
+  }
+
+  keyframes = app.gallery_keyframe_indices(steps, session, interval_ms=10_000)
+
+  assert keyframes == [0, 2, 3, 5, 8, 9, 10, 11]
+  assert 1 not in keyframes
+  assert 4 not in keyframes
+  assert 7 not in keyframes
+
+
+def test_gallery_keyframe_indices_keeps_periodic_frames_from_actual_timestamps():
+  steps = [
+    {
+      "step_index": index,
+      "timestamp_ms": timestamp_ms,
+      "input_state": {
+        "keys_down": [],
+        "mouse_buttons_down": [],
+        "cursor": {"x": 0, "y": 0},
+        "wheel_delta": {"dx": 0, "dy": 0},
+      },
+    }
+    for index, timestamp_ms in enumerate((0, 400, 1_000, 1_500, 2_100))
+  ]
+
+  assert app.gallery_keyframe_indices(steps, {}, interval_ms=1_000) == [0, 2, 4]
+
+
+def test_gallery_keyframe_indices_rejects_non_positive_interval():
+  with pytest.raises(ValueError, match="interval_ms must be positive"):
+    app.gallery_keyframe_indices([], {}, interval_ms=0)
 
 
 def test_target_input_state_for_step_uses_next_state_for_inspector_visuals():
@@ -170,20 +351,6 @@ def test_set_target_cursor_for_step_updates_next_input_state():
   assert steps[1]["input_state"]["cursor"]["y"] == 0
 
 
-def test_write_recording_steps_persists_cursor_edit(tmp_path):
-  session_dir = _write_session(tmp_path)
-  state = app.load_desktop_review_state(session_dir)
-  mutable_steps = [dict(step) for step in state.steps]
-
-  target_index = app.set_target_cursor_for_step(mutable_steps, 0, cursor_x=333, cursor_y=444)
-  app.write_recording_steps(session_dir, mutable_steps)
-
-  reloaded = app.load_desktop_review_state(session_dir)
-  assert target_index == 1
-  assert reloaded.steps[1]["input_state"]["cursor"]["x"] == 333
-  assert reloaded.steps[1]["input_state"]["cursor"]["y"] == 444
-
-
 def test_toggle_target_input_down_updates_next_state_only():
   steps = [
     {
@@ -214,6 +381,27 @@ def test_toggle_target_input_down_updates_next_state_only():
   assert steps[1]["input_state"]["mouse_buttons_down"] == ["MOUSE_LEFT", "MOUSE_RIGHT"]
 
 
+def test_target_edit_helpers_reject_last_step_without_transition():
+  steps = [
+    {
+      "input_state": {
+        "keys_down": [],
+        "mouse_buttons_down": [],
+        "cursor": {"x": 10, "y": 20, "reference_width": 1500, "reference_height": 1500},
+      }
+    }
+  ]
+
+  with pytest.raises(IndexError, match="last step has no target input state"):
+    app.set_target_cursor_for_step(steps, 0, cursor_x=100, cursor_y=200)
+
+  with pytest.raises(IndexError, match="last step has no target input state"):
+    app.toggle_target_input_down(steps, 0, field="keys_down", value="KEY_A")
+
+  assert steps[0]["input_state"]["cursor"]["x"] == 10
+  assert steps[0]["input_state"]["keys_down"] == []
+
+
 def test_step_has_press_edge_target_marks_press_source_frame_only():
   steps = [
     {"input_state": {"keys_down": [], "mouse_buttons_down": [], "cursor": {"x": 0, "y": 0}}},
@@ -226,6 +414,16 @@ def test_step_has_press_edge_target_marks_press_source_frame_only():
   assert app.step_has_press_edge_target(steps, 1) is False
   assert app.step_has_press_edge_target(steps, 2) is False
   assert app.step_has_press_edge_target(steps, 3) is False
+  assert app.input_down_step_indices(steps) == (0,)
+
+
+def test_input_down_step_indices_includes_initial_held_state():
+  steps = [
+    {"input_state": {"keys_down": ["KEY_A"], "mouse_buttons_down": []}},
+    {"input_state": {"keys_down": ["KEY_A"], "mouse_buttons_down": []}},
+  ]
+
+  assert app.input_down_step_indices(steps) == (0,)
 
 
 def test_build_launch_config_from_values_uses_production_values(tmp_path):
@@ -236,7 +434,7 @@ def test_build_launch_config_from_values_uses_production_values(tmp_path):
       "interval_ms": "130",
       "input_poll_ms": "5",
       "control_file": str(tmp_path / "session" / "recorder_control.json"),
-      "task": "进图刷怪",
+      "task": "  进图刷怪  ",
       "overwrite": True,
     }
   )
@@ -248,15 +446,273 @@ def test_build_launch_config_from_values_uses_production_values(tmp_path):
   assert config.control_file == tmp_path / "session" / "recorder_control.json"
   assert config.task == "进图刷怪"
   assert config.overwrite is True
-  assert config.open_review is False
 
 
-def test_write_recorder_control_command_is_atomic_json(tmp_path):
+@pytest.mark.parametrize(
+  ("updates", "message"),
+  (
+    ({"output_dir": ""}, "output directory"),
+    ({"max_steps": "0"}, "max steps"),
+    ({"interval_ms": "0"}, "interval-ms"),
+    ({"input_poll_ms": "0"}, "input-poll-ms"),
+    ({"overwrite": "false"}, "overwrite must be a boolean"),
+  ),
+)
+def test_build_launch_config_rejects_invalid_values_before_starting_process(tmp_path, updates, message):
+  values = {
+    "output_dir": str(tmp_path / "session"),
+    "max_steps": "",
+    "interval_ms": "130",
+    "input_poll_ms": "5",
+    "control_file": "",
+    "task": "",
+    "overwrite": False,
+  }
+  values.update(updates)
+
+  with pytest.raises(ValueError, match=message):
+    app.build_launch_config_from_values(values)
+
+
+def test_build_record_session_argv_uses_only_production_recording_parameters(tmp_path):
+  config = app.RecorderLaunchConfig(
+    output_dir=tmp_path / "session",
+    max_steps=7,
+    interval_ms=130,
+    input_poll_ms=5,
+    control_file=tmp_path / "session" / "recorder_control.json",
+    task="进图刷怪",
+    overwrite=True,
+  )
+
+  argv = app.build_record_session_argv(
+    config,
+    {"left": 11, "top": 22, "width": 333, "height": 222},
+    python_executable="python",
+  )
+
+  assert argv[:2] == ["python", str(app.RECORD_SESSION)]
+  assert _arg_value(argv, "--max-steps") == "7"
+  assert _arg_value(argv, "--viewport-left") == "11"
+  assert _arg_value(argv, "--viewport-top") == "22"
+  assert _arg_value(argv, "--viewport-width") == "333"
+  assert _arg_value(argv, "--viewport-height") == "222"
+  assert _arg_value(argv, "--coordinate-reference-width") == "1500"
+  assert _arg_value(argv, "--coordinate-reference-height") == "1500"
+  assert _arg_value(argv, "--control-file") == str(tmp_path / "session" / "recorder_control.json")
+  assert _arg_value(argv, "--control-generation") == config.control_generation
+  assert _arg_value(argv, "--png-compression-level") == "0"
+  assert _arg_value(argv, "--task") == "进图刷怪"
+  assert "--overwrite" in argv
+  assert "--source" not in argv
+  assert "--input" not in argv
+  assert "--thumbnail" not in argv
+
+
+def test_build_record_session_argv_rejects_invalid_viewport(tmp_path):
+  config = app.RecorderLaunchConfig(output_dir=tmp_path / "session")
+
+  with pytest.raises(ValueError, match="width/height"):
+    app.build_record_session_argv(
+      config,
+      {"left": 0, "top": 0, "width": 0, "height": 100},
+      python_executable="python",
+    )
+
+
+@pytest.mark.parametrize(
+  ("viewport", "message"),
+  (
+    ({"left": 0.5, "top": 0, "width": 100, "height": 100}, "must be integers"),
+    ({"left": False, "top": 0, "width": 100, "height": 100}, "must be integers"),
+    ({"left": 0, "top": 0, "width": "100", "height": 100}, "must be integers"),
+  ),
+)
+def test_build_record_session_argv_rejects_lossy_viewport_coercion(tmp_path, viewport, message):
+  config = app.RecorderLaunchConfig(output_dir=tmp_path / "session")
+
+  with pytest.raises(ValueError, match=message):
+    app.build_record_session_argv(config, viewport, python_executable="python")
+
+
+@pytest.mark.parametrize(
+  ("updates", "message"),
+  (
+    ({"max_steps": True}, "max steps must be an integer"),
+    ({"interval_ms": 130.5}, "interval-ms must be an integer"),
+    ({"input_poll_ms": "5"}, "input-poll-ms must be an integer"),
+    ({"png_compression_level": False}, "png-compression-level must be an integer"),
+    ({"task": None}, "task must be a string"),
+    ({"overwrite": 1}, "overwrite must be a boolean"),
+  ),
+)
+def test_recorder_launch_config_rejects_lossy_type_coercion(tmp_path, updates, message):
+  config = app.RecorderLaunchConfig(output_dir=tmp_path / "session", **updates)
+
+  with pytest.raises(ValueError, match=message):
+    app.validate_recorder_launch_config(config)
+
+
+def test_write_recorder_control_command_appends_atomic_ordered_files(tmp_path):
   control_file = tmp_path / "session" / "recorder_control.json"
 
-  app.write_recorder_control_command(control_file, "finish")
+  app.write_recorder_control_command(control_file, "pause")
+  app.write_recorder_control_command(control_file, "resume")
 
-  assert control_file.read_text(encoding="utf-8") == '{"command": "finish"}'
+  command_files = sorted(control_file.parent.glob(f"{control_file.name}.*.command"))
+  assert [json.loads(path.read_text(encoding="utf-8"))["command"] for path in command_files] == [
+    "pause",
+    "resume",
+  ]
+  assert not tuple(control_file.parent.glob("*.tmp"))
+
+
+def test_control_generation_is_written_to_filename_and_payload(tmp_path):
+  control_file = tmp_path / "session" / "recorder_control.json"
+
+  app.write_recorder_control_command(
+    control_file,
+    "finish",
+    control_generation="generation_123",
+  )
+
+  command_file = next(control_file.parent.glob(f"{control_file.name}.*.command"))
+  assert ".generation_123." in command_file.name
+  assert json.loads(command_file.read_text(encoding="utf-8")) == {
+    "command": "finish",
+    "generation": "generation_123",
+  }
+
+
+def test_patch_recording_steps_rewrites_only_requested_step(tmp_path):
+  session_dir = _write_session(tmp_path)
+  state = app.load_desktop_review_state(session_dir)
+  replacement = dict(state.steps[1])
+  replacement["input_state"] = dict(replacement["input_state"])
+  replacement["input_state"]["cursor"] = dict(replacement["input_state"]["cursor"])
+  replacement["input_state"]["cursor"]["x"] = 321
+
+  original_lines = (session_dir / "steps.jsonl").read_text(encoding="utf-8").splitlines()
+  app.patch_recording_steps(session_dir, {1: replacement})
+  updated_lines = (session_dir / "steps.jsonl").read_text(encoding="utf-8").splitlines()
+
+  assert updated_lines[0] == original_lines[0]
+  assert updated_lines[2] == original_lines[2]
+  assert json.loads(updated_lines[1])["input_state"]["cursor"]["x"] == 321
+
+
+def test_patch_recording_steps_rejects_invalid_replacement_without_touching_timeline(tmp_path):
+  # 标注补丁必须经过与录制写入相同的 step schema 校验，非法嵌套状态不能进入正式 JSONL。
+  session_dir = _write_session(tmp_path)
+  replacement = dict(app.load_desktop_review_state(session_dir).steps[1])
+  replacement["input_state"] = dict(replacement["input_state"])
+  replacement["input_state"]["keys_down"] = "KEY_A"
+  steps_path = session_dir / "steps.jsonl"
+  original_text = steps_path.read_text(encoding="utf-8")
+
+  with pytest.raises(ValueError, match="keys_down must be an array"):
+    app.patch_recording_steps(session_dir, {1: replacement})
+
+  assert steps_path.read_text(encoding="utf-8") == original_text
+  assert not (session_dir / ".steps.jsonl.patch.tmp").exists()
+
+
+def test_patch_recording_steps_rejects_active_recording_directory(tmp_path):
+  session_dir = _write_session(tmp_path)
+  replacement = app.load_desktop_review_state(session_dir).steps[0]
+
+  # 测试持有与生产录制相同的系统锁；单纯残留 recording.lock 文件不再代表活动进程。
+  with app.recording_output_lock(session_dir, kind="test-active-recording"):
+    with pytest.raises(RuntimeError, match="停止录制后再修改"):
+      app.patch_recording_steps(session_dir, {0: replacement})
+
+
+def test_patch_recording_steps_rejects_stale_editor_snapshot(tmp_path):
+  # 两个审核窗口从同一 JSONL 版本载入后，旧窗口不能覆盖先提交窗口对同一帧的修改。
+  session_dir = _write_session(tmp_path)
+  first_editor = app.load_desktop_review_state(session_dir)
+  stale_editor = app.load_desktop_review_state(session_dir)
+
+  first_replacement = dict(first_editor.steps[1])
+  first_replacement["input_state"] = dict(first_replacement["input_state"])
+  first_replacement["input_state"]["cursor"] = dict(first_replacement["input_state"]["cursor"])
+  first_replacement["input_state"]["cursor"]["x"] = 321
+
+  committed_version = app.patch_recording_steps(
+    session_dir,
+    {1: first_replacement},
+    expected_file_version=first_editor.steps_file_version,
+  )
+
+  assert committed_version is not None
+  assert committed_version != first_editor.steps_file_version
+
+  stale_replacement = dict(stale_editor.steps[1])
+  stale_replacement["input_state"] = dict(stale_replacement["input_state"])
+  stale_replacement["input_state"]["cursor"] = dict(stale_replacement["input_state"]["cursor"])
+  stale_replacement["input_state"]["cursor"]["x"] = 999
+
+  with pytest.raises(RuntimeError, match="已被其它窗口修改"):
+    app.patch_recording_steps(
+      session_dir,
+      {1: stale_replacement},
+      expected_file_version=stale_editor.steps_file_version,
+    )
+
+  assert app.load_desktop_review_state(session_dir).steps[1]["input_state"]["cursor"]["x"] == 321
+
+
+def test_load_desktop_review_state_rejects_active_recording_directory(tmp_path):
+  # 审核快照不能在录制器追加 JSONL 时建立，否则内存 steps 和文件版本可能来自不同时间点。
+  session_dir = _write_session(tmp_path)
+
+  with app.recording_output_lock(session_dir, kind="test-active-recording"):
+    with pytest.raises(RuntimeError, match="停止录制后再载入"):
+      app.load_desktop_review_state(session_dir)
+
+
+def test_write_recording_session_metadata_rejects_active_recording_directory(tmp_path):
+  # session.json 与 steps.jsonl 使用同一目录锁，避免标注器覆盖录制器刚写入的任务和暂停状态。
+  session_dir = _write_session(tmp_path)
+  session = load_recording_session(session_dir)
+  original_text = (session_dir / "session.json").read_text(encoding="utf-8")
+
+  with app.recording_output_lock(session_dir, kind="test-active-recording"):
+    with pytest.raises(RuntimeError, match="停止录制后再修改"):
+      app.write_recording_session_metadata(session_dir, session)
+
+  # 获取锁失败时不得创建临时文件或改写正式元数据。
+  assert (session_dir / "session.json").read_text(encoding="utf-8") == original_text
+  assert not (session_dir / "session.json.tmp").exists()
+
+
+def test_write_recording_session_metadata_rejects_stale_editor_snapshot(tmp_path):
+  # 两个标注窗口从同一版本载入后，后提交的旧快照不能覆盖先提交窗口的任务元数据。
+  session_dir = _write_session(tmp_path)
+  first_editor = load_recording_session(session_dir)
+  stale_editor = load_recording_session(session_dir)
+
+  first_editor["session"]["title"] = "第一个窗口已提交"
+  app.write_recording_session_metadata(session_dir, first_editor)
+
+  stale_editor["session"]["title"] = "旧窗口不应覆盖"
+  with pytest.raises(RuntimeError, match="已被其它窗口修改"):
+    app.write_recording_session_metadata(session_dir, stale_editor)
+
+  assert load_recording_session(session_dir)["session"]["title"] == "第一个窗口已提交"
+
+
+def test_next_session_metadata_updated_at_advances_when_clock_stalls_or_moves_backwards():
+  previous = datetime(2026, 7, 16, 12, 0, 0, tzinfo=timezone.utc)
+
+  same_clock = app.next_session_metadata_updated_at(previous.isoformat(), now=previous)
+  backward_clock = app.next_session_metadata_updated_at(
+    previous.isoformat(),
+    now=previous - timedelta(seconds=10),
+  )
+
+  assert datetime.fromisoformat(same_clock) == previous + timedelta(microseconds=1)
+  assert datetime.fromisoformat(backward_clock) == previous + timedelta(microseconds=1)
 
 
 def test_normalize_task_ranges_covers_full_timeline(tmp_path):
@@ -278,6 +734,27 @@ def test_normalize_task_ranges_covers_full_timeline(tmp_path):
 
   assert [(item["start_step"], item["end_step"]) for item in ranges] == [(0, 1), (1, 2), (2, 3)]
   assert ranges[1]["user_instruction"] == "中间任务"
+
+
+def test_normalize_task_ranges_preserves_active_task_for_crash_resume(tmp_path):
+  # 标注视图可把 active 的开放末尾临时展开到 step_count，但不能把状态伪装成 achieved。
+  session = load_recording_session(_write_session(tmp_path))
+  session["task_segments"] = [
+    {
+      "task_id": "task_000001",
+      "start_step": 0,
+      "end_step": None,
+      "user_instruction": "继续战斗",
+      "status": "active",
+      "color": "#2F80ED",
+      "notes": "",
+    }
+  ]
+
+  ranges = app.normalize_task_ranges(session, 3)
+
+  assert ranges[0]["end_step"] == 3
+  assert ranges[0]["status"] == "active"
 
 
 def test_choose_task_color_avoids_adjacent_colors_when_possible():
@@ -362,14 +839,14 @@ def test_training_action_space_roundtrip(tmp_path):
 
 
 def test_training_status_from_output_lines_tracks_artifact_export():
-  assert app.training_status_from_output_lines(["qwen_production_fixed_step_artifact=started,epoch:0,epoch_step:10,step:10,type:full_step_checkpoint"]) == "Saving full step artifact"
-  assert app.training_status_from_output_lines(["qwen_production_fixed_step_artifact=finished,epoch:0,epoch_step:10,step:10,type:full_step_checkpoint,path:x,verified:True"]) == "Full step artifact saved and verified"
-  assert app.training_status_from_output_lines(["qwen_production_fixed_step_artifact=finished,epoch:0,epoch_step:10,step:10,type:full_step_checkpoint,path:x,verified:False"]) == "Full step artifact saved but not verified"
-  assert app.training_status_from_output_lines(["qwen_production_artifact_export=started,epoch:1,type:full_production_model"]) == "Exporting production artifact"
-  assert app.training_status_from_output_lines(["qwen_production_artifact_export=finished,epoch:1,type:full_production_model,path:x,verified:True"]) == "Production artifact export finished and verified"
-  assert app.training_status_from_output_lines(["qwen_production_artifact_export=finished,epoch:1,type:full_production_model,path:x,verified:False"]) == "Production artifact export finished but not verified"
-  assert app.training_status_from_output_lines(["qwen_production_session_train=ok"]) == "Production session training finished"
-  assert app.training_status_from_output_lines(["qwen_production_already_complete=True,completed_epochs:1,target_epochs:1"]) == "Training target already complete"
+  assert app.training_status_from_output_lines(["qwen_production_fixed_step_artifact=started,epoch:0,epoch_step:10,step:10,type:full_step_checkpoint"]) == "正在保存完整训练检查点"
+  assert app.training_status_from_output_lines(["qwen_production_fixed_step_artifact=finished,epoch:0,epoch_step:10,step:10,type:full_step_checkpoint,path:x,verified:True"]) == "完整训练检查点已保存并通过校验"
+  assert app.training_status_from_output_lines(["qwen_production_fixed_step_artifact=finished,epoch:0,epoch_step:10,step:10,type:full_step_checkpoint,path:x,verified:False"]) == "完整训练检查点已保存，但校验未通过"
+  assert app.training_status_from_output_lines(["qwen_production_artifact_export=started,epoch:1,type:full_production_model"]) == "正在导出生产训练产物"
+  assert app.training_status_from_output_lines(["qwen_production_artifact_export=finished,epoch:1,type:full_production_model,path:x,verified:True"]) == "生产训练产物已导出并通过校验"
+  assert app.training_status_from_output_lines(["qwen_production_artifact_export=finished,epoch:1,type:full_production_model,path:x,verified:False"]) == "生产训练产物已导出，但校验未通过"
+  assert app.training_status_from_output_lines(["qwen_production_session_train=ok"]) == "生产会话训练已完成"
+  assert app.training_status_from_output_lines(["qwen_production_already_complete=True,completed_epochs:1,target_epochs:1"]) == "目标训练轮数已经完成"
 
 
 def test_training_memory_rows_uses_only_process_peak_metric():
@@ -387,7 +864,7 @@ def test_training_memory_rows_uses_only_process_peak_metric():
     }
   )
 
-  assert rows == [("Train process peak", 19.0, "#7F1D1D")]
+  assert rows == [("训练进程显存峰值", 19.0, "#7F1D1D")]
 
 
 def test_training_memory_rows_waits_without_process_peak_metric():
@@ -435,17 +912,17 @@ def test_training_step_time_lines_include_profile_top_stages():
     max_profile_stages=2,
   )
 
-  assert lines[0] == "step_time: total=12.35s train=10.00s"
-  assert lines[1] == "profile_top: train_step.backward=5.50s, resident_optimizer=3.00s"
-  assert lines[2] == "layer_top: layers.train.grad.compute=2.00s"
+  assert lines[0] == "单步耗时：总计=12.35s 训练=10.00s"
+  assert lines[1] == "最慢阶段：train_step.backward=5.50s, resident_optimizer=3.00s"
+  assert lines[2] == "最慢层阶段：layers.train.grad.compute=2.00s"
 
 
 def test_training_step_time_lines_warn_when_profile_stage_data_missing():
   lines = app.training_step_time_lines_from_metrics({"step_seconds": 23.0})
 
   assert lines == (
-    "step_time: total=23.00s train=-",
-    "profile_missing: enable Debug profile for bottleneck stages",
+    "单步耗时：总计=23.00s 训练=-",
+    "阶段计时未开启：启用调试计时可查看瓶颈",
   )
 
 
@@ -455,7 +932,7 @@ def test_training_step_time_lines_do_not_warn_after_profile_sample_exists():
     profile_sample_available=True,
   )
 
-  assert lines == ("step_time: total=23.00s train=-",)
+  assert lines == ("单步耗时：总计=23.00s 训练=-",)
 
 
 def test_training_profile_summary_lines_rank_sampled_stage_records():
@@ -485,18 +962,18 @@ def test_training_profile_summary_lines_rank_sampled_stage_records():
   lines = app.training_profile_summary_lines_from_records(records, max_profile_stages=1)
 
   assert lines == (
-    "profile_summary: records=2 profiled=1",
-    "profile_group: train_step.backward total=6.00s mean=6.00s max=6.00s",
-    "profile_bottleneck: train_step.backward total=6.00s mean=6.00s max=6.00s",
+    "计时摘要：记录=2 已分析=1",
+    "阶段组：train_step.backward total=6.00s mean=6.00s max=6.00s",
+    "阶段瓶颈：train_step.backward total=6.00s mean=6.00s max=6.00s",
   )
 
 
 def test_training_profile_config_line_defaults_and_formats_steps():
   assert app.training_profile_config_line(debug_profile=True, profile_steps="2") == (
-    "profile_config: debug=True steps=2"
+    "调试计时配置：启用=True 步数=2"
   )
   assert app.training_profile_config_line(debug_profile=False, profile_steps="") == (
-    "profile_config: debug=False steps=3"
+    "调试计时配置：启用=False 步数=3"
   )
 
 
@@ -578,8 +1055,18 @@ def test_terminate_process_tree_uses_taskkill_on_windows(monkeypatch):
   class FakeProcess:
     pid = 1234
 
+    def __init__(self):
+      self.wait_timeouts = []
+
     def poll(self):
       return None
+
+    def wait(self, *, timeout):
+      self.wait_timeouts.append(timeout)
+      return 1
+
+    def kill(self):
+      raise AssertionError("kill should not be needed after taskkill")
 
   def fake_run(argv, **kwargs):
     calls.append((argv, kwargs))
@@ -587,10 +1074,46 @@ def test_terminate_process_tree_uses_taskkill_on_windows(monkeypatch):
   monkeypatch.setattr(app.sys, "platform", "win32")
   monkeypatch.setattr(app.subprocess, "run", fake_run)
 
-  app.terminate_process_tree(FakeProcess())
+  process = FakeProcess()
+  app.terminate_process_tree(process)
 
   assert calls
   assert calls[0][0] == ["taskkill", "/PID", "1234", "/T", "/F"]
+  assert process.wait_timeouts == [app.PROCESS_TERMINATION_TIMEOUT_SECONDS]
+
+
+def test_terminate_process_tree_escalates_when_graceful_termination_times_out(monkeypatch):
+  class FakeProcess:
+    pid = 1234
+
+    def __init__(self):
+      self.wait_calls = 0
+      self.kill_calls = 0
+      self.terminate_calls = 0
+
+    def poll(self):
+      return None
+
+    def terminate(self):
+      self.terminate_calls += 1
+
+    def wait(self, *, timeout):
+      self.wait_calls += 1
+      if self.wait_calls == 1:
+        raise app.subprocess.TimeoutExpired(cmd="fake", timeout=timeout)
+      return -9
+
+    def kill(self):
+      self.kill_calls += 1
+
+  monkeypatch.setattr(app.sys, "platform", "linux")
+  process = FakeProcess()
+
+  app.terminate_process_tree(process)
+
+  assert process.terminate_calls == 1
+  assert process.kill_calls == 1
+  assert process.wait_calls == 2
 
 
 def test_terminate_process_tree_skips_finished_process(monkeypatch):
@@ -624,6 +1147,24 @@ def test_training_validity_segment_latest_wins_and_frame_override_preempts(tmp_p
   assert step_2["mode"] == "exclude"
   assert step_2["source"] == "frame_override"
   assert app.training_exclusion_ranges(session, 3) == [(0, 1), (2, 3)]
+
+
+def test_training_sequence_summary_cache_key_changes_when_timeline_changes(tmp_path):
+  session_dir = _write_session(tmp_path)
+  first_key = app.training_sequence_summary_cache_key(
+    (session_dir,),
+    supervision_policy="keyframes",
+  )
+
+  # 追加空白不改变 JSONL 语义，但文件版本必须使缓存失效。
+  steps_path = session_dir / "steps.jsonl"
+  steps_path.write_text(steps_path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+  second_key = app.training_sequence_summary_cache_key(
+    (session_dir,),
+    supervision_policy="keyframes",
+  )
+
+  assert second_key != first_key
 
 
 def test_remove_training_ranges_splits_segments_and_clears_frame_overrides(tmp_path):
@@ -664,6 +1205,11 @@ def test_gui_recorder_app_help(capsys):
   assert "--output-dir" in output
   assert "--action-window-ms" not in output
   assert "--source" not in output
+
+
+def _arg_value(argv: list[str], option: str) -> str:
+  # CLI 参数采用 "--name value" 形式；测试只读取紧随选项后的值。
+  return argv[argv.index(option) + 1]
 
 
 def _write_session(tmp_path):

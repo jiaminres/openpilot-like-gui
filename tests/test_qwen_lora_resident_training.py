@@ -20,7 +20,6 @@ from guipilot.training.qwen_lora_resident_training import (
   _layer_span_chunks,
   _local_layer_span_chunks,
   _masked_causal_lm_loss_from_hidden,
-  _pinned_transfer_buffer_account,
   prepare_resident_training,
   prepare_qwen_session_continuous_cache_training_batch,
   _run_qwen_checkpointed_chunks,
@@ -1701,39 +1700,6 @@ def test_qwen_schedule_does_not_split_at_epoch_without_epoch_callback(monkeypatc
   assert len(builds) == 1
   assert runtime.closed is True
   assert result.steps == 3
-
-
-def test_pinned_transfer_account_uses_actual_resident_optimizer_buffers():
-  master_store = CpuMasterParameterStore.from_model(FakeBackboneParameterRoot(), dtype=torch.float32)
-  schedule = TrainingScheduleConfig(
-    num_layers=4,
-    resident_bucket_slots=2,
-    checkpoint_recompute_layers=1,
-    layer_types=("linear_attention",) * 4,
-  )
-  resident_optimizer = SimpleNamespace(
-    gradient_bucket_storages={
-      0: torch.empty(3, dtype=torch.bfloat16),
-      1: torch.empty(5, dtype=torch.bfloat16),
-    },
-    reload_staging_bucket_storages={
-      0: torch.empty(7, dtype=torch.float16),
-    },
-  )
-
-  account = _pinned_transfer_buffer_account(
-    master_store,
-    resolved_schedule=schedule,
-    resident_optimizer=resident_optimizer,
-  )
-
-  assert account.resident_gradient_bytes == (3 + 5) * 2
-  assert account.resident_reload_stage_bytes == 7 * 2
-  assert account.total_bytes == (
-    account.h2d_stage_bytes
-    + account.resident_gradient_bytes
-    + account.resident_reload_stage_bytes
-  )
 
 
 def test_runtime_build_failure_releases_owned_resources_without_masking_original_error(monkeypatch):

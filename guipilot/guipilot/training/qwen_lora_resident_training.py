@@ -470,7 +470,7 @@ def build_qwen_lora_resident_training_runtime(
         # ------------------------------- 构建 Resident CPU 优化器 -------------------------------
 
         # 非主干模块默认训练，并复用加载阶段创建的 CPU master store。
-        # 包括梯度CPU空间 和 主参数fp32 --> bf16 的 stage CPU空间
+        # 包括梯度 bf16 CPU空间 和 主参数fp32 --> bf16 的 stage CPU空间
         resident_trainable_modules, resident_optimizer = prepare_resident_training(
             training_model,
             device=resolved_device,
@@ -527,14 +527,19 @@ def build_qwen_lora_resident_training_runtime(
         if resolved_device.type == "cuda":
             pinned_backbone_budget_bytes = resolve_pinned_host_parameter_budget(
                 backbone_store,
-                resolved_schedule=resolved_schedule,
-                resident_optimizer=resident_optimizer,
                 pinned_frozen_parameter_bytes=pinned_frozen_parameter_bytes,
             )
 
+            # ------------------------------- 执行冻结主干 Bucket 锁页计划 -------------------------------
+
+            # 根据最终可用预算按 layer 执行顺序选择完整 bucket，并把命中的 pageable CPU storage 转为 pinned storage。
+            # 该步骤只改变冻结主干的 CPU 存储类型，不创建 GPU 参数，也不处理 optimizer 已分配的传输缓冲区。
             apply_pinned_host_parameter_plan(
+                # backbone_store 提供冻结 decoder 参数、连续 bucket 布局和实际 CPU storage。
                 backbone_store,
+                # resolved_schedule 提供最终层数，用于按 forward/backward 顺序设置 bucket pinning 优先级。
                 resolved_schedule=resolved_schedule,
+                # pinned_backbone_budget_bytes 是 CLI 配置与冻结主干真实体积取较小值后的锁页字节数。
                 pinned_backbone_budget_bytes=pinned_backbone_budget_bytes,
             )
 
@@ -2281,6 +2286,11 @@ def derive_schedule_from_resident_parameter_budget(
 ) -> TrainingScheduleConfig:
     """根据冻结主干真实 bucket 布局，把字节预算解析为最终 resident 调度。"""
 
+    # ------------------------------- 统计冻结主干 Bucket 规模 -------------------------------
+
+    # 本函数只解析训练过程中滚动进入 GPU 的冻结 decoder 主干。
+    # LoRA、embedding、lm_head 和 GUI 模块由 resident optimizer 管理，不占用这里计算的 bucket slot。
+
     # backbone_bucket_sizes_bytes 只统计冻结主干 bucket；resident 训练参数走独立常驻路径。
     backbone_bucket_sizes_bytes = [
         # bucket storage 使用 uint8，numel 直接等于该 bucket 的字节数。
@@ -2290,51 +2300,75 @@ def derive_schedule_from_resident_parameter_budget(
         if bucket.layer_indices
     ]
 
-    # 没有主干 bucket 说明加载来源错误。
+    # 没有主干 bucket 表示传入的 store 不包含任何可滚动执行的 decoder layer 参数。
     if not backbone_bucket_sizes_bytes:
+        # 此时无法推导 slot 容量或 checkpoint 重算窗口，必须在 runtime 初始化阶段直接失败。
         raise RuntimeError("Cannot derive training schedule: master store has no backbone parameter buckets")
 
     # largest_bucket_bytes 是统一 GPU slot/staging slot 至少需要容纳的最大单 bucket 字节数。
+    # 所有 slot 使用统一容量，因此必须以最大 bucket 为基准，较小 bucket 会占用同样一个 slot 编号。
     largest_bucket_bytes = max(backbone_bucket_sizes_bytes)
 
     # largest_layer_bytes 是参数量最大的单个 decoder layer 的冻结参数总字节数。
+    # 该值按 layer 内真实 tensor view 累加，用于校验至少一个 layer 的物理参数体积。
     largest_layer_bytes = _max_backbone_layer_window_bytes(backbone_store, layer_count=1)
+
+    # ------------------------------- 校验常驻字节预算下限 -------------------------------
 
     # 生产路径必须显式指定冻结主干最大常驻参数容量，不再允许 0/None 自动推导。
     if max_resident_parameter_bytes <= 0:
+        # 非正预算无法映射成任何可执行的 GPU resident slot。
         raise ValueError("max_resident_parameter_bytes must be positive")
 
-    # 至少需要容纳一个当前 layer 的全部 bucket，否则当前层本身无法执行。
+    # minimum_resident_window_bytes 同时覆盖“单个最大 bucket”和“单层真实参数体积”两个物理下限。
+    # 前者保证任意 bucket 能进入一个 slot，后者保证预算总字节数不小于最大 decoder layer。
     minimum_resident_window_bytes = max(largest_bucket_bytes, largest_layer_bytes)
 
-    # 用户设置的最大常驻容量小于最低需求。
+    # 用户设置的最大常驻容量低于任一物理下限时，当前层无法形成有效 resident 执行窗口。
     if max_resident_parameter_bytes < minimum_resident_window_bytes:
+        # 错误同时输出配置值和最低需求，便于直接调整 --max-resident-parameter-gb。
         raise RuntimeError(
             "max resident parameter budget is smaller than one resident parameter window: "
             f"budget={max_resident_parameter_bytes} required={minimum_resident_window_bytes}"
         )
 
+    # ------------------------------- 将字节预算换算为 Bucket Slot -------------------------------
+
     # 用最大 bucket 做保守换算，保证任意 resident slot 组合不超过用户预算。
+    # 向下整除会舍弃不足一个最大 bucket 的尾部预算，避免实际 bucket 组合越过配置上限。
     resident_bucket_slots = max(1, max_resident_parameter_bytes // largest_bucket_bytes)
 
-    # checkpoint segment 必须能容纳重算段内所有 bucket。
+    # largest_layer_bucket_count 是任意单个 decoder layer 最多跨越的独立 bucket 数。
+    # 一个 layer 只有在其全部 bucket 都已进入 GPU slot 后才能执行该层 forward/backward。
     largest_layer_bucket_count = _max_backbone_layer_bucket_count(backbone_store)
 
-    # max_checkpoint_layers_by_slots 是当前 resident slot 数能够完整覆盖的最大重算层数。
+    # ------------------------------- 约束 Checkpoint 重算跨度 -------------------------------
+
+    # 当前 resident slot 数能够完整覆盖的最大重算层数。
+    # 使用最分散单层的 bucket 数做保守整除，避免 checkpoint 窗口要求同时驻留超过 slot 容量的参数。
     max_checkpoint_layers_by_slots = max(1, resident_bucket_slots // largest_layer_bucket_count)
 
     # 最终 checkpoint 层数不超过用户配置，也不超过 slot 能力。
+    # 外层 max(1, ...) 保证生产调度至少以一层为重算和释放单位。
     resolved_checkpoint_recompute_layers = max(
         1,
         min(requested_schedule.checkpoint_recompute_layers, max_checkpoint_layers_by_slots),
     )
 
+    # ------------------------------- 构造最终生产 Schedule -------------------------------
+
     # 返回新的 schedule，保留 layer_types 和梯度累积配置。
+    # 只覆盖由真实 GPU 字节预算解析出的 resident_bucket_slots 和 checkpoint_recompute_layers。
     return TrainingScheduleConfig(
+        # num_layers 保持模型原始 decoder 层数。
         num_layers=requested_schedule.num_layers,
+        # resident_bucket_slots 是冻结主干 GPU 参数池最终分配的 slot 数。
         resident_bucket_slots=int(resident_bucket_slots),
+        # checkpoint_recompute_layers 是预算约束后的连续重算层宽度。
         checkpoint_recompute_layers=resolved_checkpoint_recompute_layers,
+        # gradient_accumulation_steps 与参数常驻预算无关，原样保留。
         gradient_accumulation_steps=requested_schedule.gradient_accumulation_steps,
+        # layer_types 保留各 decoder layer 的 full/linear attention 执行类型。
         layer_types=requested_schedule.layer_types,
     )
 
@@ -2416,19 +2450,9 @@ def _max_backbone_layer_bucket_count(backbone_store: CpuMasterParameterStore) ->
 def resolve_pinned_host_parameter_budget(
         backbone_store: CpuMasterParameterStore,
         *,
-        resolved_schedule: TrainingScheduleConfig,
-        resident_optimizer: "CpuResidentOptimizer",
         pinned_frozen_parameter_bytes: int,
 ) -> int:
-    """核算现有传输缓冲区，并返回可交给冻结参数 bucket pinning 的字节预算。"""
-
-    # resident 梯度/reload buffer 已由 optimizer 实际分配，直接读取真实 storage 字节数。
-    transfer_buffer_account = _pinned_transfer_buffer_account(
-        backbone_store,
-        resolved_schedule=resolved_schedule,
-        resident_optimizer=resident_optimizer,
-    )
-    transfer_buffer_bytes = transfer_buffer_account.total_bytes
+    """根据 CLI 配置和冻结主干真实体积，返回参数 bucket pinning 字节预算。"""
 
     # loaded_backbone_bytes 是当前冻结主干 CPU bucket store 的总字节数。
     loaded_backbone_bytes = sum(
@@ -2444,87 +2468,13 @@ def resolve_pinned_host_parameter_budget(
     pinned_backbone_budget_bytes = min(loaded_backbone_bytes, int(pinned_frozen_parameter_bytes))
 
     LOG.info(
-        "锁页内存预算 | 冻结参数配置：%.3f GiB | 冻结参数实际：%.3f GiB | "
-        "传输缓冲区：%.3f GiB",
+        "冻结参数锁页预算 | 配置：%.3f GiB | 实际：%.3f GiB",
         pinned_frozen_parameter_bytes / 1024 ** 3,
         pinned_backbone_budget_bytes / 1024 ** 3,
-        transfer_buffer_bytes / 1024 ** 3,
-    )
-
-    LOG.info(
-        "锁页传输缓冲区 | 主干 H2D：%.3f GiB | 常驻梯度：%.3f GiB | "
-        "常驻参数回载：%.3f GiB",
-        transfer_buffer_account.h2d_stage_bytes / 1024 ** 3,
-        transfer_buffer_account.resident_gradient_bytes / 1024 ** 3,
-        transfer_buffer_account.resident_reload_stage_bytes / 1024 ** 3,
     )
 
     # 返回真正交给冻结主干 bucket pinning 计划的字节预算。
     return pinned_backbone_budget_bytes
-
-
-@dataclass(frozen=True, slots=True)
-class _PinnedTransferBufferAccount:
-    # h2d_stage_bytes 是冻结主干 transfer pool 的 CPU H2D staging 规划字节数。
-    h2d_stage_bytes: int
-    # resident_gradient_bytes 是 resident optimizer 已实际分配的 CPU 梯度接收 buffer 字节数。
-    resident_gradient_bytes: int
-    # resident_reload_stage_bytes 是 resident optimizer 已实际分配的 CPU reload staging buffer 字节数。
-    resident_reload_stage_bytes: int
-
-    @property
-    def total_bytes(self) -> int:
-        # total_bytes 是实际分配或即将分配的 pinned transfer buffer 总量。
-        return int(
-            self.h2d_stage_bytes
-            + self.resident_gradient_bytes
-            + self.resident_reload_stage_bytes
-        )
-
-
-def _pinned_transfer_buffer_account(
-        backbone_store: CpuMasterParameterStore,
-        *,
-        resolved_schedule: TrainingScheduleConfig,
-        resident_optimizer: "CpuResidentOptimizer",
-) -> _PinnedTransferBufferAccount:
-    # backbone_bucket_sizes_bytes 按冻结主干 bucket 大小从大到小排序，用于计算统一 staging ring。
-    backbone_bucket_sizes_bytes = sorted(
-        (
-            backbone_store.bucket_storage(bucket.index).numel()
-            for bucket in backbone_store.bucket_layout.buckets
-            if bucket.layer_indices
-        ),
-        reverse=True,
-    )
-
-    # 生产路径必须存在冻结主干 bucket；没有 bucket 说明权重来源或 bucket layout 已损坏。
-    if not backbone_bucket_sizes_bytes:
-        raise RuntimeError("pinned transfer accounting requires frozen backbone parameter buckets")
-
-    # h2d_staging_slot_count 与 GPU resident bucket slots 固定 1:1。
-    h2d_staging_slot_count = estimate_resident_parameter_bucket_slots(resolved_schedule)
-
-    # transfer pool 实际分配统一槽宽 ring，因此总量严格等于最大 bucket 字节数乘 slot 数。
-    h2d_stage_bytes = max(backbone_bucket_sizes_bytes) * h2d_staging_slot_count
-
-    # resident_gradient_bytes 直接读取 optimizer 已创建的梯度 bucket storage 字节数。
-    resident_gradient_bytes = _tensor_storage_bytes(resident_optimizer.gradient_bucket_storages)
-
-    # resident_reload_stage_bytes 直接读取 optimizer 已创建的 reload staging bucket storage 字节数。
-    resident_reload_stage_bytes = _tensor_storage_bytes(resident_optimizer.reload_staging_bucket_storages)
-
-    # 返回三类真实/即将分配的 pinned transfer storage 明细。
-    return _PinnedTransferBufferAccount(
-        h2d_stage_bytes=int(h2d_stage_bytes),
-        resident_gradient_bytes=resident_gradient_bytes,
-        resident_reload_stage_bytes=resident_reload_stage_bytes,
-    )
-
-
-def _tensor_storage_bytes(storages: dict[int, torch.Tensor]) -> int:
-    # storages 的每个 value 是一个连续 bucket buffer；按真实 dtype 元素宽度统计实际分配字节数。
-    return int(sum(int(storage.numel()) * int(storage.element_size()) for storage in storages.values()))
 
 
 def apply_pinned_host_parameter_plan(

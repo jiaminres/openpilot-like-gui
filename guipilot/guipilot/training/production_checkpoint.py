@@ -185,7 +185,8 @@ def save_parameter_stores_hf_folder(
         shard_path = resolved_dir / shard_name
         # tensors 是当前 shard 要写入的 CPU contiguous tensor 字典。
         tensors = {
-            output_names[source_index]: sources[source_index][0].tensor(sources[source_index][1]).detach().cpu().contiguous()
+            output_names[source_index]: sources[source_index][0].tensor(
+                sources[source_index][1]).detach().cpu().contiguous()
             for source_index in source_indices
         }
         # 更新 weight_map。
@@ -283,37 +284,86 @@ def load_named_tensor_state_hf_folder(
         *,
         index_filename: str,
 ) -> dict[str, Any]:
+    # ------------------------------- 读取并校验 HF Shard 索引 -------------------------------
+
     # 目标 tensor 已由 runtime 分配；这里逐 shard 原位 copy，避免恢复时再持有一份完整 optimizer state。
+
+    # index_path 指向 artifact 目录内的 HF 风格 safetensors 索引文件。
     index_path = Path(model_dir) / index_filename
+
+    # payload 保存 metadata 和 tensor name -> shard filename 的 weight_map。
     payload = json.loads(index_path.read_text(encoding="utf-8"))
+
+    # weight_map 是恢复每个命名状态 tensor 时定位 shard 的唯一依据。
     weight_map = payload.get("weight_map")
+
     if not isinstance(weight_map, dict):
+        # 非对象 weight_map 无法建立稳定的 tensor 到 shard 映射。
         raise ValueError(f"{index_path}: weight_map must be an object")
+
+    # expected_names 是 runtime 已预分配并要求恢复的完整状态 tensor 名集合。
     expected_names = set(targets)
+
+    # actual_names 是 checkpoint 索引实际声明的完整 tensor 名集合。
     actual_names = set(str(name) for name in weight_map)
+
+    # 两组名字必须严格一一对应，禁止缺状态或把未知状态静默加载进当前 optimizer。
     if expected_names != actual_names:
+        # missing 记录 runtime 需要但 checkpoint 未提供的 tensor。
         missing = sorted(expected_names - actual_names)
+
+        # unexpected 记录 checkpoint 存在但当前 runtime 不认识的 tensor。
         unexpected = sorted(actual_names - expected_names)
+
+        # 名字不一致通常表示 LoRA 结构、参数布局或 checkpoint 版本不兼容。
         raise ValueError(f"optimizer state tensor names mismatch: missing={missing} unexpected={unexpected}")
 
+    # ------------------------------- 按 Shard 分组状态 Tensor -------------------------------
+
+    # names_by_shard 把 weight_map 反转为 shard filename -> tensor name list，确保每个 shard 只打开一次。
     names_by_shard: dict[str, list[str]] = {}
+
+    # 遍历索引内全部状态 tensor，按其所在 safetensors 文件归组。
     for name, shard_name in weight_map.items():
+        # setdefault 首次创建 shard 列表，随后按索引顺序追加同文件内的 tensor 名。
         names_by_shard.setdefault(str(shard_name), []).append(str(name))
+
+    # ------------------------------- 逐 Shard 原位恢复 -------------------------------
+
+    # 恢复只是状态赋值，不应创建 autograd graph。
     with torch.no_grad():
+        # 一次只打开一个 shard，限制恢复过程中的映射句柄和临时 tensor 峰值。
         for shard_name, shard_names in names_by_shard.items():
+            # safe_open 在 CPU 上按需读取当前 shard；退出 context 后立即释放文件映射和句柄。
             with safe_open(str(index_path.parent / shard_name), framework="pt", device="cpu") as handle:
+                # 逐 tensor 写入 runtime 已经拥有的目标 storage。
                 for name in shard_names:
+                    # target 是 optimizer/runtime 启动时预分配的最终状态 tensor。
                     target = targets[name]
+
+                    # source 是从当前 safetensors shard 读取的 CPU tensor。
                     source = handle.get_tensor(name)
+
+                    # shape 必须完全一致；禁止依靠广播或 reshape 掩盖 checkpoint 布局错误。
                     if tuple(source.shape) != tuple(target.shape):
                         raise ValueError(
                             f"optimizer state shape mismatch for {name}: "
                             f"source={tuple(source.shape)} target={tuple(target.shape)}"
                         )
+
+                    # source 转成目标 dtype 后原位 copy；target storage 不替换，因此其他 runtime 引用保持有效。
                     target.copy_(source.to(dtype=target.dtype, device="cpu"))
+
+    # ------------------------------- 返回索引 Metadata -------------------------------
+
+    # metadata 保存优化器配置、step 等调用方恢复训练进度所需的非 tensor 信息。
     metadata = payload.get("metadata", {})
+
     if not isinstance(metadata, dict):
+        # metadata 必须是键值对象，调用方才能按字段读取恢复信息。
         raise ValueError(f"{index_path}: metadata must be an object")
+
+    # 返回副本，避免调用方修改 json payload 内部对象。
     return dict(metadata)
 
 

@@ -1471,6 +1471,7 @@ def _pinning_layer_group(spec: ParameterSpec, preferred_rank: dict[int, int]) ->
     if int(spec.layer_index) in preferred_rank:
         # group=0 表示优先 pin。
         return 0
+
     # 其他主干 layer 居中排序。
     return 1
 

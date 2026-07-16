@@ -616,9 +616,11 @@ class CpuAdamWStateStore:
         # 没有连续 bucket storage 时无法对齐 m/v。
         if not self.parameter_store.bucket_storages:
             return False
+
         # bucket moment 需要所有 CPU master 参数都是 fp32。
-        return all(tensor.device.type == "cpu" and tensor.dtype == torch.float32 for tensor in
-                   self._parameter_tensors.values())
+        return all(tensor.device.type == "cpu" and
+                   tensor.dtype == torch.float32
+                   for tensor in self._parameter_tensors.values())
 
     def _allocate_bucket_moment_tensors(self) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
         # exp_avg/exp_avg_sq dict 仍按参数名暴露，但每个值是连续 bucket storage 的 view。

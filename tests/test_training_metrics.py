@@ -50,6 +50,19 @@ def test_training_metrics_jsonl_writer_appends(tmp_path):
   assert [record["step"] for record in load_training_metrics_jsonl(path)] == [1, 2]
 
 
+def test_training_metrics_writer_preserves_training_error_when_close_fails(tmp_path):
+  class FailingCloseWriter(TrainingMetricsJsonlWriter):
+    def close(self):
+      super().close()
+      raise RuntimeError("metrics close failed")
+
+  with pytest.raises(ValueError, match="primary training failure") as raised:
+    with FailingCloseWriter(tmp_path / "metrics.jsonl", append=False):
+      raise ValueError("primary training failure")
+
+  assert any("metrics close failed" in note for note in raised.value.__notes__)
+
+
 def test_training_metrics_rejects_invalid_records(tmp_path):
   path = tmp_path / "bad.jsonl"
   path.write_text('{"schema":"wrong","version":1,"step":1,"loss":1.0,"metrics":{}}\n', encoding="utf-8")

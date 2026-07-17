@@ -283,6 +283,7 @@ def load_named_tensor_state_hf_folder(
         targets: Mapping[str, torch.Tensor],
         *,
         index_filename: str,
+        expected_metadata: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     # ------------------------------- 读取并校验 HF Shard 索引 -------------------------------
 
@@ -293,6 +294,23 @@ def load_named_tensor_state_hf_folder(
 
     # payload 保存 metadata 和 tensor name -> shard filename 的 weight_map。
     payload = json.loads(index_path.read_text(encoding="utf-8"))
+
+    # metadata 保存优化器格式、版本和 step；必须在读取大型 shard 前完成兼容性预检。
+    metadata = payload.get("metadata", {})
+
+    if not isinstance(metadata, dict):
+        # metadata 必须是键值对象，调用方才能按字段读取恢复信息。
+        raise ValueError(f"{index_path}: metadata must be an object")
+
+    # expected_metadata 只声明调用方要求严格相等的协议字段，其余 metadata 原样返回。
+    if expected_metadata is not None:
+        for field_name, expected_value in expected_metadata.items():
+            actual_value = metadata.get(field_name)
+            if actual_value != expected_value:
+                raise ValueError(
+                    f"unsupported checkpoint metadata {field_name}: "
+                    f"actual={actual_value!r} expected={expected_value!r}"
+                )
 
     # weight_map 是恢复每个命名状态 tensor 时定位 shard 的唯一依据。
     weight_map = payload.get("weight_map")
@@ -323,8 +341,26 @@ def load_named_tensor_state_hf_folder(
     # names_by_shard 把 weight_map 反转为 shard filename -> tensor name list，确保每个 shard 只打开一次。
     names_by_shard: dict[str, list[str]] = {}
 
+    # artifact_root 是允许 shard 文件存在的目录边界，索引不能借助 .. 指向外部文件。
+    artifact_root = index_path.parent.resolve(strict=False)
+
+    # shard_paths 保存已规范化且通过目录边界检查的路径。
+    shard_paths: dict[str, Path] = {}
+
     # 遍历索引内全部状态 tensor，按其所在 safetensors 文件归组。
     for name, shard_name in weight_map.items():
+        # shard_path 允许 artifact 内子目录，但禁止绝对路径和越过 artifact_root 的相对路径。
+        shard_path = (artifact_root / str(shard_name)).resolve(strict=False)
+        try:
+            shard_path.relative_to(artifact_root)
+        except ValueError as error:
+            raise ValueError(
+                f"{index_path}: shard path escapes artifact directory: {shard_name!r}"
+            ) from error
+
+        # 同名 shard 的规范化路径只需保存一次。
+        shard_paths[str(shard_name)] = shard_path
+
         # setdefault 首次创建 shard 列表，随后按索引顺序追加同文件内的 tensor 名。
         names_by_shard.setdefault(str(shard_name), []).append(str(name))
 
@@ -335,7 +371,7 @@ def load_named_tensor_state_hf_folder(
         # 一次只打开一个 shard，限制恢复过程中的映射句柄和临时 tensor 峰值。
         for shard_name, shard_names in names_by_shard.items():
             # safe_open 在 CPU 上按需读取当前 shard；退出 context 后立即释放文件映射和句柄。
-            with safe_open(str(index_path.parent / shard_name), framework="pt", device="cpu") as handle:
+            with safe_open(str(shard_paths[shard_name]), framework="pt", device="cpu") as handle:
                 # 逐 tensor 写入 runtime 已经拥有的目标 storage。
                 for name in shard_names:
                     # target 是 optimizer/runtime 启动时预分配的最终状态 tensor。
@@ -355,13 +391,6 @@ def load_named_tensor_state_hf_folder(
                     target.copy_(source.to(dtype=target.dtype, device="cpu"))
 
     # ------------------------------- 返回索引 Metadata -------------------------------
-
-    # metadata 保存优化器配置、step 等调用方恢复训练进度所需的非 tensor 信息。
-    metadata = payload.get("metadata", {})
-
-    if not isinstance(metadata, dict):
-        # metadata 必须是键值对象，调用方才能按字段读取恢复信息。
-        raise ValueError(f"{index_path}: metadata must be an object")
 
     # 返回副本，避免调用方修改 json payload 内部对象。
     return dict(metadata)

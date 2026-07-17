@@ -65,9 +65,21 @@ class TrainingMetricsJsonlWriter:
         # 返回 writer 自身，调用方可以在 with 块里直接写 TrainingMetricsRecord。
         return self
 
-    def __exit__(self, exc_type, exc, tb) -> None:
-        # 无论训练是否异常退出，都释放 JSONL 文件句柄。
-        self.close()
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        del exc_type, tb
+
+        # 正常退出时关闭失败必须直接暴露，避免误报 metrics 已经完整落盘。
+        if exc is None:
+            self.close()
+            return False
+
+        try:
+            # 训练已经失败时仍尽力关闭句柄。
+            self.close()
+        except BaseException as cleanup_error:
+            # 文件清理错误作为附注保留，不能覆盖真正的训练/检查点异常。
+            exc.add_note(f"training metrics writer cleanup also failed: {cleanup_error}")
+        return False
 
     def write(self, record: TrainingMetricsRecord) -> None:
         # 写入前确认上下文已经打开，避免静默丢失训练指标。

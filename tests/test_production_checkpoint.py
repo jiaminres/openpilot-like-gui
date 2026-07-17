@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 
+import pytest
 import torch
 from torch import nn
 
@@ -163,6 +164,49 @@ def test_named_tensor_state_hf_folder_roundtrip(tmp_path):
   assert restored["memory_encoder.weight"].dtype == torch.bfloat16
   assert torch.equal(restored["memory_encoder.weight"].float(), torch.ones((2,), dtype=torch.float32))
   assert torch.equal(restored["memory_bridge.weight"].float(), torch.arange(3, dtype=torch.float32))
+
+
+def test_named_tensor_state_rejects_metadata_before_opening_shards(tmp_path):
+  model_dir = tmp_path / "resident"
+  index_path, shard_path = save_named_tensor_state_hf_folder(
+    model_dir,
+    {"weight": torch.ones((2,), dtype=torch.float32)},
+    index_filename="optimizer.safetensors.index.json",
+    shard_prefix="optimizer",
+    metadata={"optimizer_format": "old-format", "optimizer_version": 1},
+  )[:2]
+  del index_path
+  shard_path.write_bytes(b"corrupt shard that must not be opened")
+  target = torch.zeros((2,), dtype=torch.float32)
+
+  with pytest.raises(ValueError, match="optimizer_format"):
+    load_named_tensor_state_hf_folder(
+      model_dir,
+      {"weight": target},
+      index_filename="optimizer.safetensors.index.json",
+      expected_metadata={"optimizer_format": "current-format", "optimizer_version": 1},
+    )
+
+  assert torch.equal(target, torch.zeros_like(target))
+
+
+def test_named_tensor_state_rejects_shard_path_outside_artifact(tmp_path):
+  model_dir = tmp_path / "resident"
+  model_dir.mkdir()
+  (model_dir / "optimizer.safetensors.index.json").write_text(
+    json.dumps({
+      "metadata": {},
+      "weight_map": {"weight": "../outside.safetensors"},
+    }),
+    encoding="utf-8",
+  )
+
+  with pytest.raises(ValueError, match="escapes artifact directory"):
+    load_named_tensor_state_hf_folder(
+      model_dir,
+      {"weight": torch.zeros((2,), dtype=torch.float32)},
+      index_filename="optimizer.safetensors.index.json",
+    )
 
 
 def test_production_checkpoint_manifest_rejects_missing_or_partial_weights(tmp_path):

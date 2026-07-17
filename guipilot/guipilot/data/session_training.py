@@ -263,7 +263,7 @@ class SessionTrainingBuildConfig:
     # history_context_ratio 是截断时留给近端历史的上下文比例。
     history_context_ratio: float = DEFAULT_HISTORY_CONTEXT_RATIO
 
-    # history_turn_sample_ratio 控制非关键 observation/action turn 的抽样比例；关键 turn 始终完整保留。
+    # history_turn_sample_ratio 控制常态下非关键 turn 抽样；关键 turn 直接入栈，但 compact 时仍受历史比例限制。
     history_turn_sample_ratio: float = 1.0
 
     # include_history_visual_memory 控制历史 observation 是否带 openpilot_like 视觉 memory。
@@ -290,7 +290,7 @@ class SessionTrainingBuildConfig:
         if not (0.0 < self.history_context_ratio <= 1.0):
             # 0 会删除全部历史，>1 会超过总上下文预算。
             raise ValueError("history_context_ratio must be in (0, 1]")
-        # history_turn_sample_ratio 是非关键完整 turn 抽样比例；0 表示只保留关键历史，1 表示全部保留。
+        # history_turn_sample_ratio 是非关键 turn 抽样比例；0 表示常态候选只收关键历史，1 表示全部入栈。
         if not (0.0 <= self.history_turn_sample_ratio <= 1.0):
             # 负数或超过 1 都无法映射为稳定的历史 turn 抽样步长。
             raise ValueError("history_turn_sample_ratio must be in [0, 1]")
@@ -969,7 +969,7 @@ def load_qwen_tokenizer_for_gui(model_path: str | Path) -> TextTokenizer:
 class HistoryContextEntryKind(str, Enum):
     """流式历史上下文条目的语义类型。"""
 
-    # TURN 是真实 observation/action 历史；压缩时尽量保留近端和关键 turn，不能折叠成摘要。
+    # TURN 是真实 observation/action 历史；压缩时优先保留近端关键 turn，但所有条目都受严格比例限制。
     TURN = "turn"
 
     # TASK 是 user task 边界；压缩时可把已完成 task 折叠进 system 摘要，当前 task 仍作为 user message 保留。
@@ -1235,7 +1235,7 @@ def append_history_context_state(
     # task_text 包含 task 条目的自然语言内容；None 和显式空字符串必须可区分。
     update_text(entry.task_text)
 
-    # force_keep 使用单字节布尔值，绑定 compact 时是否必须保留该条目的语义。
+    # force_keep 使用单字节布尔值，绑定常态抽样和 compact 保留优先级，不代表可以突破历史预算。
     entry_hasher.update((1 if entry.force_keep else 0).to_bytes(1, byteorder="little"))
 
     # frame_index=None 编码为 -1；真实帧序号按有符号 8 字节写入。
@@ -1465,7 +1465,7 @@ def should_keep_history_turn(
         sample_stride: int | None,
         non_key_counter: int,
 ) -> tuple[bool, int]:
-    # 关键历史的 observation/action 必须完整保留，并重置后续非关键 turn 抽样计数。
+    # 关键历史在常态抽样阶段完整进入候选历史并重置计数；后续 compact 仍可按严格预算删除它。
     if force_keep:
         return True, 0
 
@@ -1800,7 +1800,7 @@ def build_session_training_samples(
                 and bool(turn.assistant_intent_text.strip())
         )
 
-        # keyframe 覆盖键鼠边缘、滚轮、task/intention 等语义边界；这些 turn 必须完整保留。
+        # keyframe 覆盖键鼠边缘、滚轮、task/intention 等语义边界；常态抽样时优先完整写入候选历史。
         force_keep_history = bool(marked_intention or turn.supervision_keyframe)
 
         # 非关键完整 turn 按持久比例抽样；鼠标按住期间的 buffer turn 也会按同一周期留下轨迹锚点。
@@ -2870,58 +2870,48 @@ def select_retained_history_entries(
             f"required={fixed_budget} available={max_context_tokens}"
         )
 
-    # max_history_tokens 是非关键历史的软比例目标；关键历史可以突破它，但不能突破总上下文硬上限。
+    # max_history_tokens 是 compact 后全部历史共同遵守的严格比例上限，关键历史也不能突破该预算。
     max_history_tokens = max(0, int(max_context_tokens * history_context_ratio))
 
     # hard_history_limit 是扣除固定部分后，历史在总上下文中真正可占用的硬上限。
     hard_history_limit = max(0, max_context_tokens - fixed_budget)
 
-    # force_keep_entries 是必须进入历史栈的关键历史，例如带真实 intention 的 assistant 输出及其前置 tool observation。
-    force_keep_entries = tuple(entry for entry in history_entries if entry.force_keep)
+    # available_history 同时受严格比例和固定上下文剩余空间约束，不再因 force_keep 条目增长而扩张。
+    available_history = min(hard_history_limit, max_history_tokens)
 
-    # force_keep_tokens 先占用历史预算，避免后续近端历史截断把远端关键历史挤掉。
-    force_keep_tokens = sum(len(entry.ids) for entry in force_keep_entries)
+    # retained_indices 记录最终保留的 history_entries 下标。
+    retained_indices: set[int] = set()
 
-    # 关键历史超过总上下文剩余空间时无法同时满足“必保留”和最大上下文约束。
-    if force_keep_tokens > hard_history_limit:
-        raise RuntimeError(
-            "Key history entries exceed the total context token budget: "
-            f"required={force_keep_tokens} available={hard_history_limit}"
-        )
+    # retained_tokens 统计当前已保留历史 token 数。
+    retained_tokens = 0
 
-    # available_history 通常遵守历史比例；关键历史更大时提升到关键历史实际大小，不再补非关键条目。
-    available_history = min(
-        hard_history_limit,
-        max(max_history_tokens, force_keep_tokens),
-    )
+    # compact 仍优先保留最近关键历史，但关键条目只享有优先级，不享有突破比例预算的永久保留权。
+    for retain_force_keep in (True, False):
+        # 每一优先级都从最近历史向更早历史扫描，使有限预算优先覆盖近端上下文。
+        for index in range(len(history_entries) - 1, -1, -1):
+            # 已在更高优先级阶段保留的条目无需重复处理。
+            if index in retained_indices:
+                continue
 
-    # retained_indices 记录最终保留的 history_entries 下标，先加入全部关键历史。
-    retained_indices = {index for index, entry in enumerate(history_entries) if entry.force_keep}
+            # entry 是当前候选历史条目。
+            entry = history_entries[index]
 
-    # retained_tokens 统计已保留历史 token 数，初始值为关键历史消耗。
-    retained_tokens = force_keep_tokens
+            # 当前阶段只处理对应 force_keep 优先级的条目。
+            if bool(entry.force_keep) != retain_force_keep:
+                continue
 
-    # 从最近历史向更早历史补充非关键历史，使用关键历史之外的剩余预算。
-    for index in range(len(history_entries) - 1, -1, -1):
-        if index in retained_indices:
-            # 关键历史已经保留，不重复计入预算。
-            continue
+            # entry_len 是当前历史条目的 token 数。
+            entry_len = len(entry.ids)
 
-        # entry 是当前候选非关键历史条目。
-        entry = history_entries[index]
+            # 加上该条会超过严格历史比例时直接删除；关键条目同样遵守该上限。
+            if retained_tokens + entry_len > available_history:
+                continue
 
-        # entry_len 是当前历史条目的 token 数。
-        entry_len = len(entry.ids)
+            # 记录当前条目，最终会按原始时间顺序恢复排列。
+            retained_indices.add(index)
 
-        # 加上该条会超出历史预算时跳过，继续尝试更早但可能更短的历史条目。
-        if retained_tokens + entry_len > available_history:
-            continue
-
-        # 记录当前非关键历史条目，最终会按时间顺序恢复排列。
-        retained_indices.add(index)
-
-        # 累计已保留 token 数。
-        retained_tokens += entry_len
+            # 累计已保留 token 数。
+            retained_tokens += entry_len
 
     # 按原始时间顺序恢复 retained entries，保证模型看到的上下文顺序仍然正确。
     return tuple(history_entries[index] for index in sorted(retained_indices))

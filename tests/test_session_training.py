@@ -2,7 +2,6 @@ import json
 from dataclasses import fields
 
 import numpy as np
-import pytest
 
 import guipilot.data.session_training as session_training_mod
 from guipilot.capture import GuiInputSnapshot, RecordingSessionWriter, load_recording_session
@@ -511,7 +510,7 @@ def test_session_training_history_ratio_applies_after_context_overflow(tmp_path)
   )
   late_sample = samples[-1]
 
-  # source_step=0 是任务边界关键帧，compact 后必须保留；普通旧 turn 会被累计压缩而不再独立出现。
+  # source_step=0 是任务边界关键帧，本例预算足够所以优先保留；普通旧 turn 不再独立出现。
   assert _subsequence(late_sample.context_ids, samples[0].target_ids)
   assert not _subsequence(late_sample.context_ids, samples[1].target_ids)
   assert _sample_history_frame_indices(late_sample) == (0, 9)
@@ -716,7 +715,7 @@ def test_session_training_truncation_keeps_far_key_history_before_recent_non_key
   assert context_ids == (1, 10_001, 10_005, 2)
 
 
-def test_session_training_key_history_can_exceed_soft_history_ratio():
+def test_session_training_key_history_obeys_strict_history_ratio():
   entries = (
     HistoryContextEntry(ids=(10, 11), force_keep=True),
     HistoryContextEntry(ids=(12, 13), force_keep=True),
@@ -731,20 +730,23 @@ def test_session_training_key_history_can_exceed_soft_history_ratio():
     history_context_ratio=0.25,
   )
 
-  assert retained_entries == entries[:2]
+  # 3-token 严格预算优先保留最近关键条目，再用剩余 1 token 保留最近非关键条目。
+  assert retained_entries == entries[1:]
 
 
-def test_session_training_key_history_cannot_exceed_total_context_budget():
+def test_session_training_oversized_key_history_is_dropped_during_compact():
   entries = (HistoryContextEntry(ids=(10, 11, 12), force_keep=True),)
 
-  with pytest.raises(RuntimeError, match="total context token budget"):
-    select_retained_history_entries(
-      base_context_ids=(1, 2),
-      history_entries=entries,
-      current_suffix_ids=(3, 4),
-      max_context_tokens=6,
-      history_context_ratio=1.0,
-    )
+  retained_entries = select_retained_history_entries(
+    base_context_ids=(1, 2),
+    history_entries=entries,
+    current_suffix_ids=(3, 4),
+    max_context_tokens=6,
+    history_context_ratio=1.0,
+  )
+
+  # 固定上下文只剩 2-token 历史空间，单条 3-token 关键历史不能突破预算。
+  assert retained_entries == ()
 
 
 def test_session_training_sample_does_not_store_expanded_context_ids(tmp_path):

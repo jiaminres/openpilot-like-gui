@@ -200,7 +200,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # supervision-policy 决定 session 中哪些帧/动作会成为监督样本。
     parser.add_argument("--supervision-policy", choices=SUPERVISION_POLICIES, default=SUPERVISION_POLICY_ALL)
 
-    # history-turn-sample-ratio 控制非关键完整历史 turn 抽样比例；关键 turn 始终保留并重置计数。
+    # history-turn-sample-ratio 控制常态下非关键 turn 抽样；关键 turn 直接入栈，但 compact 时仍受历史比例限制。
     parser.add_argument("--history-turn-sample-ratio", type=float, default=1.0)
 
     # target-epochs 是完整遍历 session 样本的目标轮数。

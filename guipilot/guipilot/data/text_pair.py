@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Sequence
+from typing import Sequence, cast
 
 import torch
 
@@ -408,16 +408,21 @@ def build_continuous_suffix_batch(batch: GuiTextPairBatch) -> GuiTextPairBatch:
 
 
 def build_continuous_prefix_replay_batch(batch: GuiTextPairBatch) -> GuiTextPairBatch:
+    # ------------------------------- 校验共享 Token Prefix 元数据 -------------------------------
     # continuous_prefix_lengths 必须存在。
     if not batch.continuous_prefix_lengths:
         # 没有 prefix 长度无法构造 replay batch。
         raise ValueError("batch is missing continuous_prefix_lengths")
+
     # prefix_len 是所有样本共享的 prefix token 数。
     prefix_len = int(batch.continuous_prefix_lengths[0])
+
     # replay prefix 必须非空。
     if prefix_len <= 0:
         # 0 长度 prefix 没有 replay 意义。
         raise ValueError("continuous prefix replay requires a nonzero prefix")
+
+    # ------------------------------- 校验 Batch 各行 Prefix 完全一致 -------------------------------
     # 校验所有行共享完全相同的 prefix。
     for batch_index, current_prefix_len in enumerate(batch.continuous_prefix_lengths):
         # 每行 prefix 长度必须一致。
@@ -426,26 +431,38 @@ def build_continuous_prefix_replay_batch(batch: GuiTextPairBatch) -> GuiTextPair
             raise ValueError("continuous prefix replay requires all samples to share the same prefix length")
         # non_pad_len 是该行有效 token 数。
         non_pad_len = int(batch.attention_mask[batch_index].sum().item())
+
         # prefix 不能超过该行有效 token。
         if prefix_len > non_pad_len:
             # 超出说明 length metadata 损坏。
             raise ValueError(f"continuous prefix length {prefix_len} exceeds non-padding length {non_pad_len}")
+
         # 每行 prefix token 必须与第 0 行完全相同，形状比较 [prefix_len]。
         if not torch.equal(batch.input_ids[batch_index, :prefix_len], batch.input_ids[0, :prefix_len]):
             # 不一致说明不能复用同一个 base cache。
             raise ValueError("continuous prefix replay requires identical prefix tokens across samples")
+
+    # ------------------------------- 排除当前 Qwen 原生视觉 Token -------------------------------
     # prefix_mm_token_type_ids 保存 prefix 内的多模态 token 类型。
-    prefix_mm_token_type_ids = None
+    prefix_mm_token_type_ids: torch.IntTensor | None = None
+
     # 如果存在 mm_token_type_ids，同步切出 prefix。
     if batch.mm_token_type_ids is not None:
         # prefix_mm_token_type_ids 形状为 [1, prefix_len]。
-        prefix_mm_token_type_ids = batch.mm_token_type_ids[:1, :prefix_len].contiguous()
+        prefix_mm_token_type_ids = cast(
+            torch.IntTensor,
+            batch.mm_token_type_ids[:1, :prefix_len].contiguous(),
+        )
+
         # prefix replay 不能包含当前 Qwen native image token。
         if int((prefix_mm_token_type_ids == 1).sum().item()) != 0:
             # 当前原生图像只能留在 suffix 训练阶段。
             raise ValueError("continuous prefix replay cannot contain current Qwen native image tokens")
+
+    # ------------------------------- 解析共享历史视觉 Prefix -------------------------------
     # batch_size 是原 batch 行数 B。
     batch_size = int(batch.input_ids.shape[0])
+
     # 优先使用显式 prefix 历史长度。
     if batch.continuous_prefix_history_lengths:
         # prefix_history_lengths 长度为 [B]。
@@ -456,38 +473,97 @@ def build_continuous_prefix_replay_batch(batch: GuiTextPairBatch) -> GuiTextPair
     else:
         # 没有 history_clips 时，prefix 历史长度为 0。
         prefix_history_lengths = tuple(0 for _index in range(batch_size))
+
+    # ------------------------------- 校验并切出首行共享历史 -------------------------------
     # 校验 safe commit metadata。
     _validate_continuous_safe_commit_metadata(batch)
+
     # 从历史视觉 batch 中只取第 0 行共享 prefix history。
     prefix_history = _slice_history_batch(
         batch,
+        # 完整 Replay 从全局历史 Slot 0 开始读取每一行的 Prefix History。
         start_lengths=tuple(0 for _index in range(batch_size)),
+
+        # slice_lengths 使用每行声明的共享 Prefix History Slot 数。
         slice_lengths=prefix_history_lengths,
+
+        # 共享 Prefix 只需要 Replay 第 0 行，避免复制其余样本的相同历史。
         first_row_only=True,
     )
+
+    # 张量切片在 torch 类型桩中返回通用 Tensor；cast 只收紧静态类型，不复制底层 Storage。
+    replay_input_ids = cast(torch.LongTensor, batch.input_ids[:1, :prefix_len].contiguous())
+
+    # full_like 保持源 labels 的 long dtype；cast 消除构造 GuiTextPairBatch 时的通用 Tensor 类型警告。
+    replay_labels = cast(
+        torch.LongTensor,
+        torch.full_like(batch.labels[:1, :prefix_len], IGNORE_INDEX),
+    )
+
+    # attention_mask 切片保持 long dtype 和连续内存布局，cast 同样不产生运行时转换。
+    replay_attention_mask = cast(
+        torch.LongTensor,
+        batch.attention_mask[:1, :prefix_len].contiguous(),
+    )
+
+    # ------------------------------- 构造单行 Prefix Replay Batch -------------------------------
     # 返回单行 replay batch；input_ids/labels/attention_mask 形状为 [1, prefix_len]。
     return GuiTextPairBatch(
-        input_ids=batch.input_ids[:1, :prefix_len].contiguous(),
-        labels=torch.full_like(batch.labels[:1, :prefix_len], IGNORE_INDEX),
-        attention_mask=batch.attention_mask[:1, :prefix_len].contiguous(),
+        # ------------------------------- Replay Token 张量 -------------------------------
+        # input_ids 只保留第 0 行的共享 Prefix，并转为连续内存布局。
+        input_ids=replay_input_ids,
+
+        # Detached Replay 不参与 Loss，全部 Label 使用 IGNORE_INDEX。
+        labels=replay_labels,
+
+        # attention_mask 与共享 Prefix 使用相同的单行切片。
+        attention_mask=replay_attention_mask,
+
+        # ------------------------------- Replay 文本长度元数据 -------------------------------
+        # Replay Batch 的全部 Token 都属于上下文，没有监督 Target。
         context_lengths=(prefix_len,),
         target_lengths=(0,),
         target_chunk_starts=(0,),
+
+        # ------------------------------- Openpilot 历史视觉输入 -------------------------------
+        # prefix_history 已裁成第 0 行共享历史，其 Clip 与帧序号保持同一 Slot 区间。
         history_clips=prefix_history[0],
         frame_indices=prefix_history[1],
+
+        # ------------------------------- 禁用当前 Qwen 原生视觉输入 -------------------------------
+        # 当前原生图像属于训练 Suffix，不能进入无梯度的 Prefix Replay。
         pixel_values=None,
         pixel_values_videos=None,
         image_grid_thw=None,
         video_grid_thw=None,
+
+        # Prefix 内若存在其他多模态类型标记，则保留其单行切片；原生图像类型已在前面拒绝。
         mm_token_type_ids=prefix_mm_token_type_ids,
+
+        # ------------------------------- 重建 Replay Continuous 坐标 -------------------------------
+        # 新 Batch 从本地 Token 0 开始执行，因此不再有已提交 Prefix。
         continuous_prefix_lengths=(0,),
+
+        # 原 Batch 的共享 Prefix 现在成为 Replay Batch 需要完整执行的 Suffix。
         continuous_suffix_lengths=(prefix_len,),
+
+        # Replay Batch 的全部 Token 都属于当前上下文 Suffix。
         current_context_suffix_lengths=(prefix_len,),
+
+        # 历史视觉坐标同样从 0 开始，全部共享历史归入 Replay Suffix。
         continuous_prefix_history_lengths=(0,),
         continuous_suffix_history_lengths=(prefix_history_lengths[0],),
+
+        # ------------------------------- Replay Safe Commit 边界 -------------------------------
+        # Replay 完成后允许把全部 Prefix Token 和对应历史 Slot 提交为 committed state。
         continuous_safe_commit_lengths=(prefix_len,),
         continuous_safe_commit_history_lengths=(prefix_history_lengths[0],),
+
+        # Replay 从历史 Slot 0 加载，没有省略旧视觉 Prefix。
         loaded_history_start_lengths=(0,),
+
+        # ------------------------------- 保留轨迹 Segment 身份 -------------------------------
+        # 单行 Replay 继承原 Batch 第 0 行 Segment ID，禁止跨 Session/Compact 段复用。
         continuous_segment_ids=(batch.continuous_segment_ids[0],) if batch.continuous_segment_ids else (),
     )
 

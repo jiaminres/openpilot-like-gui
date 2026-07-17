@@ -778,36 +778,84 @@ def run_qwen_lora_resident_training_loop(
             # ------------------ Continuous cache / KV prefix 准备 ------------------
             # continuous_cache_metrics 是写入 metrics JSONL 的 cache 统计字段。
             continuous_cache_metrics: dict[str, Any] = {
+                # ------------------------------- Cache 配置与输入规模 -------------------------------
+                # continuous_cache_adapter 标记本 step 使用项目的连续 KV Cache 训练路径。
                 "continuous_cache_adapter": True,
+
+                # continuous_cache_block_size_tokens 是每个 full-attention KV Block 的 Token 容量。
                 "continuous_cache_block_size_tokens": continuous_cache_block_size_tokens,
+
+                # full_batch_seq_len 是进入 Cache prepare 前 input_ids 的右侧补齐序列宽度。
                 "full_batch_seq_len": int(batch.input_ids.shape[1]),
+
+                # full_batch_nonpad_tokens 是整个 batch 在 prepare 前实际携带的非 Padding Token 总数。
                 "full_batch_nonpad_tokens": int(batch.attention_mask.sum().item()),
+
+                # ------------------------------- Prefix Replay 与复用状态 -------------------------------
+                # continuous_cache_prefix_replayed 表示本 step 是否重新前向计算共享 Prefix。
                 "continuous_cache_prefix_replayed": False,
+
+                # continuous_cache_prefix_reused 表示本 step 是否直接沿用已有 committed Prefix State。
                 "continuous_cache_prefix_reused": False,
+
+                # ------------------------------- Token 工作量统计 -------------------------------
+                # cache_replay_prefix_tokens 是 Replay 路径处理的完整共享 Prefix Token 数。
                 "cache_replay_prefix_tokens": 0,
+
+                # cache_delta_tokens 是已有 committed state 后新增并需要追加计算的 Prefix Token 数。
                 "cache_delta_tokens": 0,
+
+                # cache_train_suffix_tokens 是最终进入带梯度训练前向的 Suffix 序列宽度。
                 "cache_train_suffix_tokens": 0,
+
+                # ------------------------------- KV Cache 基址与工作区 -------------------------------
+                # cache_base_seq_len 是 Suffix 前向开始时 Cache Adapter 已持有的基础序列长度。
                 "cache_base_seq_len": 0,
+
+                # cache_working_kv_blocks 是当前 Suffix 前向临时占用的 full-attention KV Block 数量。
                 "cache_working_kv_blocks": 0,
+
+                # ------------------------------- Safe Commit 候选边界 -------------------------------
+                # cache_safe_commit_sample_index 是本 batch 中提供可提交边界的样本行下标。
                 "cache_safe_commit_sample_index": None,
+
+                # cache_safe_commit_total_tokens 是提交后新 reusable Prefix 的完整 Token 长度。
                 "cache_safe_commit_total_tokens": 0,
+
+                # cache_safe_commit_suffix_tokens 是需要从本轮 Suffix 捕获并追加到 Prefix 的 Token 数。
                 "cache_safe_commit_suffix_tokens": 0,
+
+                # cache_safe_commit_history_slots 是提交后 reusable Prefix 覆盖的历史视觉槽位总数。
                 "cache_safe_commit_history_slots": 0,
+
+                # cache_safe_commit_suffix_history_slots 是本轮 Suffix 新增并需要提交的历史视觉槽位数。
                 "cache_safe_commit_suffix_history_slots": 0,
+
+                # ------------------------------- 历史视觉加载范围 -------------------------------
+                # loaded_history_start_slots 是 committed Cache 已覆盖、因而从输入中省略的历史槽位数。
                 "loaded_history_start_slots": 0 if not batch.loaded_history_start_lengths else max(
                     int(value) for value in batch.loaded_history_start_lengths),
+
+                # loaded_history_slots 是本 step 实际装入 history_clips 的视觉槽位宽度。
                 "loaded_history_slots": 0 if batch.history_clips is None else int(
                     batch.history_clips.shape[1]),
+
+                # ------------------------------- Safe Commit 结果与失效状态 -------------------------------
+                # cache_safe_commit_applied 表示候选边界是否成功发布为下一步 reusable state。
                 "cache_safe_commit_applied": False,
+
+                # cache_committed_base_seq_len 是成功提交后 reusable state 的完整上下文长度。
                 "cache_committed_base_seq_len": 0,
+
+                # cache_kept_working_kv_blocks 是提交后从临时工作区保留给 reusable state 的 Block 数量。
                 "cache_kept_working_kv_blocks": 0,
+
+                # cache_skipped_reason 记录本 step 未捕获 Safe Commit 的显式原因。
                 "cache_skipped_reason": None,
+
+                # cache_invalidated_after_parameter_update 表示参数更新后是否主动丢弃旧 Cache State。
                 "cache_invalidated_after_parameter_update": False,
             }
-            # 生产路径始终使用 continuous cache；有非零 prefix 时准备/复用 committed prefix cache。
-            if not batch.continuous_prefix_lengths or int(batch.continuous_prefix_lengths[0]) <= 0:
-                raise RuntimeError("production session batch requires a nonzero continuous prefix")
-
             # cache prepare 返回后仍有元数据发布步骤；两者任一失败都必须立即释放 working KV block。
             try:
                 # continuous_cache_prepare 阶段可能 replay prefix 或复用 reusable_prefix_state。
@@ -917,6 +965,7 @@ def run_qwen_lora_resident_training_loop(
 
             # CUDA 路径尽力启动当前进程显存采样器；遥测不可用不能中断已经开始的生产训练。
             step_process_sampler: _CudaProcessMemorySampler | None = None
+
             if cuda_process_memory_sampling_enabled:
                 try:
                     step_process_sampler = _CudaProcessMemorySampler(
@@ -3792,57 +3841,81 @@ def prepare_qwen_session_continuous_cache_training_batch(
         reusable_prefix_state: _QwenReusableContinuousPrefixState | None = None,
         profiler: _TrainStepProfiler | None = None,
 ) -> _QwenPreparedContinuousCacheBatch:
+    # ------------------------------- 校验 Cache 容量配置 -------------------------------
     # cache block size 必须为正。
     if cache_block_size_tokens <= 0:
         # 0 token block 无法分配 KV cache。
         raise ValueError("cache_block_size_tokens must be positive")
+
     # context/suffix 预留来自完整 epoch batch 计划，必须为正。
     if cache_reserved_context_tokens <= 0:
         raise ValueError("cache_reserved_context_tokens must be positive")
+
     if cache_reserved_suffix_tokens <= 0:
         raise ValueError("cache_reserved_suffix_tokens must be positive")
+
     # cache_reserved_batch_size 覆盖本 epoch 真实 batch 计划中的最大行数。
     if cache_reserved_batch_size <= 0:
         raise ValueError("cache_reserved_batch_size must be positive")
+
+    # ------------------------------- 校验 Batch Continuous 元数据 -------------------------------
     # batch 必须有 continuous prefix 元数据。
     if not batch.continuous_prefix_lengths:
         # 否则无法构造 prefix cache。
         raise ValueError("batch is missing continuous_prefix_lengths")
+
     # batch 必须有 continuous suffix 元数据。
     if not batch.continuous_suffix_lengths:
         # 否则无法切训练 suffix。
         raise ValueError("batch is missing continuous_suffix_lengths")
+
     # batch_size 是完整 batch 行数 B。
     batch_size = int(batch.input_ids.shape[0])
+
     # continuous prefix/suffix 元数据必须逐行提供，缺行会让本地输入和全局 cache 坐标错位。
     if len(batch.continuous_prefix_lengths) != batch_size:
         raise ValueError("continuous_prefix_lengths must have one entry per sample")
+
     if len(batch.continuous_suffix_lengths) != batch_size:
         raise ValueError("continuous_suffix_lengths must have one entry per sample")
+
     # 首个 batch 可能因 segment 边界而较小，pool 仍必须覆盖后续最大 batch。
     if batch_size > cache_reserved_batch_size:
         raise ValueError(
             "batch size exceeds reserved continuous cache capacity: "
             f"batch={batch_size} reserved={cache_reserved_batch_size}"
         )
+
+    # ------------------------------- 校验共享 Prefix 与训练 Suffix 边界 -------------------------------
     # prefix_len 是共享 prefix token 数。
     prefix_len = int(batch.continuous_prefix_lengths[0])
+
     # prefix 必须非空。
     if prefix_len <= 0:
         # 0 prefix 无需 detached replay。
         raise ValueError("continuous session cache preparation requires a nonzero prefix")
+
     # 一个 continuous batch 只能绑定一个共享 prefix；逐行不同意味着 cycler 跨了 compact/session 边界。
     if any(int(length) != prefix_len for length in batch.continuous_prefix_lengths[1:]):
         raise ValueError("continuous batch rows must share the same prefix length")
+
     # 每行 suffix 必须非空。
     if any(int(length) <= 0 for length in batch.continuous_suffix_lengths):
         # 空 suffix 无训练内容。
         raise ValueError("continuous session cache preparation requires a nonzero suffix")
 
+    # ------------------------------- 解析层类型与 Safe Commit 边界 -------------------------------
     # layer_types 由 runtime 初始化时读取一次，后续 cache 构造复用同一层类型表。
     all_layer_types = tuple(str(layer_type) for layer_type in layer_types)
+
+    # expected_full_attention_layers 是需要完成 Safe Commit 捕获的 Full Attention 层总数。
+    expected_full_attention_layers = sum(
+        1 for layer_type in all_layer_types if layer_type == "full_attention"
+    )
+
     # reusable_prefix_state 若与当前 batch 前缀不匹配，会被置 None。
     reusable_prefix_state = _usable_reusable_prefix_state(reusable_prefix_state, batch)
+
     # 参数不更新的 step 才需要捕获可复用边界；更新步的旧权重 cache 必然会被清空。
     safe_commit_boundary = (
         _select_qwen_continuous_safe_commit_boundary(
@@ -3861,92 +3934,126 @@ def prepare_qwen_session_continuous_cache_training_batch(
         if allow_safe_commit
         else None
     )
+
+    # ------------------------------- 复用 Committed Prefix 的增量路径 -------------------------------
     # 如果 reusable prefix 可用，只 replay 新增 delta，不重放全部 prefix。
     if reusable_prefix_state is not None:
         # cycler 已按 committed token/history 起点构造 delta/suffix，prepare 层不再二次切分完整 batch。
         suffix_batch = batch
+
         # CUDA/SDPA 路径可能需要 padding 到算子对齐长度。
         if device.type == "cuda":
             # padding 只影响输入长度，labels padding 仍为 IGNORE_INDEX。
             suffix_batch = _pad_continuous_suffix_batch_for_sdpa_alignment(suffix_batch)
+
         # cache_suffix_len 是 suffix forward 的 token 长度。
         cache_suffix_len = int(suffix_batch.input_ids.shape[1])
-        # suffix_cache_build 一旦分配 working block，后续配置失败时必须把 block 归还给旧 committed pool。
-        suffix_cache_build: QwenContinuousCacheAdapterBuildResult | None = None
+
+        # ------------------------------- 复用路径分配 Suffix Working Cache -------------------------------
+        # 构造函数内部负责回滚自身分配失败；正常返回值始终是非空 BuildResult。
+        reused_suffix_cache_build = build_qwen_continuous_cache_adapter_from_committed_state(
+            committed_state=reusable_prefix_state.committed_state,
+            layer_types=all_layer_types,
+            suffix_token_count=cache_suffix_len,
+            batch_size=batch_size,
+            # 训练只会发布已完成 safe-boundary 捕获的 block，未提交表会在 finally 直接释放。
+            zero_initialize_working_blocks=False,
+        )
+
+        # BuildResult 已成功取得；后续捕获配置失败时由当前函数归还其 Working Block。
         try:
-            # 从已有 committed_state 构造 suffix cache adapter。
-            suffix_cache_build = build_qwen_continuous_cache_adapter_from_committed_state(
-                committed_state=reusable_prefix_state.committed_state,
-                layer_types=all_layer_types,
-                suffix_token_count=cache_suffix_len,
-                batch_size=batch_size,
-                # 训练只会发布已完成 safe-boundary 捕获的 block，未提交表会在 finally 直接释放。
-                zero_initialize_working_blocks=False,
-            )
             # 配置 safe boundary 捕获元数据。
             _configure_qwen_safe_boundary_capture(
-                suffix_cache_build,
+                reused_suffix_cache_build,
                 safe_commit_boundary=safe_commit_boundary,
-                expected_full_attention_layers=sum(
-                    1 for layer_type in all_layer_types if layer_type == "full_attention"
-                ),
+                expected_full_attention_layers=expected_full_attention_layers,
             )
         except BaseException:
-            if suffix_cache_build is not None:
-                try:
-                    # adapter 尚未交给调用方，所有新分配的 suffix working block 都可直接释放。
-                    _release_qwen_suffix_working_blocks(suffix_cache_build)
-                except BaseException as cleanup_error:
-                    # 保留 cache 构造原始异常；释放故障作为附加诊断写入日志。
-                    LOG.error(
-                        "复用 Prefix 构造 Cache 失败后释放 Working Block 异常 | 错误：%s",
-                        cleanup_error,
-                        exc_info=(type(cleanup_error), cleanup_error, cleanup_error.__traceback__),
-                    )
+            # reused_suffix_cache_build 尚未转交调用方，异常时仍由当前函数负责释放。
+            try:
+                # adapter 尚未交给调用方，所有新分配的 suffix working block 都可直接释放。
+                _release_qwen_suffix_working_blocks(reused_suffix_cache_build)
+            except BaseException as cleanup_error:
+                # 保留 cache 构造原始异常；释放故障作为附加诊断写入日志。
+                LOG.error(
+                    "复用 Prefix 构造 Cache 失败后释放 Working Block 异常 | 错误：%s",
+                    cleanup_error,
+                    exc_info=(type(cleanup_error), cleanup_error, cleanup_error.__traceback__),
+                )
             raise
 
-        # try 成功后 suffix_cache_build 必定已经构造完成。
-        if suffix_cache_build is None:
-            raise RuntimeError("continuous cache adapter build unexpectedly returned no result")
+        # ------------------------------- 发布复用路径 Prepared Batch -------------------------------
         # 返回复用 prefix 的 prepared batch。
         return _QwenPreparedContinuousCacheBatch(
+            # 复用路径没有执行 Detached Replay。
             replay=None,
+
+            # suffix_batch 只包含 committed Prefix 后的 Delta 和本轮训练 Suffix。
             suffix_batch=suffix_batch,
-            suffix_cache_build=suffix_cache_build,
+
+            # reused_suffix_cache_build 持有本轮 Suffix 前向使用的 Cache Adapter 和 Working Block。
+            suffix_cache_build=reused_suffix_cache_build,
+
+            # committed_prefix_state 继续引用调用方传入的稳定 Prefix Cache。
             committed_prefix_state=reusable_prefix_state.committed_state,
+
+            # prefix_token_count 是当前 Batch 要达到的完整共享 Prefix 长度。
             prefix_token_count=prefix_len,
+
+            # delta_token_count 是旧 committed Prefix 到当前共享 Prefix 之间的新增 Token 数。
             delta_token_count=prefix_len - reusable_prefix_state.committed_state.context_token_count,
+
+            # prefix_reused=True 告诉训练循环本轮没有完整 Replay Prefix。
             prefix_reused=True,
+
+            # safe_commit_boundary 描述本轮训练后可继续提交的新 Prefix 边界。
             safe_commit_boundary=safe_commit_boundary,
         )
 
+    # ------------------------------- 无可复用 Prefix 的完整 Replay 路径 -------------------------------
     # 没有 reusable prefix 时，构造 prefix replay batch。
     prefix_replay_batch = build_continuous_prefix_replay_batch(batch)
+
     # 构造完整 suffix batch。
     suffix_batch = build_continuous_suffix_batch(batch)
+
     # CUDA 路径对 suffix batch 做 SDPA 对齐 padding。
     if device.type == "cuda":
         # padding token 不参与 loss。
         suffix_batch = _pad_continuous_suffix_batch_for_sdpa_alignment(suffix_batch)
+
     # cache_suffix_len 是 suffix forward token 长度。
     cache_suffix_len = int(suffix_batch.input_ids.shape[1])
+
+    # ------------------------------- 规划 Replay 与 Suffix KV Block 容量 -------------------------------
     # suffix_full_kv_blocks 按整轮真实 batch 中“补齐后的最大 suffix”预留，不能只按首批长度决定容量。
     reserved_suffix_tokens = int(cache_reserved_suffix_tokens)
+
     if device.type == "cuda":
         # 后续任意 batch 都会补到相同 alignment；容量规划也必须包含最多 alignment-1 个 padding token。
         reserved_suffix_tokens += (-reserved_suffix_tokens) % CONTINUOUS_SUFFIX_ALIGNMENT_TOKENS
+
+    # 实际首批 Suffix 比预估上限更长时，以真实长度为准，避免 KV Pool 容量不足。
     reserved_suffix_tokens = max(reserved_suffix_tokens, cache_suffix_len)
+
+    # suffix_full_kv_blocks 是单个 Batch 行可能使用的最大 Suffix KV Block 数。
     suffix_full_kv_blocks = (reserved_suffix_tokens + cache_block_size_tokens - 1) // cache_block_size_tokens
+
     # replay_full_kv_blocks 是 prefix replay committed KV 所需 block 数。
     replay_full_kv_blocks = (
-                                    int(prefix_replay_batch.input_ids.shape[1]) + cache_block_size_tokens - 1
-                            ) // cache_block_size_tokens
+        int(prefix_replay_batch.input_ids.shape[1]) + cache_block_size_tokens - 1
+    ) // cache_block_size_tokens
+
     # reserved_context_blocks 覆盖 committed prefix 从当前长度增长到最大上下文所需的额外 block。
     reserved_context_tokens = max(int(cache_reserved_context_tokens), int(batch.input_ids.shape[1]))
+
+    # 从总上下文容量中扣除当前 Replay 已占 Block，剩余部分作为后续 Safe Commit 增长空间。
     reserved_context_blocks = max(
         0,
         (reserved_context_tokens + cache_block_size_tokens - 1) // cache_block_size_tokens - replay_full_kv_blocks,
     )
+
+    # ------------------------------- Detached Replay 共享 Prefix -------------------------------
     # detached replay 将 prefix 前向写入 committed cache，不保留训练图。
     replay = run_qwen_detached_replay_to_cache(
         model=model,
@@ -3965,8 +4072,10 @@ def prepare_qwen_session_continuous_cache_training_batch(
         profiler=profiler,
     )
 
+    # ------------------------------- Replay 路径构造 Suffix Cache -------------------------------
     # replay 成功后 committed block 的所有权暂时仍在本函数；只有 prepared result 返回后才转交给调用方。
-    suffix_cache_build: QwenContinuousCacheAdapterBuildResult | None = None
+    replay_suffix_cache_for_cleanup: QwenContinuousCacheAdapterBuildResult | None = None
+
     try:
         # replay 后的 context 长度必须等于 prefix_len。
         if replay.context_token_count != prefix_len:
@@ -3977,7 +4086,7 @@ def prepare_qwen_session_continuous_cache_training_batch(
             )
 
         # 从 replay committed state 构造 suffix cache adapter。
-        suffix_cache_build = build_qwen_continuous_cache_adapter_from_committed_state(
+        replay_suffix_cache_build = build_qwen_continuous_cache_adapter_from_committed_state(
             committed_state=replay.committed_state,
             layer_types=all_layer_types,
             suffix_token_count=cache_suffix_len,
@@ -3985,33 +4094,54 @@ def prepare_qwen_session_continuous_cache_training_batch(
             # 训练只会发布已完成 safe-boundary 捕获的 block，未提交表会在 finally 直接释放。
             zero_initialize_working_blocks=False,
         )
+
+        # 保存清理引用；从这里到 Prepared Batch 发布前发生异常时必须归还 Working Block。
+        replay_suffix_cache_for_cleanup = replay_suffix_cache_build
+
         # 配置 safe boundary 捕获。
         _configure_qwen_safe_boundary_capture(
-            suffix_cache_build,
+            replay_suffix_cache_build,
             safe_commit_boundary=safe_commit_boundary,
-            expected_full_attention_layers=sum(
-                1 for layer_type in all_layer_types if layer_type == "full_attention"
-            ),
+            expected_full_attention_layers=expected_full_attention_layers,
         )
 
+        # ------------------------------- 发布 Replay 路径 Prepared Batch -------------------------------
         # prepared result 构造成功后，replay committed block 和 suffix working block 一并转交给调用方。
         return _QwenPreparedContinuousCacheBatch(
+            # replay 保存本次 Detached Replay 结果及其 committed Prefix State。
             replay=replay,
+
+            # suffix_batch 是 Replay Prefix 后真正执行带梯度前向的输入。
             suffix_batch=suffix_batch,
-            suffix_cache_build=suffix_cache_build,
+
+            # replay_suffix_cache_build 持有本轮 Suffix Cache Adapter 与 Working Block。
+            suffix_cache_build=replay_suffix_cache_build,
+
+            # committed_prefix_state 由本轮 Replay 新建，返回后所有权转交训练循环。
             committed_prefix_state=replay.committed_state,
+
+            # 完整 Replay 覆盖当前全部 Prefix Token。
             prefix_token_count=prefix_len,
+
+            # 没有旧 State 时，整个 Prefix 都计作本轮 Delta 工作量。
             delta_token_count=prefix_len,
+
+            # prefix_reused=False 标记本轮执行了完整 Detached Replay。
             prefix_reused=False,
+
+            # safe_commit_boundary 描述 Suffix 前向后可发布的下一版 Prefix。
             safe_commit_boundary=safe_commit_boundary,
         )
     except BaseException as primary_error:
+        # ------------------------------- Replay 路径异常回滚 -------------------------------
+        # cleanup_errors 收集释放失败，主异常仍保持为最终抛出的根因。
         cleanup_errors: list[BaseException] = []
 
-        if suffix_cache_build is not None:
+        # Suffix Working Block 尚未发布时由当前函数负责归还。
+        if replay_suffix_cache_for_cleanup is not None:
             try:
                 # prepared batch 尚未发布，suffix working block 不属于任何可复用 state。
-                _release_qwen_suffix_working_blocks(suffix_cache_build)
+                _release_qwen_suffix_working_blocks(replay_suffix_cache_for_cleanup)
             except BaseException as cleanup_error:
                 cleanup_errors.append(cleanup_error)
 
@@ -4021,8 +4151,11 @@ def prepare_qwen_session_continuous_cache_training_batch(
         except BaseException as cleanup_error:
             cleanup_errors.append(cleanup_error)
 
+        # 清理异常作为附加说明挂到主异常上，避免丢失真正失败位置。
         for cleanup_error in cleanup_errors:
             primary_error.add_note(f"replay cache cleanup also failed: {cleanup_error}")
+
+        # 保留原始 traceback 继续向训练循环传播。
         raise
 
 
@@ -4249,28 +4382,47 @@ def _continuous_prefix_history_lengths(batch: GuiTextPairBatch) -> tuple[int, ..
 def _loaded_history_start_lengths(batch: GuiTextPairBatch) -> tuple[int, ...]:
     # batch_size 是输入行数 B。
     batch_size = int(batch.input_ids.shape[0])
+
     # 优先使用显式加载起点。
     if batch.loaded_history_start_lengths:
+
         # 长度必须每行一个。
         if len(batch.loaded_history_start_lengths) != batch_size:
             # 不一致会导致全局/局部 history 坐标错位。
             raise ValueError("loaded_history_start_lengths must have one entry per sample")
+
         # 返回 int tuple。
         return tuple(int(length) for length in batch.loaded_history_start_lengths)
+
     # 默认从全局 history 0 开始加载。
     return tuple(0 for _index in range(batch_size))
 
 
 def _continuous_segment_id(batch: GuiTextPairBatch) -> int:
     # continuous segment identity 必须逐行提供，生产 cache 不能依赖 token 相等推断会话身份。
+
+    # batch_size 读取 input_ids 的行数，作为 Segment 元数据必须覆盖的样本数量。
     batch_size = int(batch.input_ids.shape[0])
+
+    # continuous_segment_ids 必须与 batch 每一行一一对应，不能缺少或多出轨迹身份。
     if len(batch.continuous_segment_ids) != batch_size:
+        # 行数不一致时无法判断哪些样本能够共享 committed cache，直接拒绝该 batch。
         raise ValueError("continuous_segment_ids must have one entry per sample")
+
+    # segment_id 以第 0 行作为当前 batch 的共享 Segment 身份基准。
     segment_id = int(batch.continuous_segment_ids[0])
+
+    # Segment ID 使用非负整数表示 session、compact 段和 epoch generation 的组合身份。
     if segment_id < 0:
+        # 负值不属于生产 Segment 编号空间，通常表示上游元数据未正确初始化。
         raise ValueError("continuous_segment_ids cannot contain negative values")
+
+    # 逐行比较剩余 Segment ID，确保整个 batch 都位于同一条可连续复用的轨迹段中。
     if any(int(value) != segment_id for value in batch.continuous_segment_ids[1:]):
+        # 混合不同 session、compact 段或 epoch 的样本会导致 KV/history cache 错位。
         raise ValueError("continuous batch cannot mix session/compact segments")
+
+    # 全部检查通过后返回唯一 Segment ID，供 reusable prefix state 绑定和比对。
     return segment_id
 
 
@@ -5501,8 +5653,10 @@ def cycler_batch_for_training_step(
 
     # candidate_loaded_prefix_counts 逐行计算本地 input 中实际省略了多少个完整坐标系 prefix token。
     candidate_loaded_prefix_counts = tuple(
+
         # 完整 prefix+suffix 长度减去 attention_mask 中实际 token 数，等于本行没有装入 input_ids 的 prefix 长度。
         int(prefix_length) + int(suffix_length) - int(mask_row.sum().item())
+
         # 三组 metadata 必须逐行对齐；strict=True 会在 batch 内长度不一致时直接失败。
         for prefix_length, suffix_length, mask_row in zip(
             # continuous_prefix_lengths 使用完整 session 坐标，记录每行共享 prefix 总长度。
@@ -5534,10 +5688,10 @@ def cycler_batch_for_training_step(
     # candidate_is_full_replay 只有在 token prefix 和视觉 history 两部分都没有省略时才成立。
     candidate_is_full_replay = (
         # 每行 loaded prefix 都为 0，表示 input_ids 已包含完整 prefix。
-        all(count == 0 for count in candidate_loaded_prefix_counts)
+            all(count == 0 for count in candidate_loaded_prefix_counts)
 
-        # 每行 history start 都为 0，表示历史视觉也从头加载。
-        and all(start == 0 for start in candidate_loaded_history_starts)
+            # 每行 history start 都为 0，表示历史视觉也从头加载。
+            and all(start == 0 for start in candidate_loaded_history_starts)
     )
 
     # segment/epoch 边界可能让 cycler 主动构造完整 batch，此时原 candidate 已满足 replay 要求。

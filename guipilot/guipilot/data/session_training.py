@@ -417,10 +417,12 @@ class SessionTrainingBatchCycler:
 
         # 每个 batch 以首样本的 committed prefix 为共享起点，逐行计算需要私有执行的 context+target token 数。
         self._max_continuous_suffix_tokens = max(
+
             # 完整 context 加 target，再减去本 batch 可复用的共享 prefix，得到该行真实 suffix 长度。
             session_sample_context_token_count(self.samples[index])
             + len(self.samples[index].target_ids)
             - int(self.samples[indices[0]].continuous_prefix_token_count)
+
             # 遍历真实 epoch batch 计划，而不是假设固定 batch size 或跨 segment 合批。
             for indices in self._epoch_batches
             for index in indices
@@ -786,47 +788,99 @@ class SessionTrainingBatchCycler:
         if not self._last_sample_indices:
             # 返回空 dict，调用方可以直接 merge。
             return {}
+
         # metrics 以第一个样本作为主样本，保持单样本 GUI 显示兼容。
         sample = self.samples[self._last_sample_indices[0]]
+
         # turn 保存该样本对应的 session/step/时间等元数据。
         turn = sample.turn
+
         # metrics 保存当前 batch 的进度、训练有效性和 continuous batch 长度信息。
         metrics = {
+            # ------------------------------- 主样本与全局序列定位 -------------------------------
+            # sample_index 是主样本在 cycler.samples 中的下标。
             "sample_index": int(self._last_sample_indices[0]),
+
+            # sequence_index 是主样本在所有已拼接 session transition 中的全局顺序。
             "sequence_index": int(turn.sequence_index),
+
+            # ------------------------------- Session 与 Transition 定位 -------------------------------
+            # session_index 是当前录制会话在本次训练数据集中的顺序。
             "session_index": int(turn.session_index),
+
+            # session_id 是录制器写入的稳定会话标识。
             "session_id": turn.session_id,
+
+            # source_step/target_step 标识当前监督 transition 的起点帧和目标帧。
             "source_step": int(turn.source_step),
             "target_step": int(turn.target_step),
+
+            # ------------------------------- 时间轴信息 -------------------------------
+            # timestamp_ms 是 source step 在原始 session 内的时间戳。
             "timestamp_ms": int(turn.timestamp_ms),
+
+            # sequence_position_ms 是多个 turn 按顺序拼接后的训练时间轴位置。
             "sequence_position_ms": int(turn.sequence_position_ms),
+
+            # dt_ms 是 source step 到 target step 的实际时间间隔。
             "dt_ms": int(turn.dt_ms),
+
+            # ------------------------------- 监督与训练状态 -------------------------------
+            # loss_enabled 表示主样本 target token 是否真正参与 loss。
             "loss_enabled": bool(turn.loss_enabled),
+
+            # training_mode 保存录制标注决定的 include/exclude 等训练模式。
             "training_mode": turn.training_mode.mode,
+
+            # supervision_keyframe/reason 描述该 transition 是否为关键监督边界及其原因。
             "supervision_keyframe": bool(turn.supervision_keyframe),
             "supervision_reason": turn.supervision_reason,
+
+            # ------------------------------- Continuous Cache 长度 -------------------------------
+            # continuous_prefix_tokens 是当前样本可作为稳定共享前缀提交的 token 数。
             "continuous_prefix_tokens": int(sample.continuous_prefix_token_count),
+
+            # current_context_suffix_tokens 是当前 observation 和 assistant 起始部分的 token 数。
             "current_context_suffix_tokens": int(sample.current_context_suffix_token_count),
+
+            # continuous_suffix_tokens 是共享前缀后需要为当前样本执行的完整 suffix token 数。
             "continuous_suffix_tokens": int(sample.continuous_suffix_token_count),
         }
+
         # 多样本 batch 额外输出每个样本的关键字段序列。
         if len(self._last_sample_indices) > 1:
             # update 保留单样本字段，同时补充 batch 级 tuple。
             metrics.update(
                 {
+                    # ------------------------------- Batch 样本与序列定位 -------------------------------
+                    # sample_indices 按 batch 行顺序记录每个样本在 cycler.samples 中的下标。
                     "sample_indices": tuple(int(index) for index in self._last_sample_indices),
+
+                    # sequence_indices 按相同行顺序记录每个样本的全局 transition 序号。
                     "sequence_indices": tuple(
                         int(self.samples[index].turn.sequence_index) for index in self._last_sample_indices),
+
+                    # ------------------------------- Batch 时间轴信息 -------------------------------
+                    # sequence_position_ms_values 保存每行样本在拼接训练时间轴中的位置。
                     "sequence_position_ms_values": tuple(
                         int(self.samples[index].turn.sequence_position_ms) for index in self._last_sample_indices),
+
+                    # ------------------------------- Batch 监督状态 -------------------------------
+                    # loss_enabled_values 标识每行 target 是否参与当前 batch 的 loss。
                     "loss_enabled_values": tuple(
                         bool(self.samples[index].turn.loss_enabled) for index in self._last_sample_indices),
+
+                    # supervision_reason_values 保存每行成为关键帧或普通 buffer 的原因。
                     "supervision_reason_values": tuple(
                         self.samples[index].turn.supervision_reason for index in self._last_sample_indices),
+
+                    # ------------------------------- Batch Continuous Suffix -------------------------------
+                    # continuous_suffix_tokens_values 保存每行共享前缀后的实际执行长度。
                     "continuous_suffix_tokens_values": tuple(
                         int(self.samples[index].continuous_suffix_token_count) for index in self._last_sample_indices),
                 }
             )
+
         # 返回可 JSON 化的指标 dict。
         return metrics
 

@@ -243,6 +243,39 @@ def test_full_attention_kv_block_pool_allocates_private_blocks_and_views():
   assert pool.free_block_count == 4
 
 
+def test_full_attention_working_block_can_skip_redundant_clear_before_write():
+  pool = FullAttentionKVBlockPool(
+    FullAttentionKVCacheSpec(
+      layer_count=1,
+      block_count=1,
+      block_size_tokens=2,
+      kv_heads=1,
+      head_dim=2,
+      dtype=torch.float32,
+      device="cpu",
+    )
+  )
+  pool.keys.fill_(7.0)
+  pool.values.fill_(8.0)
+
+  blocks = pool.allocate(1, zero_initialize=False)
+
+  assert torch.equal(pool.keys[0, 0], torch.full((2, 1, 2), 7.0))
+  assert torch.equal(pool.values[0, 0], torch.full((2, 1, 2), 8.0))
+
+  pool.write_sequence(
+    layer_index=0,
+    block_table=blocks,
+    key_states=torch.ones((1, 1, 2)),
+    value_states=torch.full((1, 1, 2), 2.0),
+  )
+
+  assert torch.equal(pool.keys[0, 0, 0], torch.ones((1, 2)))
+  assert torch.equal(pool.values[0, 0, 0], torch.full((1, 2), 2.0))
+  assert torch.equal(pool.keys[0, 0, 1], torch.zeros((1, 2)))
+  assert torch.equal(pool.values[0, 0, 1], torch.zeros((1, 2)))
+
+
 def test_full_attention_kv_block_pool_writes_sequence_through_sample_working_blocks():
   base = BaseKVState(state_id="base-0", context_token_count=4)
   plan = build_continuous_batch_plan(
@@ -284,6 +317,78 @@ def test_full_attention_kv_block_pool_writes_sequence_through_sample_working_blo
   assert torch.equal(keys, key_states)
   assert torch.equal(values, value_states)
   assert torch.equal(pool.keys[0, sample.full_kv_working_block_table[-1], 1], torch.zeros((2, 3)))
+
+
+def test_full_attention_kv_block_pool_writes_noncontiguous_token_major_views():
+  pool = FullAttentionKVBlockPool(
+    FullAttentionKVCacheSpec(
+      layer_count=1,
+      block_count=2,
+      block_size_tokens=3,
+      kv_heads=2,
+      head_dim=4,
+      dtype=torch.float32,
+      device="cpu",
+    )
+  )
+  blocks = pool.allocate(2)
+  head_major_keys = torch.arange(2 * 5 * 4, dtype=torch.float32).reshape(2, 5, 4)
+  head_major_values = head_major_keys + 100
+  key_states = head_major_keys.permute(1, 0, 2)
+  value_states = head_major_values.permute(1, 0, 2)
+
+  assert not key_states.is_contiguous()
+  assert not value_states.is_contiguous()
+
+  pool.write_sequence(
+    layer_index=0,
+    block_table=blocks,
+    key_states=key_states,
+    value_states=value_states,
+  )
+  stored_keys, stored_values = pool.read_sequence(
+    layer_index=0,
+    block_table=blocks,
+    token_count=5,
+  )
+
+  assert torch.equal(stored_keys, key_states)
+  assert torch.equal(stored_values, value_states)
+
+
+def test_full_attention_kv_block_pool_reads_contiguous_blocks_without_prefix_copy():
+  pool = FullAttentionKVBlockPool(
+    FullAttentionKVCacheSpec(
+      layer_count=1,
+      block_count=2,
+      block_size_tokens=4,
+      kv_heads=1,
+      head_dim=2,
+      dtype=torch.float32,
+      device="cpu",
+    )
+  )
+  blocks = pool.allocate(2)
+  key_states = torch.arange(16, dtype=torch.float32).reshape(8, 1, 2)
+  value_states = key_states + 100
+  pool.write_sequence(
+    layer_index=0,
+    block_table=blocks,
+    key_states=key_states,
+    value_states=value_states,
+  )
+
+  keys, values = pool.read_sequence(
+    layer_index=0,
+    block_table=blocks,
+    token_offset=1,
+    token_count=6,
+  )
+
+  assert torch.equal(keys, key_states[1:7])
+  assert torch.equal(values, value_states[1:7])
+  assert keys.data_ptr() == pool.keys[0, blocks[0], 1].data_ptr()
+  assert values.data_ptr() == pool.values[0, blocks[0], 1].data_ptr()
 
 
 def test_full_attention_kv_block_pool_writes_and_reads_sequence_at_offset():

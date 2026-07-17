@@ -287,7 +287,7 @@ class FullAttentionKVBlockPool:
     # 返回当前已分配 block 数。
     return len(self._allocated_blocks)
 
-  def allocate(self, block_count: int) -> tuple[int, ...]:
+  def allocate(self, block_count: int, *, zero_initialize: bool = True) -> tuple[int, ...]:
     # block_count 必须为正。
     if block_count <= 0:
       # 分配 0 个 block 通常表示调用方应直接使用空表。
@@ -305,17 +305,18 @@ class FullAttentionKVBlockPool:
     del self._free_blocks[:block_count]
     # 记录为已分配。
     self._allocated_blocks.update(blocks)
-    try:
-      # 一次 index_fill_ 清零全部新 block，避免每个 block 分别提交 K/V CUDA kernel。
-      block_indices = torch.tensor(blocks, dtype=torch.long, device=self.device)
-      self.keys.index_fill_(1, block_indices, 0)
-      self.values.index_fill_(1, block_indices, 0)
-    except BaseException:
-      # 清零或索引张量分配失败时恢复 allocator 元数据，不能永久吞掉 KV block。
-      self._allocated_blocks.difference_update(blocks)
-      self._free_blocks.extend(blocks)
-      self._free_blocks.sort()
-      raise
+    if zero_initialize:
+      try:
+        # 公共分配默认返回零块；生产 working table 会在每层 forward 中完整写入并显式跳过该重复清零。
+        block_indices = torch.tensor(blocks, dtype=torch.long, device=self.device)
+        self.keys.index_fill_(1, block_indices, 0)
+        self.values.index_fill_(1, block_indices, 0)
+      except BaseException:
+        # 清零或索引张量分配失败时恢复 allocator 元数据，不能永久吞掉 KV block。
+        self._allocated_blocks.difference_update(blocks)
+        self._free_blocks.extend(blocks)
+        self._free_blocks.sort()
+        raise
     # 返回分配到的 block id tuple。
     return blocks
 
@@ -360,14 +361,6 @@ class FullAttentionKVBlockPool:
     self._validate_sequence_tensors(key_states=key_states, value_states=value_states)
     # block_table 必须引用已分配 block。
     self.validate_block_table(block_table)
-    # write_sequence 是整段覆盖写入，所以先清零所有目标 block。
-    for block_id in block_table:
-      # 获取当前层目标 block view。
-      key_block, value_block = self.layer_block_view(layer_index=layer_index, block_id=block_id)
-      # 清零 K block，避免尾部 padding 残留。
-      key_block.zero_()
-      # 清零 V block，避免尾部 padding 残留。
-      value_block.zero_()
     # 从 token_offset=0 开始写入完整序列。
     self.write_sequence_at(
       layer_index=layer_index,
@@ -376,6 +369,21 @@ class FullAttentionKVBlockPool:
       key_states=key_states,
       value_states=value_states,
     )
+    # valid_token_count 之后的容量不会参与本次 attention，但仍清零，保持 block 尾部无陈旧数据的原有语义。
+    valid_token_count = int(key_states.shape[0])
+    capacity = len(block_table) * self.spec.block_size_tokens
+    trailing_token_count = capacity - valid_token_count
+    if trailing_token_count > 0:
+      # working table 通常只多出最后一个 block 的尾部；通用路径也支持调用方传入额外空 block。
+      trailing_cursor = valid_token_count
+      while trailing_cursor < capacity:
+        block_table_index = trailing_cursor // self.spec.block_size_tokens
+        block_offset = trailing_cursor % self.spec.block_size_tokens
+        trailing_block_id = block_table[block_table_index]
+        key_block, value_block = self.layer_block_view(layer_index=layer_index, block_id=trailing_block_id)
+        key_block[block_offset:].zero_()
+        value_block[block_offset:].zero_()
+        trailing_cursor += self.spec.block_size_tokens - block_offset
 
   def write_sequence_at(
     self,
@@ -435,6 +443,31 @@ class FullAttentionKVBlockPool:
       token_count=token_count,
       operation="read",
     )
+    # 计算本次读取实际覆盖的 block_table 半开区间。
+    first_table_index = token_offset // self.spec.block_size_tokens
+    end_token_offset = token_offset + token_count
+    end_table_index = ceil(end_token_offset / self.spec.block_size_tokens)
+    selected_blocks = block_table[first_table_index:end_table_index]
+
+    # allocator 的正常生产分配是连续 block；该路径直接返回 pool view，避免每层每步复制整段 committed prefix。
+    if all(block_id == selected_blocks[0] + offset for offset, block_id in enumerate(selected_blocks)):
+      first_block_id = selected_blocks[0]
+      self._validate_layer_and_block(layer_index=layer_index, block_id=first_block_id)
+      block_count = len(selected_blocks)
+      local_token_offset = token_offset % self.spec.block_size_tokens
+      flat_keys = self.keys[
+        layer_index,
+        first_block_id:first_block_id + block_count,
+      ].reshape(-1, self.spec.kv_heads, self.spec.head_dim)
+      flat_values = self.values[
+        layer_index,
+        first_block_id:first_block_id + block_count,
+      ].reshape(-1, self.spec.kv_heads, self.spec.head_dim)
+      return (
+        flat_keys[local_token_offset:local_token_offset + token_count],
+        flat_values[local_token_offset:local_token_offset + token_count],
+      )
+
     # key_chunks 收集跨 block 读取到的 K 切片，每项形状 [take, H_kv, D_head]。
     key_chunks: list[torch.Tensor] = []
     # value_chunks 收集跨 block 读取到的 V 切片，每项形状 [take, H_kv, D_head]。
@@ -814,9 +847,13 @@ def _allocate_full_kv_working_tables(
   *,
   blocks_per_sample: int,
   batch_size: int,
+  zero_initialize: bool = True,
 ) -> tuple[int, ...] | tuple[tuple[int, ...], ...]:
-  # 一次申请全部 B*blocks，容量不足时 allocate 在修改 pool 前就失败，不会留下半个 batch 的泄漏。
-  allocated = pool.allocate(blocks_per_sample * batch_size)
+  # 公共 cache 构造默认返回零 working table；训练内部确认 forward 成功后才发布状态时可显式跳过。
+  allocated = pool.allocate(
+    blocks_per_sample * batch_size,
+    zero_initialize=zero_initialize,
+  )
   if batch_size == 1:
     return allocated
   # 按样本切成独立 block table；所有 table 仍引用同一次原子申请得到的互异 block。
@@ -913,10 +950,6 @@ class QwenCacheLayerAdapter:
         "QwenCacheLayerAdapter working block tables must match batch size: "
         f"tables={len(self.full_kv_block_tables)} batch={batch_size}"
       )
-    # output_keys 收集每个样本返回给注意力算子的 K，单项形状 [H_kv, T_prefix+T_current, D]。
-    output_keys: list[torch.Tensor] = []
-    # output_values 收集每个样本返回给注意力算子的 V，单项形状 [H_kv, T_prefix+T_current, D]。
-    output_values: list[torch.Tensor] = []
     # full_kv_token_count 是当前 suffix token 数 T_current。
     self.full_kv_token_count = int(key_states.shape[2])
     # base_keys 缓存已提交 prefix K，形状 [T_prefix, H_kv, D]。
@@ -933,37 +966,31 @@ class QwenCacheLayerAdapter:
       )
     # 逐样本把当前 suffix K/V 写入各自 working blocks。
     for batch_index, block_table in enumerate(self.full_kv_block_tables):
-      # key_states[batch_index] 从 [H_kv, T_current, D] 转为 pool 需要的 [T_current, H_kv, D]。
-      sequence_keys = key_states[batch_index].permute(1, 0, 2).contiguous()
-      # value_states[batch_index] 从 [H_kv, T_current, D] 转为 [T_current, H_kv, D]。
-      sequence_values = value_states[batch_index].permute(1, 0, 2).contiguous()
-      # 写入该样本私有 working KV block。
-      self.full_kv_pool.write_sequence(
-        layer_index=self.full_layer_index,
-        block_table=block_table,
-        key_states=sequence_keys,
-        value_states=sequence_values,
-      )
-      # 从 working block 读回当前 suffix K/V，形状 [T_current, H_kv, D]。
-      current_keys, current_values = self.full_kv_pool.read_sequence(
-        layer_index=self.full_layer_index,
-        block_table=block_table,
-        token_count=self.full_kv_token_count,
-      )
-      # 有 base prefix 时，将已提交 prefix 拼到当前 suffix 前。
-      if base_keys is not None and base_values is not None:
-        # current_keys 变为 [T_prefix + T_current, H_kv, D]。
-        current_keys = torch.cat((base_keys, current_keys), dim=0)
-        # current_values 变为 [T_prefix + T_current, H_kv, D]。
-        current_values = torch.cat((base_values, current_values), dim=0)
-      # 转回 Qwen attention 期望的 [H_kv, T_total, D]。
-      output_keys.append(current_keys.permute(1, 0, 2).contiguous())
-      # 转回 Qwen attention 期望的 [H_kv, T_total, D]。
-      output_values.append(current_values.permute(1, 0, 2).contiguous())
-    # 返回堆叠后的 K/V，形状 [B, H_kv, T_prefix+T_current, D]。
+      # key_states[batch_index] 转为 [T_current, H_kv, D]；保留转置 view，目标 copy_ 可直接按 stride 读取。
+      sequence_keys = key_states[batch_index].permute(1, 0, 2)
+      # value_states 使用相同的零分配转置 view，避免写入 pool 前先复制整段 V。
+      sequence_values = value_states[batch_index].permute(1, 0, 2)
+      # cache 只保存数值状态；写入时切断 autograd，输出仍直接沿用原 key_states/value_states 的梯度路径。
+      with torch.no_grad():
+        self.full_kv_pool.write_sequence(
+          layer_index=self.full_layer_index,
+          block_table=block_table,
+          key_states=sequence_keys.detach(),
+          value_states=sequence_values.detach(),
+        )
+
+    # 没有 committed prefix 时直接返回当前 K/V，避免写入 pool 后立即读回并再次 stack。
+    if base_keys is None or base_values is None:
+      return key_states, value_states
+
+    # base KV 只转换一次为 [1, H_kv, T_prefix, D]，再扩展成只读 batch view。
+    batched_base_keys = base_keys.permute(1, 0, 2).unsqueeze(0).expand(batch_size, -1, -1, -1)
+    batched_base_values = base_values.permute(1, 0, 2).unsqueeze(0).expand(batch_size, -1, -1, -1)
+
+    # 单次 batch cat 拼接 committed prefix 与当前 suffix，输出 [B, H_kv, T_prefix+T_current, D]。
     return (
-      torch.stack(output_keys, dim=0).contiguous(),
-      torch.stack(output_values, dim=0).contiguous(),
+      torch.cat((batched_base_keys, key_states), dim=2),
+      torch.cat((batched_base_values, value_states), dim=2),
     )
 
   def get_seq_length(self) -> int:
@@ -1282,6 +1309,7 @@ def build_qwen_continuous_cache_adapter(
   linear_conv_dtype: torch.dtype = torch.bfloat16,
   linear_recurrent_dtype: torch.dtype = torch.float32,
   additional_full_kv_blocks: int = 0,
+  zero_initialize_working_blocks: bool = True,
 ) -> QwenContinuousCacheAdapterBuildResult:
   # suffix_token_count 是本次 working suffix 最大 token 数，必须为正。
   if suffix_token_count <= 0:
@@ -1364,6 +1392,7 @@ def build_qwen_continuous_cache_adapter(
     full_kv_pool,
     blocks_per_sample=working_block_count,
     batch_size=batch_size,
+    zero_initialize=zero_initialize_working_blocks,
   )
   # linear_cache_store 保存所有 linear attention 层的状态，形状随 batch_size 展开。
   linear_cache_store = QwenLinearAttentionCacheStore(
@@ -1462,6 +1491,9 @@ def _copy_full_kv_sequence_between_tables(
       token_offset=source_offset,
       token_count=token_count,
     )
+    # read_sequence 对连续 block 返回零拷贝 view；提交 packing 的源/目标可能重叠，写入前必须固定源快照。
+    key_states = key_states.clone()
+    value_states = value_states.clone()
     # write_sequence_at 把连续 K/V 写入目标 block table 的指定偏移。
     pool.write_sequence_at(
       layer_index=layer_index,
@@ -1657,6 +1689,7 @@ def build_qwen_continuous_cache_adapter_from_committed_state(
   layer_types: Sequence[str],
   suffix_token_count: int,
   batch_size: int = 1,
+  zero_initialize_working_blocks: bool = True,
 ) -> QwenContinuousCacheAdapterBuildResult:
   # 先验证 committed_state 自身合法。
   committed_state.validate()
@@ -1675,6 +1708,7 @@ def build_qwen_continuous_cache_adapter_from_committed_state(
     committed_state.full_kv_pool,
     blocks_per_sample=working_block_count,
     batch_size=batch_size,
+    zero_initialize=zero_initialize_working_blocks,
   )
   try:
     # linear_cache_store 按目标 batch_size 扩展 committed linear state。
@@ -1738,11 +1772,11 @@ def _linear_cache_store_for_batch(
       device=store.device,
     )
   )
-  # conv_states 从 [L, 1, C, K] 扩展复制为 [L, B, C, K]。
-  expanded.conv_states.copy_(store.conv_states[:, :1].expand(-1, batch_size, -1, -1).contiguous())
-  # recurrent_states 从 [L, 1, H_v, D_k, D_v] 扩展复制为 [L, B, H_v, D_k, D_v]。
+  # copy_ 可直接读取 expand 的零分配广播 view，避免先构造一份 [L, B, C, K] 临时副本。
+  expanded.conv_states.copy_(store.conv_states[:, :1].expand(-1, batch_size, -1, -1))
+  # recurrent state 同样直接从广播 view 写入目标 store，避免峰值显存额外增加一份完整状态。
   expanded.recurrent_states.copy_(
-    store.recurrent_states[:, :1].expand(-1, batch_size, -1, -1, -1).contiguous()
+    store.recurrent_states[:, :1].expand(-1, batch_size, -1, -1, -1)
   )
   # 返回 batch 展开后的 store。
   return expanded
@@ -1779,9 +1813,9 @@ def _single_sample_linear_cache_store(
     )
   )
   # 复制指定样本 conv state，形状 [L, 1, C, K]。
-  selected.conv_states.copy_(store.conv_states[:, sample_index : sample_index + 1].contiguous())
+  selected.conv_states.copy_(store.conv_states[:, sample_index : sample_index + 1])
   # 复制指定样本 recurrent state，形状 [L, 1, H_v, D_k, D_v]。
-  selected.recurrent_states.copy_(store.recurrent_states[:, sample_index : sample_index + 1].contiguous())
+  selected.recurrent_states.copy_(store.recurrent_states[:, sample_index : sample_index + 1])
   # 返回只包含单样本状态的 store。
   return selected
 

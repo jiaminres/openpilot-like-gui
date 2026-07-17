@@ -429,6 +429,7 @@ def build_continuous_prefix_replay_batch(batch: GuiTextPairBatch) -> GuiTextPair
         if int(current_prefix_len) != prefix_len:
             # continuous batch 的 prefix cache 只能由共享 prefix 构造。
             raise ValueError("continuous prefix replay requires all samples to share the same prefix length")
+
         # non_pad_len 是该行有效 token 数。
         non_pad_len = int(batch.attention_mask[batch_index].sum().item())
 
@@ -686,6 +687,7 @@ def _slice_history_batch(
         slice_lengths: tuple[int, ...],
         first_row_only: bool,
 ) -> tuple[torch.Tensor | None, torch.LongTensor | None]:
+    # ------------------------------- 处理无历史视觉张量路径 -------------------------------
     # 没有 history_clips 时，只允许请求 0 长度历史。
     if batch.history_clips is None:
         # 任意非 0 slice 都说明元数据和张量不一致。
@@ -694,46 +696,64 @@ def _slice_history_batch(
             raise ValueError("history length metadata requires history_clips")
         # 返回空历史张量和空帧序号。
         return None, None
+
+    # ------------------------------- 校验逐行历史坐标元数据 -------------------------------
     # batch_size 是输入行数 B。
     batch_size = int(batch.input_ids.shape[0])
+
     # start_lengths/slice_lengths 必须每行一个。
     if len(start_lengths) != batch_size or len(slice_lengths) != batch_size:
         # 长度不一致会导致历史 slot 坐标错位。
         raise ValueError("history length metadata must have one entry per sample")
+
+    # ------------------------------- 解析已加载历史窗口起点 -------------------------------
     # loaded_starts 记录 history_clips 第 0 个 slot 对应的全局历史起点。
     loaded_starts = (
         tuple(int(value) for value in batch.loaded_history_start_lengths)
         if batch.loaded_history_start_lengths
         else tuple(0 for _index in range(batch_size))
     )
+
     # loaded_starts 必须每行一个。
     if len(loaded_starts) != batch_size:
         # 长度不一致无法把全局坐标映射到局部 slot。
         raise ValueError("loaded_history_start_lengths must have one entry per sample")
+
+    # ------------------------------- 选择输出行并计算 Padding 宽度 -------------------------------
     # rows 是需要切出的源行；first_row_only 用于共享 prefix replay。
     rows = (0,) if first_row_only else tuple(range(batch_size))
+
     # selected_lengths 是每个输出行的历史 slice 长度。
     selected_lengths = tuple(int(slice_lengths[row]) for row in rows)
+
     # max_len 是输出历史 padding 后的 slot 数 M_out。
     max_len = max(selected_lengths, default=0)
-    # 没有任何历史 slot 时返回空三元组。
+
+    # 没有任何历史 slot 时返回空张量对。
     if max_len <= 0:
         # 调用方会跳过视觉 memory。
         return None, None
+
+    # ------------------------------- 校验全局到局部 Slot 切片范围 -------------------------------
     # history_slots 是输入 history_clips 当前可用 slot 数 M_loaded。
     history_slots = int(batch.history_clips.shape[1])
+
     # 先逐行校验切片范围。
     for row in rows:
         # start 是全局历史 slot 起点。
         start = int(start_lengths[row])
+
         # length 是要切出的历史 slot 数。
         length = int(slice_lengths[row])
+
         # loaded_start 是该行已加载历史窗口的全局起点。
         loaded_start = int(loaded_starts[row])
+
         # start/length 不能为负。
         if start < 0 or length < 0:
             # 负数无法映射到有效历史 slot。
             raise ValueError("history start/length metadata cannot be negative")
+
         # 请求起点不能早于已加载窗口起点。
         if start < loaded_start:
             # 这说明当前 batch 没有加载足够早的历史视觉 memory。
@@ -741,8 +761,10 @@ def _slice_history_batch(
                 "history slice starts before loaded memory slots: "
                 f"start={start} loaded_start={loaded_start}"
             )
+
         # relative_start 是在 history_clips 里的局部起点。
         relative_start = start - loaded_start
+
         # 局部起点加长度不能超过已加载 slot 数。
         if relative_start + length > history_slots:
             # 这说明切片请求超过 history_clips 可用范围。
@@ -750,55 +772,85 @@ def _slice_history_batch(
                 "history slice exceeds available memory slots: "
                 f"start={start} loaded_start={loaded_start} length={length} slots={history_slots}"
             )
+
+    # ------------------------------- 首行 Prefix Replay 零复制路径 -------------------------------
     # prefix replay 只使用首行；任意合法连续区间都可以直接返回 view，避免复制整段视觉 history。
     if first_row_only:
         # relative_start 把全局 history slot 转为当前已加载张量的局部下标。
         relative_start = int(start_lengths[0]) - int(loaded_starts[0])
+
         # length 是首行实际需要 replay 的 history slot 数。
         length = int(slice_lengths[0])
+
         # 0:1 保留 batch 维，[relative_start:relative_start+length] 只创建共享 storage 的 view。
         clips_view = batch.history_clips[0:1, relative_start: relative_start + length]
-        # frame_indices 与 clips 使用完全相同的 slot 区间。
-        frame_indices_view = (
-            None
-            if batch.frame_indices is None
-            else batch.frame_indices[0:1, relative_start: relative_start + length]
-        )
+
+        # frame_indices_view 默认不存在；输入提供帧序号时再切出相同 Slot 区间。
+        frame_indices_view: torch.LongTensor | None = None
+
+        if batch.frame_indices is not None:
+            # Tensor 切片与输入共享 Storage；cast 只收紧静态类型，不产生运行时复制。
+            frame_indices_view = cast(
+                torch.LongTensor,
+                batch.frame_indices[0:1, relative_start: relative_start + length],
+            )
+
+        # 两个切片均与输入共享底层 Storage，不产生历史视觉张量复制。
         return clips_view, frame_indices_view
+
+    # ------------------------------- 分配多行 Padding 输出张量 -------------------------------
     # clips 是输出历史视觉张量，形状 [B_out, M_out, *history_shape]。
     clips = torch.zeros(
         (len(rows), max_len, *tuple(batch.history_clips.shape[2:])),
         dtype=batch.history_clips.dtype,
         device=batch.history_clips.device,
     )
-    # frame_indices 输出默认为空。
-    frame_indices = None
+
+    # frame_indices 输出默认为空，并显式保持返回契约要求的 LongTensor 类型。
+    frame_indices: torch.LongTensor | None = None
+
     # 如果输入提供 frame_indices，则构造输出张量 [B_out, M_out]。
     if batch.frame_indices is not None:
         # padding slot 的 frame index 默认 0。
-        frame_indices = torch.zeros((len(rows), max_len), dtype=batch.frame_indices.dtype,
-                                    device=batch.frame_indices.device)
+        frame_indices = cast(
+            torch.LongTensor,
+            torch.zeros(
+                (len(rows), max_len),
+                dtype=batch.frame_indices.dtype,
+                device=batch.frame_indices.device,
+            ),
+        )
+
+    # ------------------------------- 逐行复制有效历史 Slot -------------------------------
     # 逐行把请求的历史 slice 拷贝到输出张量。
     for output_row, source_row in enumerate(rows):
         # start 是全局历史起点。
         start = int(start_lengths[source_row])
+
         # length 是本行切片长度。
         length = int(slice_lengths[source_row])
+
         # 空切片保持 padding。
         if length <= 0:
             # 继续处理下一行。
             continue
+
         # loaded_start 是该行已加载历史窗口的全局起点。
         loaded_start = int(loaded_starts[source_row])
+
         # relative_start 是输入 history_clips 的局部起点。
         relative_start = start - loaded_start
+
         # 从 [source_row, relative_start:relative_start+length] 拷贝到 [output_row, :length]。
         clips[output_row, :length].copy_(batch.history_clips[source_row, relative_start: relative_start + length])
+
         # 同步拷贝 frame_indices。
         if frame_indices is not None and batch.frame_indices is not None:
             # frame_indices 切片形状 [length]。
             frame_indices[output_row, :length].copy_(
                 batch.frame_indices[source_row, relative_start: relative_start + length])
+
+    # ------------------------------- 返回连续多行历史张量 -------------------------------
     # 返回连续内存布局的 history clips 和对应帧序号。
     return clips.contiguous(), frame_indices
 

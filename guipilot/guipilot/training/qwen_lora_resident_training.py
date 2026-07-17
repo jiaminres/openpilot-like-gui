@@ -3726,14 +3726,18 @@ def _select_qwen_continuous_safe_commit_boundary(
         base_prefix_token_count: int | None = None,
         base_prefix_history_count: int | None = None,
 ) -> _QwenContinuousSafeCommitBoundary | None:
+    # ------------------------------- 校验 Safe Commit 基础元数据 -------------------------------
     # 没有 safe commit token 元数据时不提交。
     if not batch.continuous_safe_commit_lengths:
         # 返回 None 表示无安全边界。
         return None
+
     # safe commit 依赖 prefix 长度。
     if not batch.continuous_prefix_lengths:
         # 缺失 prefix 元数据无法解释 commit 坐标。
         raise ValueError("safe commit metadata requires continuous_prefix_lengths")
+
+    # ------------------------------- 计算各行可提交 Suffix Token 数 -------------------------------
     # 没有 reusable base 时，用完整 batch 的 prefix/suffix 坐标。
     if base_prefix_token_count is None:
         # suffix_commit_lengths 是每行 suffix 内可提交 token 数。
@@ -3744,62 +3748,87 @@ def _select_qwen_continuous_safe_commit_boundary(
             max(0, int(commit_len) - int(base_prefix_token_count))
             for commit_len in batch.continuous_safe_commit_lengths
         )
+
     # 没有可提交 suffix 时返回 None。
     if not suffix_commit_lengths:
         # 无边界。
         return None
+
+    # ------------------------------- 选择最远 Safe Commit 样本行 -------------------------------
     # batch_size 是 batch 行数 B。
     batch_size = int(batch.input_ids.shape[0])
+
     # best_index 选择可提交 suffix token 最多的样本行。
     best_index = max(range(batch_size), key=lambda index: int(suffix_commit_lengths[index]))
+
     # best_suffix_len 是该行 suffix 内可提交 token 数。
     best_suffix_len = int(suffix_commit_lengths[best_index])
+
     # 没有正数提交长度时返回 None。
     if best_suffix_len <= 0:
         # 无安全边界。
         return None
+
+    # ------------------------------- 换算全局与本地 Token 坐标 -------------------------------
     # total_commit_len 是完整坐标系的提交终点。
     total_commit_len = int(batch.continuous_safe_commit_lengths[best_index])
+
     # omitted_prefix_len 是当前 batch.input_ids 左侧已经省略的完整坐标 token 数。
     omitted_prefix_len = _batch_omitted_prefix_token_count(batch, best_index)
+
     # base_token_count 是当前 reusable base 长度。
     base_token_count = (
         int(batch.continuous_prefix_lengths[best_index])
         if base_prefix_token_count is None
         else int(base_prefix_token_count)
     )
+
+    # ------------------------------- 校验 Commit 不回退已有 Prefix -------------------------------
     # commit 边界不能早于 base prefix。
     if total_commit_len < base_token_count:
         # 这会回退已提交 cache。
         raise ValueError("safe commit boundary cannot be before the reusable base prefix")
+
     # local_commit_len 是本地 input_ids 坐标下的提交终点；省略的 prefix 不在当前 batch 张量内。
     local_commit_len = max(0, total_commit_len - omitted_prefix_len)
+
     # 本地提交终点不能超过当前行非 padding 长度。
     if local_commit_len > _batch_non_padding_length(batch, best_index):
         raise ValueError("safe commit boundary exceeds local non-padding batch length")
+
+    # ------------------------------- 排除监督 Target Token -------------------------------
     # safe commit 不能包含监督 label token。
     if int((batch.labels[best_index, :local_commit_len] != IGNORE_INDEX).sum().item()) != 0:
         # 被监督的当前预测部分不能直接写入历史 cache。
         raise ValueError("safe commit boundary cannot include supervised label tokens")
+
+    # ------------------------------- 排除当前 Qwen 原生视觉 Token -------------------------------
     # safe commit 不能包含当前 Qwen 原生视觉 token。
     if batch.mm_token_type_ids is not None:
         # local_base_token_count 是本地坐标下需要检查的起点。
         local_base_token_count = max(0, base_token_count - omitted_prefix_len)
+
         # 检查 base 到 commit 边界之间是否有 native image token。
         unsafe_native_tokens = int(
             (batch.mm_token_type_ids[best_index, local_base_token_count:local_commit_len] == 1).sum().item())
+
         # 有 native image token 则不安全。
         if unsafe_native_tokens != 0:
             # 当前原生视觉需要训练后转换为 openpilot 历史表示才能提交。
             raise ValueError("safe commit boundary cannot include current native Qwen image tokens")
+
+    # ------------------------------- 计算历史视觉 Slot 提交边界 -------------------------------
     # history_count 默认 0。
     history_count = 0
+
     # suffix_history_count 默认 0。
     suffix_history_count = 0
+
     # 有 history commit 元数据时计算视觉 history 边界。
     if batch.continuous_safe_commit_history_lengths:
         # history_count 是完整历史坐标系提交终点。
         history_count = int(batch.continuous_safe_commit_history_lengths[best_index])
+
         # 有 reusable base 时使用传入 base_prefix_history_count。
         if base_prefix_history_count is not None:
             # prefix_history_count 是已提交历史 slot 数。
@@ -3811,14 +3840,26 @@ def _select_qwen_continuous_safe_commit_boundary(
                 if batch.continuous_prefix_history_lengths
                 else 0
             )
+
         # suffix_history_count 是 suffix 内新增可提交历史 slot 数。
         suffix_history_count = max(0, history_count - prefix_history_count)
+
+    # ------------------------------- 返回 Safe Commit 边界 -------------------------------
     # 返回 safe commit boundary。
     return _QwenContinuousSafeCommitBoundary(
+        # sample_index 指定后续捕获 Suffix State 时读取的 batch 行。
         sample_index=best_index,
+
+        # total_token_count 是提交后 reusable Prefix 在完整上下文坐标中的长度。
         total_token_count=total_commit_len,
+
+        # suffix_token_count 是本轮需要从本地 Suffix 捕获并追加的 Token 数。
         suffix_token_count=best_suffix_len,
+
+        # history_count 是提交后 reusable Prefix 覆盖的历史视觉 Slot 总数。
         history_count=history_count,
+
+        # suffix_history_count 是相对已有视觉 Prefix 新增的历史 Slot 数。
         suffix_history_count=suffix_history_count,
     )
 

@@ -82,8 +82,8 @@ class _CpuAdamWScratch:
     capacity_numel: int
     # grad_fp32: [capacity_numel]，保存当前 chunk 的 fp32 梯度副本。
     grad_fp32: torch.Tensor
-    # param_fp32: [capacity_numel]，保存当前 chunk 的 fp32 参数工作副本。
-    param_fp32: torch.Tensor
+    # param_fp32 只供非 fp32 master 兼容路径使用；生产 fp32 master 保持 None，避免每个 worker 浪费一块大缓冲。
+    param_fp32: torch.Tensor | None
     # denom: [capacity_numel]，保存 AdamW 分母 sqrt(v_hat)+eps。
     denom: torch.Tensor
 
@@ -161,6 +161,9 @@ class CpuAdamWStateStore:
 
         # _bucket_managed_names 记录每个 bucket 中由当前 optimizer 管理的参数名。
         self._bucket_managed_names: dict[int, tuple[str, ...]] = {}
+
+        # _dense_fp32_bucket_indices 只记录可按完整 flat storage 更新且不存在对齐空洞的 FP32 bucket。
+        self._dense_fp32_bucket_indices: set[int] = set()
 
         # _exp_avg/_exp_avg_sq: 每个参数一个 fp32 动量 view；生产路径中这些 view 指向 bucket storage。
         self._exp_avg, self._exp_avg_sq = self._allocate_moment_tensors()
@@ -273,6 +276,7 @@ class CpuAdamWStateStore:
             self,
             gradients: dict[str, torch.Tensor],
             *,
+            gradients_prevalidated: bool = False,
             advance_step: bool = True,
             max_workers: int | None = None,
             update_chunk_numel: int | None = None,
@@ -293,7 +297,8 @@ class CpuAdamWStateStore:
             # 首次更新不能关闭 step 推进。
             raise ValueError("advance_step=False requires an existing optimizer step")
         # 调试模式下在 CPU 更新前检查梯度有限性。
-        if self.config.validate_gradients:
+        # 调用方只有在同一批梯度已经完整通过有限性检查后才能跳过这里的 CPU 扫描。
+        if self.config.validate_gradients and not gradients_prevalidated:
             # 非有限梯度直接中断，避免写坏 CPU master。
             _validate_finite_gradients(gradients)
 
@@ -394,6 +399,7 @@ class CpuAdamWStateStore:
             gradients: dict[str, torch.Tensor],
             *,
             gradient_bucket_storages: dict[int, torch.Tensor],
+            gradients_prevalidated: bool = False,
             advance_step: bool = True,
             max_workers: int | None = None,
             update_chunk_numel: int | None = None,
@@ -405,6 +411,7 @@ class CpuAdamWStateStore:
                 advance_step=advance_step,
                 max_workers=max_workers,
                 update_chunk_numel=update_chunk_numel,
+                gradients_prevalidated=gradients_prevalidated,
             )
         # 并行路径同样先验证梯度名是否属于当前 optimizer。
         self._validate_gradient_names(gradients)
@@ -417,7 +424,8 @@ class CpuAdamWStateStore:
             )
         if not advance_step and self._step <= 0:
             raise ValueError("advance_step=False requires an existing optimizer step")
-        if self.config.validate_gradients:
+        # 生产训练已在 GPU 上聚合检查全部梯度；该显式标记避免 D2H 后再做一次等体积 CPU 扫描。
+        if self.config.validate_gradients and not gradients_prevalidated:
             _validate_finite_gradients(gradients)
 
         prepared: dict[str, torch.Tensor] = {}
@@ -500,11 +508,13 @@ class CpuAdamWStateStore:
             # 清空 worker 记录，保持状态一致。
             self._parallel_executor_workers = 0
         # 锁外关闭线程池，避免 shutdown 阻塞期间占用状态锁。
-        if executor is not None:
-            # 等待已提交任务完成，确保没有线程仍在访问参数状态。
-            executor.shutdown(wait=True)
-        # 重置 thread local scratch，释放当前线程持有的临时 fp32 buffer。
-        self._thread_local = threading.local()
+        try:
+            if executor is not None:
+                # 等待已提交任务完成，确保没有线程仍在访问参数状态。
+                executor.shutdown(wait=True)
+        finally:
+            # shutdown 异常也不能让当前线程继续持有大块 fp32 scratch。
+            self._thread_local = threading.local()
 
     def _can_apply_fused_cpu_adamw(self, gradients: dict[str, torch.Tensor]) -> bool:
         # 当前 fused C++ prototype 在本机 128M 参数热测慢于 PyTorch 多算子路径，默认不进入生产训练。
@@ -637,6 +647,9 @@ class CpuAdamWStateStore:
             # storage 是 CPU master 参数 bucket 的 uint8 底层 storage。
             storage = self.parameter_store.bucket_storage(bucket_index)
 
+            # bucket_specs 包含该 bucket 的完整布局，不能只检查当前 optimizer 管理的参数子集。
+            bucket_specs = self.parameter_store.bucket_tensor_specs(bucket_index)
+
             # fp32 参数 bucket 的字节数必须能整除 4，否则不能按 fp32 flat tensor 建 view。
             if storage.numel() % torch.empty((), dtype=torch.float32).element_size() != 0:
                 raise RuntimeError(f"Parameter bucket {bucket_index} is not fp32 aligned")
@@ -653,8 +666,17 @@ class CpuAdamWStateStore:
             # bucket_names 记录本 optimizer 在该 bucket 内实际管理的参数顺序。
             bucket_names: list[str] = []
 
+            # dense_end_bytes 从 0 连续推进；任一 offset 空洞都会禁止后续整 bucket AdamW 快路径。
+            dense_end_bytes = 0
+            dense_fp32_layout = True
+
             # 遍历 bucket 内参数 spec，用参数 offset 在 m/v flat storage 上切 view。
-            for spec in self.parameter_store.bucket_tensor_specs(bucket_index):
+            for spec in bucket_specs:
+                # 整 bucket 更新要求所有参数都是 FP32 且按字节首尾相接。
+                if spec.dtype != torch.float32 or spec.offset_bytes != dense_end_bytes:
+                    dense_fp32_layout = False
+                dense_end_bytes = spec.offset_bytes + spec.num_bytes
+
                 if spec.name not in name_set:
                     # 同一 bucket 中不属于当前 optimizer 的参数不分配 moment view。
                     continue
@@ -683,6 +705,10 @@ class CpuAdamWStateStore:
 
             # 保存当前 bucket 中受本 optimizer 管理的参数名。
             self._bucket_managed_names[bucket_index] = tuple(bucket_names)
+
+            # storage 末尾也必须恰好等于最后一个参数末尾；尾部 padding 同样不能当成参数元素更新。
+            if dense_fp32_layout and dense_end_bytes == int(storage.numel()):
+                self._dense_fp32_bucket_indices.add(bucket_index)
 
         # 返回按参数名索引的 m/v view 字典，外部逻辑无需关心底层是否 bucket 化。
         return exp_avg, exp_avg_sq
@@ -749,6 +775,9 @@ class CpuAdamWStateStore:
             bucket_names: tuple[str, ...],
             gradient_bucket_storage: torch.Tensor,
     ) -> bool:
+        # 参数、梯度和 moment 只有在完全连续且无 padding 的 FP32 布局下才能按整 bucket 展平更新。
+        if bucket_index not in self._dense_fp32_bucket_indices:
+            return False
         # 当前 store 可见 bucket 必须完全由当前 optimizer 管理，否则整 bucket 更新会碰到非本 optimizer 参数。
         if tuple(self.parameter_store.bucket_names(bucket_index)) != bucket_names:
             return False
@@ -854,7 +883,7 @@ class CpuAdamWStateStore:
             return
         if param_flat.dtype == torch.float32:
             # denom: [chunk_numel]，当前线程临时工作区；只保留 Adam 分母 scratch。
-            grad_fp32, _, denom = self._scratch_views(chunk_numel)
+            grad_fp32, _, denom = self._scratch_views(chunk_numel, include_parameter=False)
             # bf16/fp16 梯度只复制到 fp32 scratch；fp32 梯度直接使用原 chunk。
             if grad_flat.dtype != torch.float32:
                 # grad_fp32: [chunk_numel]，保存当前 chunk 的 fp32 梯度工作副本。
@@ -867,7 +896,9 @@ class CpuAdamWStateStore:
                 param_chunk.mul_(scalars.weight_decay_scale)
         else:
             # 兼容测试或旧路径：非 fp32 master/grad 仍使用 fp32 工作副本，最后再写回目标 dtype。
-            grad_fp32, param_fp32, denom = self._scratch_views(chunk_numel)
+            grad_fp32, param_fp32, denom = self._scratch_views(chunk_numel, include_parameter=True)
+            if param_fp32 is None:
+                raise RuntimeError("CPU AdamW parameter scratch was not allocated")
             # grad_fp32 接收当前 chunk 梯度，必要时从 bf16/fp16 转成 fp32。
             grad_fp32.copy_(grad_chunk)
             # param_fp32 接收当前 chunk 参数，CPU AdamW 在 fp32 工作副本上更新。
@@ -895,7 +926,12 @@ class CpuAdamWStateStore:
         if param_chunk.data_ptr() != param_flat[start:end].data_ptr():
             param_flat[start:end].copy_(param_chunk)
 
-    def _scratch_views(self, numel: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def _scratch_views(
+            self,
+            numel: int,
+            *,
+            include_parameter: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
         # scratch 至少需要一个元素，空 chunk 表示调用方区间错误。
         if numel <= 0:
             # 非正 numel 无法形成有效视图。
@@ -908,15 +944,26 @@ class CpuAdamWStateStore:
             scratch = _CpuAdamWScratch(
                 capacity_numel=int(numel),
                 grad_fp32=torch.empty(int(numel), dtype=torch.float32, device="cpu"),
-                param_fp32=torch.empty(int(numel), dtype=torch.float32, device="cpu"),
+                param_fp32=(
+                    torch.empty(int(numel), dtype=torch.float32, device="cpu")
+                    if include_parameter
+                    else None
+                ),
                 denom=torch.empty(int(numel), dtype=torch.float32, device="cpu"),
             )
             # 把 scratch 挂到 thread local，保证每个 worker 独立复用。
             self._thread_local.adam_scratch = scratch
+        elif include_parameter and scratch.param_fp32 is None:
+            # 同一线程先执行过 fp32 master 热路径时，兼容路径首次使用才补充分配参数工作区。
+            scratch.param_fp32 = torch.empty(
+                int(scratch.capacity_numel),
+                dtype=torch.float32,
+                device="cpu",
+            )
         # 返回当前 chunk 长度的三个 fp32 工作区视图。
         return (
             scratch.grad_fp32[:numel],
-            scratch.param_fp32[:numel],
+            None if scratch.param_fp32 is None else scratch.param_fp32[:numel],
             scratch.denom[:numel],
         )
 

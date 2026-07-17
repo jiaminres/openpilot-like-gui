@@ -166,8 +166,40 @@ def test_cpu_adamw_bucketed_gradients_match_parameter_path():
   assert source_summary.updated_params == reference_summary.updated_params == 4
   assert source_summary.step == reference_summary.step == 1
   assert source_optimizer._bucket_exp_avg_flat
+  assert source_optimizer._dense_fp32_bucket_indices == {bucket_index}
   assert torch.allclose(source_store.tensor("first"), reference_store.tensor("first"), atol=1e-7)
   assert torch.allclose(source_store.tensor("second"), reference_store.tensor("second"), atol=1e-7)
+
+
+def test_cpu_adamw_bucketed_path_can_skip_redundant_finite_scan(monkeypatch):
+  source = TwoParameterModel()
+  names = ("first", "second")
+  store = CpuMasterParameterStore.from_model(source, dtype=torch.float32, bucket_max_bytes=1024)
+  optimizer = CpuAdamWStateStore(
+    store,
+    names,
+    CpuAdamWConfig(learning_rate=1e-3, weight_decay=0.0),
+  )
+  gradients = {
+    "first": torch.full_like(source.first, 0.25),
+    "second": torch.full_like(source.second, -0.5),
+  }
+  bucket_index = store.bucket_indices_for_names(names)[0]
+  gradient_storage = torch.cat(tuple(gradients[name].reshape(-1) for name in names))
+
+  def fail_if_scanned(_gradients):
+    raise AssertionError("finite gradients were scanned twice")
+
+  monkeypatch.setattr(cpu_adamw_mod, "_validate_finite_gradients", fail_if_scanned)
+
+  summary = optimizer.apply_bucketed_gradients_parallel(
+    gradients,
+    gradient_bucket_storages={bucket_index: gradient_storage},
+    gradients_prevalidated=True,
+  )
+
+  assert summary.updated_tensors == 2
+  assert summary.updated_params == 4
 
 
 def test_cpu_adamw_bf16_gradient_updates_match_fp32_state_formula():
@@ -259,6 +291,24 @@ def test_cpu_adamw_reuses_thread_local_scratch_for_chunks():
   assert first_scratch.capacity_numel == 2
   cpu_optimizer.close()
   assert not hasattr(cpu_optimizer._thread_local, "adam_scratch")
+
+
+def test_cpu_adamw_fp32_master_does_not_allocate_unused_parameter_scratch():
+  source = SingleParameterModel()
+  store = CpuMasterParameterStore.from_model(source, dtype=torch.float32)
+  cpu_optimizer = CpuAdamWStateStore(
+    store,
+    ["weight"],
+    CpuAdamWConfig(learning_rate=1e-3, update_chunk_numel=2),
+  )
+
+  cpu_optimizer.apply_gradients({"weight": torch.ones((2, 2), dtype=torch.bfloat16)})
+
+  scratch = cpu_optimizer._thread_local.adam_scratch
+  assert scratch.grad_fp32.numel() == 2
+  assert scratch.denom.numel() == 2
+  assert scratch.param_fp32 is None
+  cpu_optimizer.close()
 
 
 def test_cpu_adamw_apply_hot_path_uses_cached_parameter_tensors():

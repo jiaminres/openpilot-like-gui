@@ -463,28 +463,54 @@ class SessionTrainingBatchCycler:
 
     def supervised_token_count_for_next_batches(self, batch_count: int) -> int:
         # batch_count 是当前梯度累积窗口还将消费的真实 batch 数。
+
+        # count 把调用方传入值标准化为整数，避免后续 range 和边界判断使用不同类型。
         count = int(batch_count)
+
+        # 至少预览一个 batch；空窗口无法为梯度归一化提供有效监督 token 分母。
         if count <= 0:
+            # 非正 batch 数属于调度错误，不能静默返回 0。
             raise ValueError("batch_count must be positive")
 
         # local_cursor 只预览未来 batch，不推进生产 cursor。
         local_cursor = int(self._cursor)
+
+        # supervised_tokens 累积整个梯度窗口内真正参与 loss 的 target token 数。
         supervised_tokens = 0
+
+        # 每次循环预览一个未来真实 batch，短 segment batch 同样只计作一个 batch。
         for _batch_offset in range(count):
             # epoch 回绕后继续使用同一份稳定 batch 计划。
+
+            # batch_start 把跨 epoch 的单调预览游标映射回当前 samples 下标范围。
             batch_start = local_cursor % len(self.samples)
+
+            # indices 通过预计算索引 O(1) 取得以 batch_start 开始的完整 batch 样本下标。
             indices = self._epoch_batch_by_start.get(batch_start)
+
+            # cursor 必须落在预规划 batch 首样本，落到 batch 中间说明恢复或推进状态已经错位。
             if indices is None:
+                # 直接失败，避免按错误样本边界计算梯度窗口归一化分母。
                 raise RuntimeError(f"session training cursor {batch_start} is not a planned batch boundary")
 
             # target_ids 全部是 assistant 监督区；exclude turn 的 labels 会全部置为 ignore_index。
+
+            # 对当前 batch 每个启用 loss 的样本累加完整 target 长度，禁用 loss 的样本贡献 0。
             supervised_tokens += sum(
+                # 当前样本 target_ids 的元素数就是其监督 token 数。
                 len(self.samples[index].target_ids)
+
+                # indices 保持当前真实 batch 的样本顺序，但求和结果与顺序无关。
                 for index in indices
+
+                # loss_enabled=False 的 turn 在打包时全部使用 ignore_index，因此必须从预览中排除。
                 if self.samples[index].turn.loss_enabled
             )
+
+            # 按当前真实 batch 的行数推进预览游标，兼容 compact/session 边界产生的短 batch。
             local_cursor += len(indices)
 
+        # 返回未来整个梯度累积窗口的监督 token 总数，供各 micro-batch 使用统一分母缩放 loss。
         return supervised_tokens
 
     def seek_epoch_step(self, epoch_step: int) -> None:
@@ -585,12 +611,14 @@ class SessionTrainingBatchCycler:
             loaded_history_start: int | None = None,
             loaded_prefix_token_count: int | None = None,
     ) -> GuiTextPairBatch:
+        # ------------------------------- 标准化并校验 Batch 样本下标 -------------------------------
         # indices 是 next_batch_indices 预览出的同段样本下标，空序列没有训练语义。
         indices = tuple(int(index) for index in indices)
 
         if not indices:
             raise ValueError("indices cannot be empty")
 
+        # ------------------------------- 解析运行期连续 Segment 身份 -------------------------------
         # selected_samples 是本次要打包的样本，后续共享 prefix 元数据都来自它。
         selected_samples = [self.samples[index] for index in indices]
 
@@ -603,6 +631,7 @@ class SessionTrainingBatchCycler:
         # current_segment_id 在当前进程生命周期内不会跨 epoch 重复。
         current_segment_id = epoch_generation * self._segment_stride + sample_segment_id
 
+        # ------------------------------- 标准化已提交 Cache 起点 -------------------------------
         # loaded_prefix_token_count 是已提交到 KV cache 的 token 前缀长度；None 表示本轮构造完整输入。
         effective_loaded_prefix_len = None \
             if loaded_prefix_token_count is None else int(loaded_prefix_token_count)
@@ -615,6 +644,7 @@ class SessionTrainingBatchCycler:
             # 生产 continuous batch 要求 batch 内所有样本共享同一个已加载 history 起点。
             effective_loaded_history_start = int(loaded_history_start)
 
+        # ------------------------------- 拦截跨 Segment 或 Epoch Cache 复用 -------------------------------
         # 如果进入新稳定段，旧 token/history cache 都不能沿用。
         if (
                 (effective_loaded_history_start is not None or effective_loaded_prefix_len is not None)
@@ -629,10 +659,12 @@ class SessionTrainingBatchCycler:
             # token prefix 和 visual history prefix 必须来自同一个 committed cache；换段后不能只省略 token。
             effective_loaded_prefix_len = None
 
+        # ------------------------------- 读取当前 Batch 共享前缀边界 -------------------------------
         # 生产流已经由 segment 保证共享 prefix，直接使用首样本 safe prefix，避免逐 token 重扫。
         shared_prefix_len, shared_history_count = (
             streaming_shared_continuous_prefix_metadata(selected_samples))
 
+        # ------------------------------- 校验已加载 Token 前缀边界 -------------------------------
         # 已提交 prefix 可以短于当前共享 prefix，短出的部分正是本轮需要追加的 delta；只有越过共享边界才失配。
         if (effective_loaded_prefix_len is not None and
                 int(effective_loaded_prefix_len) > int(shared_prefix_len)):
@@ -652,6 +684,7 @@ class SessionTrainingBatchCycler:
             # token prefix 和 visual history prefix 必须成对来自同一个 committed cache。
             effective_loaded_history_start = None
 
+        # ------------------------------- 校验已加载视觉历史边界 -------------------------------
         # 已加载 history 可以短于共享 history，剩余视觉槽位会作为 delta 加载；只有超过共享 history 才失配。
         if (effective_loaded_history_start is not None
                 and int(effective_loaded_history_start) > int(shared_history_count)):
@@ -671,6 +704,7 @@ class SessionTrainingBatchCycler:
             # history 起点不匹配时，token prefix 也不能继续省略。
             effective_loaded_prefix_len = None
 
+        # ------------------------------- 校验 Token 与视觉 Cache 成对关系 -------------------------------
         # 当前 batch 有共享视觉 history 时，省略 token prefix 必须同时有有效 history 起点。
         if (effective_loaded_prefix_len is not None
                 and effective_loaded_history_start is None

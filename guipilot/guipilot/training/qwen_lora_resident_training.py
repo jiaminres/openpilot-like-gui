@@ -3478,10 +3478,13 @@ class _TrainStepProfiler:
             yield
             # 结束空 profile。
             return
+
         # 开始计时前同步 CUDA，避免异步 kernel 污染阶段归因。
         self._sync_cuda()
+
         # started 是阶段开始时间。
         started = perf_counter()
+
         # 运行调用方阶段代码。
         try:
             # 进入代码块。
@@ -3489,12 +3492,15 @@ class _TrainStepProfiler:
         finally:
             # 结束计时前同步 CUDA。
             self._sync_cuda()
+
             # 累计该阶段耗时。
             self.stage_seconds[name] = self.stage_seconds.get(name, 0.0) + perf_counter() - started
+
             # CUDA 路径记录 allocator 统计。
             if self.device.type == "cuda":
                 # 阶段结束时当前 PyTorch 分配字节数。
                 self.cuda_allocated_after_stage[name] = int(torch.cuda.memory_allocated(self.device))
+
                 # 阶段结束时 PyTorch 峰值分配字节数。
                 self.cuda_peak_after_stage[name] = int(torch.cuda.max_memory_allocated(self.device))
 
@@ -4024,47 +4030,66 @@ def _usable_reusable_prefix_state(
         state: _QwenReusableContinuousPrefixState | None,
         batch: GuiTextPairBatch,
 ) -> _QwenReusableContinuousPrefixState | None:
+    # ------------------------------- 检查基础复用条件 -------------------------------
     # 没有 state 或 batch 没有 continuous prefix 时不可复用。
     if state is None or not batch.continuous_prefix_lengths:
         # 返回 None 表示需要重新 replay prefix。
         return None
+
+    # ------------------------------- 校验连续轨迹 Segment 身份 -------------------------------
     # cache 只能在同一个 session/compact 段中复用，不能只依靠 token 内容判断轨迹身份。
     if int(state.segment_id) != _continuous_segment_id(batch):
         return None
+
+    # ------------------------------- 校验已提交 Token 前缀长度 -------------------------------
     # base_len 是 reusable state 已提交 token 数。
     base_len = int(state.committed_state.context_token_count)
+
     # prefix_len 是当前 batch 共享 prefix 长度。
     prefix_len = int(batch.continuous_prefix_lengths[0])
+
     # base 必须为正且不能超过当前 prefix。
     if base_len <= 0 or base_len > prefix_len:
         # 不匹配时不能复用。
         return None
+
+    # ------------------------------- 校验各行 Token 省略量 -------------------------------
     # batch_size 是当前 batch 行数。
     batch_size = int(batch.input_ids.shape[0])
+
     # reusable 生产路径要求每行都已经从 input_ids 左侧精确省略 committed prefix。
     for row in range(batch_size):
         # omitted_prefix_len 是当前行已经从 input_ids 左侧省略的 committed prefix 长度。
         omitted_prefix_len = _batch_omitted_prefix_token_count(batch, row)
+
         # 完整 batch、部分省略或省略过多都必须重新 replay，禁止 prepare 层二次切片。
         if omitted_prefix_len != base_len:
             return None
 
+    # ------------------------------- 校验视觉历史加载起点 -------------------------------
     # history 起点与 token prefix 必须来自同一个 committed state，不能重复或漏载视觉槽位。
     loaded_history_starts = _loaded_history_start_lengths(batch)
+
     if any(int(start) != int(state.history_count) for start in loaded_history_starts):
         return None
+
+    # ------------------------------- 校验视觉历史共享容量 -------------------------------
     # prefix_history_lengths 是每行 prefix 已包含历史视觉 slot 数。
     prefix_history_lengths = _continuous_prefix_history_lengths(batch)
+
     # state.history_count 必须落在当前 batch prefix history 范围内。
     if state.history_count < 0 or state.history_count > int(prefix_history_lengths[0]):
         # 历史 slot 不匹配。
         return None
+
     # 每行 prefix history 都必须至少包含 state.history_count。
     for length in prefix_history_lengths:
         # 任一行不足则不能复用。
         if int(length) < state.history_count:
             # 返回 None。
             return None
+
+    # ------------------------------- 返回可复用状态 -------------------------------
     # 所有检查通过，返回原 state。
     return state
 
@@ -5428,55 +5453,121 @@ def cycler_batch_for_training_step(
         *,
         reusable_prefix_state: _QwenReusableContinuousPrefixState | None,
 ) -> GuiTextPairBatch:
+    # ------------------------------- 无可复用 Cache 的完整 Batch 路径 -------------------------------
+
     # 没有 reusable prefix token 时直接按普通 step 构造 batch。
+
+    # state=None 表示尚未 replay 任何 prefix；context_token_count<=0 表示 state 不包含可省略 token。
     if reusable_prefix_state is None or int(reusable_prefix_state.committed_state.context_token_count) <= 0:
+        # batch_for_step 会按生产 batch 计划构造完整输入，并在成功后自行推进 cycler cursor。
         return cycler.batch_for_step()
 
+    # ------------------------------- 预览下一批并构造增量候选 Batch -------------------------------
+
     # 先预览同段样本下标，避免失败后再次调用 batch_for_step 导致 cursor 跳过样本。
+
+    # raw_cursor 是尚未提交的生产游标；sample_indices 是 compact/session 同段内下一批真实样本下标。
     raw_cursor, sample_indices = cycler.next_batch_indices()
 
     # 先按 reusable history_count 跳过已经在 base_state 中的历史视觉 slot。
+
+    # candidate 只加载 committed prefix 之后的 token/history delta，减少重复 token 展开和历史图片解码。
     candidate = cycler.build_batch_for_indices(
+        # sample_indices 固定本次预览的样本，后续回退重建仍必须使用同一组下标。
         sample_indices,
+
+        # loaded_history_start 表示前多少个视觉 history slot 已存在于 reusable state。
         loaded_history_start=int(reusable_prefix_state.history_count),
+
+        # loaded_prefix_token_count 表示前多少个 context token 已存在于 reusable state。
         loaded_prefix_token_count=int(reusable_prefix_state.committed_state.context_token_count),
     )
 
+    # ------------------------------- 校验候选 Batch 与 Reusable State -------------------------------
+
     # 如果 state 可复用，candidate 可以直接进入 continuous cache prepare。
+
+    # usable 校验覆盖 segment、prefix token 数、history slot 数和 batch metadata，防止旧 state 与新样本错配。
     if _usable_reusable_prefix_state(reusable_prefix_state, candidate) is not None:
+        # candidate 已成功构造且 cache metadata 匹配，此时才原子提交预览游标。
         cycler.commit_batch_indices(raw_cursor, sample_indices)
+
+        # 返回仅包含 prefix delta 与当前训练 suffix 的增量 batch。
         return candidate
 
+    # ------------------------------- 判断 Cycler 是否已自动回退完整 Replay -------------------------------
+
     # cycler 在 segment/epoch 切换时会自动取消 prefix 省略；若 candidate 已是完整 replay batch，无需再次加载图片。
+
+    # candidate_loaded_prefix_counts 逐行计算本地 input 中实际省略了多少个完整坐标系 prefix token。
     candidate_loaded_prefix_counts = tuple(
+        # 完整 prefix+suffix 长度减去 attention_mask 中实际 token 数，等于本行没有装入 input_ids 的 prefix 长度。
         int(prefix_length) + int(suffix_length) - int(mask_row.sum().item())
+        # 三组 metadata 必须逐行对齐；strict=True 会在 batch 内长度不一致时直接失败。
         for prefix_length, suffix_length, mask_row in zip(
+            # continuous_prefix_lengths 使用完整 session 坐标，记录每行共享 prefix 总长度。
             candidate.continuous_prefix_lengths,
+
+            # continuous_suffix_lengths 记录每行 prefix 之后应执行的 delta/current/target 总长度。
             candidate.continuous_suffix_lengths,
+
+            # attention_mask 的 1 数量是当前 candidate 实际装载的非 padding token 数。
             candidate.attention_mask,
+
+            # 禁止 metadata 行数不一致时按最短序列静默截断。
             strict=True,
         )
     )
+
+    # candidate_loaded_history_starts 逐行记录实际省略的视觉 history slot 数。
     candidate_loaded_history_starts = (
+        # cycler 提供 metadata 时统一转换为普通整数 tuple，便于后续全量判断。
         tuple(int(value) for value in candidate.loaded_history_start_lengths)
+
+        # 非空 metadata 表示 candidate 确实从某个 history 起点加载。
         if candidate.loaded_history_start_lengths
+
+        # 空 metadata 等价于所有样本都从第 0 个 history slot 开始完整加载。
         else tuple(0 for _index in sample_indices)
     )
+
+    # candidate_is_full_replay 只有在 token prefix 和视觉 history 两部分都没有省略时才成立。
     candidate_is_full_replay = (
+        # 每行 loaded prefix 都为 0，表示 input_ids 已包含完整 prefix。
         all(count == 0 for count in candidate_loaded_prefix_counts)
+
+        # 每行 history start 都为 0，表示历史视觉也从头加载。
         and all(start == 0 for start in candidate_loaded_history_starts)
     )
+
+    # segment/epoch 边界可能让 cycler 主动构造完整 batch，此时原 candidate 已满足 replay 要求。
     if candidate_is_full_replay:
+        # 完整 candidate 构造成功后提交原预览游标，保证每个样本只消费一次。
         cycler.commit_batch_indices(raw_cursor, sample_indices)
+
+        # 直接返回可避免重复展开 token、重复读取当前图像和历史帧。
         return candidate
 
+    # ------------------------------- State 失配后的完整 Replay 重建 -------------------------------
+
     # state 不可复用时，必须重新加载完整 history；否则 prefix replay 会缺少早期 memory slots。
+
+    # candidate 仍持有增量 token、图片 tensor 和 history clips；重建前先解除引用降低瞬时 CPU 内存峰值。
     del candidate
+
+    # rebuilt 使用同一批 sample_indices，但不提供 loaded history/prefix 起点，因此构造完整 replay 输入。
     rebuilt = cycler.build_batch_for_indices(
+        # 回退路径绝不能重新调用 next_batch_indices，否则可能选择下一批并跳过当前样本。
         sample_indices,
+
+        # None 表示从第 0 个视觉 history slot 开始加载；prefix token 同样使用函数默认的完整路径。
         loaded_history_start=None,
     )
+
+    # 完整重建成功后才提交之前预览的 raw_cursor；失败时生产 cursor 保持原位，可安全终止或重试。
     cycler.commit_batch_indices(raw_cursor, sample_indices)
+
+    # 返回与当前 reusable state 无关的完整 replay batch，continuous cache prepare 会用它重建新 state。
     return rebuilt
 
 

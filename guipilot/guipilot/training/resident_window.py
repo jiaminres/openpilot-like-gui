@@ -357,6 +357,9 @@ class ParameterBucketResidentManager:
         # parameter_transfer_pool 是必需的共享 H2D bucket slot pool，不允许临时 pool 或 eager fallback。
         self.parameter_transfer_pool = parameter_transfer_pool
 
+        # 模型模块层级在 Runtime 构建后保持稳定；缓存名称索引，避免每个 checkpoint chunk 全量遍历模型。
+        self.modules_by_name = dict(model.named_modules())
+
         # _active_contexts 保存仍持有参数 slot 或 backward hook 的 bucket 窗口。
         self._active_contexts: dict[int, ParameterBucketWindow] = {}
 
@@ -374,8 +377,19 @@ class ParameterBucketResidentManager:
 
     def close(self) -> None:
         # Runtime 关闭时强制终止所有仍持有 slot 或 backward hook 的窗口。
+        cleanup_errors: list[BaseException] = []
         for context in tuple(self._active_contexts.values()):
-            context.abort()
+            try:
+                # 每个窗口独立清理；一个损坏窗口不能阻止后续窗口归还参数 slot。
+                context.abort()
+            except BaseException as error:
+                cleanup_errors.append(error)
+
+        # 所有窗口都尝试过清理后再报告首个异常，保留其原始原因供训练异常日志定位。
+        if cleanup_errors:
+            raise RuntimeError(
+                f"Failed to close {len(cleanup_errors)} resident parameter window(s)"
+            ) from cleanup_errors[0]
 
 
 class ParameterBucketWindow:
@@ -439,13 +453,39 @@ class ParameterBucketWindow:
             self._register_module_pre_hooks()
             self._prefetch_until_full()
         except BaseException:
-            self.abort()
+            # 窗口初始化异常是主错误；清理失败只记录，不能覆盖真正的注册或预取故障。
+            try:
+                self.abort()
+            except BaseException as cleanup_error:
+                LOG.error(
+                    "参数窗口初始化失败后的清理再次异常 | 窗口：%d | 错误：%s",
+                    window_index,
+                    cleanup_error,
+                    exc_info=(type(cleanup_error), cleanup_error, cleanup_error.__traceback__),
+                )
             raise
         return self.active
 
-    def __exit__(self, exc_type, exc, traceback) -> None:
-        del exc_type, exc, traceback
-        self.close()
+    def __exit__(self, exc_type, exc, traceback) -> bool:
+        del exc_type, traceback
+
+        # 正常退出时让 close 异常直接暴露；训练体已经失败时则保留原始异常和堆栈。
+        if exc is None:
+            self.close()
+            return False
+
+        try:
+            self.close()
+        except BaseException as cleanup_error:
+            # 清理故障作为附注保留，不能用它覆盖真正的 forward/backward 异常。
+            exc.add_note(f"resident parameter window cleanup also failed: {cleanup_error}")
+            LOG.error(
+                "参数窗口退出清理再次异常 | 窗口：%d | 错误：%s",
+                self.window.index,
+                cleanup_error,
+                exc_info=(type(cleanup_error), cleanup_error, cleanup_error.__traceback__),
+            )
+        return False
 
     def close(self) -> None:
         if self._closed:
@@ -477,28 +517,49 @@ class ParameterBucketWindow:
         # Runtime 异常或关闭时不再等待 autograd hook，立即解除全部 hook 并归还所有 bucket slot。
         self._closed = True
         self._release_by_backward_hooks = False
-        for handle in self._pre_hook_handles:
+        cleanup_errors: list[BaseException] = []
+        remaining_pre_hook_handles: list[object] = []
+        for handle in tuple(self._pre_hook_handles):
             remove = getattr(handle, "remove", None)
             if remove is not None:
-                remove()
-        self._pre_hook_handles.clear()
-        self._remove_backward_hook_handles()
+                try:
+                    remove()
+                except BaseException as error:
+                    # 保留失败 handle，后续 Runtime.close 重试时仍能再次解除。
+                    remaining_pre_hook_handles.append(handle)
+                    cleanup_errors.append(error)
+        self._pre_hook_handles[:] = remaining_pre_hook_handles
+        try:
+            self._remove_backward_hook_handles()
+        except BaseException as error:
+            cleanup_errors.append(error)
         active = self.active
         if active is not None:
             started = perf_counter()
             for bucket_index in tuple(self._results_by_bucket):
-                self._release_bucket(bucket_index)
+                try:
+                    # 单个 bucket 释放失败时继续处理其余 bucket，降低异常路径的显存泄漏范围。
+                    self._release_bucket(bucket_index)
+                except BaseException as error:
+                    cleanup_errors.append(error)
             active.stats = _replace_stats(active.stats, evict_seconds=perf_counter() - started)
+
+        # 仅当 slot 和 hook 全部释放后才注销上下文；失败项继续留在 manager 中供后续 close 重试。
+        if not self._results_by_bucket and not self._pre_hook_handles and not self._backward_hook_handles:
             self.active = None
-        self.manager._active_contexts.pop(self.window.index, None)
+            self.manager._active_contexts.pop(self.window.index, None)
+
+        if cleanup_errors:
+            raise RuntimeError(
+                f"Failed to fully abort resident parameter window {self.window.index}"
+            ) from cleanup_errors[0]
 
     def _register_module_pre_hooks(self) -> None:
         active = self._require_active()
-        modules = dict(self.manager.model.named_modules())
         buckets_by_module: dict[nn.Module, set[int]] = {}
         for name in active.names:
             module_name = name.rsplit(".", 1)[0] if "." in name else ""
-            module = modules.get(module_name)
+            module = self.manager.modules_by_name.get(module_name)
             if module is None:
                 raise KeyError(f"Model has no module for parameter {name}")
             bucket_index = active.store.bucket_layout.specs_by_name[name].bucket_index
@@ -527,18 +588,75 @@ class ParameterBucketWindow:
             del module, grad_input, grad_output
             if not self._release_by_backward_hooks:
                 return
-            for bucket_index in reversed(bucket_indices):
-                pending_module_ids = self._backward_pending_module_ids_by_bucket.get(bucket_index)
-                if pending_module_ids is None:
-                    continue
-                pending_module_ids.discard(module_id)
-                if pending_module_ids:
-                    continue
-                self._backward_pending_module_ids_by_bucket.pop(bucket_index, None)
-                self._release_bucket(bucket_index)
-            self._finalize_if_all_buckets_released()
+            self._complete_module_backward_use(module_id, bucket_indices)
 
         return hook
+
+    def defer_modules_until_tensor_backward(
+            self,
+            modules: Iterable[nn.Module],
+            input_tensor: torch.Tensor,
+    ) -> None:
+        """保留绕过 module.forward 直接读取的参数，直到其输入梯度完成回传。"""
+
+        # 只有 checkpoint 的 grad 重算路径会在 forward 结束后提前回收 bucket。
+        if not self._release_by_backward_hooks or not torch.is_grad_enabled():
+            return
+        # 输入梯度是手写算子反向完成的可靠边界；无梯度输入无法提供该生命周期信号。
+        if not input_tensor.requires_grad:
+            raise RuntimeError("manual module parameter lifetime requires a grad-enabled input tensor")
+
+        # module_uses 去重并保存每个直接参数 owner 对应的 bucket；子模块仍由标准 full backward hook 管理。
+        module_uses: dict[int, tuple[int, ...]] = {}
+        for module in modules:
+            module_id = id(module)
+            bucket_indices = self._bucket_indices_by_module_id.get(module_id, ())
+            if bucket_indices:
+                module_uses[module_id] = bucket_indices
+
+        if not module_uses:
+            return
+
+        # 先登记消费者，确保 forward 返回后 close() 不会提前释放这些参数 slot。
+        for module_id, bucket_indices in module_uses.items():
+            for bucket_index in bucket_indices:
+                self._backward_pending_module_ids_by_bucket.setdefault(bucket_index, set()).add(module_id)
+
+        completed = False
+
+        def release_after_input_backward(gradient: torch.Tensor) -> torch.Tensor:
+            # Tensor hook 理论上每次 backward 调用一次；防御重复触发，避免二次释放 slot。
+            nonlocal completed
+            if completed:
+                return gradient
+            completed = True
+            for module_id, bucket_indices in module_uses.items():
+                self._complete_module_backward_use(module_id, bucket_indices, finalize=False)
+            self._finalize_if_all_buckets_released()
+            return gradient
+
+        # input_tensor 的梯度只会在手写 linear-attention 内部反向全部完成后产生。
+        input_tensor.register_hook(release_after_input_backward)
+
+    def _complete_module_backward_use(
+            self,
+            module_id: int,
+            bucket_indices: tuple[int, ...],
+            *,
+            finalize: bool = True,
+    ) -> None:
+        # 逆执行顺序释放当前模块已经完成使用的 bucket。
+        for bucket_index in reversed(bucket_indices):
+            pending_module_ids = self._backward_pending_module_ids_by_bucket.get(bucket_index)
+            if pending_module_ids is None:
+                continue
+            pending_module_ids.discard(module_id)
+            if pending_module_ids:
+                continue
+            self._backward_pending_module_ids_by_bucket.pop(bucket_index, None)
+            self._release_bucket(bucket_index)
+        if finalize:
+            self._finalize_if_all_buckets_released()
 
     def ensure_buckets(self, bucket_indices: Iterable[int]) -> None:
         requested = tuple(int(bucket_index) for bucket_index in bucket_indices)
@@ -562,7 +680,7 @@ class ParameterBucketWindow:
         self._release_by_backward_hooks = True
         try:
             yield
-        except Exception:
+        except BaseException:
             # 前向异常时不再等待不会发生的 backward；外层 close/abort 将立即回收 slot。
             self._release_by_backward_hooks = False
             raise
@@ -687,11 +805,23 @@ class ParameterBucketWindow:
         self.active = None
 
     def _remove_backward_hook_handles(self) -> None:
-        for handle in self._backward_hook_handles:
+        cleanup_errors: list[BaseException] = []
+        remaining_handles: list[object] = []
+        for handle in tuple(self._backward_hook_handles):
             remove = getattr(handle, "remove", None)
             if remove is not None:
-                remove()
-        self._backward_hook_handles.clear()
+                try:
+                    remove()
+                except BaseException as error:
+                    # 保留移除失败的 hook，允许异常清理路径再次尝试。
+                    remaining_handles.append(handle)
+                    cleanup_errors.append(error)
+        self._backward_hook_handles[:] = remaining_handles
+
+        if cleanup_errors:
+            raise RuntimeError(
+                f"Failed to remove {len(cleanup_errors)} resident backward hook(s)"
+            ) from cleanup_errors[0]
 
     def _record_reuse_ready_event(self) -> ReadyEvent | None:
         if self.manager.device.type != "cuda":
@@ -843,13 +973,25 @@ def _qwen_backbone_store_factory(
         backbone_store: CpuMasterParameterStore,
 ) -> WindowStoreFactory:
 
+    # 同一窗口会在首次 forward、checkpoint 重算和后续 epoch 中重复进入；缓存零拷贝 subset 和校验结果。
+    cached_windows: dict[
+        tuple[int, ...],
+        tuple[CpuMasterParameterStore, LayerWindowLoadPlan],
+    ] = {}
+
     # 训练 factory 只从 Runtime 已加载的完整冻结主干 bucket store 创建零拷贝 subset。
     def factory(window: LayerWindow) -> tuple[CpuMasterParameterStore, LayerWindowLoadPlan | None]:
+        # layer_indices 是稳定缓存键；相同层窗口始终对应同一组 CPU master view。
+        layer_indices = tuple(int(layer_index) for layer_index in window.layer_indices)
+        cached = cached_windows.get(layer_indices)
+        if cached is not None:
+            return cached
+
         # window_load_plan 用于核验当前层范围应包含的完整参数数量。
-        window_load_plan = manifest.load_plan_for_layers(window.layer_indices)
+        window_load_plan = manifest.load_plan_for_layers(layer_indices)
 
         # parameter_names 是完整主干 store 中属于当前窗口的内部模型参数名。
-        parameter_names = backbone_store.names_for_layers(window.layer_indices)
+        parameter_names = backbone_store.names_for_layers(layer_indices)
 
         # 生产路径不允许空窗口或部分覆盖，否则参数来源与模型执行层已经错位。
         if len(parameter_names) != window_load_plan.tensor_count:
@@ -859,7 +1001,9 @@ def _qwen_backbone_store_factory(
             )
 
         # subset 只创建当前窗口可见 view，不复制完整主干 CPU bucket storage。
-        return backbone_store.subset(parameter_names), window_load_plan
+        result = backbone_store.subset(parameter_names), window_load_plan
+        cached_windows[layer_indices] = result
+        return result
 
     # 返回生产训练专用 factory。
     return factory

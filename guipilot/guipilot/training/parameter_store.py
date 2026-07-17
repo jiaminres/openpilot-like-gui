@@ -904,21 +904,18 @@ class CpuMasterParameterStore:
             names: Iterable[str],
     ) -> None:
         """用 meta 参数替换已 materialize 的模型参数。"""
-        # params 快照用于按名称定位模型内 Parameter。
-        params = dict(model.named_parameters())
         # 逐个参数执行 evict，释放真实 CPU/GPU 存储。
         for name in names:
             # store 必须知道该参数的原始形状和 dtype。
             if name not in self._specs:
                 # store 缺失说明调用方请求了未管理的参数。
                 raise KeyError(f"Parameter store has no tensor named {name}")
-            # 模型中也必须存在该参数，才能替换为 meta。
-            if name not in params:
-                # 模型缺失说明结构或参数名已变化。
-                raise KeyError(f"Model has no parameter named {name}")
-
             # target 是当前模型参数，可能已经是 meta 或真实 tensor。
-            target = params[name]
+            try:
+                target = model.get_parameter(name)
+            except AttributeError as exc:
+                # 模型缺失说明结构或参数名已变化。
+                raise KeyError(f"Model has no parameter named {name}") from exc
             # spec 是 CPU master 中保存的目标参数元数据。
             spec = self._specs[name]
             # target_shape 保存模型当前形状，用于和 store 形状比较。
@@ -943,16 +940,18 @@ class CpuMasterParameterStore:
         if not self._materialized_bucket_storages:
             return
 
-        # params 读取 evict 后的最新 Parameter 对象。
-        params = dict(model.named_parameters())
-
         # 逐 bucket 检查当前 store 可见参数是否都已回到 meta。
         for bucket_index in tuple(self._materialized_bucket_storages):
             bucket_names = self.bucket_names(bucket_index)
             if not bucket_names:
                 self._materialized_bucket_storages.pop(bucket_index, None)
                 continue
-            if all(name in params and params[name].is_meta for name in bucket_names):
+            try:
+                all_parameters_are_meta = all(model.get_parameter(name).is_meta for name in bucket_names)
+            except AttributeError:
+                # 参数结构变化时保留 storage 引用，让后续显式错误暴露来源，而不是静默释放。
+                continue
+            if all_parameters_are_meta:
                 self._materialized_bucket_storages.pop(bucket_index, None)
 
 

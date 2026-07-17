@@ -1,5 +1,6 @@
 ﻿import torch
 from torch import nn
+import pytest
 
 from guipilot.training import (
   CpuMasterParameterStore,
@@ -371,6 +372,106 @@ def test_parameter_bucket_manager_close_aborts_active_window():
   assert not target.model.language_model.layers[0].second._forward_pre_hooks
 
 
+def test_parameter_bucket_manager_close_attempts_every_active_window():
+  class FakeContext:
+    def __init__(self, *, fail: bool = False):
+      self.fail = fail
+      self.abort_calls = 0
+
+    def abort(self):
+      self.abort_calls += 1
+      if self.fail:
+        raise RuntimeError("injected abort failure")
+
+  first = FakeContext(fail=True)
+  second = FakeContext()
+  manager = object.__new__(ParameterBucketResidentManager)
+  manager._active_contexts = {0: first, 1: second}
+
+  with pytest.raises(RuntimeError, match="Failed to close 1 resident parameter window"):
+    manager.close()
+
+  assert first.abort_calls == 1
+  assert second.abort_calls == 1
+
+
+def test_parameter_bucket_window_enter_preserves_primary_error_when_abort_fails(monkeypatch):
+  source = FakeTwoModuleWrappedQwen()
+  target = FakeTwoModuleWrappedQwen(device="meta")
+  transfer_pool = LayerParameterTransferPool(
+    target,
+    bucket_slot_count=1,
+    max_bucket_bytes=16,
+    device="cpu",
+  )
+  schedule = make_one_layer_schedule()
+  manager = ParameterBucketResidentManager(
+    target,
+    schedule,
+    make_bucket_store_factory(source),
+    device="cpu",
+    parameter_transfer_pool=transfer_pool,
+  )
+  runtime = manager.parameter_bucket_window(schedule.windows()[0])
+
+  def fail_registration() -> None:
+    raise RuntimeError("injected registration failure")
+
+  def fail_abort() -> None:
+    raise RuntimeError("injected abort failure")
+
+  monkeypatch.setattr(runtime, "_register_module_pre_hooks", fail_registration)
+  monkeypatch.setattr(runtime, "abort", fail_abort)
+
+  with pytest.raises(RuntimeError, match="injected registration failure"):
+    runtime.__enter__()
+
+
+def test_parameter_bucket_window_abort_attempts_every_loaded_bucket():
+  source = FakeTwoModuleWrappedQwen()
+  target = FakeTwoModuleWrappedQwen(device="meta")
+  transfer_pool = LayerParameterTransferPool(
+    target,
+    bucket_slot_count=2,
+    max_bucket_bytes=16,
+    device="cpu",
+  )
+  schedule = make_one_layer_schedule()
+  manager = ParameterBucketResidentManager(
+    target,
+    schedule,
+    make_bucket_store_factory(source),
+    device="cpu",
+    parameter_transfer_pool=transfer_pool,
+  )
+  runtime = manager.parameter_bucket_window(schedule.windows()[0])
+  runtime.__enter__()
+  bucket_indices = tuple(runtime._results_by_bucket)
+  assert len(bucket_indices) == 2
+
+  original_release_bucket = runtime._release_bucket
+  release_calls: list[int] = []
+
+  def fail_first_bucket(bucket_index: int) -> None:
+    release_calls.append(bucket_index)
+    if bucket_index == bucket_indices[0]:
+      raise RuntimeError("injected bucket release failure")
+    original_release_bucket(bucket_index)
+
+  runtime._release_bucket = fail_first_bucket
+  with pytest.raises(RuntimeError, match="Failed to fully abort resident parameter window"):
+    runtime.abort()
+
+  assert release_calls == list(bucket_indices)
+  assert tuple(runtime._results_by_bucket) == (bucket_indices[0],)
+
+  # 恢复真实释放函数后再次 abort，验证失败 bucket 和上下文仍可被完整回收。
+  runtime._release_bucket = original_release_bucket
+  runtime.abort()
+  assert transfer_pool.free_parameter_slots == 2
+  assert not manager._active_contexts
+
+
 def test_parameter_bucket_manager_retains_slots_until_backward_finishes():
   source = FakeTwoModuleWrappedQwen()
   target = FakeTwoModuleWrappedQwen(device="meta")
@@ -408,3 +509,107 @@ def test_parameter_bucket_manager_retains_slots_until_backward_finishes():
   assert value.grad is not None
   assert params["model.language_model.layers.0.first.weight"].is_meta
   assert params["model.language_model.layers.0.second.weight"].is_meta
+
+
+def test_parameter_bucket_manager_retains_manually_accessed_module_until_input_backward():
+  source = FakeTwoModuleWrappedQwen()
+  target = FakeTwoModuleWrappedQwen(device="meta")
+  for parameter in target.parameters():
+    parameter.requires_grad_(False)
+  with torch.no_grad():
+    source.model.language_model.layers[0].first.weight.fill_(2.0)
+    source.model.language_model.layers[0].second.weight.fill_(3.0)
+  transfer_pool = LayerParameterTransferPool(
+    target,
+    bucket_slot_count=2,
+    max_bucket_bytes=16,
+    device="cpu",
+  )
+  schedule = make_one_layer_schedule()
+  manager = ParameterBucketResidentManager(
+    target,
+    schedule,
+    make_bucket_store_factory(source),
+    device="cpu",
+    parameter_transfer_pool=transfer_pool,
+  )
+  runtime = manager.parameter_bucket_window(schedule.windows()[0])
+
+  with runtime:
+    value = torch.eye(2, requires_grad=True)
+    first = target.model.language_model.layers[0].first
+    with runtime.backward_bucket_lifetime():
+      runtime.ensure_module(first)
+      runtime.defer_modules_until_tensor_backward((first,), value)
+      output = value @ first.weight
+
+  assert transfer_pool.free_parameter_slots == 1
+  assert not dict(target.named_parameters())["model.language_model.layers.0.first.weight"].is_meta
+
+  output.sum().backward()
+
+  params = dict(target.named_parameters())
+  assert transfer_pool.free_parameter_slots == 2
+  assert value.grad is not None
+  assert params["model.language_model.layers.0.first.weight"].is_meta
+  assert params["model.language_model.layers.0.second.weight"].is_meta
+
+
+def test_parameter_bucket_window_preserves_training_error_when_exit_cleanup_fails(monkeypatch):
+  source = FakeTwoModuleWrappedQwen()
+  target = FakeTwoModuleWrappedQwen(device="meta")
+  transfer_pool = LayerParameterTransferPool(
+    target,
+    bucket_slot_count=2,
+    max_bucket_bytes=16,
+    device="cpu",
+  )
+  schedule = make_one_layer_schedule()
+  manager = ParameterBucketResidentManager(
+    target,
+    schedule,
+    make_bucket_store_factory(source),
+    device="cpu",
+    parameter_transfer_pool=transfer_pool,
+  )
+  runtime = manager.parameter_bucket_window(schedule.windows()[0])
+  original_close = runtime.close
+
+  def fail_close():
+    raise RuntimeError("injected close failure")
+
+  monkeypatch.setattr(runtime, "close", fail_close)
+  with pytest.raises(ValueError, match="primary training failure") as raised:
+    with runtime:
+      raise ValueError("primary training failure")
+
+  assert any("injected close failure" in note for note in raised.value.__notes__)
+
+  monkeypatch.setattr(runtime, "close", original_close)
+  runtime.abort()
+
+
+def test_backward_bucket_lifetime_resets_for_base_exception():
+  source = FakeTwoModuleWrappedQwen()
+  target = FakeTwoModuleWrappedQwen(device="meta")
+  transfer_pool = LayerParameterTransferPool(
+    target,
+    bucket_slot_count=2,
+    max_bucket_bytes=16,
+    device="cpu",
+  )
+  schedule = make_one_layer_schedule()
+  manager = ParameterBucketResidentManager(
+    target,
+    schedule,
+    make_bucket_store_factory(source),
+    device="cpu",
+    parameter_transfer_pool=transfer_pool,
+  )
+  runtime = manager.parameter_bucket_window(schedule.windows()[0])
+
+  with pytest.raises(KeyboardInterrupt):
+    with runtime.backward_bucket_lifetime():
+      raise KeyboardInterrupt
+
+  assert runtime._release_by_backward_hooks is False

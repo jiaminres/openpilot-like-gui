@@ -3,7 +3,7 @@ import torch
 from torch import nn
 
 from guipilot.training import CpuMasterParameterStore, LayerParameterTransferPool
-from guipilot.training.async_pipeline import LayerSlotStatus
+from guipilot.training.async_pipeline import CudaReadyEvent, LayerSlotStatus
 
 
 class FakeLanguageModel(nn.Module):
@@ -32,9 +32,27 @@ class CountingReadyEvent:
     self.wait_count += 1
 
 
-class FailingReadyEvent:
+class FailOnceReadyEvent:
+  def __init__(self):
+    self.wait_count = 0
+
   def wait(self):
-    raise RuntimeError("reuse event failed")
+    self.wait_count += 1
+    if self.wait_count == 1:
+      raise RuntimeError("reuse event failed")
+
+
+class FakeCudaEvent:
+  def __init__(self):
+    self.waiting_streams = []
+
+
+class FakeCudaStream:
+  def __init__(self):
+    self.waited_events = []
+
+  def wait_event(self, event):
+    self.waited_events.append(event)
 
 
 class TwoParameterSource(nn.Module):
@@ -133,7 +151,29 @@ def test_parameter_transfer_pool_waits_for_reuse_event_before_h2d():
   assert event.wait_count == 1
 
 
-def test_parameter_transfer_pool_returns_slot_when_reuse_wait_fails():
+def test_cuda_parameter_slot_reuse_wait_is_enqueued_on_h2d_stream_without_cpu_sync():
+  pool = LayerParameterTransferPool(
+    FakeWrappedQwen(),
+    bucket_slot_count=1,
+    max_bucket_bytes=64,
+    device="cpu",
+  )
+  fake_stream = FakeCudaStream()
+  fake_event = FakeCudaEvent()
+  ready_event = CudaReadyEvent(fake_event)
+
+  # 只替换设备语义和 stream，不分配 CUDA tensor；该测试验证复用依赖的调度方式。
+  pool.device = torch.device("cuda")
+  pool.h2d_stream = fake_stream
+  pool._slot_reuse_events[0] = ready_event
+
+  pool._wait_slot_reuse_event(0)
+
+  assert fake_stream.waited_events == [fake_event]
+  assert pool._slot_reuse_events == {}
+
+
+def test_parameter_transfer_pool_retains_reuse_dependency_when_wait_fails():
   source = FakeWrappedQwen()
   target = FakeWrappedQwen()
   store = CpuMasterParameterStore.from_model(source, dtype=torch.float32)
@@ -147,14 +187,18 @@ def test_parameter_transfer_pool_returns_slot_when_reuse_wait_fails():
 
   first = pool.load_bucket(store, bucket_index=bucket_index)
   pool.wait_ready(first)
-  pool.release_loaded_slot(first.slot.slot_id, reuse_ready_event=FailingReadyEvent())
+  event = FailOnceReadyEvent()
+  pool.release_loaded_slot(first.slot.slot_id, reuse_ready_event=event)
 
   with pytest.raises(RuntimeError, match="reuse event failed"):
     pool.load_bucket(store, bucket_index=bucket_index)
 
   assert pool.free_parameter_slots == 1
+  assert pool._slot_reuse_events == {first.slot.slot_id: event}
   recovered = pool.load_bucket(store, bucket_index=bucket_index)
   assert recovered.slot.status == LayerSlotStatus.READY
+  assert event.wait_count == 2
+  assert pool._slot_reuse_events == {}
 
 
 def test_parameter_transfer_pool_binding_failure_is_atomic():
@@ -178,6 +222,29 @@ def test_parameter_transfer_pool_binding_failure_is_atomic():
   assert pool.free_parameter_slots == 1
 
 
+def test_parameter_transfer_pool_preserves_primary_error_when_failed_transfer_cleanup_fails(monkeypatch):
+  source = TwoParameterSource()
+  target = WeightOnlyTarget()
+  store = CpuMasterParameterStore.from_model(source, dtype=torch.float32)
+  pool = LayerParameterTransferPool(
+    target,
+    bucket_slot_count=1,
+    max_bucket_bytes=store.bucket_storage(0).numel(),
+    device="cpu",
+  )
+
+  def fail_cleanup(*args, **kwargs):
+    del args, kwargs
+    raise RuntimeError("injected cleanup failure")
+
+  monkeypatch.setattr(pool, "_abort_failed_transfer", fail_cleanup)
+
+  with pytest.raises(KeyError, match="bias") as raised:
+    pool.load_bucket(store, bucket_index=0)
+
+  assert any("injected cleanup failure" in note for note in raised.value.__notes__)
+
+
 def test_parameter_transfer_pool_close_releases_storage_references():
   pool = LayerParameterTransferPool(
     FakeWrappedQwen(),
@@ -192,6 +259,29 @@ def test_parameter_transfer_pool_close_releases_storage_references():
   assert pool._slot_storage == ()
   assert pool._slot_storage_base is None
   assert pool.staging_buffer is None
+
+
+def test_parameter_transfer_pool_close_retains_failed_reuse_event_for_retry():
+  pool = LayerParameterTransferPool(
+    FakeWrappedQwen(),
+    bucket_slot_count=1,
+    max_bucket_bytes=64,
+    device="cpu",
+  )
+  event = FailOnceReadyEvent()
+  pool._slot_reuse_events[0] = event
+
+  with pytest.raises(RuntimeError, match="Failed to wait for 1 parameter slot reuse event"):
+    pool.close()
+
+  assert pool._slot_reuse_events == {0: event}
+  assert pool._slot_storage_base is not None
+
+  pool.close()
+
+  assert event.wait_count == 2
+  assert pool._slot_reuse_events == {}
+  assert pool._slot_storage_base is None
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for pageable staging H2D")

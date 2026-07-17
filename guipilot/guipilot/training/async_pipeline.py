@@ -96,6 +96,10 @@ class CudaReadyEvent:
         # synchronize 等待对应 CUDA stream 上此前的异步 copy 完成。
         self._event.synchronize()
 
+    def wait_on_stream(self, stream: torch.cuda.Stream) -> None:
+        # 只把依赖插入计算 stream，不阻塞 Python 主线程，后续 kernel 会在 H2D 完成后自动执行。
+        stream.wait_event(self._event)
+
 
 class LayerParameterSlotPool:
     """连续参数 bucket 的 H2D、ready 和复用有界 slot 状态机。"""
@@ -448,11 +452,20 @@ class LayerParameterTransferPool:
                 bucket_index=bucket_index,
                 staging_slot_id=staging_slot_id,
             )
-        except BaseException:
-            # 等待可能已提交的 H2D，再归还 staging/参数 slot，避免异步覆盖和 staging 泄漏。
-            self._abort_failed_transfer(slot.slot_id, ready_event, staging_slot_id)
+        except BaseException as primary_error:
+            # 等待可能已提交的 H2D；失败时保留原始传输/绑定异常，并禁止把状态不明的 slot 重新投入使用。
+            transfer_quiesced = False
+            try:
+                self._abort_failed_transfer(slot.slot_id, ready_event, staging_slot_id)
+                transfer_quiesced = True
+            except BaseException as cleanup_error:
+                primary_error.add_note(f"failed transfer cleanup also failed: {cleanup_error}")
             self._slot_specs.pop(slot.slot_id, None)
-            self.release_loaded_slot(slot.slot_id, allow_h2d_pending=True)
+            if transfer_quiesced:
+                try:
+                    self.release_loaded_slot(slot.slot_id, allow_h2d_pending=True)
+                except BaseException as cleanup_error:
+                    primary_error.add_note(f"parameter slot release also failed: {cleanup_error}")
             raise
 
     def bind_slot_to_model(self, slot_id: int) -> None:
@@ -480,9 +493,17 @@ class LayerParameterTransferPool:
             owner._parameters[parameter_name] = replacement
 
     def wait_ready(self, result: LayerParameterTransferResult) -> None:
-        # 等待 H2D ready event 完成。
+        # 直接 pinned H2D 不占 staging；把 event 依赖插入当前计算 stream 即可，无需阻塞训练主线程。
+        if (
+                self.device.type == "cuda"
+                and result.staging_slot_id is None
+                and isinstance(result.ready_event, CudaReadyEvent)
+        ):
+            result.ready_event.wait_on_stream(torch.cuda.current_stream(self.device))
+            return
+
+        # staging 源在 H2D 完成前不能被覆盖，因此该路径等待完成后再归还 staging slot。
         result.ready_event.wait()
-        # H2D 完成后释放该 result 占用的 staging slot。
         self._release_result_staging_slot(result)
 
     def release_loaded_slot(
@@ -508,10 +529,35 @@ class LayerParameterTransferPool:
         with self._slot_reuse_lock:
             # pop 保证只等待一次。
             event = self._slot_reuse_events.pop(slot_id, None)
-        # 有事件时必须等待完成。
-        if event is not None:
-            # 防止覆盖仍被异步操作读取的 slot storage。
+        # 没有复用依赖时可立即向该 slot 提交下一次传输。
+        if event is None:
+            return
+
+        try:
+            # CUDA 计算 event 由 H2D stream 异步等待，避免 Python 主线程在每次 slot 轮转时同步阻塞。
+            if self.device.type == "cuda" and isinstance(event, CudaReadyEvent):
+                event.wait_on_stream(self.h2d_transfer_stream())
+                return
+
+            # CPU event 或非 CUDA 验证路径继续同步等待。
             event.wait()
+        except BaseException:
+            # 等待失败时依赖尚未被证明完成；放回原事件，禁止后续重试绕过仍在使用该 slot 的计算。
+            with self._slot_reuse_lock:
+                self._slot_reuse_events.setdefault(slot_id, event)
+            raise
+
+    def h2d_transfer_stream(self) -> torch.cuda.Stream:
+        # 非 CUDA pool 不应请求 H2D stream。
+        if self.device.type != "cuda":
+            raise RuntimeError("H2D transfer stream is only available for CUDA parameter pools")
+
+        # stream 在第一次传输或复用依赖出现时延迟创建，随后贯穿整个 pool 生命周期。
+        stream = self.h2d_stream
+        if stream is None:
+            stream = torch.cuda.Stream(device=self.device)
+            self.h2d_stream = stream
+        return stream
 
     def _copy_bucket_storage_to_slot(
             self,
@@ -536,12 +582,8 @@ class LayerParameterTransferPool:
         staging_slot_id: int | None = self._acquire_staging_slot(block=block) if needs_staging else None
         # CUDA 目标路径。
         if self.device.type == "cuda":
-            # 获取 H2D stream。
-            stream = self.h2d_stream
-            if stream is None:
-                # 延迟创建并复用。
-                stream = torch.cuda.Stream(device=self.device)
-                self.h2d_stream = stream
+            # 所有 slot 复用依赖和 H2D copy 使用同一 stream，保证等待与覆盖严格有序。
+            stream = self.h2d_transfer_stream()
             try:
                 # H2D copy 入专用 stream。
                 with torch.cuda.stream(stream):
@@ -574,12 +616,20 @@ class LayerParameterTransferPool:
                     # staging slot 需要等待 H2D 完成后释放。
                     self._register_staging_slot(slot_id, staging_slot_id, ready_event)
                 return ready_event, staged_count, direct_count, staging_slot_id
-            except BaseException:
-                # copy 后续步骤失败时，先等待已经提交到专用 stream 的 H2D，避免复用仍被读取的 storage。
-                stream.synchronize()
-                # 异常路径归还 staging slot。
-                if staging_slot_id is not None:
-                    self._release_staging_slot(staging_slot_id)
+            except BaseException as primary_error:
+                # copy 后续步骤失败时先等待已提交 H2D；同步失败意味着 DMA 状态未知，不能归还 staging slot。
+                stream_quiesced = False
+                try:
+                    stream.synchronize()
+                    stream_quiesced = True
+                except BaseException as cleanup_error:
+                    primary_error.add_note(f"H2D stream cleanup also failed: {cleanup_error}")
+                # 只有确认 H2D 已停止读取后，staging slot 才能安全复用。
+                if stream_quiesced and staging_slot_id is not None:
+                    try:
+                        self._release_staging_slot(staging_slot_id)
+                    except BaseException as cleanup_error:
+                        primary_error.add_note(f"H2D staging slot release also failed: {cleanup_error}")
                 raise
 
         # CPU 验证路径执行同一段连续 bucket copy，不维护另一套逐张量传输语义。
@@ -667,12 +717,28 @@ class LayerParameterTransferPool:
         if self.h2d_stream is not None:
             self.h2d_stream.synchronize()
 
-        # 已释放参数 slot 可能仍带计算侧 reuse event，逐个等待后清空事件表。
+        # 已释放参数 slot 可能仍带计算侧 reuse event，逐个等待；失败事件必须保留供 close 重试。
         with self._slot_reuse_lock:
-            reuse_events = tuple(self._slot_reuse_events.values())
-            self._slot_reuse_events.clear()
-        for event in reuse_events:
-            event.wait()
+            reuse_events = tuple(self._slot_reuse_events.items())
+
+        reuse_wait_errors: list[BaseException] = []
+        for slot_id, event in reuse_events:
+            try:
+                event.wait()
+            except BaseException as error:
+                # 当前 slot 的复用安全性仍未知，不清除该依赖。
+                reuse_wait_errors.append(error)
+                continue
+
+            # 只删除刚刚成功等待的同一事件，避免覆盖并发登记的新一代依赖。
+            with self._slot_reuse_lock:
+                if self._slot_reuse_events.get(slot_id) is event:
+                    self._slot_reuse_events.pop(slot_id, None)
+
+        if reuse_wait_errors:
+            raise RuntimeError(
+                f"Failed to wait for {len(reuse_wait_errors)} parameter slot reuse event(s)"
+            ) from reuse_wait_errors[0]
 
         # manager.close() 必须先归还所有参数 slot；否则模型仍可能引用 ring 内参数。
         busy_slots = tuple(

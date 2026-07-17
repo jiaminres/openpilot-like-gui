@@ -73,6 +73,9 @@ class GuiTextPairBatch:
     # target_chunk_starts 记录每行 target chunk 在原 target_ids 中的起点。
     target_chunk_starts: tuple[int, ...]
     # history_clips 是 openpilot_like 历史视觉压缩片段，常见形状 [B, M, C, H, W] 或兼容后端形状。
+    # 普通 Batch 和 Suffix Batch 的 M 取各行当前加载窗口内历史 slot 数的最大值，较短行在尾部补 0。
+    # 当前加载窗口从 loaded_history_start_lengths 指定的全局历史 slot 开始，不一定包含样本的全部历史。
+    # Prefix Replay 只保留第 0 行共享历史，此时 M 是共享 Prefix 的精确历史长度，不需要跨行 Padding。
     history_clips: torch.Tensor | None = None
     # frame_indices 是历史视觉 slot 对应的原始帧序号，形状 [B, M]。
     frame_indices: torch.LongTensor | None = None
@@ -273,6 +276,10 @@ def build_text_pair_batch(
 
 
 def build_continuous_suffix_batch(batch: GuiTextPairBatch) -> GuiTextPairBatch:
+    # ------------------------------- 校验连续 Batch 元数据 -------------------------------
+    # 本函数用于尚无 reusable prefix state 的完整 Replay 路径：从完整 Batch 中移除共享 Prefix，
+    # 只保留每行需要参与本轮有梯度前向的当前上下文、当前原生图像和监督 Target。
+
     # continuous_prefix_lengths 必须存在，表示每行共享 prefix 长度。
     if not batch.continuous_prefix_lengths:
         # 没有 prefix 元数据无法切 suffix。
@@ -299,6 +306,8 @@ def build_continuous_suffix_batch(batch: GuiTextPairBatch) -> GuiTextPairBatch:
         raise ValueError("continuous length metadata must have one entry per sample")
     # 校验可提交长度 metadata。
     _validate_continuous_safe_commit_metadata(batch)
+
+    # ------------------------------- 初始化 Suffix Token 容器 -------------------------------
     # suffix_inputs 收集每行 suffix input_ids，切片前形状 [suffix_Ti]。
     suffix_inputs: list[torch.Tensor] = []
     # suffix_labels 收集每行 suffix labels，切片前形状 [suffix_Ti]。
@@ -313,6 +322,8 @@ def build_continuous_suffix_batch(batch: GuiTextPairBatch) -> GuiTextPairBatch:
     target_lengths: list[int] = []
     # max_suffix_len 是 padding 后 suffix 序列长度 T_suffix。
     max_suffix_len = max(int(length) for length in batch.continuous_suffix_lengths)
+
+    # ------------------------------- 逐行切分 Token Suffix -------------------------------
     # 逐行从完整 batch 中切出 suffix。
     for batch_index in range(batch_size):
         # prefix_len 是该行共享 prefix token 数。
@@ -352,57 +363,148 @@ def build_continuous_suffix_batch(batch: GuiTextPairBatch) -> GuiTextPairBatch:
         end = prefix_len + suffix_len
         # pad_count 让所有 suffix 行右侧 padding 到 max_suffix_len。
         pad_count = max_suffix_len - suffix_len
+
         # 切 input_ids[batch_index, start:end] 为 [suffix_len]，再 padding 到 [T_suffix]。
         suffix_inputs.append(
-            _right_pad_tensor(batch.input_ids[batch_index, start:end], pad_count, batch.input_ids.new_tensor(248_044)))
+            _right_pad_tensor(
+                batch.input_ids[batch_index, start:end],
+                pad_count,
+                batch.input_ids.new_tensor(248_044),
+            )
+        )
+
         # labels 同样切成 [suffix_len]，padding 位置使用 IGNORE_INDEX。
         suffix_labels.append(
-            _right_pad_tensor(batch.labels[batch_index, start:end], pad_count, batch.labels.new_tensor(IGNORE_INDEX)))
+            _right_pad_tensor(
+                batch.labels[batch_index, start:end],
+                pad_count,
+                batch.labels.new_tensor(IGNORE_INDEX),
+            )
+        )
+
         # attention_mask 同样切成 [suffix_len]，padding 位置使用 0。
-        suffix_attention.append(_right_pad_tensor(batch.attention_mask[batch_index, start:end], pad_count,
-                                                  batch.attention_mask.new_tensor(0)))
+        suffix_attention.append(
+            _right_pad_tensor(
+                batch.attention_mask[batch_index, start:end],
+                pad_count,
+                batch.attention_mask.new_tensor(0),
+            )
+        )
+
         # 如果存在多模态 token 类型，也同步切 suffix。
         if batch.mm_token_type_ids is not None:
             # mm_token_type_ids 从 [B, T] 切为 [T_suffix]。
-            suffix_mm.append(_right_pad_tensor(batch.mm_token_type_ids[batch_index, start:end], pad_count,
-                                               batch.mm_token_type_ids.new_tensor(0)))
+            suffix_mm.append(
+                _right_pad_tensor(
+                    batch.mm_token_type_ids[batch_index, start:end],
+                    pad_count,
+                    batch.mm_token_type_ids.new_tensor(0),
+                )
+            )
+
         # 记录该行 suffix 内上下文长度。
         context_lengths.append(current_context_suffix_len)
+
         # 记录该行 suffix 内 target 长度。
         target_lengths.append(target_len)
-    # mm_token_type_ids 堆叠为 [B, T_suffix]。
-    mm_token_type_ids = torch.stack(suffix_mm, dim=0).contiguous() if suffix_mm else None
+
+    # ------------------------------- 堆叠 Suffix Token 张量 -------------------------------
+    # cast 只收紧静态类型，不会复制张量；stack 后的三个张量均为 [B, T_suffix]、dtype=torch.long。
+    suffix_input_ids = cast(
+        torch.LongTensor,
+        torch.stack(suffix_inputs, dim=0).contiguous(),
+    )
+    suffix_label_ids = cast(
+        torch.LongTensor,
+        torch.stack(suffix_labels, dim=0).contiguous(),
+    )
+    suffix_attention_mask = cast(
+        torch.LongTensor,
+        torch.stack(suffix_attention, dim=0).contiguous(),
+    )
+
+    # mm_token_type_ids 使用 int32；没有多模态类型输入时保持 None。
+    suffix_mm_token_type_ids = (
+        cast(
+            torch.IntTensor,
+            torch.stack(suffix_mm, dim=0).contiguous(),
+        )
+        if suffix_mm
+        else None
+    )
+
+    # ------------------------------- 切分 Openpilot 历史视觉 Suffix -------------------------------
     # suffix_history 切出 suffix 对应的历史视觉 memory。
+    # 起点是各行共享 Prefix 已包含的历史 slot 数，长度是各行 Prefix 之后的私有历史 slot 数。
+    # _slice_history_batch 会按最长私有历史补齐 M 维，较短行尾部使用全 0 slot。
     suffix_history = _slice_history_batch(
         batch,
         start_lengths=batch.continuous_prefix_history_lengths or tuple(0 for _index in range(batch_size)),
         slice_lengths=batch.continuous_suffix_history_lengths or tuple(0 for _index in range(batch_size)),
         first_row_only=False,
     )
+
+    # ------------------------------- 构造训练 Suffix Batch -------------------------------
     # 返回只包含 suffix 的 batch；input_ids/labels/attention_mask 形状为 [B, T_suffix]。
     return GuiTextPairBatch(
-        input_ids=torch.stack(suffix_inputs, dim=0).contiguous(),
-        labels=torch.stack(suffix_labels, dim=0).contiguous(),
-        attention_mask=torch.stack(suffix_attention, dim=0).contiguous(),
+        # ------------------------------- Suffix Token 张量 -------------------------------
+        # 每行只保留共享 Prefix 之后的当前上下文和监督 Target，并统一右侧 Padding。
+        input_ids=suffix_input_ids,
+
+        # labels 与 input_ids 使用相同切片；上下文和 Padding 位置仍为 IGNORE_INDEX。
+        labels=suffix_label_ids,
+
+        # attention_mask 中真实 Suffix Token 为 1，右侧 Padding 为 0。
+        attention_mask=suffix_attention_mask,
+
+        # ------------------------------- Suffix 文本长度元数据 -------------------------------
+        # context_lengths 是每行 Suffix 内、Target 之前的当前上下文长度。
         context_lengths=tuple(context_lengths),
+
+        # target_lengths 是每行 Suffix 尾部参与监督的 Target 长度。
         target_lengths=tuple(target_lengths),
+
+        # Target 内容没有重新分块，因此沿用原 Batch 的 Target Chunk 起点。
         target_chunk_starts=batch.target_chunk_starts,
+
+        # ------------------------------- Openpilot 历史视觉 Suffix -------------------------------
+        # history_clips 只包含共享 Prefix 历史之后的各行私有视觉 slot。
         history_clips=suffix_history[0],
+
+        # frame_indices 与 history_clips 的有效 slot 一一对应，Padding slot 保持 0。
         frame_indices=suffix_history[1],
+
+        # ------------------------------- 当前 Qwen 原生视觉输入 -------------------------------
+        # 当前帧属于有梯度 Suffix，原生图像特征和网格信息全部原样保留。
         pixel_values=batch.pixel_values,
         pixel_values_videos=batch.pixel_values_videos,
         image_grid_thw=batch.image_grid_thw,
         video_grid_thw=batch.video_grid_thw,
-        mm_token_type_ids=mm_token_type_ids,
+        mm_token_type_ids=suffix_mm_token_type_ids,
+
+        # ------------------------------- 连续 Cache Token 坐标 -------------------------------
+        # 以下长度仍使用完整样本坐标系，供 Cache Adapter 关联已 Replay 的共享 Prefix。
         continuous_prefix_lengths=batch.continuous_prefix_lengths,
         continuous_suffix_lengths=batch.continuous_suffix_lengths,
         current_context_suffix_lengths=batch.current_context_suffix_lengths,
+
+        # ------------------------------- 连续 Cache 历史视觉坐标 -------------------------------
+        # 返回张量已经移除共享 Prefix 历史，因此其本地 Prefix History 长度统一为 0。
         continuous_prefix_history_lengths=tuple(0 for _index in range(batch_size)),
+
+        # 每行仍保留原先的私有历史 Suffix 长度，用于忽略尾部 Padding slot。
         continuous_suffix_history_lengths=batch.continuous_suffix_history_lengths,
+
+        # ------------------------------- Safe Commit 元数据 -------------------------------
+        # Safe Commit 终点仍采用完整样本坐标，后续会结合已省略 Prefix 换算成本地坐标。
         continuous_safe_commit_lengths=batch.continuous_safe_commit_lengths,
         continuous_safe_commit_history_lengths=batch.continuous_safe_commit_history_lengths,
+
+        # ------------------------------- 已加载窗口与 Segment 身份 -------------------------------
         # suffix history_clips 已从共享 prefix history 之后切出，因此全局起点就是 prefix history 长度。
         loaded_history_start_lengths=batch.continuous_prefix_history_lengths,
+
+        # Segment 身份保持不变，禁止该 Suffix 与其他 Session、Compact 段或 Epoch 的 Cache 混用。
         continuous_segment_ids=batch.continuous_segment_ids,
     )
 
@@ -726,7 +828,7 @@ def _slice_history_batch(
     # selected_lengths 是每个输出行的历史 slice 长度。
     selected_lengths = tuple(int(slice_lengths[row]) for row in rows)
 
-    # max_len 是输出历史 padding 后的 slot 数 M_out。
+    # max_len 取所有输出行所需历史 slot 数的最大值；较短行尾部补 0 后统一为 M_out=max_len。
     max_len = max(selected_lengths, default=0)
 
     # 没有任何历史 slot 时返回空张量对。

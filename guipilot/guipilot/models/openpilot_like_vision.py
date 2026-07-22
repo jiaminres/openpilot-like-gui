@@ -309,6 +309,8 @@ class OpenpilotLikeVisionEncoder(nn.Module):
         return height // total_stride, width // total_stride
 
     def forward(self, history_clips: torch.Tensor) -> torch.Tensor:
+        # ------------------------------- 规范化历史视觉 Batch 布局 -------------------------------
+
         # 历史视觉允许两种布局：带 memory 维的 [B, M, C, H, W]，或已经展平的 [N, C, H, W]。
         if history_clips.ndim == 5:
             # history_clips: [B, M, C, H, W]，先把历史槽位 M 合并到 batch 维做视觉编码。
@@ -329,6 +331,8 @@ class OpenpilotLikeVisionEncoder(nn.Module):
         if self.stem.weight.is_meta:
             raise RuntimeError("OpenpilotLikeVisionEncoder.forward called before parameters are materialized")
 
+        # ------------------------------- 决定训练分块策略 -------------------------------
+
         # 历史视觉输入统一转换到编码器权重 dtype，避免混用 uint8/float32/bf16 造成隐式转换。
         compute_dtype = self.stem.weight.dtype
 
@@ -341,8 +345,10 @@ class OpenpilotLikeVisionEncoder(nn.Module):
 
         if int(x.shape[0]) > chunk_size:
             # 每个 chunk 输入 [chunk, C, H, W]，输出 [chunk, D_mem]，最后拼回 [B*M, D_mem]。
-            encoded = [self._forward_flat_checkpointed(chunk, compute_dtype=compute_dtype)
-                       for chunk in x.split(chunk_size, dim=0)]
+            encoded = [
+                self._forward_flat_checkpointed(chunk, compute_dtype=compute_dtype)
+                for chunk in x.split(chunk_size, dim=0)
+            ]
 
             x = torch.cat(encoded, dim=0)
         else:
@@ -366,6 +372,8 @@ class OpenpilotLikeVisionEncoder(nn.Module):
         return self._forward_flat(x, compute_dtype=compute_dtype)
 
     def _forward_flat(self, x: torch.Tensor, *, compute_dtype: torch.dtype) -> torch.Tensor:
+        # ------------------------------- 归一化输入数值 -------------------------------
+
         # x: [N, C_in, H, W]，N=B*M。
         # 整数输入通常来自 uint8 截图/帧缓存，数值范围是 [0, 255]。
         if not torch.is_floating_point(x):
@@ -375,6 +383,8 @@ class OpenpilotLikeVisionEncoder(nn.Module):
             # 浮点输入视为上游已经完成归一化，这里只对齐到编码器参数 dtype。
             x = x.to(dtype=compute_dtype)
 
+        # ------------------------------- 卷积 Stem 与低分辨率混合 -------------------------------
+
         # stem stride=4: [N, C_in, H, W] -> [N, C0, H/4, W/4]；stage0 保持该形状。
         x = self._run_blocks(self.stage0, self.stem(x))
 
@@ -383,6 +393,8 @@ class OpenpilotLikeVisionEncoder(nn.Module):
 
         # down2 stride=2: [N, C1, H/8, W/8] -> [N, C2, H/16, W/16]。
         x = self.down2(x)
+
+        # ------------------------------- Stage 2 空间 Attention -------------------------------
 
         bmix, channels, height, width = x.shape
 
@@ -406,6 +418,8 @@ class OpenpilotLikeVisionEncoder(nn.Module):
         # down3 stride=2: [N, C2, H2, W2] -> [N, C3, H3, W3]。
         x = self.down3(x)
 
+        # ------------------------------- Stage 3 空间 Attention -------------------------------
+
         # 更新 C/H/W 到 stage3 网格，供后续位置表检查和注释语义使用。
         bmix, channels, height, width = x.shape
 
@@ -421,6 +435,8 @@ class OpenpilotLikeVisionEncoder(nn.Module):
 
         # stage3 attention blocks 保持 [N, H3*W3, C3]。
         x = self._run_blocks(self.stage3, x)
+
+        # ------------------------------- 汇聚为单个历史 Memory 向量 -------------------------------
 
         # 对空间 token 做平均池化: [N, H3*W3, C3] -> [N, C3]。
         # 这里把整张历史 clip 压成一个全局视觉向量，不保留空间 token 序列。
@@ -476,6 +492,8 @@ class VisualMemoryBridge(nn.Module):
             visual_memory_raw: torch.Tensor,
             frame_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        # ------------------------------- 校验历史 Memory 坐标 -------------------------------
+
         # visual_memory_raw: [B, M, D_mem]，M 是历史视觉槽位数。
         if visual_memory_raw.ndim != 3:
             raise ValueError("visual_memory_raw must be B x M x D")
@@ -494,6 +512,8 @@ class VisualMemoryBridge(nn.Module):
         if frame_indices.shape != (batch, memory):
             raise ValueError(f"frame_indices shape {tuple(frame_indices.shape)} != {(batch, memory)}")
 
+        # ------------------------------- 投影到 Qwen Hidden 空间 -------------------------------
+
         # norm 保持 [B, M, D_mem]。
         v = self.norm(visual_memory_raw)
 
@@ -506,6 +526,8 @@ class VisualMemoryBridge(nn.Module):
 
         # out_norm 保持 [B, M, D_qwen]。
         v = self.out_norm(v)
+
+        # ------------------------------- 注入 Memory 类型与帧位置 -------------------------------
 
         # type/frame embedding 都 broadcast 到 [B, M, D_qwen] 后相加。
         # type_embedding 原始形状 [D_qwen]，会沿 B/M 两维自动 broadcast。

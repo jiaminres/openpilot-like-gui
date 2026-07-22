@@ -33,6 +33,8 @@ def apply_flash_attn_vision_rotary(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """用 flash-attn 的可反向 RoPE kernel 旋转 Qwen 视觉 q/k。"""
 
+    # ------------------------------- 校验 CUDA Kernel 前提 -------------------------------
+
     # query_states/key_states: [S, H, Dh]，cos_half/sin_half: [S, Dh/2]。
     # 视觉训练生产路径必须在 CUDA 上执行，否则 flash-attn kernel 不具备意义。
     if not query_states.is_cuda or not key_states.is_cuda:
@@ -49,6 +51,8 @@ def apply_flash_attn_vision_rotary(
     if query_states.dtype != key_states.dtype:
         raise RuntimeError("Qwen native visual RoPE query/key tensors must have the same dtype")
 
+    # ------------------------------- 校验 RoPE 张量布局 -------------------------------
+
     # flash-attn 需要 half rotary dim 的 cos/sin，形状为 [S, Dh/2]。
     if cos_half.shape != sin_half.shape:
         raise RuntimeError("Qwen native visual RoPE cos/sin tensors must have the same shape")
@@ -58,6 +62,8 @@ def apply_flash_attn_vision_rotary(
 
     if cos_half.shape[-1] * 2 > query_states.shape[-1]:
         raise RuntimeError("Qwen native visual RoPE rotary dimension exceeds query/key head dimension")
+
+    # ------------------------------- 旋转 Query 与 Key -------------------------------
 
     # interleaved=False 表示 GPT-NeoX/Qwen 风格：前半维和后半维配对旋转。
     # 例如 Dh=8 时配对为 (0,4),(1,5),(2,6),(3,7)，不是 (0,1),(2,3) 的逐维交替配对。
@@ -90,6 +96,8 @@ def qwen_vision_position_embedding_native(
 ) -> torch.Tensor:
     """PyTorch reference: 根据四角索引和权重生成视觉 position embedding。"""
 
+    # ------------------------------- Gather 四角位置并加权 -------------------------------
+
     # pos_embed_weight: [P, D]，bilinear_indices/bilinear_weights: [4, S]。
     # F.embedding 保持和原 self.pos_embed(bilinear_indices) 语义一致。
     gathered = F.embedding(bilinear_indices.to(dtype=torch.long), pos_embed_weight)
@@ -104,10 +112,14 @@ def qwen_vision_position_embedding(
 ) -> torch.Tensor:
     """生产入口：CUDA 使用带 backward 的 Triton 算子，CPU 使用 reference。"""
 
+    # ------------------------------- CPU 数学参考路径 -------------------------------
+
     # 输入: position table [P, D] + 双线性 metadata [4, S]；输出视觉 position embedding [S, D]。
     # CPU 路径只用于单测和数学参考；生产训练在 CUDA 上会进入下面的 Triton 分支。
     if not pos_embed_weight.is_cuda:
         return qwen_vision_position_embedding_native(pos_embed_weight, bilinear_indices, bilinear_weights)
+
+    # ------------------------------- 校验 CUDA Triton 输入 -------------------------------
 
     # CUDA 上必须具备 Triton runtime，不允许静默回退到 eager gather。
     if triton is None or tl is None:
@@ -126,6 +138,8 @@ def qwen_vision_position_embedding(
 
     if bilinear_weights.shape != bilinear_indices.shape:
         raise RuntimeError("Qwen native visual position interpolation weights must match indices shape")
+
+    # ------------------------------- 调用可反向 Triton Function -------------------------------
 
     # contiguous 元数据让 Triton pointer arithmetic 可预测。
     return _QwenVisionPositionEmbeddingFunction.apply(
@@ -291,6 +305,8 @@ class _QwenVisionPositionEmbeddingFunction(torch.autograd.Function):
             bilinear_indices: torch.Tensor,
             bilinear_weights: torch.Tensor,
     ) -> torch.Tensor:
+        # ------------------------------- 分配输出与规划 Triton Grid -------------------------------
+
         # pos_embed_weight: [P, D]；bilinear_indices/bilinear_weights: [4, S]。
         # token_count 是输出视觉 token 数，hidden_dim 是 position embedding 宽度。
         token_count = int(bilinear_indices.shape[1])
@@ -298,8 +314,11 @@ class _QwenVisionPositionEmbeddingFunction(torch.autograd.Function):
         hidden_dim = int(pos_embed_weight.shape[1])
 
         # 输出与 position table dtype 一致。
-        output = torch.empty((token_count, hidden_dim),
-                             device=pos_embed_weight.device, dtype=pos_embed_weight.dtype)
+        output = torch.empty(
+            (token_count, hidden_dim),
+            device=pos_embed_weight.device,
+            dtype=pos_embed_weight.dtype,
+        )
 
         # tile 大小固定，覆盖 Qwen 视觉塔常见 hidden_dim，同时保持寄存器压力可控。
         block_tokens = 16
@@ -307,6 +326,8 @@ class _QwenVisionPositionEmbeddingFunction(torch.autograd.Function):
         block_dim = min(64, triton.next_power_of_2(hidden_dim))
 
         grid = (triton.cdiv(token_count, block_tokens), triton.cdiv(hidden_dim, block_dim))
+
+        # ------------------------------- 执行 Forward Kernel -------------------------------
 
         # 启动 forward kernel。
         _qwen_vision_position_embedding_fwd_kernel[grid](
@@ -332,6 +353,8 @@ class _QwenVisionPositionEmbeddingFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor, None, None]:
+        # ------------------------------- 恢复 Forward Metadata -------------------------------
+
         # grad_output: [S, D]，需要按四角索引累计回 grad_weight: [P, D]。
         # 取回 forward 保存的四角索引和权重。
         bilinear_indices, bilinear_weights = ctx.saved_tensors
@@ -345,8 +368,13 @@ class _QwenVisionPositionEmbeddingFunction(torch.autograd.Function):
             dtype=grad_output.dtype,
         )
 
+        # ------------------------------- 执行 Backward Atomic-Add Kernel -------------------------------
+
         # backward tile 与 forward 对齐。
-        grid = (triton.cdiv(token_count, int(ctx.block_tokens)), triton.cdiv(hidden_dim, int(ctx.block_dim)))
+        grid = (
+            triton.cdiv(token_count, int(ctx.block_tokens)),
+            triton.cdiv(hidden_dim, int(ctx.block_dim)),
+        )
 
         # 启动 backward kernel，按四角权重 atomic_add 回 position table 梯度。
         _qwen_vision_position_embedding_bwd_kernel[grid](

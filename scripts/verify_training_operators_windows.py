@@ -19,15 +19,6 @@ from guipilot.training.operators import require_training_operator_stack
 from guipilot.training.parameter_store import CpuMasterParameterStore
 
 
-class TinyLayeredModel(torch.nn.Module):
-  def __init__(self) -> None:
-    super().__init__()
-    self.qwen = torch.nn.Module()
-    self.qwen.model = torch.nn.Module()
-    self.qwen.model.language_model = torch.nn.Module()
-    self.qwen.model.language_model.layers = torch.nn.ModuleList([torch.nn.Linear(4, 4, bias=False)])
-
-
 def main(argv: list[str] | None = None) -> int:
   parser = argparse.ArgumentParser(description="Verify Windows training operators with real forward/backward calls.")
   parser.add_argument("--triton-cache-dir", type=Path, default=Path("outputs") / "triton_cache")

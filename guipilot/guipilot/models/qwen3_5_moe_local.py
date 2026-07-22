@@ -879,39 +879,6 @@ class GuiPilotQwen3_5MoeTextRotaryEmbedding(nn.Module):
         return freqs_t
 
 
-class GuiPilotQwen3_5MoeRMSNormGated(nn.Module):
-    """线性注意力使用的带 gate RMSNorm。"""
-
-    def __init__(self, hidden_size: int, eps: float = 1e-6, **kwargs: Any):
-        # kwargs 仅用于兼容 fused 实现的构造签名，本地实现不消费。
-        del kwargs
-        # 初始化 nn.Module，保证 weight 被注册为参数。
-        super().__init__()
-        # gated RMSNorm 使用 1 初始化权重，与普通 RMSNorm 的 1+weight 不同。
-        self.weight = nn.Parameter(torch.ones(hidden_size))
-        # 方差稳定项，防止 rsqrt 除零。
-        self.variance_epsilon = eps
-
-    def forward(self, hidden_states: torch.Tensor, gate: torch.Tensor | None = None) -> torch.Tensor:
-        # gate 必须由 in_proj_z 提供，否则 gated linear attention 语义不完整。
-        if gate is None:
-            raise ValueError("gate is required for Qwen gated RMSNorm")
-        # 记录输入 dtype，归一化后需要恢复。
-        input_dtype = hidden_states.dtype
-        # hidden_states: [B*T*Hv, V]，转 float32 计算 RMS。
-        hidden_states = hidden_states.to(torch.float32)
-        # variance: [B*T*Hv, 1]，按 value head 维度求均方。
-        variance = hidden_states.pow(2).mean(-1, keepdim=True)
-        # 先做 RMSNorm，再乘可训练权重。
-        hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
-        # weight: [V]，广播到最后一维。
-        hidden_states = self.weight * hidden_states.to(input_dtype)
-        # gate: [B*T*Hv, V]，通过 silu 后调制 value 输出。
-        hidden_states = hidden_states * F.silu(gate.to(torch.float32))
-        # 输出恢复到输入 dtype，兼容 bf16 训练。
-        return hidden_states.to(input_dtype)
-
-
 def _apply_mask_to_padding_states(
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None,
@@ -2232,6 +2199,8 @@ class GuiPilotQwen3_5MoeVisionModel(nn.Module):
             *,
             target_device: torch.device,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        # ------------------------------- 查询视觉 Metadata Cache -------------------------------
+
         # cache_key 只依赖 grid/device/配置，不依赖图像像素或训练权重。
         cache_key = self._metadata_cache_key(grid_thw, target_device=target_device)
 
@@ -2240,6 +2209,8 @@ class GuiPilotQwen3_5MoeVisionModel(nn.Module):
 
         if cached is not None:
             return cached
+
+        # ------------------------------- Cache Miss：构造设备侧 Metadata -------------------------------
 
         # grid_thw 通常保留在 CPU；只有缓存未命中时才把这几个整数搬到视觉计算设备。
         metadata_grid_thw = grid_thw.to(device=target_device)
@@ -2257,6 +2228,8 @@ class GuiPilotQwen3_5MoeVisionModel(nn.Module):
 
         metadata = (bilinear_indices, bilinear_weights, position_ids, cu_seqlens)
 
+        # ------------------------------- 限制 Cache 数量并发布结果 -------------------------------
+
         # 简单 FIFO 上限足够覆盖当前 GUI 固定分辨率场景，避免引入复杂 LRU 逻辑。
         if len(self._metadata_cache) >= self._metadata_cache_limit:
             self._metadata_cache.pop(next(iter(self._metadata_cache)))
@@ -2265,18 +2238,28 @@ class GuiPilotQwen3_5MoeVisionModel(nn.Module):
         # 返回新构造并已缓存的 metadata。
         return metadata
 
-    def forward(self,
-                hidden_states: torch.Tensor,
-                grid_thw: torch.Tensor,
-                **kwargs: Any) -> BaseModelOutputWithPooling:
+    def forward(
+            self,
+            hidden_states: torch.Tensor,
+            grid_thw: torch.Tensor,
+            **kwargs: Any,
+    ) -> BaseModelOutputWithPooling:
+        # ------------------------------- 读取 Packed Patch 与视觉网格 -------------------------------
+
         # hidden_states 是 Qwen native 视觉 patch 输入，布局为 [S, C*T_patch*H_patch*W_patch]。
         # grid_thw: [N_media, 3]，每行是一个图像/视频片段的 [T_grid, H_grid, W_grid]。
         # return_dict 由本地返回对象固定控制，这里移除外部重复参数。
         kwargs.pop("return_dict", None)
 
+        # ------------------------------- 准备位置插值与 Packed 序列边界 -------------------------------
+
         # 视觉 metadata 只依赖 grid/device/配置，可缓存复用。
         bilinear_indices, bilinear_weights, position_ids, cu_seqlens = (
-            self._get_or_build_metadata(grid_thw, target_device=hidden_states.device))
+            self._get_or_build_metadata(
+                grid_thw,
+                target_device=hidden_states.device,
+            )
+        )
 
         # pos_embeds: [S, Dv]，通过带 backward 的视觉 position interpolation 算子得到。
         pos_embeds = qwen_vision_position_embedding(self.pos_embed.weight, bilinear_indices, bilinear_weights)
@@ -2286,6 +2269,8 @@ class GuiPilotQwen3_5MoeVisionModel(nn.Module):
 
         # 将视觉位置 embedding 加到 patch embedding 上。
         hidden_states = hidden_states + pos_embeds.to(hidden_states.dtype)
+
+        # ------------------------------- 构造视觉 RoPE -------------------------------
 
         # seq_len 是 packed 视觉 token 总数。
         seq_len, _ = hidden_states.size()
@@ -2302,6 +2287,8 @@ class GuiPilotQwen3_5MoeVisionModel(nn.Module):
         # position_embeddings 是 flash-attn RoPE 需要的 half-dim cos/sin。
         position_embeddings = (rotary_pos_emb.cos(), rotary_pos_emb.sin())
 
+        # ------------------------------- 执行视觉 Transformer Blocks -------------------------------
+
         # 逐层执行视觉 Transformer block。
         for block in self.blocks:
             # 每层保持 packed 视觉 token 布局，并复用相同 cu_seqlens 和 RoPE。
@@ -2311,6 +2298,8 @@ class GuiPilotQwen3_5MoeVisionModel(nn.Module):
                 position_embeddings=position_embeddings,
                 **kwargs,
             )
+
+        # ------------------------------- 合并 Patch 并投影到文本 Hidden 空间 -------------------------------
 
         # merger: [S, Dv] -> [S/(merge^2), D_text]。
         merged_hidden_states = self.merger(hidden_states)
@@ -2553,78 +2542,113 @@ class GuiPilotQwen3_5MoeModel(nn.Module):
 
     def get_video_features(
             self,
-            pixel_values_videos: torch.FloatTensor,
+            pixel_values_videos: torch.Tensor,
             video_grid_thw: torch.LongTensor | None = None,
             **kwargs: Any,
     ) -> Any:
-        # Qwen 原生视频在这里复用图像特征提取路径，video_grid_thw 作为 grid 输入。
+        # pixel_values_videos 使用与图像相同的二维 Patch 矩阵布局，时间网格已折叠进第一维。
+        # Qwen 原生视频复用同一视觉塔，video_grid_thw 负责恢复每段视频的 T/H/W 边界。
         return self.get_image_features(pixel_values_videos, video_grid_thw, **kwargs)
 
     def get_image_features(
             self,
-            pixel_values: torch.FloatTensor,
+            pixel_values: torch.Tensor,
             image_grid_thw: torch.LongTensor | None = None,
             **kwargs: Any,
     ) -> Any:
+        # ------------------------------- 校验并规范化 Packed Patch -------------------------------
+
+        # pixel_values 形状为 [sum_i(T_i*H_i*W_i), patch_dim]。
+        # image_grid_thw 形状为 [N_visual, 3]，同时适用于静态图像和视频输入。
         # 原生视觉特征提取必须知道每张图的 T/H/W patch 网格。
         if image_grid_thw is None:
             raise ValueError("image_grid_thw is required for Qwen native visual feature extraction")
+
         # return_dict 由本地视觉塔固定返回 BaseModelOutputWithPooling。
         kwargs.pop("return_dict", None)
+
         # 像素输入转换为视觉塔参数 dtype，避免 projection 发生 dtype 不匹配。
         pixel_values = pixel_values.type(self.visual.dtype)
-        # visual 输出 packed last_hidden_state 和合并后的 pooler_output。
-        vision_output = self.visual(pixel_values, grid_thw=image_grid_thw, return_dict=True, **kwargs)
-        # split_sizes 是每张图合并后对应的语言模型视觉 token 数。
+
+        # ------------------------------- 执行视觉塔并按样本拆分 -------------------------------
+
+        # visual.last_hidden_state 形状为 [sum_i(S_i), D_vision]，保留空间合并前的全部 Patch Token。
+        # visual.pooler_output 形状为 [sum_i(S_i / merge^2), D_qwen]，此时仍是跨媒体拼接的二维张量。
+        vision_output = self.visual(
+            pixel_values,
+            grid_thw=image_grid_thw,
+            return_dict=True,
+            **kwargs,
+        )
+
+        # image_grid_thw.prod(-1) 得到每项 S_i=T_i*H_i*W_i，形状 [N_visual]。
+        # split_sizes 是长度 N_visual 的 Python list，第 i 项为 S_i / spatial_merge_size^2。
         split_sizes = (image_grid_thw.prod(-1) // self.visual.spatial_merge_size ** 2).tolist()
-        # pooler_output 拆回按样本分组的 tuple，供占位 token 替换逻辑使用。
+
+        # torch.split 沿 Token 维把二维 pooler_output 拆成 tuple；第 i 项形状 [split_sizes[i], D_qwen]。
         vision_output.pooler_output = torch.split(vision_output.pooler_output, split_sizes)
+
         # 返回视觉特征对象。
         return vision_output
 
     def get_placeholder_mask(
             self,
             input_ids: torch.LongTensor | None,
-            inputs_embeds: torch.FloatTensor,
-            image_features: torch.FloatTensor | None = None,
-            video_features: torch.FloatTensor | None = None,
+            inputs_embeds: torch.Tensor,
+            image_features: torch.Tensor | None = None,
+            video_features: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        # ------------------------------- 定位文本序列中的视觉占位 -------------------------------
+
         # input_ids 缺失时，通过 embedding 值反查图像/视频占位 token。
         if input_ids is None:
             # image_token 是图像占位 token id。
             image_token = torch.tensor(self.config.image_token_id, dtype=torch.long, device=inputs_embeds.device)
             # video_token 是视频占位 token id。
             video_token = torch.tensor(self.config.video_token_id, dtype=torch.long, device=inputs_embeds.device)
-            # special_image_mask 标记 embedding 序列中等于 image token embedding 的位置。
+            # 比较结果原为 [B, T, D_qwen]，all(-1) 后得到图像占位 Mask [B, T]。
             special_image_mask = (inputs_embeds == self.get_input_embeddings()(image_token)).all(-1)
-            # special_video_mask 标记 embedding 序列中等于 video token embedding 的位置。
+            # 视频占位同样沿 Hidden 维归约，得到 [B, T]。
             special_video_mask = (inputs_embeds == self.get_input_embeddings()(video_token)).all(-1)
         # input_ids 存在时，直接按 token id 构造占位 mask。
         else:
             # special_image_mask: [B, T]。
             special_image_mask = input_ids == self.config.image_token_id
+
             # special_video_mask: [B, T]。
             special_video_mask = input_ids == self.config.video_token_id
 
+        # ------------------------------- 校验图像占位与特征数量 -------------------------------
+
         # n_image_tokens 用于错误信息，帮助定位图像特征与占位数不一致。
         n_image_tokens = special_image_mask.sum()
-        # image_mask 扩展到 embedding 维度，用于替换 inputs_embeds 中的图像 token。
+
+        # [B, T] -> unsqueeze [B, T, 1] -> expand [B, T, D_qwen]，不分配重复 Mask storage。
         image_mask = special_image_mask.unsqueeze(-1).expand_as(inputs_embeds).to(inputs_embeds.device)
-        # 图像特征元素数必须和图像占位 embedding 元素数一致。
+
+        # 布尔索引 inputs_embeds[image_mask] 会展平成 [N_image_tokens*D_qwen]。
+        # 其元素数必须等于 image_features [N_image_tokens, D_qwen] 的元素数。
         if image_features is not None and inputs_embeds[image_mask].numel() != image_features.numel():
             raise ValueError(
-                f"Image features and image tokens do not match, tokens: {n_image_tokens}, features: {image_features.shape[0]}"
+                "Image features and image tokens do not match, "
+                f"tokens: {n_image_tokens}, features: {image_features.shape[0]}"
             )
+
+        # ------------------------------- 校验视频占位与特征数量 -------------------------------
 
         # n_video_tokens 用于错误信息，帮助定位视频特征与占位数不一致。
         n_video_tokens = special_video_mask.sum()
-        # video_mask 扩展到 embedding 维度，用于替换 inputs_embeds 中的视频 token。
+
+        # [B, T] -> [B, T, 1] -> [B, T, D_qwen]，与输入 Embedding 坐标完全一致。
         video_mask = special_video_mask.unsqueeze(-1).expand_as(inputs_embeds).to(inputs_embeds.device)
-        # 视频特征元素数必须和视频占位 embedding 元素数一致。
+
+        # inputs_embeds[video_mask] 与 video_features 必须包含相同数量的标量元素。
         if video_features is not None and inputs_embeds[video_mask].numel() != video_features.numel():
             raise ValueError(
-                f"Video features and video tokens do not match, tokens: {n_video_tokens}, features: {video_features.shape[0]}"
+                "Video features and video tokens do not match, "
+                f"tokens: {n_video_tokens}, features: {video_features.shape[0]}"
             )
+
         # 返回图像和视频两类占位 mask。
         return image_mask, video_mask
 
@@ -2638,6 +2662,8 @@ class GuiPilotQwen3_5MoeModel(nn.Module):
             past_key_values: Any | None = None,
             mm_token_type_ids: torch.IntTensor | None = None,
     ) -> torch.Tensor | None:
+        # ------------------------------- 读取当前请求的 Cache 位置状态 -------------------------------
+
         # past_key_values_length 是当前增量 forward 之前已有的 KV 长度。
         past_key_values_length = 0 if past_key_values is None else past_key_values.get_seq_length()
         # rope_deltas 属于单个请求的 MRoPE 状态，必须保存在该请求自己的 cache，不能挂在共享模型上。
@@ -2653,6 +2679,9 @@ class GuiPilotQwen3_5MoeModel(nn.Module):
             raise ValueError("mm_token_type_ids is required when Qwen native multimodal grids are provided")
         # can_compute_mrope 表示当前输入信息足够重新计算完整 MRoPE。
         can_compute_mrope = input_ids is not None and mm_token_type_ids is not None and has_multimodal
+
+        # ------------------------------- 首次输入：完整计算 M-RoPE -------------------------------
+
         # 首次多模态输入或 cache 重新开始时，完整计算 position_ids 和 rope_deltas。
         if can_compute_mrope and (rope_deltas is None or past_key_values_length == 0):
             position_ids, rope_deltas = self.get_rope_index(
@@ -2665,6 +2694,9 @@ class GuiPilotQwen3_5MoeModel(nn.Module):
             # cache 存在时保存当前请求的偏移，后续增量 token 只复用自己的 MRoPE 状态。
             if past_key_values is not None:
                 past_key_values.guipilot_mrope_deltas = rope_deltas
+
+        # ------------------------------- 增量输入：沿用请求自身的 M-RoPE Delta -------------------------------
+
         # 增量阶段已有 rope_deltas 时，按文本长度继续推进位置。
         elif rope_deltas is not None and (past_key_values_length > 0 or input_ids is None):
             # inputs_embeds: [B, T, D]，用于取得 batch 和当前增量长度。
@@ -2682,8 +2714,17 @@ class GuiPilotQwen3_5MoeModel(nn.Module):
                 position_ids = position_ids.unsqueeze(0).expand(3, batch_size, -1).to(inputs_embeds.device)
             # 无 mask 时，增量位置从 past_key_values_length 继续顺序递增。
             else:
-                position_ids = torch.arange(past_key_values_length, past_key_values_length + seq_length)
-                position_ids = position_ids.view(1, 1, -1).expand(3, batch_size, -1).to(inputs_embeds.device)
+                position_ids = torch.arange(
+                    past_key_values_length,
+                    past_key_values_length + seq_length,
+                )
+                position_ids = (
+                    position_ids
+                    .view(1, 1, -1)
+                    .expand(3, batch_size, -1)
+                    .to(inputs_embeds.device)
+                )
+
             # delta 扩展到当前 batch，处理 beam/重复 batch 场景。
             delta_batch_size = int(rope_deltas.shape[0])
             if delta_batch_size <= 0 or batch_size % delta_batch_size != 0:
@@ -2801,13 +2842,21 @@ class GuiPilotQwen3_5MoeForConditionalGeneration(nn.Module):
         # 返回新的 embedding，供调用方确认当前输入词表已经切换到新对象。
         return new_embed
 
-    def get_video_features(self, pixel_values_videos: torch.FloatTensor, video_grid_thw: torch.LongTensor | None = None,
-                           **kwargs: Any) -> Any:
+    def get_video_features(
+            self,
+            pixel_values_videos: torch.Tensor,
+            video_grid_thw: torch.LongTensor | None = None,
+            **kwargs: Any,
+    ) -> Any:
         # 外壳接口透传到底层模型的视频特征提取。
         return self.model.get_video_features(pixel_values_videos, video_grid_thw, **kwargs)
 
-    def get_image_features(self, pixel_values: torch.FloatTensor, image_grid_thw: torch.LongTensor | None = None,
-                           **kwargs: Any) -> Any:
+    def get_image_features(
+            self,
+            pixel_values: torch.Tensor,
+            image_grid_thw: torch.LongTensor | None = None,
+            **kwargs: Any,
+    ) -> Any:
         # 外壳接口透传到底层模型的图像特征提取。
         return self.model.get_image_features(pixel_values, image_grid_thw, **kwargs)
 

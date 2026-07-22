@@ -2,10 +2,19 @@ from __future__ import annotations
 
 # dataclass 用于封装当前仍由第三方实现提供的 Qwen runtime helper。
 from dataclasses import dataclass
-# Any 兼容 Transformers 内部 helper 的具体类型。
-from typing import Any
+# Any 兼容 Transformers 内部 helper 的具体类型；TYPE_CHECKING 允许 IDE 读取具体本地模型类型而不产生循环导入。
+from typing import TYPE_CHECKING, Any
 
 import torch
+
+if TYPE_CHECKING:
+    # 仅供静态分析和 IDE 跳转；qwen3_5_moe_local 的部分方法会在运行期反向导入本 Runtime。
+    from guipilot.models.qwen3_5_moe_local import (
+        GuiPilotQwen3_5MoeDecoderLayer,
+        GuiPilotQwen3_5MoeForConditionalGeneration,
+        GuiPilotQwen3_5MoeModel,
+        GuiPilotQwen3_5MoeTextModel,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,7 +86,7 @@ def qwen_apply_mask_to_padding_states(
 
 
 def qwen_update_linear_attention_mask(
-        text_model: torch.nn.Module,
+        text_model: GuiPilotQwen3_5MoeTextModel,
         attention_mask: torch.Tensor | None,
         past_key_values: Any | None = None,
 ) -> torch.Tensor | None:
@@ -87,21 +96,22 @@ def qwen_update_linear_attention_mask(
 
 
 def qwen_rotary_position_embeddings(
-        text_model: torch.nn.Module,
+        text_model: GuiPilotQwen3_5MoeTextModel,
         hidden_states: torch.Tensor,
         rope_position_ids: torch.Tensor | None,
-) -> Any:
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Return Qwen RoPE/M-RoPE position embeddings for decoder layers."""
 
-    # hidden_states: [B, T, D]；rope_position_ids 通常为 [3, B, T]，返回每层 attention 使用的 cos/sin。
+    # hidden_states: [B, T, D_qwen]；rope_position_ids 通常为 [3, B, T]。
+    # 返回 (cos, sin)，两个张量形状均为 [B, T, D_rope]，并与 hidden_states 使用相同 device/dtype。
     return text_model.rotary_emb(hidden_states, rope_position_ids)
 
 
 def qwen_decoder_layer_forward(
-        layer: torch.nn.Module,
+        layer: GuiPilotQwen3_5MoeDecoderLayer,
         hidden_states: torch.Tensor,
         *,
-        position_embeddings: Any,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor | None,
         text_position_ids: torch.Tensor | None,
         past_key_values: Any | None,
@@ -123,7 +133,10 @@ def qwen_decoder_layer_forward(
     )
 
 
-def qwen_final_norm(text_model: torch.nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
+def qwen_final_norm(
+        text_model: GuiPilotQwen3_5MoeTextModel,
+        hidden_states: torch.Tensor,
+) -> torch.Tensor:
     """Apply Qwen language-model final normalization."""
 
     # hidden_states: [B, T, D]；final norm 不改变形状。
@@ -131,7 +144,7 @@ def qwen_final_norm(text_model: torch.nn.Module, hidden_states: torch.Tensor) ->
 
 
 def qwen_native_image_embeds(
-        qwen: torch.nn.Module,
+        qwen: GuiPilotQwen3_5MoeForConditionalGeneration,
         pixel_values: torch.Tensor,
         image_grid_thw: torch.LongTensor | None,
         inputs_embeds: torch.Tensor,
@@ -139,20 +152,38 @@ def qwen_native_image_embeds(
 ) -> torch.Tensor:
     """Encode current native Qwen image inputs into token embeddings."""
 
-    # pixel_values 是 Qwen native vision patch 输入；inputs_embeds: [B, T, D_qwen] 只用于 device/dtype 对齐。
-    # image_grid_thw 是 Qwen vision tower 需要的图像网格元数据。
+    # ------------------------------- 校验图像 Patch 元数据 -------------------------------
+
+    # pixel_values 形状为 [sum_i(T_i*H_i*W_i), C*T_patch*P_h*P_w]，第一维拼接全部图像 Patch。
+    # image_grid_thw 形状为 [N_image, 3]，每行依次保存当前图像的 T_i、H_i、W_i 网格大小。
     if image_grid_thw is None:
         raise ValueError("image_grid_thw is required when pixel_values are provided")
+
+    # ------------------------------- 执行 Qwen 原生视觉塔 -------------------------------
+
     # 确保 Qwen native visual tower 与 pixel_values 在同一设备。
     qwen_ensure_native_visual_device(qwen, pixel_values.device)
-    # image_outputs.pooler_output 是按图像分组的视觉 token embedding 列表。
-    image_outputs = qwen.get_image_features(pixel_values, image_grid_thw, return_dict=True, **kwargs)
-    # 拼接为 [N_image_tokens, D_qwen] 并对齐到输入 embedding 的 device/dtype。
-    return torch.cat(image_outputs.pooler_output, dim=0).to(inputs_embeds.device, inputs_embeds.dtype)
+
+    # 视觉塔先把 Packed Patch [sum_i(S_i), D_patch] 编码为 [sum_i(S_i), D_vision]，其中 S_i=T_i*H_i*W_i。
+    # 经过 spatial_merge_size x spatial_merge_size 合并和语言维投影后，pooler_output 是长度 N_image 的 tuple。
+    # 第 i 项形状为 [S_i / spatial_merge_size^2, D_qwen]；当前 merge=2，因此视觉 Token 数缩为原来的 1/4。
+    image_outputs = qwen.get_image_features(
+        pixel_values,
+        image_grid_thw,
+        return_dict=True,
+        **kwargs,
+    )
+
+    # cat 沿 Token 维重新拼接各图像，形状变为 [sum_i(S_i / spatial_merge_size^2), D_qwen]。
+    # 该第一维等于文本序列中的图像占位 Token 总数；to 只对齐 device/dtype，不改变形状。
+    return torch.cat(image_outputs.pooler_output, dim=0).to(
+        device=inputs_embeds.device,
+        dtype=inputs_embeds.dtype,
+    )
 
 
 def qwen_native_video_embeds(
-        qwen: torch.nn.Module,
+        qwen: GuiPilotQwen3_5MoeForConditionalGeneration,
         pixel_values_videos: torch.Tensor,
         video_grid_thw: torch.LongTensor | None,
         inputs_embeds: torch.Tensor,
@@ -160,20 +191,37 @@ def qwen_native_video_embeds(
 ) -> torch.Tensor:
     """Encode current native Qwen video inputs into token embeddings."""
 
-    # pixel_values_videos 是 Qwen native video patch 输入；inputs_embeds: [B, T, D_qwen] 只用于 device/dtype 对齐。
-    # video_grid_thw 是 Qwen video tower 需要的视频网格元数据。
+    # ------------------------------- 校验视频 Patch 元数据 -------------------------------
+
+    # pixel_values_videos 形状为 [sum_i(T_i*H_i*W_i), C*T_patch*P_h*P_w]，时间网格已折叠进第一维。
+    # video_grid_thw 形状为 [N_video, 3]，每行依次保存当前视频的 T_i、H_i、W_i 网格大小。
     if video_grid_thw is None:
         raise ValueError("video_grid_thw is required when pixel_values_videos are provided")
+
+    # ------------------------------- 执行 Qwen 原生视觉塔 -------------------------------
+
     # 确保 Qwen native visual tower 与 pixel_values_videos 在同一设备。
     qwen_ensure_native_visual_device(qwen, pixel_values_videos.device)
-    # video_outputs.pooler_output 是按视频分组的视觉 token embedding 列表。
-    video_outputs = qwen.get_video_features(pixel_values_videos, video_grid_thw, return_dict=True, **kwargs)
-    # 拼接为 [N_video_tokens, D_qwen] 并对齐到输入 embedding 的 device/dtype。
-    return torch.cat(video_outputs.pooler_output, dim=0).to(inputs_embeds.device, inputs_embeds.dtype)
+
+    # 视觉塔先把 Packed Patch [sum_i(S_i), D_patch] 编码为 [sum_i(S_i), D_vision]，其中 S_i=T_i*H_i*W_i。
+    # Merger 合并空间 Patch 并投影到语言维后，pooler_output 第 i 项为
+    # [S_i / spatial_merge_size^2, D_qwen]；时间网格 T_i 不参与 spatial merge。
+    video_outputs = qwen.get_video_features(
+        pixel_values_videos,
+        video_grid_thw,
+        return_dict=True,
+        **kwargs,
+    )
+
+    # cat 沿 Token 维拼成 [sum_i(S_i / spatial_merge_size^2), D_qwen]；to 不改变形状。
+    return torch.cat(video_outputs.pooler_output, dim=0).to(
+        device=inputs_embeds.device,
+        dtype=inputs_embeds.dtype,
+    )
 
 
 def qwen_placeholder_mask(
-        qwen_model: torch.nn.Module,
+        qwen_model: GuiPilotQwen3_5MoeModel,
         input_ids: torch.LongTensor,
         inputs_embeds: torch.Tensor,
         *,
@@ -182,8 +230,9 @@ def qwen_placeholder_mask(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return Qwen image/video placeholder masks for native visual embeddings."""
 
-    # input_ids: [B, T]，inputs_embeds: [B, T, D_qwen]；返回 mask 与 embedding 布局对齐。
-    # 返回 image_mask 和 video_mask。
+    # input_ids 形状为 [B, T]；先按 image/video token id 得到两类布尔占位 Mask [B, T]。
+    # 每个 Mask 再沿 Hidden 维广播为 [B, T, D_qwen]，与 inputs_embeds 使用完全相同的坐标。
+    # image_features/video_features 分别为 [N_visual_tokens, D_qwen]
     return qwen_model.get_placeholder_mask(
         input_ids,
         inputs_embeds=inputs_embeds,
@@ -193,7 +242,7 @@ def qwen_placeholder_mask(
 
 
 def qwen_compute_3d_position_ids(
-        qwen_model: torch.nn.Module,
+        qwen_model: GuiPilotQwen3_5MoeModel,
         *,
         input_ids: torch.LongTensor,
         inputs_embeds: torch.Tensor,
@@ -205,7 +254,9 @@ def qwen_compute_3d_position_ids(
 ) -> torch.LongTensor:
     """Compute Qwen native visual 3D position ids through the runtime boundary."""
 
-    # input_ids: [B, T]，inputs_embeds: [B, T, D_qwen]；输出通常为 [4, B, T]。
+    # input_ids、attention_mask 和 mm_token_type_ids 形状均为 [B, T]；grid_thw 形状为 [N_media, 3]。
+    # 当前本地 Qwen 返回 position_ids [3, B, T]，第一维依次是 temporal、height、width 三组 M-RoPE 坐标。
+    # 文本 Token 在三组坐标上使用相同顺序位置；视觉 Token 根据对应媒体的 T/H/W 网格展开位置。
     return qwen_model.compute_3d_position_ids(
         input_ids=input_ids,
         inputs_embeds=inputs_embeds,
@@ -217,7 +268,10 @@ def qwen_compute_3d_position_ids(
     )
 
 
-def qwen_ensure_native_visual_device(qwen: torch.nn.Module, device: torch.device) -> None:
+def qwen_ensure_native_visual_device(
+        qwen: GuiPilotQwen3_5MoeForConditionalGeneration,
+        device: torch.device,
+) -> None:
     """Move Qwen native visual tower to the target device when needed."""
 
     # visual 是 Qwen native visual tower。
@@ -242,14 +296,14 @@ def _qwen_module_needs_device_transfer(module: torch.nn.Module, device: torch.de
     return False
 
 
-def qwen_layer_type(text_model: torch.nn.Module, layer_index: int) -> str:
+def qwen_layer_type(text_model: GuiPilotQwen3_5MoeTextModel, layer_index: int) -> str:
     """返回指定 Qwen decoder layer 的 attention 类型。"""
 
     # layers[layer_index].layer_type 由本地 Qwen 构图阶段写入，值为 full_attention 或 linear_attention。
     return str(text_model.layers[layer_index].layer_type)
 
 
-def qwen_layer_types(text_model: torch.nn.Module) -> tuple[str, ...]:
+def qwen_layer_types(text_model: GuiPilotQwen3_5MoeTextModel) -> tuple[str, ...]:
     """按 decoder layer 下标返回完整 attention 类型表。"""
 
     # range(len(layers)) 保证结果下标与模型层下标严格一致，供 schedule、KV cache 和 chunk 调度复用。
@@ -327,7 +381,7 @@ def _qwen_position_ids_indicate_packing(
     # 没有 position_ids 时无法表示 packed segment。
     if position_ids is None:
         return False
-    # 只检测 [B, T] 文本 position；[4, B, T] 会在调用层拆出 text_position_ids。
+    # 只检测 [B, T] 文本 position；[3, B, T] 是 RoPE-only，[4, B, T] 会先在调用层拆出 text 行。
     if position_ids.ndim != 2:
         return False
     # 获取 packed ids；存在非零 segment 即认为发生 packing。

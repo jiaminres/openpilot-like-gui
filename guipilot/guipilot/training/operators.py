@@ -8,8 +8,6 @@ import importlib
 import importlib.metadata
 # importlib.util 用于在不执行 import 的情况下检查模块是否存在。
 import importlib.util
-# Iterable 用于批量模块名校验。
-from typing import Iterable
 
 # torch 提供 CUDA 可用性、设备信息、PyTorch grouped_mm 入口和 dummy tensor 构造。
 import torch
@@ -308,11 +306,3 @@ def _has_module_attr(module_name: str, attr_name: str, errors: list[str] | None 
         return False
     # 模块和属性都存在。
     return True
-
-
-def require_no_missing_operator_names(names: Iterable[str]) -> None:
-    # 批量检查模块名是否能被 Python import 系统解析。
-    missing = tuple(name for name in names if importlib.util.find_spec(name) is None)
-    # 任一模块缺失都直接失败，调用方不需要逐项检查。
-    if missing:
-        raise RuntimeError(f"missing required training operator modules: {missing}")

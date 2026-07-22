@@ -12,7 +12,8 @@ from guipilot.models.gui_tokens import QWEN_NATIVE_IMAGE_TOKEN_ID
 
 @dataclass(frozen=True, slots=True)
 class QwenNativeImageFeatures:
-    # pixel_values 是 Qwen 原生视觉塔需要的展平 patch 矩阵，形状为 [S, patch_dim]。
+    # pixel_values 是 Qwen 原生视觉塔的展平 Patch 矩阵，形状 [S, patch_dim]。
+    # S=T_grid*H_grid*W_grid，patch_dim=C*T_patch*P_h*P_w；静态图像的 T_grid 固定为 1。
     pixel_values: np.ndarray
 
     # image_grid_thw 是 [T, H_grid, W_grid]，用于 Qwen 视觉位置编码和 image token 数量计算。

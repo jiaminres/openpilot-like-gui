@@ -73,35 +73,6 @@ class ActiveResidentWindow:
         return self.store.names
 
 
-def _cuda_memory_debug_fields(device: torch.device) -> str:
-    # 非 CUDA 设备没有 CUDA 显存调试字段。
-    if device.type != "cuda":
-        # 返回空字符串，便于拼接错误消息。
-        return ""
-    # mem_get_info 返回当前设备全局空闲/总显存。
-    free_bytes, total_bytes = torch.cuda.mem_get_info(device)
-    # allocated 是 PyTorch 当前分配字节。
-    allocated = int(torch.cuda.memory_allocated(device))
-    # reserved 是 PyTorch caching allocator 当前保留字节。
-    reserved = int(torch.cuda.memory_reserved(device))
-    # peak_allocated 是 PyTorch 记录的峰值已分配字节。
-    peak_allocated = int(torch.cuda.max_memory_allocated(device))
-    # peak_reserved 是 PyTorch 记录的峰值保留字节。
-    peak_reserved = int(torch.cuda.max_memory_reserved(device))
-    # used 是从驱动口径估算的设备总占用，包含非 PyTorch 占用。
-    used = int(total_bytes) - int(free_bytes)
-    # 返回拼接好的调试字段。
-    return (
-        f" cuda_allocated={allocated}"
-        f" cuda_reserved={reserved}"
-        f" cuda_peak_allocated={peak_allocated}"
-        f" cuda_peak_reserved={peak_reserved}"
-        f" cuda_global_used={used}"
-        f" cuda_global_free={int(free_bytes)}"
-        f" cuda_global_total={int(total_bytes)}"
-    )
-
-
 def _bucket_live_trace_enabled() -> bool:
     # 只在显式开发诊断时打印 bucket 调度，避免生产训练刷屏。
     return os.environ.get("GUIPILOT_TRAIN_BUCKET_LIVE") == "1"

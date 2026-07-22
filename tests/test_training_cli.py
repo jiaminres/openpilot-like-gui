@@ -405,7 +405,6 @@ def test_qwen_production_session_train_resumes_from_current_epoch_step(monkeypat
   assert captured["epoch_steps"] == 12
   assert captured["initial_completed_epochs"] == 1
   assert captured["initial_epoch_step"] == 2
-  assert captured["initial_reusable_prefix_state"] is None
   assert captured["total_steps"] == 22
   assert fake_cycler.seek_calls == [2]
 
@@ -554,7 +553,6 @@ def test_qwen_production_session_train_replays_prefix_for_mid_epoch_resume(monke
   monkeypatch.setattr(cli, "train_qwen_lora_resident_schedule", fake_train)
 
   assert cli.run_qwen_production_session_train_locked(config) == 0
-  assert captured["initial_reusable_prefix_state"] is None
   assert fake_cycler.seek_calls == [2]
 
 
@@ -991,9 +989,7 @@ class FakeResidentStats:
 @dataclass
 class FakeQwenLoraResidentScheduleResult:
   metrics_path: str | None = None
-  checkpoint_paths: tuple[str, ...] = ()
   losses: tuple[float, ...] = (0.5, 0.4, 0.3, 0.6, 0.5, 0.4)
-  cuda_peak_allocated_gb: float = 0.0
 
 
 class FakeFullQwenStoreRoot(torch.nn.Module):

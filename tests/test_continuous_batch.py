@@ -3,50 +3,16 @@ import torch
 from types import SimpleNamespace
 
 from guipilot.training import (
-  BaseKVState,
-  CommitStateSource,
   FullAttentionKVBlockPool,
   FullAttentionKVCacheSpec,
-  LinearAttentionStateSpec,
-  LinearAttentionStateStore,
   QwenContinuousCacheAdapter,
   QwenLinearAttentionCacheSpec,
   QwenLinearAttentionCacheStore,
-  apply_detached_replay_commit_to_base_state,
-  build_commit_state_update,
-  build_continuous_batch_plan,
   build_qwen_continuous_cache_adapter,
   build_qwen_continuous_cache_adapter_from_committed_state,
   commit_qwen_cache_adapter_sample_working_state,
   commit_qwen_cache_adapter_working_state,
 )
-
-
-def test_continuous_batch_plan_uses_shared_base_and_private_suffix_blocks():
-  base = BaseKVState(
-    state_id="base-0",
-    context_token_count=100,
-    full_kv_block_table=(0, 1, 2),
-    linear_state_ref="linear-state-0",
-  )
-
-  plan = build_continuous_batch_plan(
-    base_state=base,
-    suffix_token_counts=(8, 12, 4),
-    max_context_tokens=128,
-    kv_block_size_tokens=4,
-    first_working_block_id=10,
-  )
-
-  assert plan.sample_prefix_lens == (100, 100, 100)
-  assert plan.sample_suffix_lens == (8, 12, 4)
-  assert plan.sample_positions == (
-    tuple(range(100, 108)),
-    tuple(range(100, 112)),
-    tuple(range(100, 104)),
-  )
-  assert plan.full_kv_working_block_table == ((10, 11), (12, 13, 14), (15,))
-  assert [sample.base_state_id for sample in plan.samples] == ["base-0", "base-0", "base-0"]
 
 
 def test_full_attention_kv_pool_rolls_back_allocator_when_block_clear_fails(monkeypatch):
@@ -75,141 +41,6 @@ def test_full_attention_kv_pool_rolls_back_allocator_when_block_clear_fails(monk
 
   assert pool.free_block_count == 2
   assert pool.allocated_block_count == 0
-
-
-def test_continuous_batch_plan_rejects_cross_sample_working_block_overlap():
-  base = BaseKVState(state_id="base-0", context_token_count=2)
-  plan = build_continuous_batch_plan(
-    base_state=base,
-    suffix_token_counts=(2, 2),
-    max_context_tokens=8,
-    kv_block_size_tokens=2,
-  )
-  bad_sample = plan.samples[1].__class__(
-    sample_id="bad",
-    base_state_id="base-0",
-    sample_prefix_len=2,
-    sample_suffix_len=2,
-    sample_positions=(2, 3),
-    full_kv_working_block_table=plan.samples[0].full_kv_working_block_table,
-    loss_token_indices=(0, 1),
-  )
-  bad_plan = plan.__class__(
-    base_state=base,
-    samples=(plan.samples[0], bad_sample),
-    max_context_tokens=8,
-    kv_block_size_tokens=2,
-  )
-
-  with pytest.raises(ValueError, match="must not share private working KV blocks"):
-    bad_plan.validate()
-
-
-def test_continuous_batch_plan_rejects_suffix_over_context_limit():
-  base = BaseKVState(state_id="base-0", context_token_count=7)
-
-  with pytest.raises(ValueError, match="exceeds max_context_tokens"):
-    build_continuous_batch_plan(
-      base_state=base,
-      suffix_token_counts=(2,),
-      max_context_tokens=8,
-      kv_block_size_tokens=4,
-    )
-
-
-def test_commit_state_update_requires_detached_replay_source():
-  base = BaseKVState(state_id="base-0", context_token_count=100)
-
-  update = build_commit_state_update(
-    base_state=base,
-    committed_token_count=12,
-    source=CommitStateSource.DETACHED_REPLAY,
-    max_context_tokens=128,
-  )
-
-  assert update.base_state_id == "base-0"
-  assert update.context_token_count_after_commit == 112
-  assert update.position_base == 112
-
-  with pytest.raises(RuntimeError, match="detached replay"):
-    build_commit_state_update(
-      base_state=base,
-      committed_token_count=12,
-      source=CommitStateSource.WORKING_BATCH,
-      max_context_tokens=128,
-    )
-
-  with pytest.raises(RuntimeError, match="detached replay"):
-    build_commit_state_update(
-      base_state=base,
-      committed_token_count=12,
-      source=CommitStateSource.QWEN_NATIVE_FRAME,
-      max_context_tokens=128,
-    )
-
-
-def test_commit_state_update_clamps_context_count_at_max_context():
-  base = BaseKVState(state_id="base-0", context_token_count=120)
-
-  update = build_commit_state_update(
-    base_state=base,
-    committed_token_count=20,
-    source=CommitStateSource.DETACHED_REPLAY,
-    max_context_tokens=128,
-  )
-
-  assert update.context_token_count_after_commit == 128
-  assert update.position_base == 128
-
-
-def test_apply_detached_replay_commit_to_base_state_updates_committed_context_refs():
-  base = BaseKVState(
-    state_id="base-0",
-    context_token_count=12,
-    full_kv_block_table=(0, 1),
-    linear_state_ref="linear-0",
-  )
-  update = build_commit_state_update(
-    base_state=base,
-    committed_token_count=5,
-    source=CommitStateSource.DETACHED_REPLAY,
-    max_context_tokens=32,
-  )
-
-  committed = apply_detached_replay_commit_to_base_state(
-    base_state=base,
-    update=update,
-    state_id="base-1",
-    full_kv_block_table=(2, 3, 4),
-    linear_state_ref="linear-1",
-  )
-
-  assert committed == BaseKVState(
-    state_id="base-1",
-    context_token_count=17,
-    full_kv_block_table=(2, 3, 4),
-    linear_state_ref="linear-1",
-  )
-
-
-def test_apply_detached_replay_commit_to_base_state_rejects_wrong_base_state():
-  base = BaseKVState(state_id="base-0", context_token_count=12)
-  other = BaseKVState(state_id="base-other", context_token_count=12)
-  update = build_commit_state_update(
-    base_state=base,
-    committed_token_count=5,
-    source=CommitStateSource.DETACHED_REPLAY,
-    max_context_tokens=32,
-  )
-
-  with pytest.raises(ValueError, match="does not match"):
-    apply_detached_replay_commit_to_base_state(
-      base_state=other,
-      update=update,
-      state_id="base-1",
-      full_kv_block_table=(2,),
-      linear_state_ref=None,
-    )
 
 
 def test_full_attention_kv_block_pool_allocates_private_blocks_and_views():
@@ -277,14 +108,6 @@ def test_full_attention_working_block_can_skip_redundant_clear_before_write():
 
 
 def test_full_attention_kv_block_pool_writes_sequence_through_sample_working_blocks():
-  base = BaseKVState(state_id="base-0", context_token_count=4)
-  plan = build_continuous_batch_plan(
-    base_state=base,
-    suffix_token_counts=(5,),
-    max_context_tokens=16,
-    kv_block_size_tokens=2,
-  )
-  sample = plan.samples[0]
   pool = FullAttentionKVBlockPool(
     FullAttentionKVCacheSpec(
       layer_count=1,
@@ -300,23 +123,21 @@ def test_full_attention_kv_block_pool_writes_sequence_through_sample_working_blo
   key_states = torch.arange(5 * 2 * 3, dtype=torch.float32).view(5, 2, 3)
   value_states = key_states + 100
 
-  assert allocated == sample.full_kv_working_block_table
-
   pool.write_sequence(
     layer_index=0,
-    block_table=sample.full_kv_working_block_table,
+    block_table=allocated,
     key_states=key_states,
     value_states=value_states,
   )
   keys, values = pool.read_sequence(
     layer_index=0,
-    block_table=sample.full_kv_working_block_table,
+    block_table=allocated,
     token_count=5,
   )
 
   assert torch.equal(keys, key_states)
   assert torch.equal(values, value_states)
-  assert torch.equal(pool.keys[0, sample.full_kv_working_block_table[-1], 1], torch.zeros((2, 3)))
+  assert torch.equal(pool.keys[0, allocated[-1], 1], torch.zeros((2, 3)))
 
 
 def test_full_attention_kv_block_pool_writes_noncontiguous_token_major_views():
@@ -495,26 +316,6 @@ def test_full_attention_kv_block_pool_rejects_sequence_over_block_capacity():
     )
 
 
-def test_linear_attention_state_store_exposes_per_layer_state_views():
-  store = LinearAttentionStateStore(
-    LinearAttentionStateSpec(
-      layer_count=3,
-      state_shape=(2, 4),
-      dtype=torch.float32,
-      device="cpu",
-    )
-  )
-
-  state = store.state_view(1)
-  state.fill_(7.0)
-
-  assert torch.equal(store.states[1], torch.full((2, 4), 7.0))
-  store.zero_layer(1)
-  assert torch.equal(store.states[1], torch.zeros((2, 4)))
-  with pytest.raises(ValueError, match="layer_index"):
-    store.state_view(3)
-
-
 def test_qwen_linear_attention_cache_store_owns_conv_and_recurrent_states():
   store = QwenLinearAttentionCacheStore(
     QwenLinearAttentionCacheSpec(
@@ -576,7 +377,7 @@ def test_qwen_continuous_cache_adapter_writes_full_attention_blocks():
     layer_types=("full_attention",),
     full_kv_pool=pool,
     linear_cache_store=linear_store,
-    full_kv_block_table=blocks,
+    full_kv_block_tables=(blocks,),
   )
   key_states = torch.arange(1 * 2 * 5 * 4, dtype=torch.float32).view(1, 2, 5, 4)
   value_states = key_states + 100
@@ -631,7 +432,7 @@ def test_qwen_continuous_cache_adapter_returns_prefix_plus_current_full_attentio
     layer_types=("full_attention",),
     full_kv_pool=pool,
     linear_cache_store=linear_store,
-    full_kv_block_table=working_blocks,
+    full_kv_block_tables=(working_blocks,),
     base_full_kv_block_table=base_blocks,
     base_full_kv_token_count=3,
   )
@@ -679,7 +480,7 @@ def test_qwen_continuous_cache_adapter_updates_linear_attention_states():
     layer_types=("linear_attention", "full_attention"),
     full_kv_pool=pool,
     linear_cache_store=linear_store,
-    full_kv_block_table=blocks,
+    full_kv_block_tables=(blocks,),
   )
   conv_state = torch.full((1, 6, 4), 2.0, dtype=torch.bfloat16)
   recurrent_state = torch.full((1, 3, 5, 7), 4.0)
@@ -727,7 +528,7 @@ def test_qwen_continuous_cache_adapter_snapshots_and_restores_linear_states():
     layer_types=("linear_attention",),
     full_kv_pool=pool,
     linear_cache_store=linear_store,
-    full_kv_block_table=blocks,
+    full_kv_block_tables=(blocks,),
     base_full_kv_token_count=3,
   )
   snapshot = adapter.snapshot_layers((0,))
@@ -773,12 +574,90 @@ def test_build_qwen_continuous_cache_adapter_from_text_config():
   assert result.full_kv_pool.spec.layer_count == 1
   assert result.full_kv_pool.spec.block_count == 5
   assert result.base_full_kv_block_table == (0, 1)
-  assert result.full_kv_working_block_table == (2, 3, 4)
+  assert result.full_kv_working_block_tables == ((2, 3, 4),)
   assert result.linear_cache_store.spec.layer_count == 2
   assert result.linear_cache_store.spec.conv_dim == 2 * (2 * 5) + (3 * 7)
   assert result.adapter.get_seq_length(1) == 3
   assert result.adapter.has_previous_state(0) is True
   assert result.adapter.has_previous_state(2) is True
+
+
+def test_qwen_cache_adapter_reuses_persistent_full_kv_pool_storage_after_reset():
+  text_config = SimpleNamespace(
+    layer_types=("full_attention", "linear_attention"),
+    num_key_value_heads=2,
+    head_dim=3,
+    linear_num_key_heads=2,
+    linear_num_value_heads=3,
+    linear_key_head_dim=5,
+    linear_value_head_dim=7,
+    linear_conv_kernel_dim=4,
+  )
+
+  first = build_qwen_continuous_cache_adapter(
+    text_config=text_config,
+    suffix_token_count=4,
+    kv_block_size_tokens=2,
+    batch_size=1,
+    device="cpu",
+    full_kv_dtype=torch.float32,
+    additional_full_kv_blocks=3,
+  )
+  pool = first.full_kv_pool
+  key_storage_pointer = pool.keys.data_ptr()
+  value_storage_pointer = pool.values.data_ptr()
+
+  pool.reset_allocator()
+
+  second = build_qwen_continuous_cache_adapter(
+    text_config=text_config,
+    suffix_token_count=4,
+    kv_block_size_tokens=2,
+    batch_size=1,
+    device="cpu",
+    full_kv_dtype=torch.float32,
+    additional_full_kv_blocks=3,
+    full_kv_pool=pool,
+  )
+
+  assert second.full_kv_pool is pool
+  assert second.full_kv_pool.keys.data_ptr() == key_storage_pointer
+  assert second.full_kv_pool.values.data_ptr() == value_storage_pointer
+  assert second.full_kv_working_block_tables == first.full_kv_working_block_tables
+
+
+def test_persistent_full_kv_pool_rebuild_rejects_unreleased_blocks():
+  text_config = SimpleNamespace(
+    layer_types=("full_attention", "linear_attention"),
+    num_key_value_heads=2,
+    head_dim=3,
+    linear_num_key_heads=2,
+    linear_num_value_heads=3,
+    linear_key_head_dim=5,
+    linear_value_head_dim=7,
+    linear_conv_kernel_dim=4,
+  )
+  first = build_qwen_continuous_cache_adapter(
+    text_config=text_config,
+    suffix_token_count=4,
+    kv_block_size_tokens=2,
+    batch_size=1,
+    device="cpu",
+    full_kv_dtype=torch.float32,
+    additional_full_kv_blocks=3,
+  )
+
+  with pytest.raises(RuntimeError, match="still owns blocks"):
+    build_qwen_continuous_cache_adapter(
+      text_config=text_config,
+      suffix_token_count=4,
+      kv_block_size_tokens=2,
+      batch_size=1,
+      device="cpu",
+      full_kv_dtype=torch.float32,
+      additional_full_kv_blocks=3,
+      full_kv_pool=first.full_kv_pool,
+    )
 
 
 def test_committed_cache_state_reuses_replay_working_blocks_as_next_base():
@@ -805,7 +684,7 @@ def test_committed_cache_state_reuses_replay_working_blocks_as_next_base():
   base_values = base_keys + 100
   replay.full_kv_pool.write_sequence(
     layer_index=0,
-    block_table=replay.full_kv_working_block_table,
+    block_table=replay.full_kv_working_block_tables[0],
     key_states=base_keys,
     value_states=base_values,
   )
@@ -829,9 +708,9 @@ def test_committed_cache_state_reuses_replay_working_blocks_as_next_base():
   expected_values = torch.cat((base_values, current_values[0].permute(1, 0, 2)), dim=0).permute(1, 0, 2).unsqueeze(0)
   assert committed.state_id == "base-1"
   assert committed.context_token_count == 3
-  assert committed.full_kv_block_table == replay.full_kv_working_block_table
-  assert next_build.base_full_kv_block_table == replay.full_kv_working_block_table
-  assert next_build.full_kv_working_block_table == (2,)
+  assert committed.full_kv_block_table == replay.full_kv_working_block_tables[0]
+  assert next_build.base_full_kv_block_table == replay.full_kv_working_block_tables[0]
+  assert next_build.full_kv_working_block_tables == ((2,),)
   assert next_build.adapter.get_seq_length(0) == 3
   assert torch.equal(keys, expected_keys)
   assert torch.equal(values, expected_values)
@@ -872,7 +751,7 @@ def test_committed_cache_state_expands_linear_base_state_for_multi_sample_suffix
     batch_size=2,
   )
 
-  assert next_build.full_kv_working_block_table == ((2,), (3,))
+  assert next_build.full_kv_working_block_tables == ((2,), (3,))
   assert next_build.linear_cache_store.spec.batch_size == 2
   assert torch.equal(next_build.linear_cache_store.conv_states[0, 0], replay.linear_cache_store.conv_states[0, 0])
   assert torch.equal(next_build.linear_cache_store.conv_states[0, 1], replay.linear_cache_store.conv_states[0, 0])
@@ -1126,7 +1005,7 @@ def test_qwen_continuous_cache_adapter_supports_multi_sample_full_attention_work
     layer_types=("full_attention",),
     full_kv_pool=pool,
     linear_cache_store=linear_store,
-    full_kv_block_table=(first_blocks, second_blocks),
+    full_kv_block_tables=(first_blocks, second_blocks),
     base_full_kv_block_table=base_blocks,
     base_full_kv_token_count=1,
   )
@@ -1170,5 +1049,5 @@ def test_build_qwen_continuous_cache_adapter_allocates_private_tables_for_batch(
   )
 
   assert result.base_full_kv_block_table == (0, 1)
-  assert result.full_kv_working_block_table == ((2, 3, 4), (5, 6, 7))
+  assert result.full_kv_working_block_tables == ((2, 3, 4), (5, 6, 7))
   assert result.linear_cache_store.spec.batch_size == 2

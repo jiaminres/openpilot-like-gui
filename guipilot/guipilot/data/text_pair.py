@@ -62,49 +62,76 @@ class GuiTextPairSample:
 class GuiTextPairBatch:
     # input_ids 是模型输入 token，形状 [B, T]。
     input_ids: torch.LongTensor
+
     # labels 是监督标签，形状 [B, T]，非监督位置为 IGNORE_INDEX。
     labels: torch.LongTensor
+
     # attention_mask 是 padding mask，形状 [B, T]，1 表示有效 token。
     attention_mask: torch.LongTensor
+
     # context_lengths 是每行上下文长度，长度 [B]。
     context_lengths: tuple[int, ...]
+
     # target_lengths 是每行 target 长度，长度 [B]。
     target_lengths: tuple[int, ...]
+
     # target_chunk_starts 记录每行 target chunk 在原 target_ids 中的起点。
     target_chunk_starts: tuple[int, ...]
-    # history_clips 是 openpilot_like 历史视觉压缩片段，常见形状 [B, M, C, H, W] 或兼容后端形状。
-    # 普通 Batch 和 Suffix Batch 的 M 取各行当前加载窗口内历史 slot 数的最大值，较短行在尾部补 0。
-    # 当前加载窗口从 loaded_history_start_lengths 指定的全局历史 slot 开始，不一定包含样本的全部历史。
-    # Prefix Replay 只保留第 0 行共享历史，此时 M 是共享 Prefix 的精确历史长度，不需要跨行 Padding。
+
+    """
+     history_clips 是 openpilot_like 历史视觉压缩片段，常见形状 [B, M, C, H, W] 或兼容后端形状。
+    普通 Batch 和 Suffix Batch 的 M 取各行当前加载窗口内历史 slot 数的最大值，较短行在尾部补 0。
+    当前加载窗口从 loaded_history_start_lengths 指定的全局历史 slot 开始，不一定包含样本的全部历史。
+    Prefix Replay 只保留第 0 行共享历史，此时 M 是共享 Prefix 的精确历史长度，不需要跨行 Padding。
+    """
     history_clips: torch.Tensor | None = None
-    # frame_indices 是历史视觉 slot 对应的原始帧序号，形状 [B, M]。
+
+    # frame_indices 是历史视觉 slot 对应的录制源 step 序号，形状 [B, M]。
+    # 每个有效值来自该历史累计窗口末尾 SessionTrainingTurn.source_step，等于 steps.jsonl 的原始 step_index。
+    # 它不是跨 session 的 sequence_index、turn 列表下标或 M 维 slot 下标；抽帧、合并和 compact 后可以不连续。
+    # 尾部 Padding slot 保持 0，是否有效由 continuous history 长度元数据判断，不能仅凭数值判断。
     frame_indices: torch.LongTensor | None = None
-    # pixel_values 是当前 Qwen 原生图像输入，形状由 Qwen processor 决定。
+
+    # pixel_values 是当前 Qwen 原生图像的 Packed Patch 矩阵，形状 [sum_i(T_i*H_i*W_i), patch_dim]。
+    # patch_dim=C*T_patch*P_h*P_w；batch 内各图像沿第一维拼接，不保留独立 B 维。
     pixel_values: torch.Tensor | None = None
-    # pixel_values_videos 是当前 Qwen 原生视频输入，形状由 Qwen processor 决定。
+
+    # pixel_values_videos 使用相同的二维布局 [sum_i(T_i*H_i*W_i), patch_dim]，视频时间网格折叠在第一维。
     pixel_values_videos: torch.Tensor | None = None
+
     # image_grid_thw 是 Qwen 图像网格，形状通常 [N_image, 3]。
     image_grid_thw: torch.LongTensor | None = None
+
     # video_grid_thw 是 Qwen 视频网格，形状通常 [N_video, 3]。
     video_grid_thw: torch.LongTensor | None = None
+
     # mm_token_type_ids 标识多模态 token 类型，形状 [B, T]。
     mm_token_type_ids: torch.IntTensor | None = None
+
     # continuous_prefix_lengths 是每行共享 prefix token 长度，长度 [B]。
     continuous_prefix_lengths: tuple[int, ...] = ()
+
     # continuous_suffix_lengths 是每行私有 suffix token 长度，长度 [B]。
     continuous_suffix_lengths: tuple[int, ...] = ()
+
     # current_context_suffix_lengths 是 suffix 内当前上下文长度，长度 [B]。
     current_context_suffix_lengths: tuple[int, ...] = ()
+
     # continuous_prefix_history_lengths 是共享 prefix 已包含的历史视觉 slot 数，长度 [B]。
     continuous_prefix_history_lengths: tuple[int, ...] = ()
+
     # continuous_suffix_history_lengths 是 suffix 内新增的历史视觉 slot 数，长度 [B]。
     continuous_suffix_history_lengths: tuple[int, ...] = ()
+
     # continuous_safe_commit_lengths 是前向后允许提交进 base cache 的 token 长度，长度 [B]。
     continuous_safe_commit_lengths: tuple[int, ...] = ()
+
     # continuous_safe_commit_history_lengths 是允许提交进视觉历史 cache 的 slot 数，长度 [B]。
     continuous_safe_commit_history_lengths: tuple[int, ...] = ()
+
     # loaded_history_start_lengths 是当前 history_clips 第 0 个 slot 在全局历史中的起点，长度 [B]。
     loaded_history_start_lengths: tuple[int, ...] = ()
+
     # continuous_segment_ids 是每行所属 compact/session 段；cache 只能在相同 segment 内复用。
     continuous_segment_ids: tuple[int, ...] = ()
 
@@ -284,16 +311,20 @@ def build_continuous_suffix_batch(batch: GuiTextPairBatch) -> GuiTextPairBatch:
     if not batch.continuous_prefix_lengths:
         # 没有 prefix 元数据无法切 suffix。
         raise ValueError("batch is missing continuous_prefix_lengths")
+
     # continuous_suffix_lengths 必须存在，表示每行私有 suffix 长度。
     if not batch.continuous_suffix_lengths:
         # 没有 suffix 元数据无法切 suffix。
         raise ValueError("batch is missing continuous_suffix_lengths")
+
     # current_context_suffix_lengths 必须存在，表示 suffix 中不参与 loss 的当前上下文长度。
     if not batch.current_context_suffix_lengths:
         # 缺失该字段无法计算 target_len。
         raise ValueError("batch is missing current_context_suffix_lengths")
+
     # batch_size 是输入行数 B。
     batch_size = int(batch.input_ids.shape[0])
+
     # continuous 相关长度必须每行都有一个值。
     if not (
             len(batch.continuous_prefix_lengths)
@@ -304,22 +335,29 @@ def build_continuous_suffix_batch(batch: GuiTextPairBatch) -> GuiTextPairBatch:
     ):
         # 长度不一致会导致切片坐标错位。
         raise ValueError("continuous length metadata must have one entry per sample")
+
     # 校验可提交长度 metadata。
     _validate_continuous_safe_commit_metadata(batch)
 
     # ------------------------------- 初始化 Suffix Token 容器 -------------------------------
     # suffix_inputs 收集每行 suffix input_ids，切片前形状 [suffix_Ti]。
     suffix_inputs: list[torch.Tensor] = []
+
     # suffix_labels 收集每行 suffix labels，切片前形状 [suffix_Ti]。
     suffix_labels: list[torch.Tensor] = []
+
     # suffix_attention 收集每行 suffix attention_mask，切片前形状 [suffix_Ti]。
     suffix_attention: list[torch.Tensor] = []
+
     # suffix_mm 收集每行 suffix mm_token_type_ids，切片前形状 [suffix_Ti]。
     suffix_mm: list[torch.Tensor] = []
+
     # context_lengths 记录 suffix 内上下文长度。
     context_lengths: list[int] = []
+
     # target_lengths 记录 suffix 内 target 长度。
     target_lengths: list[int] = []
+
     # max_suffix_len 是 padding 后 suffix 序列长度 T_suffix。
     max_suffix_len = max(int(length) for length in batch.continuous_suffix_lengths)
 
@@ -328,20 +366,26 @@ def build_continuous_suffix_batch(batch: GuiTextPairBatch) -> GuiTextPairBatch:
     for batch_index in range(batch_size):
         # prefix_len 是该行共享 prefix token 数。
         prefix_len = int(batch.continuous_prefix_lengths[batch_index])
+
         # suffix_len 是该行私有 suffix token 数。
         suffix_len = int(batch.continuous_suffix_lengths[batch_index])
+
         # current_context_suffix_len 是 suffix 中当前上下文 token 数。
         current_context_suffix_len = int(batch.current_context_suffix_lengths[batch_index])
+
         # prefix 可以为 0，suffix 和当前上下文必须为正。
         if prefix_len < 0 or suffix_len <= 0 or current_context_suffix_len <= 0:
             # 非法长度无法构造训练 suffix。
             raise ValueError("continuous suffix lengths must be positive, except prefix may be zero")
+
         # suffix 必须包含当前 target token。
         if current_context_suffix_len >= suffix_len:
             # 否则切出的 suffix 只有上下文，没有监督目标。
             raise ValueError("continuous suffix must include target tokens after the current context suffix")
+
         # non_pad_len 是该行有效 token 数。
         non_pad_len = int(batch.attention_mask[batch_index].sum().item())
+
         # prefix + suffix 必须正好覆盖该行有效 token。
         if prefix_len + suffix_len != non_pad_len:
             # 元数据与 attention_mask 不一致说明 batch 构造错误。
@@ -349,8 +393,10 @@ def build_continuous_suffix_batch(batch: GuiTextPairBatch) -> GuiTextPairBatch:
                 "continuous prefix/suffix lengths do not match non-padding length: "
                 f"prefix={prefix_len} suffix={suffix_len} non_pad={non_pad_len}"
             )
+
         # target_len 是 suffix 末尾参与 loss 的 token 数。
         target_len = suffix_len - current_context_suffix_len
+
         # target_len 必须与 batch.target_lengths 对齐。
         if target_len != int(batch.target_lengths[batch_index]):
             # 否则 loss mask 与 target 长度不一致。
@@ -358,9 +404,12 @@ def build_continuous_suffix_batch(batch: GuiTextPairBatch) -> GuiTextPairBatch:
                 "continuous suffix target length mismatch: "
                 f"suffix_target={target_len} batch_target={batch.target_lengths[batch_index]}"
             )
+
         # start/end 是完整 [B, T] 张量中 suffix 的 token 区间。
         start = prefix_len
+
         end = prefix_len + suffix_len
+
         # pad_count 让所有 suffix 行右侧 padding 到 max_suffix_len。
         pad_count = max_suffix_len - suffix_len
 
@@ -776,8 +825,10 @@ def _right_pad_tensor(values: torch.Tensor, pad_count: int, pad_value: torch.Ten
     if pad_count <= 0:
         # 输入 values 形状通常为 [T]。
         return values.contiguous()
+
     # padding 是一维右侧 padding 张量，形状 [pad_count]。
     padding = torch.full((pad_count,), int(pad_value.item()), dtype=values.dtype, device=values.device)
+
     # 拼接后形状为 [T + pad_count]。
     return torch.cat((values, padding), dim=0)
 
@@ -903,7 +954,11 @@ def _slice_history_batch(
     # ------------------------------- 分配多行 Padding 输出张量 -------------------------------
     # clips 是输出历史视觉张量，形状 [B_out, M_out, *history_shape]。
     clips = torch.zeros(
-        (len(rows), max_len, *tuple(batch.history_clips.shape[2:])),
+        (
+            len(rows),
+            max_len,
+            *tuple(batch.history_clips.shape[2:])
+        ),
         dtype=batch.history_clips.dtype,
         device=batch.history_clips.device,
     )

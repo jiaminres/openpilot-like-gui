@@ -96,13 +96,6 @@ class LoRALinear(nn.Module):
 
         # LoRA delta 转回 base 输出 dtype 后再加回，保证外部模块看到的 dtype 不变。
         return base_output + lora_output.to(dtype=base_output.dtype) * self.scaling
-
-
-def is_lora_linear(module: nn.Module) -> bool:
-    # 统一封装 isinstance，训练代码不需要依赖类名字符串或具体实现细节。
-    return isinstance(module, LoRALinear)
-
-
 def iter_lora_module_names(model: nn.Module) -> tuple[str, ...]:
     # 返回所有 LoRA 投影模块的稳定路径，供 checkpoint、日志和参数分组使用。
     return tuple(name for name, module in model.named_modules() if isinstance(module, LoRALinear))

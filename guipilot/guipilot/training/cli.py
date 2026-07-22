@@ -515,8 +515,6 @@ def run_qwen_production_session_train_locked(config: TrainingRuntimeConfig) -> i
     # total_steps 是本次进程实际执行步数，受 max_steps 和剩余计划共同限制。
     total_steps = min(config.max_steps, planned_steps) if config.max_steps > 0 else planned_steps
 
-    # KV cache 由当前参数版本和 session prefix 重建；checkpoint 不保存易失、版本敏感的运行期 cache。
-    initial_reusable_prefix_state = None
     if resume_artifact is not None and resume_epoch_step > 0:
         LOG.info(
             "恢复训练 | KV 前缀将按当前参数重新计算 | 当前轮内步数：%d",
@@ -712,9 +710,6 @@ def run_qwen_production_session_train_locked(config: TrainingRuntimeConfig) -> i
         on_fixed_step_complete=on_fixed_step_complete,
 
         # ------------------------------- Continuous KV Cache -------------------------------
-        # initial_reusable_prefix_state 是本进程启动时可复用的 committed prefix；恢复训练时当前固定为空。
-        initial_reusable_prefix_state=initial_reusable_prefix_state,
-
         # continuous_cache_block_size_tokens 是 full KV pool 每个 cache block 容纳的 token 数。
         continuous_cache_block_size_tokens=config.continuous_cache_block_size_tokens,
 

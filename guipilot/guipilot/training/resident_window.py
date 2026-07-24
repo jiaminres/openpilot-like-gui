@@ -1,10 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from contextlib import contextmanager
 from dataclasses import dataclass
-import logging
-import os
 from pathlib import Path
 from time import perf_counter
 
@@ -15,6 +12,7 @@ from guipilot.models.qwen_gui_vla import DEFAULT_QWEN36_LOCAL_PATH
 from guipilot.training.async_pipeline import CudaReadyEvent, LayerParameterTransferPool, LayerParameterTransferResult, \
     ReadyEvent
 from guipilot.training.parameter_store import CpuMasterParameterStore
+from guipilot.training.parameter_residency import ParameterBucketResidentManager
 from guipilot.training.safetensors_manifest import (
     LayerWindowLoadPlan,
     SafetensorsModelManifest,
@@ -23,7 +21,6 @@ from guipilot.training.safetensors_manifest import (
 )
 from guipilot.training.schedule import LayerWindow, TrainingScheduleConfig
 
-LOG = logging.getLogger("guipilot.training")
 WindowStoreFactory = Callable[[LayerWindow], tuple[CpuMasterParameterStore, LayerWindowLoadPlan | None]]
 PostMaterializeHook = Callable[[nn.Module, LayerWindow, tuple[str, ...]], None]
 
@@ -71,17 +68,6 @@ class ActiveResidentWindow:
     def names(self) -> tuple[str, ...]:
         # 参数名直接来自 CPU master store。
         return self.store.names
-
-
-def _bucket_live_trace_enabled() -> bool:
-    # 只在显式开发诊断时打印 bucket 调度，避免生产训练刷屏。
-    return os.environ.get("GUIPILOT_TRAIN_BUCKET_LIVE") == "1"
-
-
-def _bucket_live_trace(message: str) -> None:
-    # bucket trace 用于定位 H2D/slot/event 阻塞点。
-    if _bucket_live_trace_enabled():
-        LOG.debug("Bucket 实时调度 | %s", message)
 
 
 class LayerWindowResidentManager:
@@ -294,523 +280,6 @@ class LayerWindowResidentManager:
         self.evict_active()
 
 
-class ParameterBucketResidentManager:
-    """生产训练唯一的冻结主干 lazy bucket 驻留管理器。"""
-
-    def __init__(
-            self,
-            model: nn.Module,
-            schedule: TrainingScheduleConfig,
-            store_factory: WindowStoreFactory,
-            *,
-            device: torch.device | str = "cuda",
-            post_materialize: PostMaterializeHook | None = None,
-            parameter_transfer_pool: LayerParameterTransferPool,
-    ) -> None:
-        # schedule 定义所有 layer window。
-        schedule.validate()
-
-        # model 是被动态 materialize/evict 的模型。
-        self.model = model
-
-        # 保存窗口调度配置。
-        self.schedule = schedule
-
-        # store_factory 根据窗口构造 CPU master store。
-        self.store_factory = store_factory
-
-        # device 是 materialize 目标设备。
-        self.device = _resolve_device(device)
-
-        # post_materialize 是参数加载后的钩子。
-        self.post_materialize = post_materialize
-
-        # parameter_transfer_pool 是必需的共享 H2D bucket slot pool，不允许临时 pool 或 eager fallback。
-        self.parameter_transfer_pool = parameter_transfer_pool
-
-        # 模型模块层级在 Runtime 构建后保持稳定；缓存名称索引，避免每个 checkpoint chunk 全量遍历模型。
-        self.modules_by_name = dict(model.named_modules())
-
-        # _active_contexts 保存仍持有参数 slot 或 backward hook 的 bucket 窗口。
-        self._active_contexts: dict[int, ParameterBucketWindow] = {}
-
-    def parameter_bucket_window(
-            self,
-            window: LayerWindow,
-    ) -> "ParameterBucketWindow":
-        # 生产训练只构造 lazy bucket 窗口，不提供整层 materialize 分支。
-        return ParameterBucketWindow(self, window)
-
-    @property
-    def free_parameter_transfer_slots(self) -> int:
-        # 返回共享 H2D 参数 slot 的空闲数。
-        return self.parameter_transfer_pool.free_parameter_slots
-
-    def close(self) -> None:
-        # Runtime 关闭时强制终止所有仍持有 slot 或 backward hook 的窗口。
-        cleanup_errors: list[BaseException] = []
-        for context in tuple(self._active_contexts.values()):
-            try:
-                # 每个窗口独立清理；一个损坏窗口不能阻止后续窗口归还参数 slot。
-                context.abort()
-            except BaseException as error:
-                cleanup_errors.append(error)
-
-        # 所有窗口都尝试过清理后再报告首个异常，保留其原始原因供训练异常日志定位。
-        if cleanup_errors:
-            raise RuntimeError(
-                f"Failed to close {len(cleanup_errors)} resident parameter window(s)"
-            ) from cleanup_errors[0]
-
-
-class ParameterBucketWindow:
-    def __init__(
-            self,
-            manager: ParameterBucketResidentManager,
-            window: LayerWindow,
-    ) -> None:
-        self.manager = manager
-        self.window = window
-        self.active: ActiveResidentWindow | None = None
-        self._pre_hook_handles: list[object] = []
-        self._backward_hook_handles: list[object] = []
-        self._results_by_bucket: dict[int, LayerParameterTransferResult] = {}
-        self._ready_buckets: set[int] = set()
-        self._post_materialized_buckets: set[int] = set()
-        self._released_buckets: set[int] = set()
-        self._visible_bucket_indices: tuple[int, ...] = ()
-        self._bucket_position: dict[int, int] = {}
-        self._bucket_indices_by_module_id: dict[int, tuple[int, ...]] = {}
-        self._backward_pending_module_ids_by_bucket: dict[int, set[int]] = {}
-        self._prefetch_cursor_position = 0
-        self._release_by_backward_hooks = False
-        self._closed = False
-
-    def __enter__(self) -> ActiveResidentWindow:
-        window_index = self.window.index
-        if window_index in self.manager._active_contexts:
-            raise RuntimeError(f"Parameter bucket window {window_index} is already active")
-        load_started = perf_counter()
-        store, plan = self.manager.store_factory(self.window)
-        load_seconds = perf_counter() - load_started
-        self._visible_bucket_indices = store.visible_bucket_indices()
-        if not self._visible_bucket_indices:
-            raise RuntimeError(f"Parameter bucket window {window_index} has no visible buckets")
-        self._bucket_position = {bucket_index: position for position, bucket_index in
-                                 enumerate(self._visible_bucket_indices)}
-        _bucket_live_trace(
-            f"进入窗口：{window_index} | Bucket：{self._visible_bucket_indices} | "
-            f"空闲槽位：{self.manager.free_parameter_transfer_slots}"
-        )
-        stats = ResidentWindowStats(
-            window_index=window_index,
-            layer_indices=self.window.layer_indices,
-            names=store.names,
-            tensor_count=len(store.names),
-            total_params=sum(store.spec(name).numel for name in store.names),
-            load_seconds=load_seconds,
-            materialize_seconds=0.0,
-        )
-        self.active = ActiveResidentWindow(
-            window=self.window,
-            store=store,
-            plan=plan,
-            stats=stats,
-            transfer_pool=self.manager.parameter_transfer_pool,
-            transfer_results=(),
-        )
-        self.manager._active_contexts[window_index] = self
-        try:
-            self._register_module_pre_hooks()
-            self._prefetch_until_full()
-        except BaseException:
-            # 窗口初始化异常是主错误；清理失败只记录，不能覆盖真正的注册或预取故障。
-            try:
-                self.abort()
-            except BaseException as cleanup_error:
-                LOG.error(
-                    "参数窗口初始化失败后的清理再次异常 | 窗口：%d | 错误：%s",
-                    window_index,
-                    cleanup_error,
-                    exc_info=(type(cleanup_error), cleanup_error, cleanup_error.__traceback__),
-                )
-            raise
-        return self.active
-
-    def __exit__(self, exc_type, exc, traceback) -> bool:
-        del exc_type, traceback
-
-        # 正常退出时让 close 异常直接暴露；训练体已经失败时则保留原始异常和堆栈。
-        if exc is None:
-            self.close()
-            return False
-
-        try:
-            self.close()
-        except BaseException as cleanup_error:
-            # 清理故障作为附注保留，不能用它覆盖真正的 forward/backward 异常。
-            exc.add_note(f"resident parameter window cleanup also failed: {cleanup_error}")
-            LOG.error(
-                "参数窗口退出清理再次异常 | 窗口：%d | 错误：%s",
-                self.window.index,
-                cleanup_error,
-                exc_info=(type(cleanup_error), cleanup_error, cleanup_error.__traceback__),
-            )
-        return False
-
-    def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        for handle in self._pre_hook_handles:
-            remove = getattr(handle, "remove", None)
-            if remove is not None:
-                remove()
-        self._pre_hook_handles.clear()
-        active = self.active
-        if active is None:
-            self._remove_backward_hook_handles()
-            self.manager._active_contexts.pop(self.window.index, None)
-            return
-        if self._release_by_backward_hooks:
-            self._release_backward_ready_buckets()
-            self._finalize_if_all_buckets_released()
-            return
-        self._remove_backward_hook_handles()
-        started = perf_counter()
-        for bucket_index in tuple(self._results_by_bucket):
-            self._release_bucket(bucket_index)
-        active.stats = _replace_stats(active.stats, evict_seconds=perf_counter() - started)
-        self.manager._active_contexts.pop(active.window.index, None)
-        self.active = None
-
-    def abort(self) -> None:
-        # Runtime 异常或关闭时不再等待 autograd hook，立即解除全部 hook 并归还所有 bucket slot。
-        self._closed = True
-        self._release_by_backward_hooks = False
-        cleanup_errors: list[BaseException] = []
-        remaining_pre_hook_handles: list[object] = []
-        for handle in tuple(self._pre_hook_handles):
-            remove = getattr(handle, "remove", None)
-            if remove is not None:
-                try:
-                    remove()
-                except BaseException as error:
-                    # 保留失败 handle，后续 Runtime.close 重试时仍能再次解除。
-                    remaining_pre_hook_handles.append(handle)
-                    cleanup_errors.append(error)
-        self._pre_hook_handles[:] = remaining_pre_hook_handles
-        try:
-            self._remove_backward_hook_handles()
-        except BaseException as error:
-            cleanup_errors.append(error)
-        active = self.active
-        if active is not None:
-            started = perf_counter()
-            for bucket_index in tuple(self._results_by_bucket):
-                try:
-                    # 单个 bucket 释放失败时继续处理其余 bucket，降低异常路径的显存泄漏范围。
-                    self._release_bucket(bucket_index)
-                except BaseException as error:
-                    cleanup_errors.append(error)
-            active.stats = _replace_stats(active.stats, evict_seconds=perf_counter() - started)
-
-        # 仅当 slot 和 hook 全部释放后才注销上下文；失败项继续留在 manager 中供后续 close 重试。
-        if not self._results_by_bucket and not self._pre_hook_handles and not self._backward_hook_handles:
-            self.active = None
-            self.manager._active_contexts.pop(self.window.index, None)
-
-        if cleanup_errors:
-            raise RuntimeError(
-                f"Failed to fully abort resident parameter window {self.window.index}"
-            ) from cleanup_errors[0]
-
-    def _register_module_pre_hooks(self) -> None:
-        active = self._require_active()
-        buckets_by_module: dict[nn.Module, set[int]] = {}
-        for name in active.names:
-            module_name = name.rsplit(".", 1)[0] if "." in name else ""
-            module = self.manager.modules_by_name.get(module_name)
-            if module is None:
-                raise KeyError(f"Model has no module for parameter {name}")
-            bucket_index = active.store.bucket_layout.specs_by_name[name].bucket_index
-            buckets_by_module.setdefault(module, set()).add(bucket_index)
-        for module, bucket_indices in buckets_by_module.items():
-            ordered = tuple(
-                bucket_index for bucket_index in self._visible_bucket_indices if bucket_index in bucket_indices)
-            self._bucket_indices_by_module_id[id(module)] = ordered
-            module_id = id(module)
-            self._pre_hook_handles.append(module.register_forward_pre_hook(self._make_pre_hook(module_id, ordered)))
-            self._backward_hook_handles.append(
-                module.register_full_backward_hook(self._make_backward_hook(module_id, ordered)))
-
-    def _make_pre_hook(self, module_id: int, bucket_indices: tuple[int, ...]):
-        def hook(module: nn.Module, inputs: tuple[object, ...]) -> None:
-            del module, inputs
-            if torch.is_grad_enabled() and self._release_by_backward_hooks:
-                for bucket_index in bucket_indices:
-                    self._backward_pending_module_ids_by_bucket.setdefault(bucket_index, set()).add(module_id)
-            self.ensure_buckets(bucket_indices)
-
-        return hook
-
-    def _make_backward_hook(self, module_id: int, bucket_indices: tuple[int, ...]):
-        def hook(module: nn.Module, grad_input: tuple[object, ...], grad_output: tuple[object, ...]) -> None:
-            del module, grad_input, grad_output
-            if not self._release_by_backward_hooks:
-                return
-            self._complete_module_backward_use(module_id, bucket_indices)
-
-        return hook
-
-    def defer_modules_until_tensor_backward(
-            self,
-            modules: Iterable[nn.Module],
-            input_tensor: torch.Tensor,
-    ) -> None:
-        """保留绕过 module.forward 直接读取的参数，直到其输入梯度完成回传。"""
-
-        # 只有 checkpoint 的 grad 重算路径会在 forward 结束后提前回收 bucket。
-        if not self._release_by_backward_hooks or not torch.is_grad_enabled():
-            return
-        # 输入梯度是手写算子反向完成的可靠边界；无梯度输入无法提供该生命周期信号。
-        if not input_tensor.requires_grad:
-            raise RuntimeError("manual module parameter lifetime requires a grad-enabled input tensor")
-
-        # module_uses 去重并保存每个直接参数 owner 对应的 bucket；子模块仍由标准 full backward hook 管理。
-        module_uses: dict[int, tuple[int, ...]] = {}
-        for module in modules:
-            module_id = id(module)
-            bucket_indices = self._bucket_indices_by_module_id.get(module_id, ())
-            if bucket_indices:
-                module_uses[module_id] = bucket_indices
-
-        if not module_uses:
-            return
-
-        # 先登记消费者，确保 forward 返回后 close() 不会提前释放这些参数 slot。
-        for module_id, bucket_indices in module_uses.items():
-            for bucket_index in bucket_indices:
-                self._backward_pending_module_ids_by_bucket.setdefault(bucket_index, set()).add(module_id)
-
-        completed = False
-
-        def release_after_input_backward(gradient: torch.Tensor) -> torch.Tensor:
-            # Tensor hook 理论上每次 backward 调用一次；防御重复触发，避免二次释放 slot。
-            nonlocal completed
-            if completed:
-                return gradient
-            completed = True
-            for module_id, bucket_indices in module_uses.items():
-                self._complete_module_backward_use(module_id, bucket_indices, finalize=False)
-            self._finalize_if_all_buckets_released()
-            return gradient
-
-        # input_tensor 的梯度只会在手写 linear-attention 内部反向全部完成后产生。
-        input_tensor.register_hook(release_after_input_backward)
-
-    def _complete_module_backward_use(
-            self,
-            module_id: int,
-            bucket_indices: tuple[int, ...],
-            *,
-            finalize: bool = True,
-    ) -> None:
-        # 逆执行顺序释放当前模块已经完成使用的 bucket。
-        for bucket_index in reversed(bucket_indices):
-            pending_module_ids = self._backward_pending_module_ids_by_bucket.get(bucket_index)
-            if pending_module_ids is None:
-                continue
-            pending_module_ids.discard(module_id)
-            if pending_module_ids:
-                continue
-            self._backward_pending_module_ids_by_bucket.pop(bucket_index, None)
-            self._release_bucket(bucket_index)
-        if finalize:
-            self._finalize_if_all_buckets_released()
-
-    def ensure_buckets(self, bucket_indices: Iterable[int]) -> None:
-        requested = tuple(int(bucket_index) for bucket_index in bucket_indices)
-        if not requested:
-            return
-        if not torch.is_grad_enabled():
-            self._release_buckets_before(min(requested))
-        self._prefetch_until_full()
-        for bucket_index in requested:
-            self._ensure_bucket_ready(bucket_index)
-        self._prefetch_until_full()
-
-    def ensure_module(self, module: nn.Module) -> None:
-        bucket_indices = self._bucket_indices_by_module_id.get(id(module), ())
-        if bucket_indices:
-            self.ensure_buckets(bucket_indices)
-
-    @contextmanager
-    def backward_bucket_lifetime(self):
-        # checkpoint 重算前向期间登记每个模块依赖的 bucket，随后由 full backward hook 逐个释放。
-        self._release_by_backward_hooks = True
-        try:
-            yield
-        except BaseException:
-            # 前向异常时不再等待不会发生的 backward；外层 close/abort 将立即回收 slot。
-            self._release_by_backward_hooks = False
-            raise
-
-    def _ensure_bucket_ready(self, bucket_index: int) -> None:
-        if bucket_index in self._ready_buckets:
-            return
-        result = self._results_by_bucket.get(bucket_index)
-        if result is None:
-            _bucket_live_trace(f"等待前补发传输 | Bucket：{bucket_index} | 阻塞：是")
-            result = self._start_bucket_transfer(bucket_index, block=True)
-        pool = self._require_transfer_pool()
-        _bucket_live_trace(
-            f"等待传输 | Bucket：{bucket_index} | 槽位：{result.slot.slot_id} | 字节数：{result.bytes_used}"
-        )
-        pool.wait_ready(result)
-        self._ready_buckets.add(bucket_index)
-        self._run_post_materialize_for_bucket(bucket_index)
-        _bucket_live_trace(
-            f"传输就绪 | Bucket：{bucket_index} | 槽位：{result.slot.slot_id} | "
-            f"空闲槽位：{self.manager.free_parameter_transfer_slots}"
-        )
-    def _prefetch_until_full(self) -> None:
-        while (
-                self._prefetch_cursor_position < len(self._visible_bucket_indices)
-                and self.manager.free_parameter_transfer_slots > 0
-        ):
-            bucket_index = self._visible_bucket_indices[self._prefetch_cursor_position]
-            self._prefetch_cursor_position += 1
-            if bucket_index in self._released_buckets or bucket_index in self._results_by_bucket:
-                continue
-            _bucket_live_trace(
-                f"开始预取 | Bucket：{bucket_index} | "
-                f"预取前空闲槽位：{self.manager.free_parameter_transfer_slots}"
-            )
-            self._start_bucket_transfer(bucket_index, block=False)
-
-    def _start_bucket_transfer(self, bucket_index: int, *, block: bool) -> LayerParameterTransferResult:
-        active = self._require_active()
-        pool = self._require_transfer_pool()
-        result = pool.load_bucket(active.store, bucket_index=bucket_index, block=block)
-        _bucket_live_trace(
-            f"传输已提交 | Bucket：{bucket_index} | 槽位：{result.slot.slot_id} | "
-            f"字节数：{result.bytes_used} | 直接传输张量：{result.direct_tensor_count} | "
-            f"暂存传输张量：{result.staged_tensor_count} | "
-            f"提交后空闲槽位：{self.manager.free_parameter_transfer_slots}"
-        )
-        self._released_buckets.discard(bucket_index)
-        self._results_by_bucket[bucket_index] = result
-        active.transfer_results = tuple(
-            self._results_by_bucket[index]
-            for index in self._visible_bucket_indices
-            if index in self._results_by_bucket
-        )
-        return result
-
-    def _run_post_materialize_for_bucket(self, bucket_index: int) -> None:
-        if bucket_index in self._post_materialized_buckets:
-            return
-        if self.manager.post_materialize is not None:
-            active = self._require_active()
-            names = active.store.bucket_names(bucket_index)
-            if names:
-                self.manager.post_materialize(self.manager.model, active.window, names)
-        self._post_materialized_buckets.add(bucket_index)
-
-    def _release_buckets_before(self, bucket_index: int) -> None:
-        boundary_position = self._bucket_position.get(bucket_index)
-        if boundary_position is None:
-            return
-        releasable = tuple(
-            candidate
-            for candidate in self._visible_bucket_indices[:boundary_position]
-            if candidate in self._results_by_bucket
-        )
-        for candidate in releasable:
-            self._release_bucket(candidate)
-
-    def _release_bucket(self, bucket_index: int) -> None:
-        result = self._results_by_bucket.get(bucket_index)
-        if result is None:
-            return
-        active = self._require_active()
-        pool = self._require_transfer_pool()
-        _bucket_live_trace(
-            f"释放槽位 | Bucket：{bucket_index} | 槽位：{result.slot.slot_id} | "
-            "等待就绪：是"
-        )
-        pool.wait_ready(result)
-        names = active.store.bucket_names(bucket_index)
-        if names:
-            active.store.evict_from_model(self.manager.model, names)
-        reuse_ready_event = self._record_reuse_ready_event()
-        if self.manager.device.type == "cuda" and reuse_ready_event is None:
-            torch.cuda.current_stream(self.manager.device).synchronize()
-        pool.release_loaded_slot(result.slot.slot_id, reuse_ready_event=reuse_ready_event)
-        self._results_by_bucket.pop(bucket_index, None)
-        self._ready_buckets.discard(bucket_index)
-        # bucket 后续若因非单调模块访问再次加载，post-materialize 处理也必须重新执行。
-        self._post_materialized_buckets.discard(bucket_index)
-        self._released_buckets.add(bucket_index)
-        active.transfer_results = tuple(
-            self._results_by_bucket[index]
-            for index in self._visible_bucket_indices
-            if index in self._results_by_bucket
-        )
-    def _release_backward_ready_buckets(self) -> None:
-        releasable = tuple(
-            bucket_index
-            for bucket_index in self._results_by_bucket
-            if not self._backward_pending_module_ids_by_bucket.get(bucket_index)
-        )
-        for bucket_index in releasable:
-            self._release_bucket(bucket_index)
-
-    def _finalize_if_all_buckets_released(self) -> None:
-        active = self.active
-        if active is None or self._results_by_bucket:
-            return
-        self._remove_backward_hook_handles()
-        self.manager._active_contexts.pop(active.window.index, None)
-        self.active = None
-
-    def _remove_backward_hook_handles(self) -> None:
-        cleanup_errors: list[BaseException] = []
-        remaining_handles: list[object] = []
-        for handle in tuple(self._backward_hook_handles):
-            remove = getattr(handle, "remove", None)
-            if remove is not None:
-                try:
-                    remove()
-                except BaseException as error:
-                    # 保留移除失败的 hook，允许异常清理路径再次尝试。
-                    remaining_handles.append(handle)
-                    cleanup_errors.append(error)
-        self._backward_hook_handles[:] = remaining_handles
-
-        if cleanup_errors:
-            raise RuntimeError(
-                f"Failed to remove {len(cleanup_errors)} resident backward hook(s)"
-            ) from cleanup_errors[0]
-
-    def _record_reuse_ready_event(self) -> ReadyEvent | None:
-        if self.manager.device.type != "cuda":
-            return None
-        event = torch.cuda.Event()
-        event.record(torch.cuda.current_stream(self.manager.device))
-        return CudaReadyEvent(event)
-
-    def _require_active(self) -> ActiveResidentWindow:
-        if self.active is None:
-            raise RuntimeError("Lazy parameter bucket window is not active")
-        return self.active
-
-    def _require_transfer_pool(self) -> LayerParameterTransferPool:
-        # manager 构造时已经强制要求共享 transfer pool。
-        return self.manager.parameter_transfer_pool
-
-
 def build_qwen_safetensors_resident_manager(
         model: nn.Module,
         *,
@@ -848,19 +317,19 @@ def build_qwen_parameter_bucket_resident_manager(
 ) -> ParameterBucketResidentManager:
     """构造冻结 Qwen 主干参数的生产级 Bucket 生命周期调度器。
 
-    本函数只绑定已经存在的 CPU 主干 Store、Manifest、GPU/CPU Transfer Ring 和训练模型，
-    构造期间不读取权重 Shard，也不执行 H2D。真正的参数传输发生在训练代码进入
-    ``manager.parameter_bucket_window(chunk)`` 后。
+    本函数只绑定已经存在的完整 CPU 主干 Store、Manifest、GPU/CPU Transfer Ring 和训练模型，
+    构造期间不读取权重 Shard，也不执行 H2D。Module Hook 在这里注册一次；真正的参数传输
+    发生在训练代码进入 ``manager.parameter_execution(...)`` 后。
 
     运行期数据流：
 
-        SafetensorsModelManifest ──校验 Layer Window Tensor 覆盖──┐
+        SafetensorsModelManifest ──校验完整主干 Tensor 覆盖──────┐
                                                                  │
-        CPU backbone_store ──当前 Window 的零拷贝 Subset View────┤
+        CPU backbone_store ──完整全局 Bucket 链──────────────────┤
                                                                  ▼
                                          ParameterBucketResidentManager
                                                                  │
-                                           模块 Forward Pre-hook 按需预取
+                                      Runtime 生命周期永久 Forward/Backward Hook
                                                                  ▼
         CPU Pinned Staging Ring  <── parameter_transfer_pool ──> GPU Parameter Slot Ring
                                                                  │
@@ -868,7 +337,7 @@ def build_qwen_parameter_bucket_resident_manager(
                                                                  ▼
                                                   Qwen Forward / Backward
                                                                  │
-                                      最后一个消费者完成后 Evict 并回收 Slot
+                              最后一个消费者完成后记录 Event、Evict 并回收 Slot
                                                                  ▼
                                               模型参数恢复 Meta Storage
 
@@ -888,28 +357,31 @@ def build_qwen_parameter_bucket_resident_manager(
             f"manifest={model_manifest.model_path} model_path={resolved_model_path}"
         )
 
-    # ------------------------------- 绑定生产调度依赖 -------------------------------
+    # ------------------------------- 校验完整主干覆盖 -------------------------------
 
-    # store_factory 每次只为当前 LayerWindow 创建 backbone_store 的零拷贝 subset view，
-    # 同时利用 model_manifest 核验该窗口应包含的 tensor 数量，不重新读取任何权重数据。
-    window_store_factory = _qwen_backbone_store_factory(
-        model_manifest,
-        backbone_store=backbone_store,
-    )
+    # manifest_plan 描述全部 decoder layer 应有的 Tensor；生产 Runtime 不再逐 Segment 重复核验。
+    manifest_plan = model_manifest.load_plan_for_layers(range(resolved_schedule.num_layers))
+
+    # 完整 Store 必须一次覆盖全部主干 Tensor，否则永久 Hook 与全局 Bucket 链会发生错位。
+    if len(backbone_store.names) != manifest_plan.tensor_count:
+        raise ValueError(
+            "Backbone store does not fully cover the configured decoder layers: "
+            f"store_tensors={len(backbone_store.names)} plan_tensors={manifest_plan.tensor_count}"
+        )
 
     # 构造 runtime 生命周期内唯一的 lazy bucket manager。
     return ParameterBucketResidentManager(
         # training_model 的冻结主干参数会在 GPU Bucket 到达后绑定为 Slot 内的 typed view。
         training_model,
-        # resolved_schedule 定义 LayerWindow、Bucket Slot 数和 checkpoint 重算跨度。
+        # resolved_schedule 定义层数、Bucket Slot 数和 checkpoint 重算跨度。
         resolved_schedule,
-        # window_store_factory 提供当前窗口可见的 CPU 参数 view 和 Manifest load plan。
-        window_store_factory,
+        # backbone_store 是所有执行域共享的唯一完整 CPU 参数源。
+        backbone_store,
         # target_device 是参数 Bucket 实际 materialize 的目标设备。
         device=target_device,
         # post_materialize_hook 在 Bucket H2D 完成后执行可选 routed-expert QAT 处理。
         post_materialize=post_materialize_hook,
-        # parameter_transfer_pool 是跨所有窗口复用的 CPU staging ring 与 GPU parameter ring。
+        # parameter_transfer_pool 是跨所有执行域复用的 CPU staging ring 与固定 GPU parameter slot ring。
         parameter_transfer_pool=parameter_transfer_pool,
     )
 
@@ -935,48 +407,6 @@ def _qwen_store_factory(
         return window_store, window_load_plan
 
     # 返回闭包给 resident manager。
-    return factory
-
-
-def _qwen_backbone_store_factory(
-        manifest: SafetensorsModelManifest,
-        *,
-        backbone_store: CpuMasterParameterStore,
-) -> WindowStoreFactory:
-
-    # 同一窗口会在首次 forward、checkpoint 重算和后续 epoch 中重复进入；缓存零拷贝 subset 和校验结果。
-    cached_windows: dict[
-        tuple[int, ...],
-        tuple[CpuMasterParameterStore, LayerWindowLoadPlan],
-    ] = {}
-
-    # 训练 factory 只从 Runtime 已加载的完整冻结主干 bucket store 创建零拷贝 subset。
-    def factory(window: LayerWindow) -> tuple[CpuMasterParameterStore, LayerWindowLoadPlan | None]:
-        # layer_indices 是稳定缓存键；相同层窗口始终对应同一组 CPU master view。
-        layer_indices = tuple(int(layer_index) for layer_index in window.layer_indices)
-        cached = cached_windows.get(layer_indices)
-        if cached is not None:
-            return cached
-
-        # window_load_plan 用于核验当前层范围应包含的完整参数数量。
-        window_load_plan = manifest.load_plan_for_layers(layer_indices)
-
-        # parameter_names 是完整主干 store 中属于当前窗口的内部模型参数名。
-        parameter_names = backbone_store.names_for_layers(layer_indices)
-
-        # 生产路径不允许空窗口或部分覆盖，否则参数来源与模型执行层已经错位。
-        if len(parameter_names) != window_load_plan.tensor_count:
-            raise ValueError(
-                f"Backbone store does not fully cover resident window {window.layer_indices}: "
-                f"store_tensors={len(parameter_names)} plan_tensors={window_load_plan.tensor_count}"
-            )
-
-        # subset 只创建当前窗口可见 view，不复制完整主干 CPU bucket storage。
-        result = backbone_store.subset(parameter_names), window_load_plan
-        cached_windows[layer_indices] = result
-        return result
-
-    # 返回生产训练专用 factory。
     return factory
 
 

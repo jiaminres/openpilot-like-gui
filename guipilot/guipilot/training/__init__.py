@@ -73,11 +73,13 @@ from guipilot.training.qwen_lora_resident_training import (
   run_qwen_lora_resident_training_loop,
   train_qwen_lora_resident_schedule,
 )
+from guipilot.training.parameter_residency import (
+  ParameterBucketExecution,
+  ParameterBucketResidentManager,
+)
 from guipilot.training.resident_window import (
   ActiveResidentWindow,
   LayerWindowResidentManager,
-  ParameterBucketResidentManager,
-  ParameterBucketWindow,
   ResidentWindowStats,
   build_qwen_parameter_bucket_resident_manager,
   build_qwen_safetensors_resident_manager,
@@ -121,8 +123,8 @@ __all__ = [
   "LayerWindow",
   "LayerWindowLoadPlan",
   "LayerWindowResidentManager",
+  "ParameterBucketExecution",
   "ParameterBucketResidentManager",
-  "ParameterBucketWindow",
   "ResidentParameterLoadStats",
   "ResidentParameterStore",
   "ParameterBucket",

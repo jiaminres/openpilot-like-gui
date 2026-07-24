@@ -325,10 +325,10 @@ _NATURAL_PART_RE = re.compile(r"(\d+)")
 _LAYER_PARAMETER_EXECUTION_PREFIXES: tuple[str, ...] = (
     "input_layernorm.",
     "self_attn.q_proj.",
-    "self_attn.k_proj.",
-    "self_attn.v_proj.",
     "self_attn.q_norm.",
+    "self_attn.k_proj.",
     "self_attn.k_norm.",
+    "self_attn.v_proj.",
     "self_attn.o_proj.",
     "linear_attn.in_proj_qkv.",
     "linear_attn.in_proj_z.",
@@ -340,11 +340,13 @@ _LAYER_PARAMETER_EXECUTION_PREFIXES: tuple[str, ...] = (
     "linear_attn.norm.",
     "linear_attn.out_proj.",
     "post_attention_layernorm.",
+    "mlp.shared_expert.gate_proj.",
+    "mlp.shared_expert.up_proj.",
+    "mlp.shared_expert.down_proj.",
     "mlp.gate.",
-    "mlp.shared_expert_gate.",
-    "mlp.shared_expert.",
     "mlp.experts.gate_up_proj.",
     "mlp.experts.down_proj.",
+    "mlp.shared_expert_gate.",
     "mlp.",
 )
 
@@ -441,8 +443,8 @@ def _layer_parameter_suffix(name: str, layer_index: int) -> str:
 def _layer_parameter_execution_rank(layer_suffix: str) -> int:
     # layer 内部按 forward 访问顺序排列，bucket 链就能提前预取后续真正会用到的参数。
     for index, prefix in enumerate(_LAYER_PARAMETER_EXECUTION_PREFIXES):
-
-        if layer_suffix.startswith(prefix):
+        # 大多数 Module 参数形如 q_proj.weight；MoE experts 的直接 Parameter 则恰好等于无尾点前缀。
+        if layer_suffix.startswith(prefix) or layer_suffix == prefix.removesuffix("."):
 
             return index
 

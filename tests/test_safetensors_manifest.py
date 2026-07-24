@@ -76,6 +76,43 @@ def test_build_safetensors_manifest_orders_backbone_by_execution(tmp_path):
   )
 
 
+def test_build_safetensors_manifest_orders_attention_and_moe_by_real_forward(tmp_path):
+  ordered_names = (
+    "model.language_model.layers.0.input_layernorm.weight",
+    "model.language_model.layers.0.self_attn.q_proj.weight",
+    "model.language_model.layers.0.self_attn.q_norm.weight",
+    "model.language_model.layers.0.self_attn.k_proj.weight",
+    "model.language_model.layers.0.self_attn.k_norm.weight",
+    "model.language_model.layers.0.self_attn.v_proj.weight",
+    "model.language_model.layers.0.self_attn.o_proj.weight",
+    "model.language_model.layers.0.post_attention_layernorm.weight",
+    "model.language_model.layers.0.mlp.shared_expert.gate_proj.weight",
+    "model.language_model.layers.0.mlp.shared_expert.up_proj.weight",
+    "model.language_model.layers.0.mlp.shared_expert.down_proj.weight",
+    "model.language_model.layers.0.mlp.gate.weight",
+    "model.language_model.layers.0.mlp.experts.gate_up_proj",
+    "model.language_model.layers.0.mlp.experts.down_proj",
+    "model.language_model.layers.0.mlp.shared_expert_gate.weight",
+  )
+  tensors = {
+    name: torch.zeros(1, dtype=torch.float32)
+    for name in reversed(ordered_names)
+  }
+  save_file(tensors, tmp_path / "model-00001-of-00001.safetensors", metadata={"format": "pt"})
+  with (tmp_path / "model.safetensors.index.json").open("w", encoding="utf-8") as f:
+    json.dump(
+      {
+        "metadata": {"total_size": 0},
+        "weight_map": {name: "model-00001-of-00001.safetensors" for name in tensors},
+      },
+      f,
+    )
+
+  manifest = build_safetensors_manifest(tmp_path)
+
+  assert manifest.names == ordered_names
+
+
 def test_manifest_selects_entries_by_layer_and_shard(tmp_path):
   manifest = build_safetensors_manifest(write_fake_sharded_model(tmp_path))
 

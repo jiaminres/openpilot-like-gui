@@ -10,7 +10,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from time import perf_counter
-from typing import Any, Callable, Iterable, Protocol, Sequence, cast
+from typing import Any, Callable, Iterable, Sequence, cast
 
 import torch
 from torch.nn import functional as F
@@ -58,6 +58,7 @@ from guipilot.training.continuous_batch import (
     QwenContinuousCacheAdapterBuildResult,
     build_qwen_continuous_cache_adapter_from_committed_state,
     build_qwen_continuous_cache_adapter,
+    build_qwen_full_attention_kv_block_pool,
     commit_qwen_cache_adapter_sample_working_state,
     commit_qwen_cache_adapter_working_state,
 )
@@ -73,6 +74,10 @@ from guipilot.training.non_backbone import (
     load_qwen_resident_parameters,
 )
 from guipilot.training.operators import require_training_operator_stack
+from guipilot.training.parameter_residency import (
+    ParameterBucketExecution,
+    ParameterBucketResidentManager,
+)
 from guipilot.training.parameter_store import CpuMasterParameterStore
 from guipilot.training.production_checkpoint import (
     RESIDENT_OPTIMIZER_INDEX_FILENAME,
@@ -81,7 +86,6 @@ from guipilot.training.production_checkpoint import (
     load_named_tensor_state_hf_folder,
 )
 from guipilot.training.resident_window import (
-    ParameterBucketResidentManager,
     ResidentWindowStats,
     build_qwen_parameter_bucket_resident_manager,
 )
@@ -110,27 +114,32 @@ _WINDOWS_GPU_PROCESS_COUNTER: "_WindowsGpuProcessMemoryCounter | None" = None
 DEFAULT_PINNED_FROZEN_PARAMETER_BYTES = 60 * 1024 ** 3
 
 
-class _ParameterBucketRuntime(Protocol):
-    # __enter__ 建立当前 layer chunk 的 bucket hook 和初始预取。
-    def __enter__(self) -> Any:
-        ...
-
-    # close 结束当前前向阶段；grad 重算时 backward hook 会继续管理仍被依赖的 bucket。
-    def close(self) -> None:
-        ...
-
-    # ensure_module 确保该模块直接持有的参数 bucket 已经 H2D ready。
-    def ensure_module(self, module: torch.nn.Module) -> None:
-        ...
-
-    # backward_bucket_lifetime 在 checkpoint 重算前向期间启用反向 bucket 生命周期。
-    def backward_bucket_lifetime(self):
-        ...
-
-
-def _ensure_runtime_module(runtime: _ParameterBucketRuntime, module: torch.nn.Module) -> None:
+def _ensure_runtime_module(runtime: ParameterBucketExecution, module: torch.nn.Module) -> None:
     # 生产手写 forward 直接读取 module 参数前，必须通过 bucket runtime 等待对应 H2D 完成。
     runtime.ensure_module(module)
+
+
+def _abort_parameter_execution(
+        execution: ParameterBucketExecution,
+        primary_error: BaseException,
+        *,
+        context: str,
+) -> None:
+    # 参数回收是异常清理动作；失败只能附加诊断，不能替换原始计算或 Cache 错误。
+    try:
+        execution.__exit__(
+            type(primary_error),
+            primary_error,
+            primary_error.__traceback__,
+        )
+    except BaseException as cleanup_error:
+        primary_error.add_note(f"{context} parameter cleanup also failed: {cleanup_error}")
+        LOG.error(
+            "参数执行异常清理失败 | 场景：%s | 错误：%s",
+            context,
+            cleanup_error,
+            exc_info=(type(cleanup_error), cleanup_error, cleanup_error.__traceback__),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,14 +231,14 @@ class QwenLoraResidentTrainingRuntime:
     # backbone_resident_manager 负责冻结主干参数 bucket 的 H2D、prefetch 和 evict。
     backbone_resident_manager: ParameterBucketResidentManager
 
-    # parameter_transfer_pool 持有冻结主干的连续 GPU bucket ring 和 CPU pinned staging ring。
+    # parameter_transfer_pool 持有冻结主干的固定 GPU bucket slot ring 和 CPU pinned staging ring。
     parameter_transfer_pool: LayerParameterTransferPool
 
     # qwen_layer_types_by_index 按 decoder layer 下标缓存 attention 类型，避免每个 segment 重复读取。
     qwen_layer_types_by_index: tuple[str, ...]
 
-    # continuous_kv_pool 由 Runtime 持有并跨参数更新复用；Committed State 只记录其中已占用的 Block 表。
-    continuous_kv_pool: FullAttentionKVBlockPool | None = field(default=None, init=False, repr=False)
+    # continuous_kv_pool 在 Runtime 构造期按数据集上限一次性分配，训练期间只复用其中的 Block。
+    continuous_kv_pool: FullAttentionKVBlockPool | None = field(repr=False)
 
     # _closed 防止 schedule 和异常路径重复释放资源。
     _closed: bool = False
@@ -255,7 +264,7 @@ class QwenLoraResidentTrainingRuntime:
         # backbone_resident_manager 先释放冻结主干 active/prefetched 参数 bucket。
         run_cleanup("resident_manager", self.backbone_resident_manager.close)
 
-        # manager 归还全部 slot 后，释放连续 GPU ring 和 pinned staging ring。
+        # manager 归还全部 slot 后，释放固定 GPU slot ring 和 pinned staging ring。
         run_cleanup("parameter_transfer_pool", self.parameter_transfer_pool.close)
 
         if self.resolved_device.type == "cuda":
@@ -264,10 +273,17 @@ class QwenLoraResidentTrainingRuntime:
 
         def close_continuous_kv_pool() -> None:
             # Runtime close 发生在训练 Forward/Backward 完成后，可统一撤销仍残留的 Block 所有权记录。
+            allocated_blocks = 0
             if self.continuous_kv_pool is not None:
+                allocated_blocks = int(self.continuous_kv_pool.allocated_block_count)
                 self.continuous_kv_pool.reset_allocator()
             # 解除 Runtime 对 keys/values Storage 的引用，后续 empty_cache 才能真正归还空闲显存。
             self.continuous_kv_pool = None
+            if allocated_blocks:
+                raise RuntimeError(
+                    "continuous KV pool still owned blocks at runtime close: "
+                    f"allocated={allocated_blocks}"
+                )
 
         # KV Pool 的 keys/values 是 Runtime 级持久显存；全部 CUDA 工作完成后再执行统一关闭。
         run_cleanup("continuous_kv_pool", close_continuous_kv_pool)
@@ -306,6 +322,10 @@ def build_qwen_lora_resident_training_runtime(
         learning_rate: float,
         qat_routed_experts: bool,
         max_resident_parameter_bytes: int,
+        continuous_cache_block_size_tokens: int,
+        max_context_tokens: int,
+        max_continuous_suffix_tokens: int,
+        max_batch_size: int,
         lora_rank: int,
         pinned_frozen_parameter_bytes: int = DEFAULT_PINNED_FROZEN_PARAMETER_BYTES,
 ) -> QwenLoraResidentTrainingRuntime:
@@ -332,6 +352,16 @@ def build_qwen_lora_resident_training_runtime(
     # 生产路径要求显式给出正的冻结主干 GPU resident 容量，不提供自动预算分支。
     if max_resident_parameter_bytes <= 0:
         raise ValueError("max_resident_parameter_bytes must be positive")
+
+    # KV Pool 容量在 Runtime 构造期固定，所有数据集上限必须在创建模型前完成校验。
+    for name, value in (
+            ("continuous_cache_block_size_tokens", continuous_cache_block_size_tokens),
+            ("max_context_tokens", max_context_tokens),
+            ("max_continuous_suffix_tokens", max_continuous_suffix_tokens),
+            ("max_batch_size", max_batch_size),
+    ):
+        if int(value) <= 0:
+            raise ValueError(f"{name} must be positive")
 
     # pinned 冻结参数预算允许为 0，但负数没有物理含义。
     if pinned_frozen_parameter_bytes < 0:
@@ -499,7 +529,7 @@ def build_qwen_lora_resident_training_runtime(
             target_device=resolved_device,
         )
 
-        # pool 持有 GPU 参数 ring 和 pinned staging ring，manager 构造失败时也必须释放。
+        # pool 持有固定 GPU 参数 slot ring 和 pinned staging ring，manager 构造失败时也必须释放。
         register_cleanup("parameter_transfer_pool", parameter_transfer_pool.close)
 
         # backbone_resident_manager 负责按运行 chunk materialize/evict 冻结 Qwen 层参数。
@@ -519,6 +549,44 @@ def build_qwen_lora_resident_training_runtime(
 
         # qwen_layer_types_by_index 按层下标缓存 attention 类型，训练 segment 和 KV 规划反复使用。
         qwen_layer_types_by_index = qwen_layer_types(training_model.qwen.model.language_model)
+
+        # ------------------------------- 预分配 Runtime 级 Continuous KV Pool -------------------------------
+
+        # Pool 容量同时覆盖最长 Committed Prefix 和最大 Micro Batch 的全部私有 Suffix。
+        continuous_kv_pool = build_qwen_full_attention_kv_block_pool(
+            # ------------------------------- 模型与 Block 布局 -------------------------------
+
+            # text_config 提供 Full Attention 的 Head 数、Head 维度等 KV 张量结构。
+            text_config=training_model.qwen.model.language_model.config,
+
+            # layer_types 标识每层 Attention 类型，Pool 只为 Full Attention 层分配 KV Storage。
+            layer_types=qwen_layer_types_by_index,
+
+            # block_size_tokens 是每个 KV Block 能保存的连续 Token 数。
+            block_size_tokens=continuous_cache_block_size_tokens,
+
+            # ------------------------------- 容量规划上限 -------------------------------
+
+            # max_context_tokens 是 Committed Prefix 允许增长到的最大完整上下文长度。
+            max_context_tokens=max_context_tokens,
+
+            # max_continuous_suffix_tokens 是单个样本可能产生的最大私有 Suffix 长度。
+            max_continuous_suffix_tokens=max_continuous_suffix_tokens,
+
+            # max_batch_size 决定同时执行的私有 Suffix 行数上限。
+            max_batch_size=max_batch_size,
+
+            # ------------------------------- Storage 精度与设备 -------------------------------
+
+            # dtype 是 Full Attention Key/Value Block 的元素精度。
+            dtype=dtype,
+
+            # device 是整个 Runtime 生命周期内固定 KV Storage 所在设备。
+            device=resolved_device,
+        )
+
+        # 构建后续资源失败时重置 Block 所有权；Storage 随局部引用释放，不进入训练首步懒分配。
+        register_cleanup("continuous_kv_pool", continuous_kv_pool.reset_allocator)
 
         # ------------------------------- 交付 Runtime 资源所有权 -------------------------------
         # 构造可跨 segment 复用的训练 runtime。
@@ -540,6 +608,7 @@ def build_qwen_lora_resident_training_runtime(
             backbone_resident_manager=backbone_resident_manager,
             parameter_transfer_pool=parameter_transfer_pool,
             qwen_layer_types_by_index=qwen_layer_types_by_index,
+            continuous_kv_pool=continuous_kv_pool,
         )
 
         # runtime 已接管全部资源；退出 with 时不执行构建失败回调。
@@ -657,6 +726,18 @@ def run_qwen_lora_resident_training_loop(
 
     # persistent_full_kv_pool 由 Runtime 独立持有；State 失效只归还 Block，不再释放整块 keys/values Storage。
     persistent_full_kv_pool = runtime.continuous_kv_pool
+
+    # 生产 Runtime 必须在进入首个训练 Step 前完成 KV Storage 分配。
+    if persistent_full_kv_pool is None:
+        raise RuntimeError("training runtime is missing the preallocated continuous KV pool")
+
+    # Loop 参数必须与 Runtime 构造时固定的 Block 粒度一致，运行中不能替换 Pool 布局。
+    if persistent_full_kv_pool.spec.block_size_tokens != continuous_cache_block_size_tokens:
+        raise ValueError(
+            "continuous cache block size does not match the runtime KV pool: "
+            f"loop={continuous_cache_block_size_tokens} "
+            f"runtime={persistent_full_kv_pool.spec.block_size_tokens}"
+        )
 
     # accumulation_supervised_tokens 是当前梯度窗口的监督 token 总数，窗口起点由 cycler 一次预览得出。
     accumulation_supervised_tokens = 0
@@ -887,16 +968,10 @@ def run_qwen_lora_resident_training_loop(
                 # 保存引用，step 结束后需要释放 working KV blocks。
                 prepared_cache_batch_for_release = prepared_cache_batch
 
-                # 首次 Replay 创建 Pool 后立即交给 Runtime；后续 Prepare 必须始终返回同一实例。
+                # Prepare 只能领取 Runtime 预分配 Pool 中的 Block，禁止在训练热路径替换 Storage。
                 prepared_full_kv_pool = prepared_cache_batch.suffix_cache_build.full_kv_pool
 
-                if persistent_full_kv_pool is None:
-
-                    persistent_full_kv_pool = prepared_full_kv_pool
-
-                    runtime.continuous_kv_pool = persistent_full_kv_pool
-
-                elif prepared_full_kv_pool is not persistent_full_kv_pool:
+                if prepared_full_kv_pool is not persistent_full_kv_pool:
                     raise RuntimeError("continuous cache prepare replaced the runtime full KV pool")
 
                 # train_batch 替换为 suffix-only batch，形状 [B, T_suffix]。
@@ -980,12 +1055,12 @@ def run_qwen_lora_resident_training_loop(
                             exc_info=(type(cleanup_error), cleanup_error, cleanup_error.__traceback__),
                         )
 
-                # replay 异常可能中断 resident window，确保参数 slot 在传播原错误前归还。
+                # Replay 异常可能中断参数执行域；归还 Slot，但保留 Runtime 级永久 Hook。
                 try:
-                    manager.close()
+                    manager.reset_execution_state()
                 except BaseException as cleanup_error:
                     LOG.error(
-                        "Continuous Cache 准备失败后关闭参数窗口异常 | 错误：%s",
+                        "Continuous Cache 准备失败后重置参数执行状态异常 | 错误：%s",
                         cleanup_error,
                         exc_info=(type(cleanup_error), cleanup_error, cleanup_error.__traceback__),
                     )
@@ -1156,9 +1231,9 @@ def run_qwen_lora_resident_training_loop(
                         # 采样线程已经停止；遥测故障只关闭后续采样，不能让已完成参数更新的 step 失败。
                         cuda_process_memory_sampling_enabled = False
                         LOG.warning("训练进程显存采样失败，本次训练将停止采样 | 错误：%s", exc)
-                # qwen_train_step_once 正常路径已经 close；异常路径在这里强制归还仍存活的参数 slot 和 hook。
+                # 正常路径已归还 Slot；异常路径在这里强制重置执行状态，永久 Hook 继续服务后续 Step。
                 try:
-                    manager.close()
+                    manager.reset_execution_state()
                 except BaseException as exc:
                     # resident window 释放失败会持续占用显存，属于必须暴露的关键清理错误。
                     cleanup_errors.append(("resident_parameter_manager", exc))
@@ -1602,15 +1677,52 @@ def train_qwen_lora_resident_schedule(
 
     # schedule_runtime 承载模型、参数 store、resident manager 和 optimizer，整个训练任务只初始化一次。
     schedule_runtime = build_qwen_lora_resident_training_runtime(
+        # ------------------------------- 模型来源与计算设备 -------------------------------
+
+        # model_path 指向原生 Qwen 模型目录或经过校验的项目训练产物目录。
         model_path=model_path,
-        requested_schedule=schedule,
+
+        # device 是模型计算、参数 Bucket 和 Continuous KV Pool 所在设备。
         device=device,
+
+        # dtype 是设备侧参数、激活和 Full-Attention KV Cache 的计算精度。
         dtype=dtype,
+
+        # ------------------------------- 训练与参数策略 -------------------------------
+
+        # requested_schedule 提供层数、梯度累积和期望的 Checkpoint 重算粒度。
+        requested_schedule=schedule,
+
+        # learning_rate 是 Resident CPU AdamW 更新全部可训练参数时使用的学习率。
         learning_rate=learning_rate,
-        qat_routed_experts=qat_routed_experts,
-        max_resident_parameter_bytes=max_resident_parameter_bytes,
-        pinned_frozen_parameter_bytes=pinned_frozen_parameter_bytes,
+
+        # lora_rank 决定 Qwen Q/K/V 投影中 LoRA Adapter 的低秩维度。
         lora_rank=lora_rank,
+
+        # qat_routed_experts 控制 Routed Expert 参数加载后是否执行量化感知处理。
+        qat_routed_experts=qat_routed_experts,
+
+        # ------------------------------- 参数驻留与主机内存 -------------------------------
+
+        # max_resident_parameter_bytes 限制冻结主干参数在 GPU 固定 Slot Ring 中的总容量。
+        max_resident_parameter_bytes=max_resident_parameter_bytes,
+
+        # pinned_frozen_parameter_bytes 限制冻结主干 CPU Store 可转换为锁页内存的容量。
+        pinned_frozen_parameter_bytes=pinned_frozen_parameter_bytes,
+
+        # ------------------------------- Continuous KV Pool 容量 -------------------------------
+
+        # continuous_cache_block_size_tokens 是 Full-Attention KV Block 的 Token 粒度。
+        continuous_cache_block_size_tokens=continuous_cache_block_size_tokens,
+
+        # max_context_tokens 预留最长 Committed Prefix 所需的 KV Block 容量。
+        max_context_tokens=int(text_pair_cycler.max_context_tokens),
+
+        # max_continuous_suffix_tokens 预留数据集中单行最大私有 Suffix 宽度。
+        max_continuous_suffix_tokens=int(text_pair_cycler.max_continuous_suffix_tokens),
+
+        # max_batch_size 让 KV Pool 同时覆盖真实分段计划中的最大 Batch 行数。
+        max_batch_size=int(text_pair_cycler.max_batch_size),
     )
 
     # ------------------------------- 定义逐 Step 进度提交回调 -------------------------------
@@ -1836,7 +1948,7 @@ def _run_qwen_window_layers(
         attention_mask: torch.Tensor,
         text_position_ids: torch.Tensor | None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
-        parameter_runtime: _ParameterBucketRuntime,
+        parameter_runtime: ParameterBucketExecution,
         cache_params: Any | None = None,
         attention_masks_by_layer_type: dict[str, torch.Tensor | None] | None = None,
         profiler: _TrainStepProfiler | None = None,
@@ -1906,7 +2018,7 @@ def _run_qwen_linear_attention_decoder_layer_read_only_cache(
         *,
         attention_mask: torch.Tensor | None,
         cache_params: Any,
-        parameter_runtime: _ParameterBucketRuntime,
+        parameter_runtime: ParameterBucketExecution,
 ) -> torch.Tensor:
     # residual 保存 layer 输入，形状 [B, T, hidden]。
     residual = hidden_states
@@ -1946,7 +2058,7 @@ def _run_qwen_gated_delta_net_read_only_cache(
         *,
         cache_params: Any,
         attention_mask: torch.Tensor | None,
-        parameter_runtime: _ParameterBucketRuntime,
+        parameter_runtime: ParameterBucketExecution,
         profiler: _TrainStepProfiler | None = None,
         stage_prefix: str | None = None,
 ) -> torch.Tensor:
@@ -2347,14 +2459,18 @@ def _run_qwen_no_grad_chunks(
             text_position_ids=text_position_ids,
             past_key_values=cache_params,
         )
-    # 逐个 no_grad chunk 执行前缀/只读层。
-    for chunk in chunks:
-        # parameter_runtime 按模块实际需要滚动传输连续参数 bucket。
-        parameter_runtime = manager.parameter_bucket_window(chunk)
-        # 进入当前 chunk 的 bucket runtime，只预取 slot ring 能容纳的最前部 bucket。
-        with _profile_stage(profiler, f"layers.{profile_scope}.nograd.materialize"):
-            parameter_runtime.__enter__()
-        try:
+    # 一个完整 no_grad Forward 只创建一个全局参数执行域，Bucket 可跨 layer span 连续预取。
+    parameter_runtime = manager.parameter_execution(
+        tuple(layer_index for chunk in chunks for layer_index in chunk.layer_indices),
+        retain_for_backward=False,
+    )
+
+    with _profile_stage(profiler, f"layers.{profile_scope}.nograd.materialize"):
+        parameter_runtime.__enter__()
+
+    try:
+        # chunk 只保留计算和 Cache Snapshot 粒度，不再限定参数可见范围。
+        for chunk in chunks:
             # 有些 cache 在 no_grad replay 后需要恢复，避免 checkpoint 重算二次写 cache。
             with _profile_stage(profiler, f"layers.{profile_scope}.nograd.cache_snapshot"):
                 # cache_snapshot 保存当前 chunk 涉及层的 cache 状态。
@@ -2401,25 +2517,20 @@ def _run_qwen_no_grad_chunks(
                     if restore_cache_after_forward:
                         with _profile_stage(profiler, f"layers.{profile_scope}.nograd.cache_restore"):
                             _restore_qwen_cache_layers_after_checkpoint(cache_params, cache_snapshot)
-            # no_grad 输出要 detach，截断前缀计算图。
-            output = output.detach()
-        except BaseException:
-            # 已有计算或 cache 错误时，参数清理失败只记录，保留原始异常。
-            try:
-                with _profile_stage(profiler, f"layers.{profile_scope}.nograd.evict"):
-                    parameter_runtime.close()
-            except BaseException as cleanup_error:
-                LOG.error(
-                    "冻结层前向失败后的参数窗口清理再次异常 | Chunk：%d | 错误：%s",
-                    chunk.index,
-                    cleanup_error,
-                    exc_info=(type(cleanup_error), cleanup_error, cleanup_error.__traceback__),
-                )
-            raise
-        else:
-            # 正常退出时清理失败必须暴露，避免静默遗留 transfer slot。
-            with _profile_stage(profiler, f"layers.{profile_scope}.nograd.evict"):
-                parameter_runtime.close()
+        # no_grad 输出要 detach，截断前缀计算图。
+        output = output.detach()
+    except BaseException as primary_error:
+        # 执行域异常退出会归还全局 Bucket，但不会拆除 Runtime 级永久 Hook。
+        _abort_parameter_execution(
+            parameter_runtime,
+            primary_error,
+            context=f"{profile_scope}.nograd",
+        )
+        raise
+    else:
+        # 正常退出只归还本次 Forward 的 Bucket Slot。
+        with _profile_stage(profiler, f"layers.{profile_scope}.nograd.evict"):
+            parameter_runtime.close()
     # 返回只读前缀/后缀处理后的隐藏状态。
     return output
 
@@ -2433,7 +2544,6 @@ def _run_qwen_checkpointed_chunks(
         attention_mask: torch.Tensor,
         text_position_ids: torch.Tensor | None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
-        resident_chunk_layers: int,
         cache_params: Any | None = None,
         attention_masks_by_layer_type: dict[str, torch.Tensor | None] | None = None,
         profiler: _TrainStepProfiler | None = None,
@@ -2452,26 +2562,50 @@ def _run_qwen_checkpointed_chunks(
             text_position_ids=text_position_ids,
             past_key_values=cache_params,
         )
-    # 逐个 segment 运行，segment 通常由 checkpoint_recompute_layers 决定。
-    for segment in segments:
-        # 生产训练固定使用 activation checkpoint；forward 释放 bucket，backward 按需重算并滚动复用 slot。
-        output = checkpoint(
-            _CheckpointedQwenWindow(
-                manager,
-                text_model,
-                segment,
-                attention_mask,
-                text_position_ids,
-                position_embeddings,
-                resident_chunk_layers=resident_chunk_layers,
-                cache_params=cache_params,
-                attention_masks_by_layer_type=resolved_attention_masks,
-                profiler=profiler,
-                profile_scope=profile_scope,
-            ),
-            output,
-            use_reentrant=True,
+    # 首次 checkpoint Forward 覆盖完整主干，只建立一个全局无梯度参数执行域。
+    initial_parameter_execution = manager.parameter_execution(
+        tuple(layer_index for segment in segments for layer_index in segment.layer_indices),
+        retain_for_backward=False,
+    )
+    initial_parameter_execution.__enter__()
+
+    try:
+        # segment 只决定 activation checkpoint 边界，不再决定参数 Store 或 Hook 生命周期。
+        for segment_index, segment in enumerate(segments):
+            # 反向按 segment 倒序发生；当前段释放 Slot 时可以提前预取它前面的下一重算段。
+            next_backward_layer_indices = (
+                segments[segment_index - 1].layer_indices
+                if segment_index > 0
+                else ()
+            )
+
+            output = checkpoint(
+                _CheckpointedQwenSegment(
+                    manager,
+                    text_model,
+                    segment,
+                    attention_mask,
+                    text_position_ids,
+                    position_embeddings,
+                    next_backward_layer_indices=next_backward_layer_indices,
+                    cache_params=cache_params,
+                    attention_masks_by_layer_type=resolved_attention_masks,
+                    profiler=profiler,
+                    profile_scope=profile_scope,
+                ),
+                output,
+                use_reentrant=True,
+            )
+    except BaseException as primary_error:
+        _abort_parameter_execution(
+            initial_parameter_execution,
+            primary_error,
+            context=f"{profile_scope}.checkpoint_forward",
         )
+        raise
+    else:
+        # 首次无梯度 Forward 完成后归还参数 Slot；永久 Hook 保持到 Runtime close。
+        initial_parameter_execution.close()
     # 返回所有 segment 后的隐藏状态。
     return output
 
@@ -2507,34 +2641,6 @@ def _layer_span_chunks(
             )
         )
     # 返回不可变 chunk 列表。
-    return tuple(chunks)
-
-
-def _local_layer_span_chunks(*, parent: LayerWindow, chunk_size: int) -> tuple[LayerWindow, ...]:
-    # chunk_size 必须为正。
-    if chunk_size <= 0:
-        # 0 层 chunk 无法调度。
-        raise ValueError("chunk_size must be positive")
-    # chunks 收集 parent 内部切出的子窗口。
-    chunks: list[LayerWindow] = []
-    # 在 parent 的全局层坐标内切分。
-    for chunk_start in range(parent.start, parent.end_exclusive, chunk_size):
-        # chunk_end 不超过 parent 末尾。
-        chunk_end = min(parent.end_exclusive, chunk_start + chunk_size)
-        # local_start 是 parent.layer_types 中的起点。
-        local_start = chunk_start - parent.start
-        # local_end 是 parent.layer_types 中的终点。
-        local_end = chunk_end - parent.start
-        # 子窗口 index 仍使用全局层号，方便 resident manager 查找。
-        chunks.append(
-            LayerWindow(
-                index=chunk_start,
-                start=chunk_start,
-                end_exclusive=chunk_end,
-                layer_types=parent.layer_types[local_start:local_end],
-            )
-        )
-    # 返回不可变子窗口列表。
     return tuple(chunks)
 
 
@@ -2904,7 +3010,7 @@ def build_shared_parameter_transfer_pool(
         resolved_schedule: TrainingScheduleConfig,
         target_device: torch.device,
 ) -> LayerParameterTransferPool:
-    """按最终 resident slot 数构造共享 GPU 参数 ring 和 1:1 CPU staging ring。"""
+    """按最终 resident slot 数构造固定 GPU 参数 slot ring 和 1:1 CPU staging ring。"""
 
     # largest_bucket_bytes 表示单个参数 bucket GPU slot/staging slot 必须容纳的最大字节数。
     largest_bucket_bytes = _max_parameter_bucket_bytes(backbone_store)
@@ -2936,17 +3042,17 @@ def _max_parameter_bucket_bytes(backbone_store: CpuMasterParameterStore) -> int:
     return max((storage.numel() for storage in backbone_store.bucket_storages), default=0)
 
 
-class _CheckpointedQwenWindow:
+class _CheckpointedQwenSegment:
     def __init__(
             self,
             manager: ParameterBucketResidentManager,
             text_model: torch.nn.Module,
-            window: LayerWindow,
+            segment: LayerWindow,
             attention_mask: torch.Tensor,
             text_position_ids: torch.Tensor | None,
             position_embeddings: tuple[torch.Tensor, torch.Tensor],
             *,
-            resident_chunk_layers: int,
+            next_backward_layer_indices: tuple[int, ...],
             cache_params: Any | None = None,
             attention_masks_by_layer_type: dict[str, torch.Tensor | None] | None = None,
             profiler: _TrainStepProfiler | None = None,
@@ -2956,16 +3062,16 @@ class _CheckpointedQwenWindow:
         self.manager = manager
         # text_model 是 Qwen language_model。
         self.text_model = text_model
-        # window 是该 checkpoint segment 覆盖的层范围。
-        self.window = window
+        # segment 只定义 activation checkpoint 重算边界，不创建参数 Store 视图。
+        self.segment = segment
         # attention_mask 形状 [B, T] 或 attention 实现要求的 mask。
         self.attention_mask = attention_mask
         # text_position_ids 形状 [B, T]。
         self.text_position_ids = text_position_ids
         # position_embeddings 是 rotary_emb 结果。
         self.position_embeddings = position_embeddings
-        # resident_chunk_layers 是重算时每次驻留的层数。
-        self.resident_chunk_layers = resident_chunk_layers
+        # 当前 Segment 反向释放 Slot 后，可提前预取它前面的下一重算 Segment。
+        self.next_backward_layer_indices = next_backward_layer_indices
         # cache_params 是 Qwen cache adapter。
         self.cache_params = cache_params
         # attention_masks_by_layer_type 在所有 resident chunk 和 checkpoint 重算之间复用。
@@ -2976,108 +3082,75 @@ class _CheckpointedQwenWindow:
         self.profile_scope = profile_scope
 
     def __call__(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        # output 是 checkpoint segment 输入，形状 [B, T, hidden]。
-        output = hidden_states
-        # resident_chunks 是 segment 内继续按 resident_chunk_layers 切出的子窗口。
-        resident_chunks = _local_layer_span_chunks(
-            parent=self.window,
-            chunk_size=self.resident_chunk_layers,
+        # Reentrant Checkpoint 首次 Forward 运行在 no_grad，直接复用外层完整主干执行域。
+        is_recompute = torch.is_grad_enabled()
+        mode = "grad" if is_recompute else "nograd"
+        parameter_runtime = (
+            self.manager.parameter_execution(
+                self.segment.layer_indices,
+                retain_for_backward=True,
+                prefetch_layer_indices=self.next_backward_layer_indices,
+            )
+            if is_recompute
+            else self.manager.current_execution()
         )
-        # 逐个 resident chunk 执行重算/前向。
-        for chunk in resident_chunks:
-            # mode 区分 forward no_grad 阶段和 backward grad 重算阶段。
-            mode = "grad" if torch.is_grad_enabled() else "nograd"
-            # parameter_runtime 是当前 chunk 唯一的 lazy bucket 调度上下文。
-            parameter_runtime = self.manager.parameter_bucket_window(chunk)
-            # 进入 runtime 时只提交 slot ring 当前可容纳的 bucket，不等待整层参数。
+
+        if is_recompute:
             with _profile_stage(self.profiler, f"layers.{self.profile_scope}.{mode}.materialize"):
                 parameter_runtime.__enter__()
-            # cache_snapshot_created 区分“尚未完成 snapshot”和“无 cache 时合法返回 None”。
-            cache_snapshot_created = False
-            cache_snapshot: Any | None = None
-            try:
-                # checkpoint 重算可能再次写 cache，因此先 snapshot。
-                with _profile_stage(self.profiler, f"layers.{self.profile_scope}.{mode}.cache_snapshot"):
-                    # snapshot 只覆盖当前 chunk 涉及层。
-                    cache_snapshot = _snapshot_qwen_cache_layers_for_checkpoint(
-                        self.cache_params,
-                        chunk.layer_indices,
-                    )
-                    cache_snapshot_created = True
-                # grad 重算期间启用 backward hook 生命周期；首次 no_grad forward 不需要保留 bucket。
-                backward_bucket_context = (
-                    parameter_runtime.backward_bucket_lifetime()
-                    if torch.is_grad_enabled()
-                    else nullcontext()
+
+        # Snapshot/Restore 保证首次 Forward 和 Backward 重算都不会重复写 Continuous Cache。
+        cache_snapshot = _snapshot_qwen_cache_layers_for_checkpoint(
+            self.cache_params,
+            self.segment.layer_indices,
+        )
+
+        try:
+            with _profile_stage(self.profiler, f"layers.{self.profile_scope}.{mode}.compute"):
+                output = _run_qwen_window_layers(
+                    self.text_model,
+                    hidden_states,
+                    window=self.segment,
+                    attention_mask=self.attention_mask,
+                    text_position_ids=self.text_position_ids,
+                    position_embeddings=self.position_embeddings,
+                    cache_params=self.cache_params,
+                    attention_masks_by_layer_type=self.attention_masks_by_layer_type,
+                    profiler=self.profiler,
+                    profile_scope=f"layers.{self.profile_scope}.{mode}",
+                    parameter_runtime=parameter_runtime,
                 )
-                # 执行当前 chunk 前向。
-                with backward_bucket_context, _profile_stage(
-                        self.profiler,
-                        f"layers.{self.profile_scope}.{mode}.compute",
-                ):
-                    # output 形状保持 [B, T, hidden]。
-                    output = _run_qwen_window_layers(
-                        self.text_model,
-                        output,
-                        window=chunk,
-                        attention_mask=self.attention_mask,
-                        text_position_ids=self.text_position_ids,
-                        position_embeddings=self.position_embeddings,
-                        cache_params=self.cache_params,
-                        attention_masks_by_layer_type=self.attention_masks_by_layer_type,
-                        profiler=self.profiler,
-                        profile_scope=f"layers.{self.profile_scope}.{mode}",
-                        parameter_runtime=parameter_runtime,
-                    )
-            except BaseException:
-                # snapshot/层计算异常是主错误；后续恢复和释放只能记录，不能覆盖其 traceback。
-                try:
-                    if cache_snapshot_created:
-                        with _profile_stage(self.profiler, f"layers.{self.profile_scope}.{mode}.cache_restore"):
-                            _restore_qwen_cache_layers_after_checkpoint(self.cache_params, cache_snapshot)
-                except BaseException as cleanup_error:
-                    LOG.error(
-                        "检查点层计算失败后的 Cache 恢复再次异常 | Chunk：%d | 错误：%s",
-                        chunk.index,
-                        cleanup_error,
-                        exc_info=(type(cleanup_error), cleanup_error, cleanup_error.__traceback__),
-                    )
-                try:
-                    with _profile_stage(self.profiler, f"layers.{self.profile_scope}.{mode}.evict"):
-                        parameter_runtime.close()
-                except BaseException as cleanup_error:
-                    LOG.error(
-                        "检查点层计算失败后的参数窗口清理再次异常 | Chunk：%d | 错误：%s",
-                        chunk.index,
-                        cleanup_error,
-                        exc_info=(type(cleanup_error), cleanup_error, cleanup_error.__traceback__),
+        except BaseException as primary_error:
+            try:
+                _restore_qwen_cache_layers_after_checkpoint(self.cache_params, cache_snapshot)
+            except BaseException as cleanup_error:
+                primary_error.add_note(f"checkpoint cache restore also failed: {cleanup_error}")
+
+            if is_recompute:
+                _abort_parameter_execution(
+                    parameter_runtime,
+                    primary_error,
+                    context=f"{self.profile_scope}.checkpoint_recompute",
+                )
+            raise
+        else:
+            try:
+                # 正常计算也必须恢复 Snapshot，避免 Checkpoint 重算重复推进 Cache State。
+                _restore_qwen_cache_layers_after_checkpoint(self.cache_params, cache_snapshot)
+            except BaseException as primary_error:
+                if is_recompute:
+                    # Cache 恢复失败后不会进入该段 Backward，立即取消其参数引用并归还 Slot。
+                    _abort_parameter_execution(
+                        parameter_runtime,
+                        primary_error,
+                        context=f"{self.profile_scope}.checkpoint_cache_restore",
                     )
                 raise
-            else:
-                try:
-                    # snapshot 成功后恢复 cache，避免 checkpoint forward/recompute 产生重复写入。
-                    if cache_snapshot_created:
-                        with _profile_stage(self.profiler, f"layers.{self.profile_scope}.{mode}.cache_restore"):
-                            _restore_qwen_cache_layers_after_checkpoint(self.cache_params, cache_snapshot)
-                except BaseException:
-                    # cache 恢复已经成为主错误；窗口清理异常仅记录。
-                    try:
-                        with _profile_stage(self.profiler, f"layers.{self.profile_scope}.{mode}.evict"):
-                            parameter_runtime.close()
-                    except BaseException as cleanup_error:
-                        LOG.error(
-                            "检查点 Cache 恢复失败后的参数窗口清理再次异常 | Chunk：%d | 错误：%s",
-                            chunk.index,
-                            cleanup_error,
-                            exc_info=(type(cleanup_error), cleanup_error, cleanup_error.__traceback__),
-                        )
-                    raise
-                else:
-                    # no_grad forward 立即释放；grad 重算保留 backward 尚需 bucket 并让 hook 逐步归还。
-                    with _profile_stage(self.profiler, f"layers.{self.profile_scope}.{mode}.evict"):
-                        parameter_runtime.close()
-        # 返回 checkpoint segment 输出。
-        return output
+
+            if is_recompute:
+                # Forward 执行域关闭后，永久 Backward Hook 继续持有真实使用过的 Bucket。
+                parameter_runtime.close()
+            return output
 
 
 def _snapshot_qwen_cache_layers_for_checkpoint(cache_params: Any | None, layer_indices: Sequence[int]) -> Any | None:
@@ -3941,7 +4014,7 @@ def prepare_qwen_session_continuous_cache_training_batch(
         max_context_tokens: int,
         max_continuous_suffix_tokens: int,
         max_batch_size: int,
-        persistent_full_kv_pool: FullAttentionKVBlockPool | None = None,
+        persistent_full_kv_pool: FullAttentionKVBlockPool,
         state_id: str,
         device: torch.device,
         dtype: torch.dtype,
@@ -4026,7 +4099,6 @@ def prepare_qwen_session_continuous_cache_training_batch(
     # reusable_prefix_state 已由 Cycler helper 校验；这里只验证其 Block 表属于当前 Runtime Pool。
     if (
             reusable_prefix_state is not None
-            and persistent_full_kv_pool is not None
             and reusable_prefix_state.committed_state.full_kv_pool is not persistent_full_kv_pool
     ):
         raise RuntimeError("reusable prefix state does not belong to the runtime full KV pool")
@@ -4058,6 +4130,13 @@ def prepare_qwen_session_continuous_cache_training_batch(
 
         # current_suffix_tokens 是本轮 Delta + Suffix Forward 的右侧补齐宽度。
         current_suffix_tokens = int(suffix_batch.input_ids.shape[1])
+
+        # Runtime Working Pool 按 Cycler 上界固定分配；过大的 Prefix Delta 必须回退完整 Replay。
+        if current_suffix_tokens > max_continuous_suffix_tokens:
+            raise ValueError(
+                "reusable delta plus suffix exceeds max_continuous_suffix_tokens: "
+                f"current={current_suffix_tokens} maximum={max_continuous_suffix_tokens}"
+            )
 
         # ------------------------------- 复用路径分配 Suffix Working Cache -------------------------------
         # 构造函数内部负责回滚自身分配失败；正常返回值始终是非空 BuildResult。
@@ -4656,7 +4735,7 @@ def run_qwen_detached_replay_to_cache(
         device: torch.device,
         dtype: torch.dtype,
         layer_types: Sequence[str],
-        persistent_full_kv_pool: FullAttentionKVBlockPool | None = None,
+        persistent_full_kv_pool: FullAttentionKVBlockPool,
         additional_full_kv_blocks: int = 0,
         profiler: _TrainStepProfiler | None = None,
 ) -> _QwenDetachedReplayCacheResult:
@@ -5449,7 +5528,6 @@ def qwen_train_step_once(
             attention_mask=attention_mask,
             text_position_ids=text_position_ids,
             position_embeddings=position_embeddings,
-            resident_chunk_layers=RESIDENT_COMPUTE_CHUNK_LAYERS,
             cache_params=training_cache_params,
             profiler=profiler,
             profile_scope="backbone",
@@ -5576,11 +5654,11 @@ def qwen_train_step_once(
             # 整个累积窗口确实没有监督 token 时不推进 Adam step，只清理窗口状态。
             resident_optimizer.zero_grad(set_to_none=True)
 
-    # ------------------------------- 关闭参数窗口并返回 Step 指标 -------------------------------
+    # ------------------------------- 归还本 Step 参数 Slot 并返回指标 -------------------------------
 
-    # 当前 step 完成后关闭 resident manager，释放层参数窗口。
-    with profiler.stage("manager_close"):
-        manager.close()
+    # 当前 Step 完成后只归还全局 Bucket Slot；永久 Module Hook 与固定 Ring 保持到 Runtime close。
+    with profiler.stage("manager_reset"):
+        manager.reset_execution_state()
     # profile_metrics 是可写入 metrics.jsonl 的阶段耗时字典。
     profile_metrics = profiler.to_metrics()
     # 返回本 step 的 loss、更新统计、batch 形状和 profile。
@@ -5746,12 +5824,24 @@ def cycler_batch_for_training_step(
 
     # usable 校验覆盖 segment、prefix token 数、history slot 数和 batch metadata，防止旧 state 与新样本错配。
     usable_prefix_state = _usable_reusable_prefix_state(reusable_prefix_state, candidate)
-    if usable_prefix_state is not None:
+    candidate_fits_working_pool = (
+        usable_prefix_state is not None
+        and int(candidate.input_ids.shape[1]) <= int(cycler.max_continuous_suffix_tokens)
+    )
+    if usable_prefix_state is not None and candidate_fits_working_pool:
         # candidate 已成功构造且 cache metadata 匹配，此时才原子提交预览游标。
         cycler.commit_batch_indices(raw_cursor, sample_indices)
 
         # 返回仅包含 prefix delta 与当前训练 suffix 的增量 batch。
         return candidate, usable_prefix_state
+
+    if usable_prefix_state is not None:
+        # Delta 过大时保持 Runtime KV Pool 固定容量，对同一批样本改走完整 Prefix Replay。
+        LOG.debug(
+            "连续缓存增量超过 Working Pool 上限，回退完整 Replay | 当前：%d | 上限：%d",
+            int(candidate.input_ids.shape[1]),
+            int(cycler.max_continuous_suffix_tokens),
+        )
 
     # ------------------------------- 判断 Cycler 是否已自动回退完整 Replay -------------------------------
 

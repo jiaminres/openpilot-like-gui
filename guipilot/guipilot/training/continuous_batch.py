@@ -150,6 +150,7 @@ class FullAttentionKVBlockPool:
         # 按稳定顺序恢复完整空闲表；后续 Replay 会覆盖所有实际使用的 K/V 区域。
         self._free_blocks = list(range(self.spec.block_count))
 
+
     def layer_block_view(self, *, layer_index: int, block_id: int) -> tuple[torch.Tensor, torch.Tensor]:
         # 校验层号和 block id 都可访问。
         self._validate_layer_and_block(layer_index=layer_index, block_id=block_id)
@@ -384,6 +385,74 @@ class FullAttentionKVBlockPool:
                 f"KV sequence {operation} exceeds block table capacity: "
                 f"offset={token_offset} tokens={token_count} capacity={capacity}"
             )
+
+
+def build_qwen_full_attention_kv_block_pool(
+        *,
+        text_config: Any,
+        layer_types: Sequence[str],
+        block_size_tokens: int,
+        max_context_tokens: int,
+        max_continuous_suffix_tokens: int,
+        max_batch_size: int,
+        dtype: torch.dtype,
+        device: torch.device | str,
+) -> FullAttentionKVBlockPool:
+    """按完整训练数据容量一次性分配 Runtime 级 Full-Attention KV Pool。"""
+
+    # ------------------------------- 校验静态容量参数 -------------------------------
+
+    for name, value in (
+            ("block_size_tokens", block_size_tokens),
+            ("max_context_tokens", max_context_tokens),
+            ("max_continuous_suffix_tokens", max_continuous_suffix_tokens),
+            ("max_batch_size", max_batch_size),
+    ):
+        if int(value) <= 0:
+            raise ValueError(f"{name} must be positive")
+
+    # ------------------------------- 解析 Qwen KV 结构 -------------------------------
+
+    resolved_layer_types = tuple(str(layer_type) for layer_type in layer_types)
+    full_attention_layer_count = sum(
+        1
+        for layer_type in resolved_layer_types
+        if layer_type == "full_attention"
+    )
+    if full_attention_layer_count <= 0:
+        raise ValueError("Qwen continuous cache requires at least one full_attention layer")
+
+    kv_heads = int(getattr(text_config, "num_key_value_heads"))
+    head_dim = int(getattr(text_config, "head_dim"))
+
+    # ------------------------------- 计算 Runtime 固定 Block 容量 -------------------------------
+
+    # committed_block_count 覆盖任意时刻最长的共享 Prefix。
+    committed_block_count = ceil(int(max_context_tokens) / int(block_size_tokens))
+
+    # suffix_blocks_per_row 覆盖数据集中最宽的单行私有 Suffix。
+    suffix_blocks_per_row = ceil(
+        int(max_continuous_suffix_tokens) / int(block_size_tokens)
+    )
+
+    # Pool 同时容纳一个 Committed Prefix 和最大 Micro Batch 的全部 Working Suffix。
+    total_block_count = (
+        committed_block_count
+        + suffix_blocks_per_row * int(max_batch_size)
+    )
+
+    # keys/values Storage 在 Runtime 构造期只分配一次；State 失效仅归还 Block ID。
+    return FullAttentionKVBlockPool(
+        FullAttentionKVCacheSpec(
+            layer_count=full_attention_layer_count,
+            block_count=total_block_count,
+            block_size_tokens=int(block_size_tokens),
+            kv_heads=kv_heads,
+            head_dim=head_dim,
+            dtype=dtype,
+            device=device,
+        )
+    )
 
 
 @dataclass(frozen=True, slots=True)

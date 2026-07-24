@@ -257,7 +257,6 @@ def test_parameter_transfer_pool_close_releases_storage_references():
   pool.close()
 
   assert pool._slot_storage == ()
-  assert pool._slot_storage_base is None
   assert pool.staging_buffer is None
 
 
@@ -275,13 +274,13 @@ def test_parameter_transfer_pool_close_retains_failed_reuse_event_for_retry():
     pool.close()
 
   assert pool._slot_reuse_events == {0: event}
-  assert pool._slot_storage_base is not None
+  assert pool._slot_storage
 
   pool.close()
 
   assert event.wait_count == 2
   assert pool._slot_reuse_events == {}
-  assert pool._slot_storage_base is None
+  assert pool._slot_storage == ()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for pageable staging H2D")

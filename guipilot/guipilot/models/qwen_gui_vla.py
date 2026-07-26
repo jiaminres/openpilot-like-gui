@@ -11,7 +11,7 @@ from pathlib import Path
 # SimpleNamespace 用于返回近似 HuggingFace output 的轻量对象。
 from types import SimpleNamespace
 # Any 用于兼容 HuggingFace 模型透传参数和返回值。
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 # torch 提供张量、损失函数和 dtype/device 能力。
 import torch
@@ -713,6 +713,9 @@ def qwen_local_sequence_position_ids(
         mm_token_type_ids=mm_token_type_ids,
     )
 
+    # get_rope_index 的类型桩返回普通 Tensor；实际位置张量始终是 int64，这里收紧为函数声明的 LongTensor。
+    position_ids = cast(torch.LongTensor, position_ids)
+
     if offset == 0:
         return position_ids
 
@@ -721,10 +724,13 @@ def qwen_local_sequence_position_ids(
     # 只给有效 token 加 committed prefix 偏移；右侧 padding 的位置继续保持 0。
     if attention_mask is not None:
         valid_tokens = attention_mask.to(device=position_ids.device, dtype=torch.bool).unsqueeze(0)
-        return torch.where(valid_tokens, position_ids + offset, position_ids)
+        return cast(
+            torch.LongTensor,
+            torch.where(valid_tokens, position_ids + offset, position_ids),
+        )
 
     # 无 padding 时所有局部位置统一平移。
-    return position_ids + offset
+    return cast(torch.LongTensor, position_ids + offset)
 
 
 def _has_native_qwen_visual_inputs(

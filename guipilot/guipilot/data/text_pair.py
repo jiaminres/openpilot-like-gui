@@ -723,10 +723,12 @@ def build_continuous_prefix_replay_batch(batch: GuiTextPairBatch) -> GuiTextPair
 def continuous_safe_commit_suffix_lengths(batch: GuiTextPairBatch) -> tuple[int, ...]:
     # 先校验 commit metadata 是否自洽。
     _validate_continuous_safe_commit_metadata(batch)
+
     # 没有 safe commit 信息时返回空 tuple。
     if not batch.continuous_safe_commit_lengths:
         # 调用方会跳过 commit suffix。
         return ()
+
     # 返回每行 suffix 内可安全提交的 token 数，长度 [B]。
     return tuple(
         max(0, int(commit_len) - int(prefix_len))

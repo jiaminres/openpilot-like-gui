@@ -1,11 +1,13 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import ceil
 from typing import Any, Sequence
 
 import torch
 
+
+# ------------------------------- Full-Attention KV Pool 规格 -------------------------------
 
 @dataclass(frozen=True, slots=True)
 class FullAttentionKVCacheSpec:
@@ -27,8 +29,14 @@ class FullAttentionKVCacheSpec:
     @property
     def bytes_per_block_per_layer(self) -> int:
         # 单层单 block 同时保存 K 和 V，形状为 2 * [block_size, kv_heads, head_dim]。
-        return 2 * self.block_size_tokens * self.kv_heads * self.head_dim * torch.empty((),
-                                                                                        dtype=self.dtype).element_size()
+        element_size = torch.empty((), dtype=self.dtype).element_size()
+        return (
+            2
+            * self.block_size_tokens
+            * self.kv_heads
+            * self.head_dim
+            * element_size
+        )
 
     @property
     def total_bytes(self) -> int:
@@ -36,6 +44,8 @@ class FullAttentionKVCacheSpec:
         return self.layer_count * self.block_count * self.bytes_per_block_per_layer
 
     def validate(self) -> None:
+        # ------------------------------- 校验张量形状参数 -------------------------------
+
         # 所有尺寸参数都必须为正。
         for name, value in (
                 ("layer_count", self.layer_count),
@@ -48,6 +58,9 @@ class FullAttentionKVCacheSpec:
             if value <= 0:
                 # 指明具体坏字段。
                 raise ValueError(f"{name} must be positive")
+
+        # ------------------------------- 校验目标设备 -------------------------------
+
         # resolved 是标准化后的 torch.device。
         resolved = torch.device(self.device)
         # CUDA 设备要求当前 torch 支持 CUDA。
@@ -56,24 +69,46 @@ class FullAttentionKVCacheSpec:
             raise RuntimeError("CUDA KV cache requires CUDA-enabled torch")
 
 
+# ------------------------------- Full-Attention KV Block Pool -------------------------------
+
 class FullAttentionKVBlockPool:
     def __init__(self, spec: FullAttentionKVCacheSpec) -> None:
+        # ------------------------------- 校验并保存 Pool 规格 -------------------------------
+
         # 校验 KV cache 尺寸和设备配置。
         spec.validate()
+
         # 保存规格，后续索引和字节估算都依赖它。
         self.spec = spec
+
         # requested_device 是实际分配 KV 张量的设备。
         requested_device = torch.device(spec.device)
+
+        # ------------------------------- 一次性分配 K/V Storage -------------------------------
+
         # shape 是 K/V pool 形状 [L_full, block_count, block_size, kv_heads, head_dim]。
-        shape = (spec.layer_count, spec.block_count, spec.block_size_tokens, spec.kv_heads, spec.head_dim)
+        shape = (
+            spec.layer_count,
+            spec.block_count,
+            spec.block_size_tokens,
+            spec.kv_heads,
+            spec.head_dim,
+        )
+
         # keys 是 full attention 的 K cache，形状 [L_full, Bk, T_block, H_kv, D_head]。
         self.keys = torch.empty(shape, dtype=spec.dtype, device=requested_device)
+
         # values 是 full attention 的 V cache，形状与 keys 相同。
         self.values = torch.empty(shape, dtype=spec.dtype, device=requested_device)
+
         # device 记录实际张量设备，可能由 torch 解析为 cuda:0。
         self.device = self.keys.device
+
+        # ------------------------------- 初始化 Block 所有权表 -------------------------------
+
         # _free_blocks 保存可分配 block id。
         self._free_blocks = list(range(spec.block_count))
+
         # _allocated_blocks 保存已分配 block id，用于防止非法读写。
         self._allocated_blocks: set[int] = set()
 
@@ -88,6 +123,8 @@ class FullAttentionKVBlockPool:
         return len(self._allocated_blocks)
 
     def allocate(self, block_count: int, *, zero_initialize: bool = True) -> tuple[int, ...]:
+        # ------------------------------- 校验分配请求 -------------------------------
+
         # block_count 必须为正。
         if block_count <= 0:
             # 分配 0 个 block 通常表示调用方应直接使用空表。
@@ -99,12 +136,18 @@ class FullAttentionKVBlockPool:
                 "KV block pool exhausted: "
                 f"requested={block_count} free={len(self._free_blocks)}"
             )
+
+        # ------------------------------- 原子领取 Block ID -------------------------------
+
         # blocks 取空闲队列头部，保证分配稳定可复现。
         blocks = tuple(self._free_blocks[:block_count])
         # 从空闲列表删除已分配 block。
         del self._free_blocks[:block_count]
         # 记录为已分配。
         self._allocated_blocks.update(blocks)
+
+        # ------------------------------- 可选清零 Block Storage -------------------------------
+
         if zero_initialize:
             try:
                 # 公共分配默认返回零块；生产 working table 会在每层 forward 中完整写入并显式跳过该重复清零。
@@ -117,39 +160,52 @@ class FullAttentionKVBlockPool:
                 self._free_blocks.extend(blocks)
                 self._free_blocks.sort()
                 raise
+
+        # ------------------------------- 返回已领取 Block -------------------------------
+
         # 返回分配到的 block id tuple。
         return blocks
 
     def release(self, blocks: tuple[int, ...]) -> None:
+        # ------------------------------- 预检完整释放请求 -------------------------------
+
         # release 必须明确释放至少一个 block。
         if not blocks:
             # 空释放可能掩盖上层 block 生命周期错误。
             raise ValueError("blocks cannot be empty")
+
         # 同一个 block 不能在一次调用中重复释放，否则会在中途修改 allocator 状态后失败。
         if len(set(blocks)) != len(blocks):
             raise ValueError("blocks cannot contain duplicate KV block ids")
+
         # 先检查全部 block 已分配，避免半释放。
         for block in blocks:
             # 未分配 block 不能释放。
             if block not in self._allocated_blocks:
                 # 抛错保持 pool 状态不变。
                 raise RuntimeError(f"KV block {block} is not allocated")
+
+        # ------------------------------- 提交 Block 归还 -------------------------------
+
         # 检查通过后逐个归还。
         for block in blocks:
             # 从已分配集合移除。
             self._allocated_blocks.remove(block)
             # 放回空闲列表。
             self._free_blocks.append(block)
+
         # 排序让后续分配顺序稳定。
         self._free_blocks.sort()
 
     def reset_allocator(self) -> None:
         """在确认没有运行中 Cache Adapter 后，将全部 Block ID 归还空闲队列。"""
+
+        # ------------------------------- 重置所有权元数据 -------------------------------
+
         # reset 只重置 Block 所有权元数据，不释放或重新分配 keys/values，也不清零已有显存内容。
         self._allocated_blocks.clear()
         # 按稳定顺序恢复完整空闲表；后续 Replay 会覆盖所有实际使用的 K/V 区域。
         self._free_blocks = list(range(self.spec.block_count))
-
 
     def layer_block_view(self, *, layer_index: int, block_id: int) -> tuple[torch.Tensor, torch.Tensor]:
         # 校验层号和 block id 都可访问。
@@ -165,6 +221,8 @@ class FullAttentionKVBlockPool:
             key_states: torch.Tensor,
             value_states: torch.Tensor,
     ) -> None:
+        # ------------------------------- 校验完整序列写入 -------------------------------
+
         # key/value 必须是 [tokens, kv_heads, head_dim] 且 dtype/device 匹配。
         self._validate_sequence_tensors(key_states=key_states, value_states=value_states)
         # block_table 必须引用已分配 block。
@@ -177,6 +235,9 @@ class FullAttentionKVBlockPool:
             key_states=key_states,
             value_states=value_states,
         )
+
+        # ------------------------------- 清理末尾未使用容量 -------------------------------
+
         # valid_token_count 之后的容量不会参与本次 attention，但仍清零，保持 block 尾部无陈旧数据的原有语义。
         valid_token_count = int(key_states.shape[0])
         capacity = len(block_table) * self.spec.block_size_tokens
@@ -188,7 +249,10 @@ class FullAttentionKVBlockPool:
                 block_table_index = trailing_cursor // self.spec.block_size_tokens
                 block_offset = trailing_cursor % self.spec.block_size_tokens
                 trailing_block_id = block_table[block_table_index]
-                key_block, value_block = self.layer_block_view(layer_index=layer_index, block_id=trailing_block_id)
+                key_block, value_block = self.layer_block_view(
+                    layer_index=layer_index,
+                    block_id=trailing_block_id,
+                )
                 key_block[block_offset:].zero_()
                 value_block[block_offset:].zero_()
                 trailing_cursor += self.spec.block_size_tokens - block_offset
@@ -202,6 +266,8 @@ class FullAttentionKVBlockPool:
             key_states: torch.Tensor,
             value_states: torch.Tensor,
     ) -> None:
+        # ------------------------------- 校验局部写入范围 -------------------------------
+
         # 校验 K/V 张量形状 [tokens, kv_heads, head_dim]。
         self._validate_sequence_tensors(key_states=key_states, value_states=value_states)
         # 校验写入范围不超过 block_table 容量。
@@ -211,6 +277,9 @@ class FullAttentionKVBlockPool:
             token_count=int(key_states.shape[0]),
             operation="write",
         )
+
+        # ------------------------------- 跨 Block 写入连续序列 -------------------------------
+
         # cursor 是 key_states/value_states 内当前已写 token 数。
         cursor = 0
         # token_count 是本次写入 token 数。
@@ -230,9 +299,13 @@ class FullAttentionKVBlockPool:
             # 获取目标 block 的 K/V view，形状 [T_block, H_kv, D_head]。
             key_block, value_block = self.layer_block_view(layer_index=layer_index, block_id=block_id)
             # 将 key_states 的 [take, H_kv, D_head] 切片写入 block。
-            key_block[block_offset: block_offset + take].copy_(key_states[cursor: cursor + take])
+            key_block[block_offset:block_offset + take].copy_(
+                key_states[cursor:cursor + take]
+            )
             # 将 value_states 的 [take, H_kv, D_head] 切片写入 block。
-            value_block[block_offset: block_offset + take].copy_(value_states[cursor: cursor + take])
+            value_block[block_offset:block_offset + take].copy_(
+                value_states[cursor:cursor + take]
+            )
             # 前进 cursor。
             cursor += take
 
@@ -244,6 +317,8 @@ class FullAttentionKVBlockPool:
             token_count: int,
             token_offset: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        # ------------------------------- 校验并定位读取区间 -------------------------------
+
         # 校验读取范围不超过 block_table 容量。
         self._validate_sequence_range(
             block_table=block_table,
@@ -257,8 +332,14 @@ class FullAttentionKVBlockPool:
         end_table_index = ceil(end_token_offset / self.spec.block_size_tokens)
         selected_blocks = block_table[first_table_index:end_table_index]
 
+        # ------------------------------- 连续 Block 零拷贝读取 -------------------------------
+
         # allocator 的正常生产分配是连续 block；该路径直接返回 pool view，避免每层每步复制整段 committed prefix。
-        if all(block_id == selected_blocks[0] + offset for offset, block_id in enumerate(selected_blocks)):
+        selected_blocks_are_contiguous = all(
+            block_id == selected_blocks[0] + offset
+            for offset, block_id in enumerate(selected_blocks)
+        )
+        if selected_blocks_are_contiguous:
             first_block_id = selected_blocks[0]
             self._validate_layer_and_block(layer_index=layer_index, block_id=first_block_id)
             block_count = len(selected_blocks)
@@ -275,6 +356,8 @@ class FullAttentionKVBlockPool:
                 flat_keys[local_token_offset:local_token_offset + token_count],
                 flat_values[local_token_offset:local_token_offset + token_count],
             )
+
+        # ------------------------------- 离散 Block 拼接读取 -------------------------------
 
         # key_chunks 收集跨 block 读取到的 K 切片，每项形状 [take, H_kv, D_head]。
         key_chunks: list[torch.Tensor] = []
@@ -306,6 +389,8 @@ class FullAttentionKVBlockPool:
         return torch.cat(key_chunks, dim=0), torch.cat(value_chunks, dim=0)
 
     def validate_block_table(self, block_table: tuple[int, ...]) -> None:
+        # ------------------------------- 校验 Block Table 结构 -------------------------------
+
         # block_table 不能为空。
         if not block_table:
             # 空表无法承载任何 sequence read/write。
@@ -321,6 +406,8 @@ class FullAttentionKVBlockPool:
             raise RuntimeError(f"block_table references unallocated KV blocks: {invalid}")
 
     def _validate_layer_and_block(self, *, layer_index: int, block_id: int) -> None:
+        # ------------------------------- 校验层号与 Block 所有权 -------------------------------
+
         # layer_index 必须落入 full attention 层范围。
         if layer_index < 0 or layer_index >= self.spec.layer_count:
             # 指出合法闭区间。
@@ -335,6 +422,8 @@ class FullAttentionKVBlockPool:
             raise RuntimeError(f"KV block {block_id} is not allocated")
 
     def _validate_sequence_tensors(self, *, key_states: torch.Tensor, value_states: torch.Tensor) -> None:
+        # ------------------------------- 校验 K/V 形状 -------------------------------
+
         # expected_tail 是 K/V 单 token 尾部形状 [kv_heads, head_dim]。
         expected_tail = (self.spec.kv_heads, self.spec.head_dim)
         # key_states 必须是 [tokens, kv_heads, head_dim]。
@@ -349,6 +438,9 @@ class FullAttentionKVBlockPool:
         if key_states.shape != value_states.shape:
             # token 数不同会破坏注意力 cache 对齐。
             raise ValueError("key_states and value_states must have identical shape")
+
+        # ------------------------------- 校验 K/V 存储属性 -------------------------------
+
         # K/V dtype 必须匹配 cache dtype。
         if key_states.dtype != self.spec.dtype or value_states.dtype != self.spec.dtype:
             # 不隐式 cast，避免生产训练走隐藏慢路径。
@@ -366,6 +458,8 @@ class FullAttentionKVBlockPool:
             token_count: int,
             operation: str,
     ) -> None:
+        # ------------------------------- 校验序列局部坐标 -------------------------------
+
         # token_offset 不能为负。
         if token_offset < 0:
             # 负偏移无法映射到 block_table。
@@ -374,6 +468,9 @@ class FullAttentionKVBlockPool:
         if token_count <= 0:
             # 空读写由调用方跳过。
             raise ValueError("token_count must be positive")
+
+        # ------------------------------- 校验 Block Table 容量 -------------------------------
+
         # block_table 必须引用已分配 block。
         self.validate_block_table(block_table)
         # capacity 是 block_table 总 token 容量。
@@ -408,21 +505,30 @@ def build_qwen_full_attention_kv_block_pool(
             ("max_continuous_suffix_tokens", max_continuous_suffix_tokens),
             ("max_batch_size", max_batch_size),
     ):
+        # 任一容量参数非正都无法建立 Runtime 固定 Pool。
         if int(value) <= 0:
             raise ValueError(f"{name} must be positive")
 
     # ------------------------------- 解析 Qwen KV 结构 -------------------------------
 
+    # resolved_layer_types 固化模型层类型顺序，后续 Full-Attention 层号按该顺序压缩。
     resolved_layer_types = tuple(str(layer_type) for layer_type in layer_types)
+
+    # full_attention_layer_count 决定 Pool 的第一维 L_full。
     full_attention_layer_count = sum(
         1
         for layer_type in resolved_layer_types
         if layer_type == "full_attention"
     )
+
+    # 至少需要一个 Full-Attention 层，Block Pool 才有实际使用者。
     if full_attention_layer_count <= 0:
         raise ValueError("Qwen continuous cache requires at least one full_attention layer")
 
+    # kv_heads 是每层 Key/Value 共享的 Head 数。
     kv_heads = int(getattr(text_config, "num_key_value_heads"))
+
+    # head_dim 是每个 KV Head 的特征维度。
     head_dim = int(getattr(text_config, "head_dim"))
 
     # ------------------------------- 计算 Runtime 固定 Block 容量 -------------------------------
@@ -454,6 +560,8 @@ def build_qwen_full_attention_kv_block_pool(
         )
     )
 
+
+# ------------------------------- Linear-Attention Cache 规格 -------------------------------
 
 @dataclass(frozen=True, slots=True)
 class QwenLinearAttentionCacheSpec:
@@ -497,12 +605,14 @@ class QwenLinearAttentionCacheSpec:
     @property
     def conv_state_bytes(self) -> int:
         # conv_states 字节数 = numel([L, B, C, K]) * conv_dtype bytes。
-        return _shape_numel(self.conv_state_shape) * torch.empty((), dtype=self.conv_dtype).element_size()
+        element_size = torch.empty((), dtype=self.conv_dtype).element_size()
+        return _shape_numel(self.conv_state_shape) * element_size
 
     @property
     def recurrent_state_bytes(self) -> int:
         # recurrent_states 字节数 = numel([L, B, H_v, D_k, D_v]) * recurrent_dtype bytes。
-        return _shape_numel(self.recurrent_state_shape) * torch.empty((), dtype=self.recurrent_dtype).element_size()
+        element_size = torch.empty((), dtype=self.recurrent_dtype).element_size()
+        return _shape_numel(self.recurrent_state_shape) * element_size
 
     @property
     def total_bytes(self) -> int:
@@ -510,6 +620,8 @@ class QwenLinearAttentionCacheSpec:
         return self.conv_state_bytes + self.recurrent_state_bytes
 
     def validate(self) -> None:
+        # ------------------------------- 校验状态张量形状 -------------------------------
+
         # 所有形状参数都必须为正。
         for name, value in (
                 ("layer_count", self.layer_count),
@@ -524,6 +636,9 @@ class QwenLinearAttentionCacheSpec:
             if value <= 0:
                 # 指明具体坏字段。
                 raise ValueError(f"{name} must be positive")
+
+        # ------------------------------- 校验状态存储设备 -------------------------------
+
         # resolved 是标准化后的 torch.device。
         resolved = torch.device(self.device)
         # CUDA cache 要求当前 torch 支持 CUDA。
@@ -532,21 +647,111 @@ class QwenLinearAttentionCacheSpec:
             raise RuntimeError("CUDA Qwen linear attention cache requires CUDA-enabled torch")
 
 
+# ------------------------------- Linear-Attention Cache Store -------------------------------
+
 class QwenLinearAttentionCacheStore:
     def __init__(self, spec: QwenLinearAttentionCacheSpec) -> None:
+        # ------------------------------- 校验并保存 Store 规格 -------------------------------
+
         # 校验 Qwen linear attention cache 规格。
         spec.validate()
+
         # 保存规格，后续视图和复制都依赖它。
         self.spec = spec
+
         # requested_device 是 cache 分配设备。
         requested_device = torch.device(spec.device)
-        # conv_states 形状 [L_linear, B, conv_dim, kernel]，保存短卷积历史。
-        self.conv_states = torch.zeros(spec.conv_state_shape, dtype=spec.conv_dtype, device=requested_device)
+
+        # ------------------------------- 一次性分配 Linear State -------------------------------
+
+        # conv_states 形状 [L_linear, B, conv_dim, kernel]：L_linear 是模型中的 Linear Attention 层数量，
+        # 第 0 维使用压缩后的 linear_layer_index，不等于包含 Full Attention 层的原始 Decoder Layer 下标。
+        self.conv_states = torch.zeros(
+            spec.conv_state_shape,
+            dtype=spec.conv_dtype,
+            device=requested_device,
+        )
+
         # recurrent_states 形状 [L_linear, B, H_v, D_k, D_v]，保存线性注意力递推状态。
-        self.recurrent_states = torch.zeros(spec.recurrent_state_shape, dtype=spec.recurrent_dtype,
-                                            device=requested_device)
+        self.recurrent_states = torch.zeros(
+            spec.recurrent_state_shape,
+            dtype=spec.recurrent_dtype,
+            device=requested_device,
+        )
+
         # device 记录实际张量设备。
         self.device = self.conv_states.device
+
+    @classmethod
+    def from_storage(
+            cls,
+            spec: QwenLinearAttentionCacheSpec,
+            *,
+            conv_states: torch.Tensor,
+            recurrent_states: torch.Tensor,
+    ) -> "QwenLinearAttentionCacheStore":
+        """从 Runtime 已分配 Storage 创建 Store View，不再申请新张量。"""
+
+        # ------------------------------- 校验 Runtime Storage -------------------------------
+
+        # spec 决定两个状态张量必须满足的形状、精度和设备。
+        spec.validate()
+
+        if tuple(conv_states.shape) != spec.conv_state_shape:
+            raise ValueError(
+                "conv_states shape does not match linear cache spec: "
+                f"actual={tuple(conv_states.shape)} expected={spec.conv_state_shape}"
+            )
+
+        if tuple(recurrent_states.shape) != spec.recurrent_state_shape:
+            raise ValueError(
+                "recurrent_states shape does not match linear cache spec: "
+                f"actual={tuple(recurrent_states.shape)} expected={spec.recurrent_state_shape}"
+            )
+
+        requested_device = torch.device(spec.device)
+        if conv_states.dtype != spec.conv_dtype or recurrent_states.dtype != spec.recurrent_dtype:
+            raise ValueError("linear cache storage dtype does not match spec")
+        if conv_states.device != requested_device or recurrent_states.device != requested_device:
+            raise ValueError("linear cache storage device does not match spec")
+
+        # ------------------------------- 绑定既有 Storage View -------------------------------
+
+        # 绕过 __init__，防止它再次调用 torch.zeros 分配同尺寸状态张量。
+        store = cls.__new__(cls)
+        store.spec = spec
+        store.conv_states = conv_states
+        store.recurrent_states = recurrent_states
+        store.device = conv_states.device
+        return store
+
+    def batch_view(self, batch_size: int) -> "QwenLinearAttentionCacheStore":
+        """返回当前 Store 前 batch_size 行的零分配 View。"""
+
+        # 目标 batch 必须落在 Runtime 预分配容量内。
+        resolved_batch_size = int(batch_size)
+        if resolved_batch_size <= 0 or resolved_batch_size > self.spec.batch_size:
+            raise ValueError(
+                "batch_size must be within the preallocated linear cache capacity: "
+                f"requested={resolved_batch_size} capacity={self.spec.batch_size}"
+            )
+
+        # 容量完全一致时直接返回当前 Store。
+        if resolved_batch_size == self.spec.batch_size:
+            return self
+
+        # 前缀切片只创建 Tensor View，底层 Storage 仍由 Runtime Pool 持有。
+        view_spec = replace(self.spec, batch_size=resolved_batch_size)
+        return QwenLinearAttentionCacheStore.from_storage(
+            view_spec,
+            conv_states=self.conv_states[:, :resolved_batch_size],
+            recurrent_states=self.recurrent_states[:, :resolved_batch_size],
+        )
+
+    def zero_all(self) -> None:
+        # Runtime 槽位复用前原位清零，不改变 Tensor 地址。
+        self.conv_states.zero_()
+        self.recurrent_states.zero_()
 
     def conv_state_view(self, layer_index: int) -> torch.Tensor:
         # 校验 linear attention 层号。
@@ -573,20 +778,33 @@ class QwenLinearAttentionCacheStore:
             conv_states: torch.Tensor,
             recurrent_states: torch.Tensor,
     ) -> None:
+        # ------------------------------- 取得目标层 State View -------------------------------
+
         # target_conv 是目标层 conv state view，形状 [B, conv_dim, kernel]。
         target_conv = self.conv_state_view(layer_index)
+
         # target_recurrent 是目标层 recurrent state view，形状 [B, H_v, D_k, D_v]。
         target_recurrent = self.recurrent_state_view(layer_index)
+
+        # ------------------------------- 校验替换张量形状 -------------------------------
+
         # 新 conv state 必须与目标形状一致。
         if conv_states.shape != target_conv.shape:
             # 形状不一致会导致 batch 或配置错位。
-            raise ValueError(f"conv_states shape {tuple(conv_states.shape)} != expected {tuple(target_conv.shape)}")
+            raise ValueError(
+                f"conv_states shape {tuple(conv_states.shape)} "
+                f"!= expected {tuple(target_conv.shape)}"
+            )
+
         # 新 recurrent state 必须与目标形状一致。
         if recurrent_states.shape != target_recurrent.shape:
             # 形状不一致会导致线性注意力递推状态错位。
             raise ValueError(
                 f"recurrent_states shape {tuple(recurrent_states.shape)} != expected {tuple(target_recurrent.shape)}"
             )
+
+        # ------------------------------- 原位发布新 State -------------------------------
+
         # cache 输入在层 adapter 读取时已经使用 detached clone；这里只原位覆盖目标层，无需为每层复制整套 L 层状态。
         with torch.no_grad():
             target_conv.copy_(conv_states.detach())
@@ -598,6 +816,165 @@ class QwenLinearAttentionCacheStore:
             # 指出合法闭区间。
             raise ValueError(f"layer_index must be in [0, {self.spec.layer_count - 1}]")
 
+
+# ------------------------------- Runtime Linear Cache Pool -------------------------------
+
+class QwenLinearAttentionCachePool:
+    """Runtime 固定持有 Linear Attention 状态槽，训练 Step 只复用已有 Storage。"""
+
+    def __init__(self, max_batch_spec: QwenLinearAttentionCacheSpec) -> None:
+        # ------------------------------- 校验并固定最大 Batch 规格 -------------------------------
+
+        # max_batch_spec.batch_size 是整个训练任务真实 Micro Batch 上界。
+        max_batch_spec.validate()
+        self.spec = max_batch_spec
+
+        # Committed Prefix 与下一次 Safe Commit 使用不同单行状态槽，捕获时不会覆盖旧 Base。
+        state_spec = replace(max_batch_spec, batch_size=1)
+        self.state_stores = (
+            QwenLinearAttentionCacheStore(state_spec),
+            QwenLinearAttentionCacheStore(state_spec),
+        )
+
+        # 多样本 Suffix 把单行 Committed State 广播到 [B, ...]；最大工作区只分配一次。
+        self.batch_workspace = (
+            QwenLinearAttentionCacheStore(max_batch_spec)
+            if max_batch_spec.batch_size > 1
+            else None
+        )
+
+        # 各真实 Batch Size 对应的 Store View 同样在 Runtime 初始化期创建，Step 内不再构造包装对象。
+        self.batch_views = (
+            {
+                batch_size: self.batch_workspace.batch_view(batch_size)
+                for batch_size in range(2, max_batch_spec.batch_size + 1)
+            }
+            if self.batch_workspace is not None
+            else {}
+        )
+
+    def reset(self) -> None:
+        # Runtime 关闭或测试复位时只清零固定 Storage，不依赖临时对象析构。
+        for store in self.state_stores:
+            store.zero_all()
+        if self.batch_workspace is not None:
+            self.batch_workspace.zero_all()
+
+    def replay_store(self) -> QwenLinearAttentionCacheStore:
+        # 首次 Detached Replay 固定写入第 0 个状态槽。
+        store = self.state_stores[0]
+        store.zero_all()
+        return store
+
+    def boundary_store(
+            self,
+            base_store: QwenLinearAttentionCacheStore,
+    ) -> QwenLinearAttentionCacheStore:
+        # Safe Commit 必须写入与当前 Committed Base 不同的状态槽。
+        if base_store is self.state_stores[0]:
+            store = self.state_stores[1]
+        elif base_store is self.state_stores[1]:
+            store = self.state_stores[0]
+        else:
+            raise ValueError("base linear cache store does not belong to the runtime pool")
+
+        # 新边界可能未覆盖所有层，捕获前必须清除上次残留状态。
+        store.zero_all()
+        return store
+
+    def store_for_batch(
+            self,
+            base_store: QwenLinearAttentionCacheStore,
+            *,
+            batch_size: int,
+    ) -> QwenLinearAttentionCacheStore:
+        # ------------------------------- 校验 Committed Base 所有权 -------------------------------
+
+        if not any(base_store is store for store in self.state_stores):
+            raise ValueError("base linear cache store does not belong to the runtime pool")
+
+        resolved_batch_size = int(batch_size)
+        if resolved_batch_size <= 0 or resolved_batch_size > self.spec.batch_size:
+            raise ValueError(
+                "batch_size exceeds the runtime linear cache capacity: "
+                f"requested={resolved_batch_size} capacity={self.spec.batch_size}"
+            )
+
+        # 单行 Suffix 可以直接只读使用 Committed Store，不需要复制。
+        if resolved_batch_size == 1:
+            return base_store
+
+        if self.batch_workspace is None:
+            raise RuntimeError("runtime linear cache pool has no multi-batch workspace")
+
+        # ------------------------------- 广播 Base 到固定 Batch 工作区 -------------------------------
+
+        # workspace 是 Runtime 初始化时预建的当前 B 行 View，底层容量仍保持 max_batch_size。
+        workspace = self.batch_views[resolved_batch_size]
+
+        # expand 生成零分配广播 View，copy_ 将共享 Prefix State 写入每个样本行。
+        workspace.conv_states.copy_(
+            base_store.conv_states.expand(-1, resolved_batch_size, -1, -1)
+        )
+        workspace.recurrent_states.copy_(
+            base_store.recurrent_states.expand(-1, resolved_batch_size, -1, -1, -1)
+        )
+        return workspace
+
+
+def build_qwen_linear_attention_cache_pool(
+        *,
+        text_config: Any,
+        layer_types: Sequence[str],
+        max_batch_size: int,
+        conv_dtype: torch.dtype,
+        recurrent_dtype: torch.dtype,
+        device: torch.device | str,
+) -> QwenLinearAttentionCachePool:
+    """按模型结构和最大 Micro Batch 一次性分配 Runtime Linear Cache Pool。"""
+
+    # ------------------------------- 解析 Linear Attention 结构 -------------------------------
+
+    resolved_layer_types = tuple(str(layer_type) for layer_type in layer_types)
+    linear_layer_count = sum(
+        1
+        for layer_type in resolved_layer_types
+        if layer_type == "linear_attention"
+    )
+    if linear_layer_count <= 0:
+        raise ValueError("Qwen continuous cache requires at least one linear_attention layer")
+
+    linear_num_key_heads = int(getattr(text_config, "linear_num_key_heads", 16))
+    linear_num_value_heads = int(getattr(text_config, "linear_num_value_heads", 32))
+    linear_key_head_dim = int(getattr(text_config, "linear_key_head_dim", 128))
+    linear_value_head_dim = int(getattr(text_config, "linear_value_head_dim", 128))
+    linear_conv_kernel_dim = int(getattr(text_config, "linear_conv_kernel_dim", 4))
+
+    # conv_dim 是 Key、Gate 与 Value 投影拼接后需要保存的短卷积通道数。
+    conv_dim = (
+        2 * linear_num_key_heads * linear_key_head_dim
+        + linear_num_value_heads * linear_value_head_dim
+    )
+
+    # ------------------------------- 分配 Runtime 固定状态槽 -------------------------------
+
+    return QwenLinearAttentionCachePool(
+        QwenLinearAttentionCacheSpec(
+            layer_count=linear_layer_count,
+            batch_size=int(max_batch_size),
+            conv_dim=conv_dim,
+            conv_kernel_size=linear_conv_kernel_dim,
+            num_value_heads=linear_num_value_heads,
+            key_head_dim=linear_key_head_dim,
+            value_head_dim=linear_value_head_dim,
+            conv_dtype=conv_dtype,
+            recurrent_dtype=recurrent_dtype,
+            device=device,
+        )
+    )
+
+
+# ------------------------------- 单层 Cache 快照 -------------------------------
 
 @dataclass(frozen=True, slots=True)
 class QwenCacheLayerSnapshot:
@@ -616,6 +993,8 @@ class QwenCacheLayerSnapshot:
 
 
 def _validate_full_kv_working_tables(tables: tuple[tuple[int, ...], ...]) -> None:
+    # ------------------------------- 校验 Batch 级 Working Table -------------------------------
+
     # Working Block 始终按 [B][block] 保存，空 batch 没有 Cache 语义。
     if not tables:
         raise ValueError("full_kv_working_block_tables cannot be empty")
@@ -638,17 +1017,24 @@ def _allocate_full_kv_working_tables(
         batch_size: int,
         zero_initialize: bool = True,
 ) -> tuple[tuple[int, ...], ...]:
+    # ------------------------------- 原子领取整个 Batch 的 Working Block -------------------------------
+
     # 公共 cache 构造默认返回零 working table；训练内部确认 forward 成功后才发布状态时可显式跳过。
     allocated = pool.allocate(
         blocks_per_sample * batch_size,
         zero_initialize=zero_initialize,
     )
+
+    # ------------------------------- 切分逐样本 Block Table -------------------------------
+
     # 按样本切成独立 block table；所有 table 仍引用同一次原子申请得到的互异 block。
     return tuple(
         allocated[index * blocks_per_sample: (index + 1) * blocks_per_sample]
         for index in range(batch_size)
     )
 
+
+# ------------------------------- 单模型层 Cache Adapter -------------------------------
 
 class QwenCacheLayerAdapter:
     def __init__(
@@ -664,35 +1050,58 @@ class QwenCacheLayerAdapter:
             base_full_kv_block_table: tuple[int, ...] = (),
             base_full_kv_token_count: int = 0,
     ) -> None:
+        # ------------------------------- 保存层身份与底层 Storage -------------------------------
+
         # layer_type 决定该 adapter 走 full attention KV 还是 linear attention state。
         self.layer_type = layer_type
+
         # model_layer_index 是 Qwen 原始层号，和 HF cache API 的 layer_idx 对齐。
         self.model_layer_index = model_layer_index
+
         # full_layer_index 是压缩后的 full attention 层号，仅 full_attention 层有值。
         self.full_layer_index = full_layer_index
+
         # linear_layer_index 是压缩后的 linear attention 层号，仅 linear_attention 层有值。
         self.linear_layer_index = linear_layer_index
+
         # full_kv_pool 保存所有 full attention 层的 K/V block。
         self.full_kv_pool = full_kv_pool
+
         # linear_cache_store 保存所有 linear attention 层的 conv/recurrent 状态。
         self.linear_cache_store = linear_cache_store
+
+        # ------------------------------- 绑定 Prefix 与 Working Block -------------------------------
+
         # full_kv_block_tables 是当前 working suffix 的 per-sample block table。
         _validate_full_kv_working_tables(full_kv_block_tables)
         self.full_kv_block_tables = full_kv_block_tables
+
         # base_full_kv_block_table 是已提交 prefix 的 full KV block table。
         self.base_full_kv_block_table = base_full_kv_block_table
+
         # base_full_kv_token_count 是已提交 prefix token 数。
         self.base_full_kv_token_count = base_full_kv_token_count
+
+        # ------------------------------- 初始化运行期状态 -------------------------------
+
         # linear_attention 在已有 base prefix 时认为有 previous_state。
         self.has_previous_state = layer_type == "linear_attention" and base_full_kv_token_count > 0
+
         # full_kv_token_count 记录本层 working suffix 当前写入 token 数。
         self.full_kv_token_count = 0
+
+        # ------------------------------- 校验 Prefix 坐标 -------------------------------
+
         # base token 数不能为负。
         if self.base_full_kv_token_count < 0:
             # 负 prefix 长度无法映射 cache。
             raise ValueError("base_full_kv_token_count cannot be negative")
         # full attention 有 base prefix 时必须提供 base block table。
-        if self.layer_type == "full_attention" and self.base_full_kv_token_count > 0 and not self.base_full_kv_block_table:
+        if (
+                self.layer_type == "full_attention"
+                and self.base_full_kv_token_count > 0
+                and not self.base_full_kv_block_table
+        ):
             # 否则无法把 prefix K/V 拼到当前 suffix 前面。
             raise ValueError("base_full_kv_block_table is required when base_full_kv_token_count is positive")
 
@@ -714,8 +1123,13 @@ class QwenCacheLayerAdapter:
         # 返回 detached clone，形状 [B, H_v, D_k, D_v]，避免外部修改 store。
         return self.linear_cache_store.recurrent_state_view(self.linear_layer_index).detach().clone()
 
-    def update_full_attention(self, key_states: torch.Tensor, value_states: torch.Tensor) -> tuple[
-        torch.Tensor, torch.Tensor]:
+    def update_full_attention(
+            self,
+            key_states: torch.Tensor,
+            value_states: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # ------------------------------- 校验当前层与 K/V 输入 -------------------------------
+
         # full_layer_index 为 None 表示该层不是 full attention。
         if self.full_layer_index is None:
             # HF cache 不应对 linear 层调用 update。
@@ -737,8 +1151,14 @@ class QwenCacheLayerAdapter:
                 "QwenCacheLayerAdapter working block tables must match batch size: "
                 f"tables={len(self.full_kv_block_tables)} batch={batch_size}"
             )
+
+        # ------------------------------- 记录当前 Suffix 宽度 -------------------------------
+
         # full_kv_token_count 是当前 suffix token 数 T_current。
         self.full_kv_token_count = int(key_states.shape[2])
+
+        # ------------------------------- 读取共享 Committed Prefix -------------------------------
+
         # base_keys 缓存已提交 prefix K，形状 [T_prefix, H_kv, D]。
         base_keys: torch.Tensor | None = None
         # base_values 缓存已提交 prefix V，形状 [T_prefix, H_kv, D]。
@@ -751,6 +1171,9 @@ class QwenCacheLayerAdapter:
                 block_table=self.base_full_kv_block_table,
                 token_count=self.base_full_kv_token_count,
             )
+
+        # ------------------------------- 写入逐样本 Working Suffix -------------------------------
+
         # 逐样本把当前 suffix K/V 写入各自 working blocks。
         for batch_index, block_table in enumerate(self.full_kv_block_tables):
             # key_states[batch_index] 转为 [T_current, H_kv, D]；保留转置 view，目标 copy_ 可直接按 stride 读取。
@@ -766,13 +1189,25 @@ class QwenCacheLayerAdapter:
                     value_states=sequence_values.detach(),
                 )
 
+        # ------------------------------- 组合 Prefix 与当前 Suffix -------------------------------
+
         # 没有 committed prefix 时直接返回当前 K/V，避免写入 pool 后立即读回并再次 stack。
         if base_keys is None or base_values is None:
             return key_states, value_states
 
         # base KV 只转换一次为 [1, H_kv, T_prefix, D]，再扩展成只读 batch view。
-        batched_base_keys = base_keys.permute(1, 0, 2).unsqueeze(0).expand(batch_size, -1, -1, -1)
-        batched_base_values = base_values.permute(1, 0, 2).unsqueeze(0).expand(batch_size, -1, -1, -1)
+        batched_base_keys = (
+            base_keys
+            .permute(1, 0, 2)
+            .unsqueeze(0)
+            .expand(batch_size, -1, -1, -1)
+        )
+        batched_base_values = (
+            base_values
+            .permute(1, 0, 2)
+            .unsqueeze(0)
+            .expand(batch_size, -1, -1, -1)
+        )
 
         # 单次 batch cat 拼接 committed prefix 与当前 suffix，输出 [B, H_kv, T_prefix+T_current, D]。
         return (
@@ -793,6 +1228,8 @@ class QwenCacheLayerAdapter:
         return self.base_full_kv_token_count + query_length, 0
 
     def update_conv_state(self, conv_states: torch.Tensor) -> torch.Tensor:
+        # ------------------------------- 校验 Linear Conv State -------------------------------
+
         # conv state 只属于 linear attention 层。
         if self.linear_layer_index is None:
             # full attention 层不应调用该方法。
@@ -802,7 +1239,13 @@ class QwenCacheLayerAdapter:
         # 输入 conv_states 必须与 target 形状完全一致。
         if conv_states.shape != target.shape:
             # 形状不一致通常表示 batch_size 或 Qwen linear 配置错位。
-            raise ValueError(f"conv_states shape {tuple(conv_states.shape)} != expected {tuple(target.shape)}")
+            raise ValueError(
+                f"conv_states shape {tuple(conv_states.shape)} "
+                f"!= expected {tuple(target.shape)}"
+            )
+
+        # ------------------------------- 发布 Linear Conv State -------------------------------
+
         # cache 是跨 step 持久状态，写入时必须切断当前前向图，避免 store 长期持有 autograd graph。
         with torch.no_grad():
             target.copy_(conv_states.detach())
@@ -812,6 +1255,8 @@ class QwenCacheLayerAdapter:
         return target
 
     def update_recurrent_state(self, recurrent_states: torch.Tensor) -> torch.Tensor:
+        # ------------------------------- 校验 Linear Recurrent State -------------------------------
+
         # recurrent state 只属于 linear attention 层。
         if self.linear_layer_index is None:
             # full attention 层不应调用该方法。
@@ -822,7 +1267,12 @@ class QwenCacheLayerAdapter:
         if recurrent_states.shape != target.shape:
             # 形状不一致通常表示 batch_size 或 Qwen linear 配置错位。
             raise ValueError(
-                f"recurrent_states shape {tuple(recurrent_states.shape)} != expected {tuple(target.shape)}")
+                f"recurrent_states shape {tuple(recurrent_states.shape)} "
+                f"!= expected {tuple(target.shape)}"
+            )
+
+        # ------------------------------- 发布 Linear Recurrent State -------------------------------
+
         # recurrent cache 同样只保存数值状态，不参与当前 step 的反向图。
         with torch.no_grad():
             target.copy_(recurrent_states.detach())
@@ -830,6 +1280,8 @@ class QwenCacheLayerAdapter:
         return target
 
     def snapshot(self) -> QwenCacheLayerSnapshot:
+        # ------------------------------- 捕获层级 Cache 快照 -------------------------------
+
         # linear_attention 需要保存 conv/recurrent 两类状态。
         if self.layer_type == "linear_attention":
             # 返回带状态张量的 layer snapshot。
@@ -850,6 +1302,8 @@ class QwenCacheLayerAdapter:
         )
 
     def restore(self, snapshot: QwenCacheLayerSnapshot) -> None:
+        # ------------------------------- 校验快照身份 -------------------------------
+
         # snapshot 必须属于同一个模型层。
         if snapshot.model_layer_index != self.model_layer_index:
             # 层号不一致会把状态恢复到错误层。
@@ -858,12 +1312,17 @@ class QwenCacheLayerAdapter:
         if snapshot.layer_type != self.layer_type:
             # full/linear 状态结构不同，不能互换。
             raise ValueError("snapshot layer_type does not match cache layer")
+
+        # ------------------------------- 恢复通用层状态 -------------------------------
+
         # 恢复 previous_state 标记。
         self.has_previous_state = snapshot.has_previous_state
         # 恢复 full attention 当前 suffix token 数。
         self.full_kv_token_count = snapshot.full_kv_token_count
         # linear attention 还需要恢复 conv/recurrent 状态张量。
         if self.layer_type == "linear_attention":
+            # ------------------------------- 恢复 Linear State 张量 -------------------------------
+
             # linear snapshot 必须包含两类状态。
             if snapshot.conv_states is None or snapshot.recurrent_states is None:
                 # 缺状态无法恢复 linear cache。
@@ -880,6 +1339,8 @@ class QwenCacheLayerAdapter:
             )
 
 
+# ------------------------------- Qwen 全层 Continuous Cache Adapter -------------------------------
+
 class QwenContinuousCacheAdapter:
     def __init__(
             self,
@@ -888,9 +1349,13 @@ class QwenContinuousCacheAdapter:
             full_kv_pool: FullAttentionKVBlockPool,
             linear_cache_store: QwenLinearAttentionCacheStore,
             full_kv_block_tables: tuple[tuple[int, ...], ...],
+            linear_cache_pool: QwenLinearAttentionCachePool | None = None,
+            base_linear_cache_store: QwenLinearAttentionCacheStore | None = None,
             base_full_kv_block_table: tuple[int, ...] = (),
             base_full_kv_token_count: int = 0,
     ) -> None:
+        # ------------------------------- 校验并保存全局 Cache 配置 -------------------------------
+
         # layer_types 是 Qwen 每层的 full_attention/linear_attention 类型序列。
         if not layer_types:
             # 没有层无法构造 cache adapter。
@@ -901,13 +1366,27 @@ class QwenContinuousCacheAdapter:
         self.full_kv_pool = full_kv_pool
         # 保存 linear attention state store。
         self.linear_cache_store = linear_cache_store
+
+        # linear_cache_pool 由生产 Runtime 持有；None 仅保留独立构造器兼容路径。
+        self.linear_cache_pool = linear_cache_pool
+
+        # base_linear_cache_store 指向当前 Committed Prefix 的单行状态槽，Safe Commit 据此选择另一槽。
+        self.base_linear_cache_store = base_linear_cache_store
+
+        # ------------------------------- 绑定当前 Working 与 Base Prefix -------------------------------
+
         # full_kv_working_block_tables 是当前 suffix 的 per-sample working block table。
         _validate_full_kv_working_tables(full_kv_block_tables)
         self.full_kv_working_block_tables = full_kv_block_tables
+
         # base_full_kv_block_table 是已提交 prefix 的 block table。
         self.base_full_kv_block_table = base_full_kv_block_table
+
         # base_full_kv_token_count 是已提交 prefix token 数。
         self.base_full_kv_token_count = base_full_kv_token_count
+
+        # ------------------------------- 构造逐模型层 Adapter -------------------------------
+
         # layers 按 Qwen 原始层号保存每层 adapter。
         self.layers: list[QwenCacheLayerAdapter] = []
         # full_layer_index 是 full attention 压缩层号。
@@ -956,6 +1435,9 @@ class QwenContinuousCacheAdapter:
             else:
                 # 直接报错，避免静默走错误 cache 语义。
                 raise ValueError(f"Unsupported Qwen layer_type for continuous cache: {layer_type}")
+
+        # ------------------------------- 校验压缩层索引容量 -------------------------------
+
         # 实际需要的 full attention cache 层数不能超过 pool 规格。
         if full_layer_index > full_kv_pool.spec.layer_count:
             # pool 过小会导致某些 full attention 层无法写 KV。
@@ -975,16 +1457,32 @@ class QwenContinuousCacheAdapter:
         # 返回 Qwen 原始层数。
         return len(self.layers)
 
-    def update(self, key_states: torch.Tensor, value_states: torch.Tensor, layer_idx: int, *args, **kwargs) -> tuple[
-        torch.Tensor, torch.Tensor]:
+    def update(
+            self,
+            key_states: torch.Tensor,
+            value_states: torch.Tensor,
+            layer_idx: int,
+            *args: Any,
+            **kwargs: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         # HF full attention cache API 入口，按原始 layer_idx 分发。
         return self.layers[layer_idx].update_full_attention(key_states, value_states)
 
-    def update_conv_state(self, conv_states: torch.Tensor, layer_idx: int, **kwargs) -> torch.Tensor:
+    def update_conv_state(
+            self,
+            conv_states: torch.Tensor,
+            layer_idx: int,
+            **kwargs: Any,
+    ) -> torch.Tensor:
         # HF linear attention conv state API 入口。
         return self.layers[layer_idx].update_conv_state(conv_states)
 
-    def update_recurrent_state(self, recurrent_states: torch.Tensor, layer_idx: int, **kwargs) -> torch.Tensor:
+    def update_recurrent_state(
+            self,
+            recurrent_states: torch.Tensor,
+            layer_idx: int,
+            **kwargs: Any,
+    ) -> torch.Tensor:
         # HF linear attention recurrent state API 入口。
         return self.layers[layer_idx].update_recurrent_state(recurrent_states)
 
@@ -992,7 +1490,11 @@ class QwenContinuousCacheAdapter:
         # layer_idx=None 时返回任一 linear attention 层是否有 previous_state。
         if layer_idx is None:
             # full attention prefix 由 get_seq_length/mask 处理，这里只看 linear attention。
-            return any(layer.has_previous_state for layer in self.layers if layer.layer_type == "linear_attention")
+            return any(
+                layer.has_previous_state
+                for layer in self.layers
+                if layer.layer_type == "linear_attention"
+            )
         # 指定层时返回该层自身 previous_state 标记。
         return self.layers[layer_idx].has_previous_state
 
@@ -1025,15 +1527,21 @@ class QwenContinuousCacheAdapter:
         raise ValueError("get_mask_sizes requires at least one full_attention layer")
 
     def snapshot_layers(self, layer_indices: Sequence[int]) -> tuple[QwenCacheLayerSnapshot, ...]:
+        # ------------------------------- 捕获指定层状态 -------------------------------
+
         # 按原始 Qwen layer index 捕获若干层 cache 快照。
         return tuple(self.layers[layer_index].snapshot() for layer_index in layer_indices)
 
     def restore_layers(self, snapshots: Sequence[QwenCacheLayerSnapshot]) -> None:
+        # ------------------------------- 恢复指定层状态 -------------------------------
+
         # 逐层恢复此前 snapshot。
         for snapshot in snapshots:
             # snapshot.model_layer_index 指向原始 Qwen 层号。
             self.layers[snapshot.model_layer_index].restore(snapshot)
 
+
+# ------------------------------- Adapter 构造结果与 Committed State -------------------------------
 
 @dataclass(frozen=True, slots=True)
 class QwenContinuousCacheAdapterBuildResult:
@@ -1077,6 +1585,8 @@ class QwenCommittedCacheState:
     full_kv_block_table: tuple[int, ...]
 
     def validate(self) -> None:
+        # ------------------------------- 校验 State 身份与长度 -------------------------------
+
         # state_id 不能为空。
         if not self.state_id:
             # 空 id 会让 resume/cache 追踪歧义。
@@ -1085,6 +1595,9 @@ class QwenCommittedCacheState:
         if self.context_token_count <= 0:
             # 空状态不能作为下一轮 base prefix。
             raise ValueError("context_token_count must be positive")
+
+        # ------------------------------- 校验 Committed Block Table -------------------------------
+
         # block table 必须引用已分配 full KV blocks。
         self.full_kv_pool.validate_block_table(self.full_kv_block_table)
         # capacity 是该 block table 可容纳 token 数。
@@ -1097,6 +1610,8 @@ class QwenCommittedCacheState:
                 f"context={self.context_token_count} capacity={capacity}"
             )
 
+
+# ------------------------------- 首轮 Cache Adapter 构造 -------------------------------
 
 def build_qwen_continuous_cache_adapter(
         *,
@@ -1113,7 +1628,10 @@ def build_qwen_continuous_cache_adapter(
         additional_full_kv_blocks: int = 0,
         zero_initialize_working_blocks: bool = True,
         full_kv_pool: FullAttentionKVBlockPool | None = None,
+        linear_cache_pool: QwenLinearAttentionCachePool | None = None,
 ) -> QwenContinuousCacheAdapterBuildResult:
+    # ------------------------------- 校验 Token、Block 与 Batch 参数 -------------------------------
+
     # suffix_token_count 是本次 working suffix 最大 token 数，必须为正。
     if suffix_token_count <= 0:
         # 空 suffix 无法分配 working KV block。
@@ -1134,16 +1652,35 @@ def build_qwen_continuous_cache_adapter(
     if additional_full_kv_blocks < 0:
         # 负预留会破坏 pool block_count 计算。
         raise ValueError("additional_full_kv_blocks cannot be negative")
+
+    # ------------------------------- 解析 Qwen 层类型布局 -------------------------------
+
     # resolved_layer_types 来自显式参数或 Qwen text_config.layer_types。
-    resolved_layer_types = tuple(layer_types if layer_types is not None else getattr(text_config, "layer_types"))
+    resolved_layer_types = tuple(
+        layer_types
+        if layer_types is not None
+        else getattr(text_config, "layer_types")
+    )
+
     # Qwen 层类型序列不能为空。
     if not resolved_layer_types:
         # 没有 layer_types 无法构造 per-layer cache adapter。
         raise ValueError("Qwen layer_types cannot be empty")
+
     # full_layer_count 是 full_attention 层数量。
-    full_layer_count = sum(1 for layer_type in resolved_layer_types if layer_type == "full_attention")
+    full_layer_count = sum(
+        1
+        for layer_type in resolved_layer_types
+        if layer_type == "full_attention"
+    )
+
     # linear_layer_count 是 linear_attention 层数量。
-    linear_layer_count = sum(1 for layer_type in resolved_layer_types if layer_type == "linear_attention")
+    linear_layer_count = sum(
+        1
+        for layer_type in resolved_layer_types
+        if layer_type == "linear_attention"
+    )
+
     # continuous cache 需要至少一个 full attention 层提供 KV prefix。
     if full_layer_count <= 0:
         # 没有 full attention 层时当前 adapter 设计不成立。
@@ -1153,27 +1690,45 @@ def build_qwen_continuous_cache_adapter(
         # 没有 linear 层通常说明 text_config 与 Qwen3.6 预期不符。
         raise ValueError("Qwen continuous cache requires at least one linear_attention layer")
 
+    # ------------------------------- 解析 Full-Attention KV 结构 -------------------------------
+
     # kv_heads 是 full attention K/V head 数。
     kv_heads = int(getattr(text_config, "num_key_value_heads"))
+
     # head_dim 是 full attention 单 head 维度。
     head_dim = int(getattr(text_config, "head_dim"))
+
+    # ------------------------------- 解析 Linear-Attention State 结构 -------------------------------
+
     # linear_num_key_heads 是 linear attention key head 数，缺失时使用 Qwen3.6 默认。
     linear_num_key_heads = int(getattr(text_config, "linear_num_key_heads", 16))
+
     # linear_num_value_heads 是 linear attention value head 数。
     linear_num_value_heads = int(getattr(text_config, "linear_num_value_heads", 32))
+
     # linear_key_head_dim 是 linear attention key 维度。
     linear_key_head_dim = int(getattr(text_config, "linear_key_head_dim", 128))
+
     # linear_value_head_dim 是 linear attention value 维度。
     linear_value_head_dim = int(getattr(text_config, "linear_value_head_dim", 128))
+
     # linear_conv_kernel_dim 是 Qwen linear attention 短卷积 kernel 大小。
     linear_conv_kernel_dim = int(getattr(text_config, "linear_conv_kernel_dim", 4))
+
     # conv_dim 是 Qwen linear attention conv state 通道数：key/value 投影拼接后的维度。
     conv_dim = 2 * (linear_num_key_heads * linear_key_head_dim) + (
-            linear_num_value_heads * linear_value_head_dim
+        linear_num_value_heads * linear_value_head_dim
     )
 
+    # ------------------------------- 计算本轮最低 Block 容量 -------------------------------
+
     # base_block_count 是 committed prefix 需要的 full KV block 数。
-    base_block_count = ceil(base_full_kv_token_count / kv_block_size_tokens) if base_full_kv_token_count > 0 else 0
+    base_block_count = (
+        ceil(base_full_kv_token_count / kv_block_size_tokens)
+        if base_full_kv_token_count > 0
+        else 0
+    )
+
     # working_block_count 是每个样本 suffix 需要的 full KV block 数。
     working_block_count = ceil(suffix_token_count / kv_block_size_tokens)
 
@@ -1190,8 +1745,11 @@ def build_qwen_continuous_cache_adapter(
         dtype=full_kv_dtype,
         device=device,
     )
+
     # 无论首次分配还是复用已有 Pool，都先执行同一套尺寸和设备有效性校验。
     required_pool_spec.validate()
+
+    # ------------------------------- 创建或校验持久 Full KV Pool -------------------------------
 
     if full_kv_pool is None:
         # 首次 Replay 按训练任务最大容量一次性分配 K/V Storage；后续 Replay 复用同一个 Pool。
@@ -1203,7 +1761,11 @@ def build_qwen_continuous_cache_adapter(
             name: (actual, expected)
             for name, actual, expected in (
                 ("layer_count", existing_spec.layer_count, required_pool_spec.layer_count),
-                ("block_size_tokens", existing_spec.block_size_tokens, required_pool_spec.block_size_tokens),
+                (
+                    "block_size_tokens",
+                    existing_spec.block_size_tokens,
+                    required_pool_spec.block_size_tokens,
+                ),
                 ("kv_heads", existing_spec.kv_heads, required_pool_spec.kv_heads),
                 ("head_dim", existing_spec.head_dim, required_pool_spec.head_dim),
                 ("dtype", existing_spec.dtype, required_pool_spec.dtype),
@@ -1212,11 +1774,11 @@ def build_qwen_continuous_cache_adapter(
         }
         requested_device = torch.device(device)
         device_mismatch = (
-                full_kv_pool.device.type != requested_device.type
-                or (
-                        requested_device.index is not None
-                        and full_kv_pool.device.index != requested_device.index
-                )
+            full_kv_pool.device.type != requested_device.type
+            or (
+                requested_device.index is not None
+                and full_kv_pool.device.index != requested_device.index
+            )
         )
 
         if structural_mismatches or device_mismatch:
@@ -1241,11 +1803,15 @@ def build_qwen_continuous_cache_adapter(
                 f"allocated={full_kv_pool.allocated_block_count}"
             )
 
+    # ------------------------------- 初始化异常回滚所有权表 -------------------------------
+
     # base_blocks/working_blocks 先保持空值，异常清理可统一归还已经成功领取的 Block。
     base_blocks: tuple[int, ...] = ()
     working_blocks: tuple[tuple[int, ...], ...] = ()
 
     try:
+        # ------------------------------- 领取 Base 与 Working Block -------------------------------
+
         # base_blocks 是已提交 prefix 占用的 KV block，长度 base_block_count。
         base_blocks = full_kv_pool.allocate(base_block_count) if base_block_count > 0 else ()
 
@@ -1257,21 +1823,51 @@ def build_qwen_continuous_cache_adapter(
             zero_initialize=zero_initialize_working_blocks,
         )
 
-        # linear_cache_store 保存所有 linear attention 层的状态，形状随 batch_size 展开。
-        linear_cache_store = QwenLinearAttentionCacheStore(
-            QwenLinearAttentionCacheSpec(
-                layer_count=linear_layer_count,
-                batch_size=batch_size,
-                conv_dim=conv_dim,
-                conv_kernel_size=linear_conv_kernel_dim,
-                num_value_heads=linear_num_value_heads,
-                key_head_dim=linear_key_head_dim,
-                value_head_dim=linear_value_head_dim,
-                conv_dtype=linear_conv_dtype,
-                recurrent_dtype=linear_recurrent_dtype,
-                device=device,
-            )
+        # ------------------------------- 取得 Linear State Store -------------------------------
+
+        # requested_linear_spec 描述当前 Adapter 需要的 Linear State 结构。
+        requested_linear_spec = QwenLinearAttentionCacheSpec(
+            layer_count=linear_layer_count,
+            batch_size=batch_size,
+            conv_dim=conv_dim,
+            conv_kernel_size=linear_conv_kernel_dim,
+            num_value_heads=linear_num_value_heads,
+            key_head_dim=linear_key_head_dim,
+            value_head_dim=linear_value_head_dim,
+            conv_dtype=linear_conv_dtype,
+            recurrent_dtype=linear_recurrent_dtype,
+            device=device,
         )
+
+        if linear_cache_pool is None:
+            # 独立构造器兼容路径仍按本次 batch 分配状态张量。
+            linear_cache_store = QwenLinearAttentionCacheStore(requested_linear_spec)
+        else:
+            # 生产 Replay 必须是 batch=1，并直接写入 Runtime 预分配的状态槽。
+            if batch_size != 1:
+                raise ValueError("runtime linear cache replay requires batch_size=1")
+
+            # 除 batch 容量外，Runtime Pool 结构必须与当前模型配置一致。
+            for attr in (
+                    "layer_count",
+                    "conv_dim",
+                    "conv_kernel_size",
+                    "num_value_heads",
+                    "key_head_dim",
+                    "value_head_dim",
+                    "conv_dtype",
+                    "recurrent_dtype",
+            ):
+                if getattr(linear_cache_pool.spec, attr) != getattr(requested_linear_spec, attr):
+                    raise ValueError(f"runtime linear cache pool {attr} does not match Qwen config")
+
+            if linear_cache_pool.spec.batch_size < batch_size:
+                raise ValueError("runtime linear cache pool batch capacity is too small")
+
+            # replay_store 原位清零并返回固定第 0 状态槽，不发生设备内存分配。
+            linear_cache_store = linear_cache_pool.replay_store()
+
+        # ------------------------------- 组装统一 Cache Adapter -------------------------------
 
         # adapter 是传给 Qwen forward 的 cache 对象。
         adapter = QwenContinuousCacheAdapter(
@@ -1279,20 +1875,30 @@ def build_qwen_continuous_cache_adapter(
             full_kv_pool=full_kv_pool,
             linear_cache_store=linear_cache_store,
             full_kv_block_tables=working_blocks,
+            linear_cache_pool=linear_cache_pool,
+            base_linear_cache_store=None,
             base_full_kv_block_table=base_blocks,
             base_full_kv_token_count=base_full_kv_token_count,
         )
     except BaseException:
+        # ------------------------------- 回滚本轮已领取 Block -------------------------------
+
         # 持久 Pool 不能依赖对象析构恢复容量；构造失败时显式归还本轮已经领取的全部 Block。
-        allocated_working_blocks = tuple(
-            block
-            for table in working_blocks
-            for block in table
-        ) if working_blocks else ()
+        allocated_working_blocks = (
+            tuple(
+                block
+                for table in working_blocks
+                for block in table
+            )
+            if working_blocks
+            else ()
+        )
         allocated_blocks = base_blocks + allocated_working_blocks
         if allocated_blocks:
             full_kv_pool.release(allocated_blocks)
         raise
+
+    # ------------------------------- 发布 Adapter 构造结果 -------------------------------
 
     # 返回 adapter 与底层 pool/store，调用方可在 forward 后提交或释放 working blocks。
     return QwenContinuousCacheAdapterBuildResult(
@@ -1304,12 +1910,16 @@ def build_qwen_continuous_cache_adapter(
     )
 
 
+# ------------------------------- 单样本 Working State 提交 -------------------------------
+
 def commit_qwen_cache_adapter_working_state(
         *,
         build_result: QwenContinuousCacheAdapterBuildResult,
         state_id: str,
         context_token_count: int,
 ) -> QwenCommittedCacheState:
+    # ------------------------------- 校验提交身份与上下文长度 -------------------------------
+
     # state_id 是新 committed state 的 id。
     if not state_id:
         # committed state 不能匿名。
@@ -1318,6 +1928,9 @@ def commit_qwen_cache_adapter_working_state(
     if context_token_count <= 0:
         # 空 context 不能作为下一轮 base。
         raise ValueError("context_token_count must be positive")
+
+    # ------------------------------- 取得单样本 Working Table -------------------------------
+
     # 多样本 Working Table 不能整体提交，因为不同样本 Suffix 互相独立。
     if len(build_result.full_kv_working_block_tables) != 1:
         # 多样本提交必须选择某个样本或使用 detached replay。
@@ -1333,6 +1946,9 @@ def commit_qwen_cache_adapter_working_state(
             "committed context exceeds working KV block capacity: "
             f"context={context_token_count} capacity={capacity}"
         )
+
+    # ------------------------------- 构造并校验 Committed State -------------------------------
+
     # 构造 committed state，复用当前 build_result 的 pool/store。
     state = QwenCommittedCacheState(
         state_id=state_id,
@@ -1347,6 +1963,8 @@ def commit_qwen_cache_adapter_working_state(
     return state
 
 
+# ------------------------------- Committed KV Block 打包工具 -------------------------------
+
 def _copy_full_kv_sequence_between_tables(
         pool: FullAttentionKVBlockPool,
         *,
@@ -1356,10 +1974,15 @@ def _copy_full_kv_sequence_between_tables(
         target_offset: int,
         token_count: int,
 ) -> None:
+    # ------------------------------- 处理空复制请求 -------------------------------
+
     # token_count 为 0 时没有 KV 需要搬运。
     if token_count <= 0:
         # 直接返回，避免 read_sequence 处理空序列。
         return
+
+    # ------------------------------- 逐 Full-Attention 层搬运 KV -------------------------------
+
     # 对每个 full attention 层复制同一段 token 的 K/V。
     for layer_index in range(pool.spec.layer_count):
         # read_sequence 会把跨 block 的 K/V 拼成连续临时 tensor，避免源/目标 block 重叠时覆盖未读数据。
@@ -1390,6 +2013,8 @@ def _packed_committed_full_kv_block_table(
         selected_working_table: tuple[int, ...],
         committed_suffix_tokens: int,
 ) -> tuple[int, ...]:
+    # ------------------------------- 处理无新增 Suffix 的提交 -------------------------------
+
     # committed_suffix_tokens 为 0 时，新 committed state 完全复用旧 base。
     if committed_suffix_tokens == 0:
         # 不再保留任何 working block。
@@ -1398,6 +2023,9 @@ def _packed_committed_full_kv_block_table(
     if committed_suffix_tokens < 0:
         # 负提交没有合法语义。
         raise ValueError("committed_suffix_tokens cannot be negative")
+
+    # ------------------------------- 校验 Working Suffix 容量 -------------------------------
+
     # block_size 是 full KV cache 的 token 粒度。
     block_size = int(pool.spec.block_size_tokens)
     # source_capacity 是 selected working blocks 能提供的最大 token 数。
@@ -1409,12 +2037,18 @@ def _packed_committed_full_kv_block_table(
             "committed suffix exceeds selected working KV block capacity: "
             f"suffix={committed_suffix_tokens} capacity={source_capacity}"
         )
+
+    # ------------------------------- 无旧 Base 时直接截取 Working Table -------------------------------
+
     # 没有旧 base 时，working table 的前缀本身就是 packed committed table。
     if not base_table:
         # needed_blocks 是 suffix 自身需要保留的 block 数。
         needed_blocks = ceil(committed_suffix_tokens / block_size)
         # 返回 working table 前缀，未使用的 working blocks 由调用方释放。
         return selected_working_table[:needed_blocks]
+
+    # ------------------------------- 处理旧 Base 尾部 Block -------------------------------
+
     # base_tail_offset 是旧 base 最后一块里已经占用的 token 数。
     base_tail_offset = base_token_count % block_size
     # 旧 base 正好在 block 边界结束时，直接追加 working block 前缀即可。
@@ -1423,6 +2057,7 @@ def _packed_committed_full_kv_block_table(
         needed_blocks = ceil(committed_suffix_tokens / block_size)
         # 返回旧 base + working 前缀。
         return base_table + selected_working_table[:needed_blocks]
+
     # tail_capacity 是旧 base 最后一块尚未使用的 token 空间。
     tail_capacity = block_size - base_tail_offset
     # tail_take 是可以直接塞进旧 base 最后一块的 suffix token 数。
@@ -1436,6 +2071,9 @@ def _packed_committed_full_kv_block_table(
         target_offset=base_tail_offset,
         token_count=tail_take,
     )
+
+    # ------------------------------- 打包剩余 Suffix Block -------------------------------
+
     # remaining 是填满 base 尾块后仍需保留的新 suffix token 数。
     remaining = committed_suffix_tokens - tail_take
     # suffix 全部塞入旧 base 尾块时，不再保留任何 working block。
@@ -1459,6 +2097,8 @@ def _packed_committed_full_kv_block_table(
     return base_table + destination_table
 
 
+# ------------------------------- 指定 Batch 行 Safe Boundary 提交 -------------------------------
+
 def commit_qwen_cache_adapter_sample_working_state(
         *,
         build_result: QwenContinuousCacheAdapterBuildResult,
@@ -1468,6 +2108,8 @@ def commit_qwen_cache_adapter_sample_working_state(
         boundary_linear_cache_store: QwenLinearAttentionCacheStore | None = None,
         committed_working_block_count: int | None = None,
 ) -> QwenCommittedCacheState:
+    # ------------------------------- 校验提交身份与样本坐标 -------------------------------
+
     # state_id 是新 committed state 的 id。
     if not state_id:
         # committed state 不能匿名。
@@ -1480,6 +2122,9 @@ def commit_qwen_cache_adapter_sample_working_state(
     if context_token_count <= 0:
         # 空 context 不能作为下一轮 base。
         raise ValueError("context_token_count must be positive")
+
+    # ------------------------------- 解析 Base 与目标 Working Table -------------------------------
+
     # adapter 保存 base prefix 长度和当前 suffix 写入状态。
     adapter = build_result.adapter
     # base_token_count 是 committed prefix 的 token 数。
@@ -1494,8 +2139,12 @@ def commit_qwen_cache_adapter_sample_working_state(
     if sample_index >= len(working_tables):
         # 报出合法最大 index。
         raise ValueError(f"sample_index must be in [0, {len(working_tables) - 1}]")
+
     # selected_working_table 是被提交样本的 suffix block table。
     selected_working_table = tuple(working_tables[sample_index])
+
+    # ------------------------------- 可选裁剪 Working Block 范围 -------------------------------
+
     # committed_working_block_count 允许只提交该样本 working table 的前缀部分。
     if committed_working_block_count is not None:
         # committed_working_block_count 不能为负。
@@ -1512,8 +2161,12 @@ def commit_qwen_cache_adapter_sample_working_state(
         # 只保留可提交的 working block 前缀。
         selected_working_table = selected_working_table[:committed_working_block_count]
 
+    # ------------------------------- 计算新增 Token 边界 -------------------------------
+
     # committed_suffix_tokens 是相对旧 base 新提交的 token 数。
     committed_suffix_tokens = context_token_count - base_token_count
+
+    # ------------------------------- 选择边界 Linear State -------------------------------
 
     # 先完整校验并准备 linear boundary，再修改旧 base 尾部 KV；失败时旧 committed state 必须保持不变。
     final_suffix_tokens = _adapter_full_attention_suffix_token_count(adapter)
@@ -1529,6 +2182,8 @@ def commit_qwen_cache_adapter_sample_working_state(
             boundary_linear_cache_store,
         )
         linear_cache_store = boundary_linear_cache_store
+
+    # ------------------------------- 打包 Full KV Committed Table -------------------------------
 
     # committed_table 会把新 KV 尽量 pack 到旧 base 尾块，避免每次小提交浪费整块 KV block。
     committed_table = _packed_committed_full_kv_block_table(
@@ -1547,6 +2202,9 @@ def commit_qwen_cache_adapter_sample_working_state(
             "committed context exceeds packed KV block capacity: "
             f"context={context_token_count} capacity={capacity}"
         )
+
+    # ------------------------------- 发布新 Committed State -------------------------------
+
     # 构造新的 committed state。
     state = QwenCommittedCacheState(
         state_id=state_id,
@@ -1561,6 +2219,8 @@ def commit_qwen_cache_adapter_sample_working_state(
     return state
 
 
+# ------------------------------- 基于 Committed State 构造下一轮 Adapter -------------------------------
+
 def build_qwen_continuous_cache_adapter_from_committed_state(
         *,
         committed_state: QwenCommittedCacheState,
@@ -1568,19 +2228,30 @@ def build_qwen_continuous_cache_adapter_from_committed_state(
         suffix_token_count: int,
         batch_size: int = 1,
         zero_initialize_working_blocks: bool = True,
+        linear_cache_pool: QwenLinearAttentionCachePool | None = None,
 ) -> QwenContinuousCacheAdapterBuildResult:
+    # ------------------------------- 校验 Committed State 与 Suffix 配置 -------------------------------
+
     # 先验证 committed_state 自身合法。
     committed_state.validate()
+
     # suffix_token_count 是下一轮 working suffix 最大 token 数。
     if suffix_token_count <= 0:
         # 空 suffix 无法分配 working block。
         raise ValueError("suffix_token_count must be positive")
+
     # batch_size 必须为正。
     if batch_size <= 0:
         # 空 batch 没有 forward 语义。
         raise ValueError("batch_size must be positive")
+
+    # ------------------------------- 分配本轮 Suffix Working Block -------------------------------
+
     # working_block_count 是每个样本下一轮 suffix 需要的 block 数。
-    working_block_count = ceil(suffix_token_count / committed_state.full_kv_pool.spec.block_size_tokens)
+    working_block_count = ceil(
+        suffix_token_count / committed_state.full_kv_pool.spec.block_size_tokens
+    )
+
     # 整个 batch 的 working blocks 一次性申请，失败时 pool 状态保持不变。
     working_blocks = _allocate_full_kv_working_tables(
         committed_state.full_kv_pool,
@@ -1588,23 +2259,38 @@ def build_qwen_continuous_cache_adapter_from_committed_state(
         batch_size=batch_size,
         zero_initialize=zero_initialize_working_blocks,
     )
+
+    # ------------------------------- 构造增量 Linear 与 Full KV Adapter -------------------------------
+
     try:
         # linear_cache_store 按目标 batch_size 扩展 committed linear state。
-        linear_cache_store = _linear_cache_store_for_batch(committed_state.linear_cache_store, batch_size=batch_size)
+        linear_cache_store = _linear_cache_store_for_batch(
+            committed_state.linear_cache_store,
+            batch_size=batch_size,
+            linear_cache_pool=linear_cache_pool,
+        )
+
         # adapter 使用 committed_state 作为 base prefix，并使用新 working blocks 接收 suffix。
         adapter = QwenContinuousCacheAdapter(
             layer_types=tuple(layer_types),
             full_kv_pool=committed_state.full_kv_pool,
             linear_cache_store=linear_cache_store,
             full_kv_block_tables=working_blocks,
+            linear_cache_pool=linear_cache_pool,
+            base_linear_cache_store=committed_state.linear_cache_store,
             base_full_kv_block_table=committed_state.full_kv_block_table,
             base_full_kv_token_count=committed_state.context_token_count,
         )
     except BaseException:
+        # ------------------------------- 回滚尚未发布的 Working Block -------------------------------
+
         # working blocks 属于持久 pool；后续对象构造失败时必须全部归还，不能污染下一 step 容量。
         allocated = tuple(block for table in working_blocks for block in table)
         committed_state.full_kv_pool.release(allocated)
         raise
+
+    # ------------------------------- 发布本轮 Cache Adapter -------------------------------
+
     # 返回新一轮 forward 可使用的 adapter/build result。
     return QwenContinuousCacheAdapterBuildResult(
         adapter=adapter,
@@ -1615,19 +2301,37 @@ def build_qwen_continuous_cache_adapter_from_committed_state(
     )
 
 
+# ------------------------------- Linear Cache Store 变换工具 -------------------------------
+
 def _linear_cache_store_for_batch(
         store: QwenLinearAttentionCacheStore,
         *,
         batch_size: int,
+        linear_cache_pool: QwenLinearAttentionCachePool | None = None,
 ) -> QwenLinearAttentionCacheStore:
     # batch_size 必须为正。
     if batch_size <= 0:
         # 空 batch 不可展开 linear cache。
         raise ValueError("batch_size must be positive")
+
+    # ------------------------------- Runtime 固定工作区路径 -------------------------------
+
+    # 生产 Runtime 已预分配状态槽与最大 Batch 工作区，热路径只做原位广播复制。
+    if linear_cache_pool is not None:
+        return linear_cache_pool.store_for_batch(
+            store,
+            batch_size=batch_size,
+        )
+
+    # ------------------------------- 直接复用同 Batch Store -------------------------------
+
     # 若 store 已经是目标 batch_size，直接复用。
     if store.spec.batch_size == batch_size:
         # 返回同一对象，避免不必要复制。
         return store
+
+    # ------------------------------- 校验共享 Base Store -------------------------------
+
     # 只有 batch=1 的 committed base state 可以扩展到多样本 batch。
     if store.spec.batch_size != 1:
         # 多样本 state 无法确定哪一行才是共享 base。
@@ -1635,6 +2339,9 @@ def _linear_cache_store_for_batch(
             "linear cache base state can only be expanded from batch size 1: "
             f"source_batch={store.spec.batch_size} target_batch={batch_size}"
         )
+
+    # ------------------------------- 分配目标 Batch Store -------------------------------
+
     # expanded 是目标 batch_size 的新 linear cache store。
     expanded = QwenLinearAttentionCacheStore(
         QwenLinearAttentionCacheSpec(
@@ -1650,8 +2357,13 @@ def _linear_cache_store_for_batch(
             device=store.device,
         )
     )
+
+    # ------------------------------- 广播复制共享 Base State -------------------------------
+
     # copy_ 可直接读取 expand 的零分配广播 view，避免先构造一份 [L, B, C, K] 临时副本。
-    expanded.conv_states.copy_(store.conv_states[:, :1].expand(-1, batch_size, -1, -1))
+    expanded.conv_states.copy_(
+        store.conv_states[:, :1].expand(-1, batch_size, -1, -1)
+    )
     # recurrent state 同样直接从广播 view 写入目标 store，避免峰值显存额外增加一份完整状态。
     expanded.recurrent_states.copy_(
         store.recurrent_states[:, :1].expand(-1, batch_size, -1, -1, -1)
@@ -1661,8 +2373,15 @@ def _linear_cache_store_for_batch(
 
 
 def _adapter_full_attention_suffix_token_count(adapter: QwenContinuousCacheAdapter) -> int:
+    # ------------------------------- 汇总 Full-Attention Suffix 长度 -------------------------------
+
     # counts 收集所有 full attention 层的当前 suffix token 数。
-    counts = tuple(layer.full_kv_token_count for layer in adapter.layers if layer.layer_type == "full_attention")
+    counts = tuple(
+        layer.full_kv_token_count
+        for layer in adapter.layers
+        if layer.layer_type == "full_attention"
+    )
+
     # 不同 full attention 层应一致；这里取 max 作为保守边界。
     return max(counts, default=0)
 
@@ -1671,10 +2390,15 @@ def _single_sample_linear_cache_store(
         store: QwenLinearAttentionCacheStore,
         sample_index: int,
 ) -> QwenLinearAttentionCacheStore:
+    # ------------------------------- 校验目标样本行 -------------------------------
+
     # sample_index 必须落入 store batch 范围。
     if sample_index < 0 or sample_index >= store.spec.batch_size:
         # 指出合法闭区间。
         raise ValueError(f"sample_index must be in [0, {store.spec.batch_size - 1}]")
+
+    # ------------------------------- 分配单样本 Linear Store -------------------------------
+
     # selected 是 batch_size=1 的新 linear cache store。
     selected = QwenLinearAttentionCacheStore(
         QwenLinearAttentionCacheSpec(
@@ -1690,10 +2414,19 @@ def _single_sample_linear_cache_store(
             device=store.device,
         )
     )
+
+    # ------------------------------- 复制目标样本 State -------------------------------
+
     # 复制指定样本 conv state，形状 [L, 1, C, K]。
-    selected.conv_states.copy_(store.conv_states[:, sample_index: sample_index + 1])
+    selected.conv_states.copy_(
+        store.conv_states[:, sample_index:sample_index + 1]
+    )
+
     # 复制指定样本 recurrent state，形状 [L, 1, H_v, D_k, D_v]。
-    selected.recurrent_states.copy_(store.recurrent_states[:, sample_index: sample_index + 1])
+    selected.recurrent_states.copy_(
+        store.recurrent_states[:, sample_index:sample_index + 1]
+    )
+
     # 返回只包含单样本状态的 store。
     return selected
 
@@ -1702,10 +2435,15 @@ def _validate_boundary_linear_cache_store(
         reference: QwenLinearAttentionCacheStore,
         boundary: QwenLinearAttentionCacheStore,
 ) -> None:
+    # ------------------------------- 校验 Boundary Batch 语义 -------------------------------
+
     # boundary store 必须是单样本 committed boundary。
     if boundary.spec.batch_size != 1:
         # 多样本 boundary 无法作为一个 base_state。
         raise ValueError("boundary_linear_cache_store must have batch_size=1")
+
+    # ------------------------------- 校验 Boundary Store 结构 -------------------------------
+
     # 这些规格字段必须与 reference 一致。
     for attr in (
             "layer_count",
@@ -1724,6 +2462,8 @@ def _validate_boundary_linear_cache_store(
 
 
 def _shape_numel(shape: tuple[int, ...]) -> int:
+    # ------------------------------- 计算静态 Shape 元素数 -------------------------------
+
     # numel 从 1 开始累计。
     numel = 1
     # 逐个维度相乘。

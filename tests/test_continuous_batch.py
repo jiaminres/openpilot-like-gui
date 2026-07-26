@@ -6,6 +6,7 @@ from guipilot.training import (
   FullAttentionKVBlockPool,
   FullAttentionKVCacheSpec,
   QwenContinuousCacheAdapter,
+  QwenLinearAttentionCachePool,
   QwenLinearAttentionCacheSpec,
   QwenLinearAttentionCacheStore,
   build_qwen_continuous_cache_adapter,
@@ -13,6 +14,42 @@ from guipilot.training import (
   commit_qwen_cache_adapter_sample_working_state,
   commit_qwen_cache_adapter_working_state,
 )
+
+
+def test_runtime_linear_cache_pool_reuses_fixed_state_and_batch_storage():
+  pool = QwenLinearAttentionCachePool(
+    QwenLinearAttentionCacheSpec(
+      layer_count=2,
+      batch_size=3,
+      conv_dim=4,
+      conv_kernel_size=2,
+      num_value_heads=2,
+      key_head_dim=3,
+      value_head_dim=5,
+      conv_dtype=torch.float32,
+      recurrent_dtype=torch.float32,
+      device="cpu",
+    )
+  )
+
+  replay_store = pool.replay_store()
+  replay_store.conv_states.fill_(2.0)
+  replay_store.recurrent_states.fill_(3.0)
+
+  batch_store = pool.store_for_batch(replay_store, batch_size=2)
+  assert batch_store.conv_states.data_ptr() == pool.batch_workspace.conv_states.data_ptr()
+  assert batch_store.recurrent_states.data_ptr() == pool.batch_workspace.recurrent_states.data_ptr()
+  assert torch.equal(batch_store.conv_states, torch.full_like(batch_store.conv_states, 2.0))
+  assert torch.equal(batch_store.recurrent_states, torch.full_like(batch_store.recurrent_states, 3.0))
+
+  boundary_store = pool.boundary_store(replay_store)
+  assert boundary_store is not replay_store
+  assert torch.count_nonzero(boundary_store.conv_states).item() == 0
+  assert torch.count_nonzero(boundary_store.recurrent_states).item() == 0
+
+  reused_batch_store = pool.store_for_batch(boundary_store, batch_size=2)
+  assert reused_batch_store.conv_states.data_ptr() == batch_store.conv_states.data_ptr()
+  assert reused_batch_store.recurrent_states.data_ptr() == batch_store.recurrent_states.data_ptr()
 
 
 def test_full_attention_kv_pool_rolls_back_allocator_when_block_clear_fails(monkeypatch):

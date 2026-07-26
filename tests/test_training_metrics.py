@@ -21,7 +21,7 @@ def test_training_metrics_jsonl_writer_roundtrip(tmp_path):
         loss=2.5,
         metrics={
           "trainable_parameter_policy": "lora_qkv_plus_resident_non_backbone",
-          "resident_chunk_layers": 1,
+          "resident_bucket_slots": 2,
           "checkpoint_path": tmp_path / "checkpoint.pt",
         },
       )
@@ -35,7 +35,7 @@ def test_training_metrics_jsonl_writer_roundtrip(tmp_path):
   assert records[0]["run"] == "qwen_lora_resident_training_loop"
   assert records[0]["step"] == 1
   assert records[0]["loss"] == 2.5
-  assert records[0]["metrics"]["resident_chunk_layers"] == 1
+  assert records[0]["metrics"]["resident_bucket_slots"] == 2
   assert records[0]["metrics"]["checkpoint_path"].endswith("checkpoint.pt")
 
 

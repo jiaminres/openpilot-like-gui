@@ -7,9 +7,6 @@ DEFAULT_QWEN36_LAYER_TYPES: tuple[str, ...] = tuple(
     "full_attention" if index % 4 == 3 else "linear_attention" for index in range(40)
 )
 
-# 生产训练的冻结主干按单层进入计算，层内参数由 bucket runtime 按模块依赖滚动传输。
-RESIDENT_COMPUTE_CHUNK_LAYERS = 1
-
 
 @dataclass(frozen=True, slots=True)
 class LayerWindow:
@@ -106,15 +103,14 @@ def build_layer_windows(config: TrainingScheduleConfig = TrainingScheduleConfig(
     # windows 按 layer 顺序追加，bucket runtime 依赖这个顺序加载和释放参数。
     windows: list[LayerWindow] = []
 
-    # 每次推进一个单层计算 chunk；层内可以包含多个连续参数 bucket。
-    for start in range(0, config.num_layers, RESIDENT_COMPUTE_CHUNK_LAYERS):
-        end = min(start + RESIDENT_COMPUTE_CHUNK_LAYERS, config.num_layers)
+    # 旧窗口管理兼容接口仍按单层生成元数据；生产 Bucket Runtime 不读取该列表控制参数驻留。
+    for layer_index in range(config.num_layers):
         windows.append(
             LayerWindow(
                 index=len(windows),
-                start=start,
-                end_exclusive=end,
-                layer_types=config.layer_types[start:end],
+                start=layer_index,
+                end_exclusive=layer_index + 1,
+                layer_types=(config.layer_types[layer_index],),
             )
         )
 

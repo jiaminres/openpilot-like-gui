@@ -825,10 +825,6 @@ def run_qwen_lora_resident_training_loop(
                 and accumulation_supervised_tokens > 0
             )
 
-            # 显存采样是辅助遥测；首步初始化可用标记，NVML/PDH 故障后本次 loop 不再重复尝试。
-            if step_index == 0:
-                cuda_process_memory_sampling_enabled = resolved_device.type == "cuda"
-
             # ------------------------------- 获取当前训练 Batch -------------------------------
 
             # batch_for_step 阶段包含 prefetch 消费和必要时同步构造 batch。
@@ -852,17 +848,8 @@ def run_qwen_lora_resident_training_loop(
             # batch_metrics 来自 cycler 最近一次 batch 的 session/epoch 信息。
             batch_metrics = text_pair_cycler.metrics_for_last_batch()
 
-            # train_batch 默认就是完整 batch；continuous cache 开启后会替换为 suffix batch。
-            train_batch = batch
-
-            # cache_params 是传给 Qwen forward 的 past_key_values/continuous cache。
-            cache_params = None
-
             # prepared_cache_batch_for_release 用于 step 后释放 working KV blocks。
             prepared_cache_batch_for_release: _QwenPreparedContinuousCacheBatch | None = None
-
-            # prepared_cache_batch 保存本 Step Cache；finally 清除临时引用，但 Runtime Pool 会跨 Step 保留。
-            prepared_cache_batch: _QwenPreparedContinuousCacheBatch | None = None
 
             # ------------------------------- 准备 Continuous KV Prefix -------------------------------
             # continuous_cache_metrics 是写入 metrics JSONL 的 cache 统计字段。
@@ -1067,12 +1054,12 @@ def run_qwen_lora_resident_training_loop(
 
                 # Replay 已成功但 Reusable State 尚未发布时，Replay Committed Block 需要单独归还。
                 if (
-                        prepared_cache_batch is not None
-                        and not prepared_cache_batch.prefix_reused
-                        and prepared_cache_batch.suffix_cache.base_state is not released_committed_state
+                        prepared_cache_batch_for_release is not None
+                        and not prepared_cache_batch_for_release.prefix_reused
+                        and prepared_cache_batch_for_release.suffix_cache.base_state is not released_committed_state
                 ):
                     release_qwen_committed_cache_state_blocks(
-                        prepared_cache_batch.suffix_cache.base_state,
+                        prepared_cache_batch_for_release.suffix_cache.base_state,
                         full_kv_pool=persistent_full_kv_pool,
                     )
 
@@ -1100,31 +1087,13 @@ def run_qwen_lora_resident_training_loop(
                         exc_info=(type(cleanup_error), cleanup_error, cleanup_error.__traceback__),
                     )
 
-                # 解除本 Step Cache/Build 引用；Runtime 仍独立持有持久 KV Pool。
-                cache_params = None
-                prepared_cache_batch_for_release = None
-                prepared_cache_batch = None
                 raise
             # ------------------------------- 执行单步训练 -------------------------------
             # train_step_started 用于统计纯训练 step 耗时。
             train_step_started = perf_counter()
 
-            # step_process_memory 记录当前进程实际显存采样结果。
-            step_process_memory: _CudaProcessMemorySampleResult | None = None
-
-            # CUDA 路径尽力启动当前进程显存采样器；遥测不可用不能中断已经开始的生产训练。
-            step_process_sampler: _CudaProcessMemorySampler | None = None
-
-            if cuda_process_memory_sampling_enabled:
-                try:
-                    step_process_sampler = _CudaProcessMemorySampler(
-                        resolved_device,
-                        interval_seconds=cuda_process_memory_sample_interval_seconds(),
-                    ).start()
-                except Exception as exc:
-                    # 本次 loop 后续 step 直接跳过采样，避免持续调用故障的驱动接口拖慢训练。
-                    cuda_process_memory_sampling_enabled = False
-                    LOG.warning("训练进程显存采样不可用，本次训练将停止采样 | 错误：%s", exc)
+            # 阶段计时、PyTorch Allocator 与进程级显存共用本 Step 的 Profile 启停配置。
+            step_profile.start_process_memory_sampling()
 
             # keep_working_blocks 是 safe commit 后暂时保留的 KV block。
             keep_working_blocks: tuple[int, ...] = ()
@@ -1166,7 +1135,7 @@ def run_qwen_lora_resident_training_loop(
                         f"previewed={accumulation_supervised_tokens}"
                     )
 
-                # 执行一次 Qwen 训练 step，返回 loss、梯度桶、profile 等内部结果。
+                # 执行一次 Qwen 训练 step，阶段指标直接写入当前 Step 的统一 Profiler。
                 step = qwen_train_step_once(
                     # ------------------------------- 模型与主干驻留调度 -------------------------------
                     model=model,
@@ -1182,7 +1151,7 @@ def run_qwen_lora_resident_training_loop(
                     cache_params=cache_params,
 
                     # ------------------------------- Profile 与梯度累积边界 -------------------------------
-                    profile_enabled=step_profile.enabled,
+                    profiler=step_profile,
                     reset_resident_gradients=reset_resident_gradients,
                     apply_resident_optimizer=apply_resident_optimizer,
                     gradient_accumulation_scale=accumulation_scale,
@@ -1262,16 +1231,8 @@ def run_qwen_lora_resident_training_loop(
                     except BaseException as exc:
                         cleanup_errors.append(("continuous_cache_committed_blocks", exc))
                     reusable_prefix_state = None
-                # 停止当前进程显存采样器。
-                if step_process_sampler is not None:
-                    # stop 会返回 peak/end/sample_count。
-                    try:
-                        # 保存采样结果。
-                        step_process_memory = step_process_sampler.stop()
-                    except Exception as exc:
-                        # 采样线程已经停止；遥测故障只关闭后续采样，不能让已完成参数更新的 step 失败。
-                        cuda_process_memory_sampling_enabled = False
-                        LOG.warning("训练进程显存采样失败，本次训练将停止采样 | 错误：%s", exc)
+                # 停止并回收本 Step Profiler 持有的进程显存采样线程。
+                step_profile.stop_process_memory_sampling()
                 # 正常路径已归还 Slot；异常路径在这里强制重置执行状态，永久 Hook 继续服务后续 Step。
                 try:
                     manager.reset_execution_state()
@@ -1296,9 +1257,9 @@ def run_qwen_lora_resident_training_loop(
                         # KV 释放失败也不能跳过引用解除和训练 step 清理。
                         cleanup_errors.append(("continuous_cache_working_blocks", exc))
                 # 解除本 step 对 suffix cache build 和 cache 的引用；reusable state 只保留真正 committed 的 pool。
-                cache_params = None
-                prepared_cache_batch_for_release = None
-                prepared_cache_batch = None
+                del cache_params
+                del prepared_cache_batch_for_release
+                del prepared_cache_batch
                 # 清理 step 中产生的临时 CUDA/Python 状态。
                 try:
                     qwen_train_step_cleanup(resolved_device)
@@ -1331,60 +1292,9 @@ def run_qwen_lora_resident_training_loop(
             train_step_seconds = perf_counter() - train_step_started
             # step_seconds 是本 iteration 总耗时。
             step_seconds = perf_counter() - step_iteration_started
-            # train_step_profile 是 qwen_train_step_once 内部 profile。
-            train_step_profile = step.profile if isinstance(step.profile, dict) else {}
-            # train_step_stage_seconds 是训练 step 内部各阶段耗时。
-            train_step_stage_seconds = (
-                train_step_profile.get("stage_seconds", {})
-                if train_step_profile
-                else {}
-            )
-            # 有 profile 时合并 loop 外层和 train_step 内层 profile。
-            if step_profile.enabled or train_step_stage_seconds:
-                # loop_profile 是 batch/cache prepare 等外层 profile。
-                loop_profile = step_profile.to_metrics()
-                # combined_stage_seconds 以外层阶段为基础。
-                combined_stage_seconds = dict(loop_profile.get("stage_seconds", {}))
-                # 合并 train_step 内层阶段，并加 train_step. 前缀。
-                combined_stage_seconds.update(
-                    {
-                        f"train_step.{name}": value
-                        for name, value in train_step_stage_seconds.items()
-                    }
-                )
-                # combined_stage_allocated 合并各阶段结束时 allocator 分配量。
-                combined_stage_allocated = dict(
-                    loop_profile.get("stage_cuda_allocated_bytes", {})
-                )
-                # 合并 train_step 内层 allocator 分配量。
-                combined_stage_allocated.update(
-                    {
-                        f"train_step.{name}": value
-                        for name, value in train_step_profile.get("stage_cuda_allocated_bytes", {}).items()
-                    }
-                )
-                # combined_stage_peak 合并各阶段 PyTorch allocator 峰值。
-                combined_stage_peak = dict(
-                    loop_profile.get("stage_cuda_peak_allocated_bytes", {})
-                )
-                # 合并 train_step 内层峰值。
-                combined_stage_peak.update(
-                    {
-                        f"train_step.{name}": value
-                        for name, value in train_step_profile.get("stage_cuda_peak_allocated_bytes", {}).items()
-                    }
-                )
-                # profile_metrics 是写入 metrics 的 profile 对象。
-                profile_metrics = {
-                    "enabled": True,
-                    "stage_seconds": combined_stage_seconds,
-                    "stage_cuda_allocated_bytes": combined_stage_allocated,
-                    "stage_cuda_peak_allocated_bytes": combined_stage_peak,
-                    "profiled_stage_seconds_total": sum(combined_stage_seconds.values()),
-                }
-            else:
-                # 未启用 profile 时不写 profile 字段。
-                profile_metrics = {}
+
+            # 外层准备、训练内部阶段和进程显存均已写入同一个 Step Profiler。
+            profile_metrics = step_profile.to_metrics()
             # 记录本 step loss。
             losses.append(step.loss)
             # 只更新本 Loop 的序列宽度和 Batch 行数峰值。
@@ -1427,14 +1337,15 @@ def run_qwen_lora_resident_training_loop(
                 "cuda_peak_allocated_bytes": cuda_peak_allocated_bytes(resolved_device),
                 "cuda_reserved_bytes": cuda_reserved_bytes(resolved_device),
                 "cuda_peak_reserved_bytes": cuda_peak_reserved_bytes(resolved_device),
-                "cuda_process_used_bytes": (
-                    0 if step_process_memory is None else step_process_memory.end_used_bytes
+                # 保留顶层字段兼容现有 GUI；值由统一 Step Profile 提供，未启用时为 0。
+                "cuda_process_used_bytes": int(
+                    profile_metrics.get("cuda_process_used_bytes", 0)
                 ),
-                "cuda_process_peak_used_bytes": (
-                    0 if step_process_memory is None else step_process_memory.peak_used_bytes
+                "cuda_process_peak_used_bytes": int(
+                    profile_metrics.get("cuda_process_peak_used_bytes", 0)
                 ),
-                "cuda_process_sample_count": (
-                    0 if step_process_memory is None else step_process_memory.sample_count
+                "cuda_process_sample_count": int(
+                    profile_metrics.get("cuda_process_sample_count", 0)
                 ),
                 "loss_skipped": step.loss_skipped,
             }
@@ -1491,11 +1402,10 @@ def run_qwen_lora_resident_training_loop(
 
             # CLI 演示需要看到训练持续推进；每 step 输出一条紧凑进度日志。
             loss_text = "跳过" if step.loss_skipped else f"{float(step.loss):.6f}"
-            # 这里使用进程口径峰值显存，和 GUI/metrics 的训练进程峰值定义一致。
+            # CLI 与 GUI 共用 Step Profile 采集的进程口径峰值；未启用 Profile 时显示 0。
             peak_gib = (
-                0.0
-                if step_process_memory is None
-                else float(step_process_memory.peak_used_bytes) / 1024 ** 3
+                    float(profile_metrics.get("cuda_process_peak_used_bytes", 0))
+                    / 1024 ** 3
             )
             LOG.info(
                 "训练进度 | 步数：%d | 损失：%s | 总耗时：%.3f 秒 | 训练耗时：%.3f 秒 | "
@@ -3147,138 +3057,6 @@ class _QwenTrainStepInternalResult:
     supervised_token_count: int = 0
     # gradient_accumulation_supervised_tokens 是整个累计窗口的有效监督 token 总数。
     gradient_accumulation_supervised_tokens: int = 0
-    # profile 保存本 step 内部阶段耗时/显存。
-    profile: dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass(frozen=True, slots=True)
-class _CudaProcessMemorySampleResult:
-    # start_used_bytes 是当前进程采样开始显存占用。
-    start_used_bytes: int
-    # end_used_bytes 是当前进程采样结束显存占用。
-    end_used_bytes: int
-    # peak_used_bytes 是当前进程采样期间峰值显存占用。
-    peak_used_bytes: int
-    # sample_count 是采样点数量。
-    sample_count: int
-
-
-class _CudaProcessMemorySampler:
-    """通过 NVML 采样当前进程 CUDA 显存，作为 GUI 生产峰值显存口径。"""
-
-    def __init__(self, device: torch.device, *, interval_seconds: float = 0.01) -> None:
-        # 该采样器只支持 CUDA 设备。
-        if device.type != "cuda":
-            # CPU 设备没有进程 CUDA 显存。
-            raise ValueError("CudaProcessMemorySampler requires a CUDA device")
-        # 采样间隔必须为正。
-        if interval_seconds <= 0:
-            # 非正间隔会导致采样异常。
-            raise ValueError("interval_seconds must be positive")
-        # device 是要采样的 CUDA 设备。
-        self.device = device
-        # interval_seconds 是后台采样间隔。
-        self.interval_seconds = float(interval_seconds)
-        # _stop 是停止线程事件。
-        self._stop = threading.Event()
-        # _lock 保护采样字段。
-        self._lock = threading.Lock()
-        # _thread 是后台线程。
-        self._thread: threading.Thread | None = None
-        # _error 保存后台线程异常。
-        self._error: BaseException | None = None
-        # _started 防止重复启动。
-        self._started = False
-        # _start_used 是开始时当前进程显存。
-        self._start_used = 0
-        # _end_used 是最近一次当前进程显存。
-        self._end_used = 0
-        # _peak_used 是采样期间当前进程峰值显存。
-        self._peak_used = 0
-        # _samples 是采样点数。
-        self._samples = 0
-
-    def start(self) -> _CudaProcessMemorySampler:
-        # 不允许重复启动。
-        if self._started:
-            # 重复启动会污染峰值统计。
-            raise RuntimeError("CUDA process memory sampler already started")
-        # 读取当前进程显存占用。
-        used = cuda_process_used_bytes(self.device)
-        # 标记已启动。
-        self._started = True
-        # 初始化开始值。
-        self._start_used = used
-        # 初始化结束值。
-        self._end_used = used
-        # 初始化峰值。
-        self._peak_used = used
-        # 初始快照算一个采样点。
-        self._samples = 1
-        # 创建后台采样线程。
-        self._thread = threading.Thread(target=self.run, name="gui-cuda-process-memory-sampler", daemon=True)
-        # 启动线程。
-        self._thread.start()
-        # 返回 self 便于链式调用。
-        return self
-
-    def stop(self) -> _CudaProcessMemorySampleResult:
-        # stop 必须在 start 后调用。
-        if not self._started:
-            # 未启动没有统计结果。
-            raise RuntimeError("CUDA process memory sampler was not started")
-        # 通知后台线程停止。
-        self._stop.set()
-        # 等待线程退出。
-        if self._thread is not None:
-            # 驱动遥测可能永久阻塞；辅助采样线程不能让训练清理无限等待。
-            join_timeout_seconds = max(1.0, self.interval_seconds * 10.0)
-            self._thread.join(timeout=join_timeout_seconds)
-            if self._thread.is_alive():
-                raise RuntimeError(
-                    "CUDA process memory sampler did not stop within "
-                    f"{join_timeout_seconds:.3f} seconds"
-                )
-        # 后台异常时抛出。
-        if self._error is not None:
-            # 保留原异常。
-            raise RuntimeError("CUDA process memory sampler failed") from self._error
-        # stop 时再读取一次当前进程显存。
-        used = cuda_process_used_bytes(self.device)
-        # 加锁更新最终结果。
-        with self._lock:
-            # 记录结束值。
-            self._end_used = used
-            # 更新峰值。
-            self._peak_used = max(self._peak_used, used)
-            # stop 快照计入采样点。
-            self._samples += 1
-            # 返回采样结果。
-            return _CudaProcessMemorySampleResult(
-                start_used_bytes=self._start_used,
-                end_used_bytes=self._end_used,
-                peak_used_bytes=self._peak_used,
-                sample_count=self._samples,
-            )
-
-    def run(self) -> None:
-        # 后台采样异常会被保存到 _error。
-        try:
-            # 按 interval_seconds 循环采样。
-            while not self._stop.wait(self.interval_seconds):
-                # 读取当前进程显存。
-                used = cuda_process_used_bytes(self.device)
-                # 加锁更新统计。
-                with self._lock:
-                    # 记录最近值。
-                    self._end_used = used
-                    # 更新峰值。
-                    self._peak_used = max(self._peak_used, used)
-                    # 增加采样计数。
-                    self._samples += 1
-        except BaseException as exc:
-            # 保存后台线程异常。
-            self._error = exc
 
 
 class _TrainStepProfiler:
@@ -3293,6 +3071,141 @@ class _TrainStepProfiler:
         self.cuda_allocated_after_stage: dict[str, int] = {}
         # cuda_peak_after_stage 记录阶段结束时 PyTorch allocator 峰值。
         self.cuda_peak_after_stage: dict[str, int] = {}
+
+        # ------------------------------- 进程级 CUDA 显存采样状态 -------------------------------
+
+        # process_memory_start_used_bytes 是后台采样启动时的当前进程显存。
+        self.process_memory_start_used_bytes = 0
+        # process_memory_end_used_bytes 是最近一次或停止时的当前进程显存。
+        self.process_memory_end_used_bytes = 0
+        # process_memory_peak_used_bytes 是本 Step 采样期间的当前进程峰值显存。
+        self.process_memory_peak_used_bytes = 0
+        # process_memory_sample_count 是已经完成的 NVML/PDH 查询次数。
+        self.process_memory_sample_count = 0
+
+        # _process_memory_interval_seconds 保存后台查询间隔。
+        self._process_memory_interval_seconds = 0.0
+        # _process_memory_stop 通知后台线程结束。
+        self._process_memory_stop = threading.Event()
+        # _process_memory_lock 保护线程与训练主线程共享的采样值。
+        self._process_memory_lock = threading.Lock()
+        # _process_memory_thread 是当前 Profiler 独占的后台采样线程。
+        self._process_memory_thread: threading.Thread | None = None
+        # _process_memory_error 保存后台查询异常，停止时只记录日志而不中断训练。
+        self._process_memory_error: BaseException | None = None
+        # _process_memory_started 防止同一 Step 重复启动采样。
+        self._process_memory_started = False
+        # _process_memory_stopped 保证停止和线程回收只执行一次。
+        self._process_memory_stopped = False
+
+    def start_process_memory_sampling(self) -> None:
+        # 进程显存与阶段计时共用 enabled；CPU 或未启用 Profile 时不创建线程。
+        if not self.enabled or self.device.type != "cuda":
+            return
+
+        # 同一 Step Profiler 只能启动一次进程显存采样。
+        if self._process_memory_started:
+            raise RuntimeError("TrainStepProfiler process memory sampling already started")
+
+        try:
+            # interval_seconds 由统一 Profile 环境配置解析。
+            self._process_memory_interval_seconds = cuda_process_memory_sample_interval_seconds()
+            # 启动前先记录当前训练进程显存。
+            used_bytes = cuda_process_used_bytes(self.device)
+        except Exception as exc:
+            # 遥测初始化失败不影响训练；当前 Profiler 保持零值指标。
+            LOG.warning("训练 Profile 无法启动进程显存采样 | 错误：%s", exc)
+            return
+
+        # ------------------------------- 初始化采样值并启动线程 -------------------------------
+
+        self._process_memory_started = True
+        self.process_memory_start_used_bytes = used_bytes
+        self.process_memory_end_used_bytes = used_bytes
+        self.process_memory_peak_used_bytes = used_bytes
+        self.process_memory_sample_count = 1
+
+        try:
+            self._process_memory_thread = threading.Thread(
+                target=self.run_process_memory_sampling,
+                name="gui-train-step-profiler",
+                daemon=True,
+            )
+            self._process_memory_thread.start()
+        except Exception as exc:
+            # 线程初始化同样属于辅助遥测，失败时撤销启动状态并继续训练。
+            self._process_memory_started = False
+            self._process_memory_thread = None
+            LOG.warning("训练 Profile 无法启动进程显存采样线程 | 错误：%s", exc)
+
+    def stop_process_memory_sampling(self) -> None:
+        # 未启动、已停止或非 CUDA Profile 都没有线程需要回收。
+        if not self._process_memory_started or self._process_memory_stopped:
+            return
+
+        # 先标记停止，保证异常清理重复调用时不会再次 join 或查询驱动。
+        self._process_memory_stopped = True
+        self._process_memory_stop.set()
+
+        # ------------------------------- 等待后台采样线程退出 -------------------------------
+
+        if self._process_memory_thread is not None:
+            # 驱动查询可能阻塞；辅助遥测最多等待 1 秒或十个采样周期。
+            join_timeout_seconds = max(
+                1.0,
+                self._process_memory_interval_seconds * 10.0,
+            )
+            self._process_memory_thread.join(timeout=join_timeout_seconds)
+
+            if self._process_memory_thread.is_alive():
+                LOG.warning(
+                    "训练 Profile 进程显存采样线程未按时退出 | 等待：%.3f 秒",
+                    join_timeout_seconds,
+                )
+                return
+
+        # 后台查询失败时保留已经取得的样本，不让遥测异常改变训练结果。
+        if self._process_memory_error is not None:
+            LOG.warning(
+                "训练 Profile 进程显存采样失败 | 错误：%s",
+                self._process_memory_error,
+            )
+            return
+
+        try:
+            # 停止时补充最终查询，使 end 指标对应本轮训练结束位置。
+            used_bytes = cuda_process_used_bytes(self.device)
+        except Exception as exc:
+            LOG.warning("训练 Profile 无法读取结束显存 | 错误：%s", exc)
+            return
+
+        with self._process_memory_lock:
+            self.process_memory_end_used_bytes = used_bytes
+            self.process_memory_peak_used_bytes = max(
+                self.process_memory_peak_used_bytes,
+                used_bytes,
+            )
+            self.process_memory_sample_count += 1
+
+    def run_process_memory_sampling(self) -> None:
+        # 后台线程只更新当前 Profiler 的进程级显存值。
+        try:
+            while not self._process_memory_stop.wait(
+                    self._process_memory_interval_seconds
+            ):
+                # NVML/PDH 返回当前 Python 进程在目标 GPU 上的总显存占用。
+                used_bytes = cuda_process_used_bytes(self.device)
+
+                with self._process_memory_lock:
+                    self.process_memory_end_used_bytes = used_bytes
+                    self.process_memory_peak_used_bytes = max(
+                        self.process_memory_peak_used_bytes,
+                        used_bytes,
+                    )
+                    self.process_memory_sample_count += 1
+        except BaseException as exc:
+            # 主线程会在 stop 时读取并记录异常。
+            self._process_memory_error = exc
 
     @contextmanager
     def stage(self, name: str):
@@ -3340,6 +3253,10 @@ class _TrainStepProfiler:
             "stage_cuda_allocated_bytes": dict(self.cuda_allocated_after_stage),
             "stage_cuda_peak_allocated_bytes": dict(self.cuda_peak_after_stage),
             "profiled_stage_seconds_total": sum(self.stage_seconds.values()),
+            "cuda_process_start_used_bytes": self.process_memory_start_used_bytes,
+            "cuda_process_used_bytes": self.process_memory_end_used_bytes,
+            "cuda_process_peak_used_bytes": self.process_memory_peak_used_bytes,
+            "cuda_process_sample_count": self.process_memory_sample_count,
         }
 
     def sync_cuda(self) -> None:
@@ -3457,14 +3374,19 @@ class _QwenContinuousSafeCommitBoundary:
 class _QwenPreparedContinuousCacheBatch:
     # suffix_batch 是真正参与训练的 suffix batch，形状 [B, T_suffix]。
     suffix_batch: GuiTextPairBatch
+
     # suffix_cache 是 suffix forward 使用的可写 Continuous Cache。
     suffix_cache: QwenContinuousCache
+
     # prefix_token_count 是共享 prefix token 数。
     prefix_token_count: int
+
     # delta_token_count 是本次相对 reusable prefix 新增的 prefix token 数。
     delta_token_count: int
+
     # prefix_reused 表示是否直接复用了 reusable prefix state。
     prefix_reused: bool
+
     # safe_commit_boundary 是训练后可提交的最远安全边界。
     safe_commit_boundary: _QwenContinuousSafeCommitBoundary | None = None
 
@@ -4002,18 +3924,23 @@ def make_reusable_prefix_state(
         batch: GuiTextPairBatch,
         committed_state: QwenCommittedCacheState,
 ) -> _QwenReusableContinuousPrefixState:
+
     # prefix_len 是 committed_state 对应 token 数。
     prefix_len = int(committed_state.context_token_count)
+
     # prefix_len 必须为正。
     if prefix_len <= 0:
         # 空 prefix 不作为 reusable state。
         raise ValueError("committed prefix state requires a positive context length")
+
     # committed prefix 必须等于 batch continuous prefix。
     if not batch.continuous_prefix_lengths or int(batch.continuous_prefix_lengths[0]) != prefix_len:
         # 不一致说明 replay state 不是当前 batch prefix。
         raise ValueError("committed prefix state must match the batch continuous prefix length")
+
     # history_count 是 prefix 对应历史视觉 slot 数。
     history_count = int(continuous_prefix_history_lengths(batch)[0])
+
     # reusable state 只保存 cache 坐标和轨迹身份；完整 token/history 数据仍由 cycler 持有，避免逐步复制长前缀。
     return _QwenReusableContinuousPrefixState(
         committed_state=committed_state,
@@ -4101,9 +4028,16 @@ def configure_qwen_safe_boundary_capture(
 ) -> None:
     # ------------------------------- 清理上一次捕获状态 -------------------------------
 
+    # 重置本轮需要从 Suffix 捕获的 Token 数。
     cache.safe_commit_delta_tokens = 0
+
+    # 重置捕获来源为 Batch 第 0 行；存在边界时会在下方覆盖。
     cache.safe_commit_sample_index = 0
+
+    # 清空上轮已经完成捕获的 Full Attention 层索引。
     cache.safe_commit_captured_full_attention_layers.clear()
+
+    # 解除上轮 Linear Attention 边界状态槽引用。
     cache.safe_commit_linear_cache_store = None
 
     # 没有 safe boundary 时不配置捕获。
@@ -4123,6 +4057,7 @@ def configure_qwen_safe_boundary_capture(
     if cache.base_state is None:
         raise RuntimeError("safe boundary capture requires a committed base state")
 
+    # 选择当前 Base 状态槽之外的单行槽，避免捕获新边界时覆盖仍在读取的 Linear State。
     cache.safe_commit_linear_cache_store = cache.linear_cache_pool.boundary_store(
         cache.linear_cache_pool.state_store(cache.base_state.linear_cache_slot)
     )
@@ -4131,6 +4066,7 @@ def configure_qwen_safe_boundary_capture(
 def continuous_prefix_history_lengths(batch: GuiTextPairBatch) -> tuple[int, ...]:
     # batch_size 是输入行数 B。
     batch_size = int(batch.input_ids.shape[0])
+
     # 优先使用显式 prefix history 长度。
     if batch.continuous_prefix_history_lengths:
         # 长度必须每行一个。
@@ -4139,10 +4075,12 @@ def continuous_prefix_history_lengths(batch: GuiTextPairBatch) -> tuple[int, ...
             raise ValueError("continuous_prefix_history_lengths must have one entry per sample")
         # 返回 int tuple。
         return tuple(int(length) for length in batch.continuous_prefix_history_lengths)
+
     # 没有显式长度但有 history_clips 时，默认所有 history 都属于 prefix。
     if batch.history_clips is not None:
         # 返回每行相同的 history slot 数。
         return tuple(int(batch.history_clips.shape[1]) for _index in range(batch_size))
+
     # 无 history 时返回全 0。
     return tuple(0 for _index in range(batch_size))
 
@@ -4683,11 +4621,19 @@ class CpuResidentOptimizer:
         # params 是当前可训练参数名到 GPU 参数的映射。
         params = self.named_parameters()
         # grad_d2h 阶段把 GPU 梯度拷到 CPU。
-        with (profiler.stage("resident_optimizer.grad_d2h") if profiler is not None else nullcontext()):
+        with (
+                profiler.stage("train_step.resident_optimizer.grad_d2h")
+                if profiler is not None
+                else nullcontext()
+        ):
             # gradients 中每个张量形状与对应参数相同，实际 storage 来自复用的 CPU gradient_buffers。
             gradients = self.copy_gradients_to_cpu_buffers(params)
         # cpu_adam 阶段在 CPU 主参数和 m/v 上执行 AdamW。
-        with (profiler.stage("resident_optimizer.cpu_adam") if profiler is not None else nullcontext()):
+        with (
+                profiler.stage("train_step.resident_optimizer.cpu_adam")
+                if profiler is not None
+                else nullcontext()
+        ):
             self.last_update = self.cpu_optimizer.apply_bucketed_gradients_parallel(
                 gradients,
                 gradient_bucket_storages=self.gradient_bucket_storages,
@@ -4696,8 +4642,11 @@ class CpuResidentOptimizer:
         # 有梯度更新时，需要把 CPU 主参数重新装载回常驻模块。
         if gradients:
             # reload_h2d 阶段把更新后的主参数写回 GPU 参数。
-            with (profiler.stage(
-                    "resident_optimizer.reload_h2d") if profiler is not None else nullcontext()):
+            with (
+                    profiler.stage("train_step.resident_optimizer.reload_h2d")
+                    if profiler is not None
+                    else nullcontext()
+            ):
                 # 只回灌本轮实际有梯度的参数 bucket，避免无梯度视觉/LoRA bucket 做无效 cast 和 H2D。
                 self.load_updated_parameters_to_module(gradients.keys())
         # 返回本次更新摘要。
@@ -4980,8 +4929,8 @@ def qwen_train_step_once(
         batch: GuiTextPairBatch,
         resident_optimizer: CpuResidentOptimizer,
         all_layer_types: Sequence[str],
+        profiler: _TrainStepProfiler,
         cache_params: QwenContinuousCache | None = None,
-        profile_enabled: bool | None = None,
         reset_resident_gradients: bool = True,
         apply_resident_optimizer: bool = True,
         gradient_accumulation_scale: int = 1,
@@ -5031,13 +4980,8 @@ def qwen_train_step_once(
 
     # text_model 是 Qwen 语言主干。
     text_model = model.qwen.model.language_model
-    # profiler 控制本 step 的阶段耗时采样。
-    profiler = _TrainStepProfiler(
-        enabled=False if profile_enabled is None else bool(profile_enabled),
-        device=device,
-    )
     # batch_to_device 阶段只处理训练必需的一维/二维 token 张量。
-    with profiler.stage("batch_to_device"):
+    with profiler.stage("train_step.batch_to_device"):
         # input_ids 形状为 [B, T]。
         input_ids = cast(torch.LongTensor, batch.input_ids.to(device=device))
         # labels 形状为 [B, T]，非监督位置为 IGNORE_INDEX。
@@ -5054,7 +4998,7 @@ def qwen_train_step_once(
     # cache_position_offset 是当前 suffix 之前已经提交的逻辑 token 数。
     cache_position_offset = 0 if cache_params is None else int(cache_params.get_seq_length())
     # prepare_inputs_embeds 阶段把 token、当前图像和历史视觉压缩合成 Qwen 输入 embedding。
-    with profiler.stage("prepare_inputs_embeds"):
+    with profiler.stage("train_step.prepare_inputs_embeds"):
         # hidden_states 形状为 [B, T, hidden]；position_ids 是 Qwen 位置编码输入。
         hidden_states, position_ids = prepare_qwen_training_inputs(
             model,
@@ -5066,7 +5010,7 @@ def qwen_train_step_once(
             position_offset=cache_position_offset,
         )
     # position_embeddings 阶段生成每层复用的 RoPE 嵌入。
-    with profiler.stage("position_embeddings"):
+    with profiler.stage("train_step.position_embeddings"):
         # text_position_ids 形状为 [B, T]，rope_position_ids 是 Qwen MRoPE 需要的位置张量。
         text_position_ids, rope_position_ids = split_qwen_text_and_rope_position_ids(
             position_ids=position_ids,
@@ -5097,7 +5041,7 @@ def qwen_train_step_once(
     # ------------------------------- 执行冻结主干与 LoRA 前向 -------------------------------
 
     # backbone_forward 阶段运行完整冻结主干，并让 LoRA/非主干保留梯度路径。
-    with profiler.stage("backbone_forward"):
+    with profiler.stage("train_step.backbone_forward"):
         # hidden_states 形状保持 [B, T, hidden]，主干 base 不更新但参与反向传播。
         hidden_states = run_qwen_checkpointed_chunks(
             manager=manager,
@@ -5109,7 +5053,7 @@ def qwen_train_step_once(
             position_embeddings=position_embeddings,
             cache_params=training_cache_params,
             profiler=profiler,
-            profile_scope="backbone",
+            profile_scope="train_step.backbone",
         )
 
     # ------------------------------- 只在监督 Token 上计算 Loss -------------------------------
@@ -5117,7 +5061,7 @@ def qwen_train_step_once(
     # has_supervised_labels 表示至少有一个 token 参与 loss。
     has_supervised_labels = supervised_token_count > 0
     # loss_forward 阶段只在监督 token 上计算 causal LM loss。
-    with profiler.stage("loss_forward"):
+    with profiler.stage("train_step.loss_forward"):
         # 有监督标签才需要 norm + lm_head。
         if has_supervised_labels:
             # text_model.norm 输入输出都是 [B, T, hidden]。
@@ -5135,7 +5079,7 @@ def qwen_train_step_once(
             loss = hidden_states.new_zeros(())
 
     # loss_to_cpu 只同步一次：既用于更新前的有限性校验，也直接复用为 metrics 标量。
-    with profiler.stage("loss_to_cpu"):
+    with profiler.stage("train_step.loss_to_cpu"):
         loss_value = float(loss.detach().cpu()) if has_supervised_labels else 0.0
     if not (-float("inf") < loss_value < float("inf")):
         raise RuntimeError(f"Non-finite Qwen training loss: {loss_value}")
@@ -5145,7 +5089,7 @@ def qwen_train_step_once(
     # 有监督 token 时才执行 backward 和优化器更新。
     if has_supervised_labels:
         # backward 阶段从 loss 回传到训练窗口参数和可训练视觉模块。
-        with profiler.stage("backward"):
+        with profiler.stage("train_step.backward"):
             # 当前 loss 是本批监督 token 均值；乘以 token 占比后，多批累计严格等价于全窗口 token 均值。
             if accumulation_supervised_tokens <= 0:
                 raise RuntimeError("supervised batch requires a positive accumulation token count")
@@ -5165,7 +5109,7 @@ def qwen_train_step_once(
     # ------------------------------- 提前释放前向与反向激活 -------------------------------
 
     # backward 后立刻释放激活图和大张量引用，避免 CPU AdamW 执行期间继续占用整步激活显存。
-    with profiler.stage("release_activations"):
+    with profiler.stage("train_step.release_activations"):
         del loss
         del hidden_states
         del position_embeddings
@@ -5194,7 +5138,7 @@ def qwen_train_step_once(
         # 存在任意累计梯度时执行一次参数更新。
         if resident_gradients:
             # 有限性校验在 GPU 上聚合完成，只在每个累积窗口末尾同步一次，避免坏梯度污染 CPU 主参数和检查点。
-            with profiler.stage("resident_gradient_finite_check"):
+            with profiler.stage("train_step.resident_gradient_finite_check"):
                 try:
                     torch.nn.utils.get_total_norm(
                         resident_gradients,
@@ -5208,7 +5152,7 @@ def qwen_train_step_once(
                     ) from error
 
             # resident_optimizer 阶段执行梯度 D2H、CPU AdamW 和 H2D reload。
-            with profiler.stage("resident_optimizer"):
+            with profiler.stage("train_step.resident_optimizer"):
                 resident_optimizer.step(
                     profiler=profiler if profiler.enabled else None,
                     # resident_gradient_finite_check 已在 D2H 前覆盖本窗口全部设备梯度。
@@ -5233,11 +5177,10 @@ def qwen_train_step_once(
     # ------------------------------- 归还本 Step 参数 Slot 并返回指标 -------------------------------
 
     # 当前 Step 完成后只归还全局 Bucket Slot；永久 Module Hook 与固定 Ring 保持到 Runtime close。
-    with profiler.stage("manager_reset"):
+    with profiler.stage("train_step.manager_reset"):
         manager.reset_execution_state()
-    # profile_metrics 是可写入 metrics.jsonl 的阶段耗时字典。
-    profile_metrics = profiler.to_metrics()
-    # 返回本 step 的 loss、更新统计、batch 形状和 profile。
+
+    # 返回本 step 的 loss、更新统计和 batch 形状；Profile 由调用方持有的同一对象统一输出。
     return _QwenTrainStepInternalResult(
         loss=loss_value,
         resident_update_params=resident_update_params,
@@ -5250,7 +5193,6 @@ def qwen_train_step_once(
         gradient_accumulation_scale=accumulation_scale,
         supervised_token_count=supervised_token_count,
         gradient_accumulation_supervised_tokens=accumulation_supervised_tokens,
-        profile=profile_metrics,
     )
 
 

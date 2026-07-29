@@ -639,7 +639,7 @@ def test_cuda_memory_sample_interval_defaults_to_100ms(monkeypatch):
   assert training_mod.cuda_process_memory_sample_interval_seconds() == pytest.approx(0.025)
 
 
-def test_cuda_process_memory_sampler_stop_does_not_wait_forever_for_driver_query():
+def test_train_step_profiler_does_not_wait_forever_for_process_memory_query():
   class StuckThread:
     def __init__(self):
       self.join_timeout: float | None = None
@@ -650,18 +650,19 @@ def test_cuda_process_memory_sampler_stop_does_not_wait_forever_for_driver_query
     def is_alive(self):
       return True
 
-  sampler = training_mod._CudaProcessMemorySampler(
-    torch.device("cuda"),
-    interval_seconds=0.01,
+  profiler = training_mod._TrainStepProfiler(
+    enabled=True,
+    device=torch.device("cuda"),
   )
   stuck_thread = StuckThread()
-  sampler._started = True
-  sampler._thread = stuck_thread
+  profiler._process_memory_started = True
+  profiler._process_memory_interval_seconds = 0.01
+  profiler._process_memory_thread = stuck_thread
 
-  with pytest.raises(RuntimeError, match="did not stop within"):
-    sampler.stop()
+  profiler.stop_process_memory_sampling()
 
   assert stuck_thread.join_timeout == pytest.approx(1.0)
+  assert profiler._process_memory_stopped is True
 
 
 def test_boundary_gated_delta_state_matches_token_recurrence():
@@ -3146,6 +3147,10 @@ def test_qwen_train_step_rejects_supervised_window_without_resident_gradients(mo
       batch=batch,
       resident_optimizer=FakeOptimizer(),
       all_layer_types=("linear_attention",),
+      profiler=training_mod._TrainStepProfiler(
+        enabled=False,
+        device=torch.device("cpu"),
+      ),
       gradient_accumulation_supervised_tokens=1,
     )
 
@@ -3221,6 +3226,10 @@ def test_qwen_train_step_rejects_nonfinite_resident_gradients_before_optimizer(m
       batch=batch,
       resident_optimizer=optimizer,
       all_layer_types=("linear_attention",),
+      profiler=training_mod._TrainStepProfiler(
+        enabled=False,
+        device=torch.device("cpu"),
+      ),
       gradient_accumulation_supervised_tokens=1,
     )
 
@@ -3634,18 +3643,11 @@ def test_qwen_train_loop_writes_profile_metrics_when_enabled(monkeypatch, tmp_pa
 
   def fake_train_step(**kwargs):
     assert "cpu_optimizer" not in kwargs
-    profile_enabled = bool(kwargs.get("profile_enabled"))
+    profiler = kwargs["profiler"]
+    profile_enabled = bool(profiler.enabled)
     profile_enabled_values.append(profile_enabled)
-    profile = (
-      {
-        "enabled": True,
-        "stage_seconds": {"fake_compute": 1.25},
-        "stage_cuda_allocated_bytes": {},
-        "stage_cuda_peak_allocated_bytes": {},
-      }
-      if profile_enabled
-      else {}
-    )
+    if profile_enabled:
+      profiler.stage_seconds["train_step.fake_compute"] = 1.25
     return _QwenTrainStepInternalResult(
       loss=1.0,
       resident_update_params=0,
@@ -3653,7 +3655,6 @@ def test_qwen_train_loop_writes_profile_metrics_when_enabled(monkeypatch, tmp_pa
       resident_optimizer_state_numel=0,
       seq_len=2,
       batch_size=1,
-      profile=profile,
     )
 
   monkeypatch.setattr(training_mod.GuiVLAModel, "from_config_on_meta", staticmethod(fake_from_config_on_meta))

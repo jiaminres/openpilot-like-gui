@@ -4,7 +4,6 @@ import threading
 from dataclasses import dataclass
 from enum import Enum
 from queue import Empty, Queue
-from typing import Protocol
 
 import torch
 from torch import nn
@@ -13,14 +12,6 @@ from guipilot.training.parameter_store import (
     CpuMasterParameterStore,
     ParameterBucketTensorSpec,
 )
-
-
-class ReadyEvent(Protocol):
-    """统一 CPU 同步事件和 CUDA 异步事件的最小等待接口。"""
-
-    def wait(self) -> None:
-        # 等待异步传输或同步 CPU 操作完成。
-        ...
 
 
 class LayerSlotStatus(str, Enum):
@@ -134,6 +125,14 @@ class CudaReadyEvent:
     def wait_on_stream(self, stream: torch.cuda.Stream) -> None:
         # 只把依赖插入计算 stream，不阻塞 Python 主线程，后续 kernel 会在 H2D 完成后自动执行。
         stream.wait_event(self._event)
+
+    def is_complete(self) -> bool:
+        # query 只读取 Event 状态，不同步 CUDA Stream 或阻塞 Python 主线程。
+        return bool(self._event.query())
+
+
+# ReadyEvent 是传输结果实际可能持有的两种完成事件。
+ReadyEvent = CpuReadyEvent | CudaReadyEvent
 
 
 class LayerParameterSlotPool:
@@ -357,10 +356,10 @@ class LayerParameterTransferPool:
     ) -> None:
         # ------------------------------- 校验 Slot 几何与目标设备 -------------------------------
 
-        # pool 使用两侧对称 ring：
+        # pool 使用两个容量相同、但编号独立分配的 ring：
         # CPU pinned staging  [slot 0 | slot 1 | ... | slot N-1]
         # GPU parameter ring  [slot 0 | slot 1 | ... | slot N-1]
-        # 两侧 slot 数量和单槽字节宽度完全一致，bucket 在同编号 staging/GPU slot 之间执行整段 H2D。
+        # 两侧 slot 数量和单槽字节宽度一致；一次传输可占用不同编号的 CPU/GPU Slot。
 
         # max_bucket_bytes 是单个参数 bucket slot 的最大字节容量。
         if max_bucket_bytes <= 0:
@@ -437,12 +436,15 @@ class LayerParameterTransferPool:
                 # 放入可用队列。
                 self._empty_staging_slots.put(staging_slot_id)
 
-        # _active_staging_keys 记录仍被异步 H2D event 占用的 staging slot。
-        # key 由 GPU slot、staging slot 和 ReadyEvent 身份组成，用于 completion callback 精确释放当前传输。
-        self._active_staging_keys: set[tuple[int, int, int]] = set()
+        # _active_staging_transfers 按提交顺序保存仍被异步 H2D Event 占用的 Staging Slot。
+        # value 保留 Event 引用，使后续 acquire 可以先非阻塞回收已完成 Slot；只有 Ring 用尽时才等待最早 Event。
+        self._active_staging_transfers: dict[
+            tuple[int, int, int],
+            CudaReadyEvent,
+        ] = {}
 
         # _staging_lock 保护 active staging 集合。
-        # H2D completion 可能从后台 callback 进入，因此不能依赖训练主线程串行访问。
+        # 传输提交、计算前查询回收和 Ring 满载等待可能来自不同调度线程。
         self._staging_lock = threading.Lock()
 
         # ------------------------------- 初始化 GPU Slot 复用同步 -------------------------------
@@ -658,27 +660,27 @@ class LayerParameterTransferPool:
             owner._parameters[parameter_name] = replacement
 
     def wait_ready(self, result: LayerParameterTransferResult) -> None:
-        # ------------------------------- Direct Pinned H2D 路径 -------------------------------
+        # ------------------------------- CUDA Stream 依赖路径 -------------------------------
 
-        # 直接 pinned H2D 不占 staging；把 event 依赖插入当前计算 stream 即可，无需阻塞训练主线程。
+        # Direct Pinned 和 Staging H2D 都只需让当前计算 Stream 等待 Copy Event。
+        # Staging Slot 的 CPU 生命周期由后续非阻塞回收处理，不应迫使训练主线程在这里同步。
         if (
                 self.device.type == "cuda"
-                and result.staging_slot_id is None
                 and isinstance(result.ready_event, CudaReadyEvent)
         ):
             # 当前计算 Stream 后续读取 Parameter View 前会先等待 H2D Event。
             result.ready_event.wait_on_stream(torch.cuda.current_stream(self.device))
 
-            # Stream 依赖已经建立，Python 线程可以立即继续调度。
+            # 顺便归还此前已经完成的 Staging Slot；query 不会同步设备。
+            self._reclaim_completed_staging_slots()
+
+            # Stream 依赖已经建立，Python 线程可以立即继续提交后续工作。
             return
 
-        # ------------------------------- Staging 或 CPU 同步路径 -------------------------------
+        # ------------------------------- CPU 同步路径 -------------------------------
 
-        # staging 源在 H2D 完成前不能被覆盖，因此该路径等待完成后再归还 staging slot。
+        # CPU Copy 在 load_bucket 返回前已经完成，统一事件通常会立即返回。
         result.ready_event.wait()
-
-        # Copy 完成后释放本次结果持有的 Pinned Staging Slot。
-        self._release_result_staging_slot(result)
 
     def release_loaded_slot(
             self,
@@ -929,48 +931,48 @@ class LayerParameterTransferPool:
             # 调用方要求 staging 但未配置 buffer。
             raise RuntimeError("H2D staging buffer is not configured")
 
+        # ------------------------------- 回收已完成传输 -------------------------------
+
+        # 先通过 CUDA Event query 非阻塞回收所有已完成 DMA 的 Slot。
+        self._reclaim_completed_staging_slots()
+
         # ------------------------------- 取得空闲 Staging Slot -------------------------------
 
-        # 从 staging ring 获取一个空 slot。
-        try:
-            # 根据 block 决定等待或立即失败。
-            return self._empty_staging_slots.get(block=block)
-        except Empty as exc:
-            # staging ring 无空位时 Queue 抛 Empty。
-            # 转成 RuntimeError，说明 H2D staging 背压耗尽。
-            raise RuntimeError("No reusable H2D staging slots available") from exc
+        while True:
+            try:
+                # 先尝试立即取得空位；Ring 尚有容量时不会等待任何 H2D。
+                return self._empty_staging_slots.get_nowait()
+            except Empty as exc:
+                if not block:
+                    raise RuntimeError(
+                        "No reusable H2D staging slots available"
+                    ) from exc
+
+            # Ring 全部仍被 DMA 占用时才等待最早提交的 Event，形成必要的 Staging 背压。
+            oldest_transfer = self._oldest_active_staging_transfer()
+
+            if oldest_transfer is None:
+                raise RuntimeError(
+                    "H2D staging ring is empty without an active transfer"
+                )
+
+            key, ready_event = oldest_transfer
+            ready_event.wait()
+            self._release_registered_staging_transfer(key)
 
     def _register_staging_slot(
             self,
             slot_id: int,
             staging_slot_id: int,
-            ready_event: ReadyEvent,
+            ready_event: CudaReadyEvent,
     ) -> None:
         # key 绑定 Parameter Slot、Staging Slot 和本代 ReadyEvent。
         key = (slot_id, staging_slot_id, id(ready_event))
 
         # 登记 active staging slot 需要持锁。
         with self._staging_lock:
-            # key 包含参数 slot、staging slot 和 event id，避免错误释放新一轮事件。
-            self._active_staging_keys.add(key)
-
-    def _release_result_staging_slot(
-            self, result: LayerParameterTransferResult
-    ) -> None:
-        # direct H2D 没有 staging slot。
-        if result.staging_slot_id is None:
-            # 无需释放。
-            return
-
-        # 根据传输结果携带的三元身份精确释放本代 Staging Slot。
-        self._release_registered_staging_slot(
-            # Parameter Slot ID 区分并行占用的不同参数槽。
-            result.slot.slot_id,
-            # Staging Slot ID 指向要归还的 Pinned Ring 槽位。
-            result.staging_slot_id,
-            # ReadyEvent 身份防止旧结果释放已经复用后的新一代槽位。
-            result.ready_event,
-        )
+            # dict 保持提交顺序；Ring 耗尽时据此只等待最早在途 Copy。
+            self._active_staging_transfers[key] = ready_event
 
     def _release_registered_staging_slot(
             self,
@@ -983,19 +985,54 @@ class LayerParameterTransferPool:
         # key 必须和 register 时一致。
         key = (slot_id, staging_slot_id, id(ready_event))
 
-        # 修改 active set 需要持锁。
+        # 只有登记时的同一 Event 才能释放本代 Staging Slot。
         with self._staging_lock:
-            # 如果 key 已被释放或不存在，直接返回。
-            if key not in self._active_staging_keys:
-                # 防止重复 release。
+            registered_event = self._active_staging_transfers.get(key)
+
+            if registered_event is not ready_event:
                 return
 
-            # 移除 active key。
-            self._active_staging_keys.remove(key)
+        self._release_registered_staging_transfer(key)
 
-        # ------------------------------- 归还 Staging Slot -------------------------------
+    def _reclaim_completed_staging_slots(self) -> None:
+        # ------------------------------- 查询已完成 CUDA Event -------------------------------
 
-        # 将 staging slot 放回空闲队列。
+        # 复制快照后在锁外调用 CUDA Event query，缩短并发注册/释放的锁持有时间。
+        with self._staging_lock:
+            active_transfers = tuple(self._active_staging_transfers.items())
+
+        completed_keys = tuple(
+            key
+            for key, ready_event in active_transfers
+            if ready_event.is_complete()
+        )
+
+        # ------------------------------- 归还对应 Staging Slot -------------------------------
+
+        for key in completed_keys:
+            self._release_registered_staging_transfer(key)
+
+    def _oldest_active_staging_transfer(
+            self,
+    ) -> tuple[tuple[int, int, int], CudaReadyEvent] | None:
+        # dict 保留提交顺序，第一个元素就是最早可能完成并解除背压的传输。
+        with self._staging_lock:
+            return next(iter(self._active_staging_transfers.items()), None)
+
+    def _release_registered_staging_transfer(
+            self,
+            key: tuple[int, int, int],
+    ) -> None:
+        # key=(parameter_slot_id, staging_slot_id, event_id)；这里只需要中间的 Staging Slot ID。
+        staging_slot_id = int(key[1])
+
+        # 先原子移除所有权，防止 wait_ready、acquire 和异常清理重复归还同一 Slot。
+        with self._staging_lock:
+            ready_event = self._active_staging_transfers.pop(key, None)
+
+        if ready_event is None:
+            return
+
         self._release_staging_slot(staging_slot_id)
 
     def _abort_failed_transfer(
@@ -1094,10 +1131,18 @@ class LayerParameterTransferPool:
 
         # ------------------------------- 解除全部 Storage 强引用 -------------------------------
 
-        # H2D 已同步，active staging 标记不再代表在途 DMA。
+        # H2D 已同步，所有 active staging 记录都可以直接归还。
         with self._staging_lock:
-            # 清空所有已结束传输的 Staging 所有权记录。
-            self._active_staging_keys.clear()
+            # 先取得全部 Slot ID，再清空所有权表，防止后续重复归还。
+            active_staging_slot_ids = tuple(
+                int(key[1])
+                for key in self._active_staging_transfers
+            )
+            self._active_staging_transfers.clear()
+
+        # 将已停稳 DMA 的 Staging Slot 归还队列，保持关闭前状态机完整。
+        for staging_slot_id in active_staging_slot_ids:
+            self._release_staging_slot(staging_slot_id)
 
         # 解除 GPU Slot Ring、参数 view 和 pinned staging 强引用。
         self._slot_specs.clear()

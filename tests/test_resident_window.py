@@ -465,29 +465,6 @@ def test_global_parameter_manager_retains_recompute_buckets_until_backward():
   manager.close()
 
 
-def test_global_parameter_manager_retains_manual_parameter_use_until_input_backward():
-  _source, target, _store, transfer_pool, manager = make_global_parameter_manager()
-  for parameter in target.parameters():
-    parameter.requires_grad_(False)
-
-  first = target.model.language_model.layers[0].first
-  value = torch.eye(2, requires_grad=True)
-  with manager.parameter_execution((0,), retain_for_backward=True) as execution:
-    execution.ensure_module(first)
-    execution.defer_modules_until_tensor_backward((first,), value)
-    output = value @ first.weight
-
-  assert transfer_pool.free_parameter_slots == 1
-  assert not first.weight.is_meta
-
-  output.sum().backward()
-
-  assert value.grad is not None
-  assert transfer_pool.free_parameter_slots == 2
-  assert all(parameter.is_meta for parameter in target.parameters())
-  manager.close()
-
-
 def test_global_parameter_manager_prefetches_next_backward_segment_into_released_slots():
   _source, target, store, transfer_pool, manager = make_global_parameter_manager(
     layer_count=2,

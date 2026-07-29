@@ -222,17 +222,13 @@ class ParameterBucketResidentManager:
         # Pending 和 Ready 传输都已经占用固定 Slot，不能再次提交同一 Bucket。
         return int(bucket_index) in self._submitted_transfers_by_bucket
 
-    def bucket_indices_for_module(self, module: nn.Module) -> tuple[int, ...]:
-        # 返回 Module 直接持有的冻结参数所属 Bucket；无受管参数时返回空 tuple。
-        return self._bucket_indices_by_module_id.get(id(module), ())
-
     def parameter_execution(
             self,
             layer_indices: Iterable[int],
             *,
             retain_for_backward: bool,
             prefetch_layer_indices: Iterable[int] = (),
-    ) -> "ParameterBucketExecution":
+    ) -> ParameterBucketExecution:
         # 执行域不拥有参数 Storage，只描述本次真实计算和下一反向段的预取顺序。
         return ParameterBucketExecution(
             self,
@@ -241,8 +237,8 @@ class ParameterBucketResidentManager:
             prefetch_layer_indices=tuple(int(index) for index in prefetch_layer_indices),
         )
 
-    def current_execution(self) -> "ParameterBucketExecution":
-        # 手写 Qwen 算子直接访问参数时，通过当前执行域等待对应 Bucket。
+    def current_execution(self) -> ParameterBucketExecution:
+        # 永久 Module Hook 通过当前执行域加载并等待当前叶子模块的参数 Bucket。
         execution = self._active_forward_execution
 
         if execution is None:
@@ -473,7 +469,7 @@ class ParameterBucketResidentManager:
 
     # ------------------------------- 执行域生命周期 -------------------------------
 
-    def enter_execution(self, execution: "ParameterBucketExecution") -> None:
+    def enter_execution(self, execution: ParameterBucketExecution) -> None:
         # ------------------------------- 校验执行域互斥状态 -------------------------------
 
         # 已关闭 Manager 不允许再绑定参数或创建执行状态。
@@ -504,7 +500,7 @@ class ParameterBucketResidentManager:
         # 利用当前空闲 Slot 提前提交执行链开头的 H2D。
         execution._prefetch_until_full()
 
-    def exit_execution(self, execution: "ParameterBucketExecution") -> None:
+    def exit_execution(self, execution: ParameterBucketExecution) -> None:
         # ------------------------------- 关闭活动 Forward 域 -------------------------------
 
         # close 必须严格对应当前活动的 Forward 执行域。
@@ -538,7 +534,7 @@ class ParameterBucketResidentManager:
         # 若不存在待反向 use，则立即从 Manager 执行索引中移除。
         execution._finalize_if_complete()
 
-    def finish_execution(self, execution: "ParameterBucketExecution") -> None:
+    def finish_execution(self, execution: ParameterBucketExecution) -> None:
         # execution_id 必须仍指向当前对象，防止错误对象移除同编号的活动执行域。
         registered_execution = self._executions.get(execution.execution_id)
 
@@ -842,7 +838,7 @@ class ParameterBucketExecution:
         # _pending_bucket_use_count 汇总每个主 Bucket 仍被多少个待完成 Module Backward 引用。
         self._pending_bucket_use_count: dict[int, int] = {}
 
-        # _next_use_id 为每次 Module 或手写参数使用生成执行域内唯一 ID。
+        # _next_use_id 为每次叶子 Module 参数使用生成执行域内唯一 ID。
         self._next_use_id = 0
 
         # ------------------------------- 初始化执行域生命周期标记 -------------------------------
@@ -859,7 +855,7 @@ class ParameterBucketExecution:
         # _finalized 标记执行域已从 Manager 全局索引移除或被异常取消。
         self._finalized = False
 
-    def __enter__(self) -> "ParameterBucketExecution":
+    def __enter__(self) -> ParameterBucketExecution:
         # ------------------------------- 校验并进入 Manager -------------------------------
 
         # 执行域对象只能进入一次，避免复用旧游标和引用计数。
@@ -938,17 +934,6 @@ class ParameterBucketExecution:
 
         # 交给 Manager 清除当前活动域并处理主 Bucket 生命周期。
         self.manager.exit_execution(self)
-
-    def ensure_module(self, module: nn.Module) -> None:
-        # ------------------------------- 解析并保证 Module 参数 -------------------------------
-
-        # bucket_indices 是该 Module 直接持有冻结参数覆盖的全局 Bucket。
-        bucket_indices = self.manager.bucket_indices_for_module(module)
-
-        # 不含冻结参数的 Module 不需要触发参数传输。
-        if bucket_indices:
-            # 对手写调用路径执行与永久 Forward Pre-Hook 相同的 Ready 保证。
-            self.ensure_buckets(bucket_indices)
 
     def ensure_buckets(self, bucket_indices: Iterable[int]) -> None:
         # ------------------------------- 标准化并校验真实 Bucket 请求 -------------------------------
@@ -1046,63 +1031,6 @@ class ParameterBucketExecution:
 
         # 真实请求满足后，用剩余 Slot 继续推进主链或下一反向段预取。
         self._prefetch_until_full()
-
-    def defer_modules_until_tensor_backward(
-            self,
-            modules: Iterable[nn.Module],
-            input_tensor: torch.Tensor,
-    ) -> None:
-        """保留绕过 ``Module.forward`` 直接读取的参数，直到输入梯度生成。"""
-
-        # ------------------------------- 校验手写反向信号条件 -------------------------------
-
-        # Detached Forward 或关闭梯度时不会发生需要参数的 Backward。
-        if not self.retain_for_backward or not torch.is_grad_enabled():
-            return
-
-        # input_tensor 必须进入 Autograd 图，才能提供可靠的反向完成信号。
-        if not input_tensor.requires_grad:
-            # 没有梯度 Hook 时无法判断手写参数运算何时结束。
-            raise RuntimeError("manual module parameter lifetime requires a grad-enabled input tensor")
-
-        # ------------------------------- 合并手写访问参数 Bucket -------------------------------
-
-        # bucket_indices 合并所有手写访问 Module 的冻结参数 Bucket，并保持首次出现顺序。
-        bucket_indices = tuple(dict.fromkeys(
-            bucket_index
-            for module in modules
-            for bucket_index in self.manager.bucket_indices_for_module(module)
-        ))
-
-        # 所给 Module 都不含受管冻结参数时无需登记生命周期。
-        if not bucket_indices:
-            return
-
-        # ------------------------------- 登记一次性 Tensor Backward Hook -------------------------------
-
-        # use_id 把这组手写参数引用加入执行域的待反向计数。
-        use_id = self._register_backward_use(bucket_indices)
-
-        # completed 防止 Tensor Hook 在异常或复杂图中重复完成同一 use。
-        completed = False
-
-        def release_after_input_backward(gradient: torch.Tensor) -> torch.Tensor:
-            # 修改闭包中的一次性完成标记。
-            nonlocal completed
-
-            # 首次收到输入梯度时说明手写参数运算已经完成反向。
-            if not completed:
-                # 先提交完成标记，避免释放过程重入。
-                completed = True
-
-                # 递减 Bucket 引用并归还计数降为零的 Slot。
-                self._complete_backward_use(use_id)
-
-            # Hook 不修改实际输入梯度。
-            return gradient
-
-        # 这是当前 autograd 图的完成信号，不会重复挂载到模型 Module 上。
-        input_tensor.register_hook(release_after_input_backward)
 
     def _register_backward_use(self, bucket_indices: tuple[int, ...]) -> int:
         # ------------------------------- 创建 Backward Use 记录 -------------------------------

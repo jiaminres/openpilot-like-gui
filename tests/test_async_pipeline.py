@@ -1,9 +1,15 @@
 import pytest
 import torch
 from torch import nn
+from queue import Queue
 
 from guipilot.training import CpuMasterParameterStore, LayerParameterTransferPool
-from guipilot.training.async_pipeline import CudaReadyEvent, LayerSlotStatus
+from guipilot.training.async_pipeline import (
+  CudaReadyEvent,
+  LayerParameterSlot,
+  LayerParameterTransferResult,
+  LayerSlotStatus,
+)
 
 
 class FakeLanguageModel(nn.Module):
@@ -45,6 +51,15 @@ class FailOnceReadyEvent:
 class FakeCudaEvent:
   def __init__(self):
     self.waiting_streams = []
+    self.completed = False
+    self.synchronize_count = 0
+
+  def query(self):
+    return self.completed
+
+  def synchronize(self):
+    self.synchronize_count += 1
+    self.completed = True
 
 
 class FakeCudaStream:
@@ -101,7 +116,7 @@ def test_parameter_transfer_pool_loads_contiguous_bucket_and_binds_views():
   assert parameter.detach().data_ptr() == slot_view.data_ptr()
 
 
-def test_parameter_transfer_pool_uses_contiguous_device_slot_ring():
+def test_parameter_transfer_pool_uses_independent_device_slot_storages():
   pool = LayerParameterTransferPool(
     FakeWrappedQwen(),
     bucket_slot_count=2,
@@ -111,7 +126,9 @@ def test_parameter_transfer_pool_uses_contiguous_device_slot_ring():
 
   first, second = pool._slot_storage
 
-  assert second.data_ptr() - first.data_ptr() == 64
+  assert first.numel() == second.numel() == 64
+  assert first.untyped_storage().data_ptr() != second.untyped_storage().data_ptr()
+  pool.close()
 
 
 def test_parameter_transfer_pool_rejects_bucket_larger_than_slot():
@@ -171,6 +188,86 @@ def test_cuda_parameter_slot_reuse_wait_is_enqueued_on_h2d_stream_without_cpu_sy
 
   assert fake_stream.waited_events == [fake_event]
   assert pool._slot_reuse_events == {}
+
+
+def test_staging_wait_ready_only_enqueues_compute_stream_dependency(monkeypatch):
+  pool = LayerParameterTransferPool(
+    FakeWrappedQwen(),
+    bucket_slot_count=1,
+    max_bucket_bytes=64,
+    device="cpu",
+  )
+  fake_stream = FakeCudaStream()
+  fake_event = FakeCudaEvent()
+  ready_event = CudaReadyEvent(fake_event)
+  result = LayerParameterTransferResult(
+    slot=LayerParameterSlot(
+      slot_id=0,
+      bucket_index=0,
+      status=LayerSlotStatus.READY,
+    ),
+    names=(),
+    specs=(),
+    bytes_used=0,
+    staged_tensor_count=1,
+    direct_tensor_count=0,
+    ready_event=ready_event,
+    bucket_index=0,
+    staging_slot_id=0,
+  )
+
+  pool.device = torch.device("cuda")
+  monkeypatch.setattr(torch.cuda, "current_stream", lambda _device: fake_stream)
+
+  pool.wait_ready(result)
+
+  assert fake_stream.waited_events == [fake_event]
+  assert fake_event.synchronize_count == 0
+
+
+def test_staging_acquire_uses_free_slot_without_waiting_for_active_dma():
+  pool = LayerParameterTransferPool(
+    FakeWrappedQwen(),
+    bucket_slot_count=2,
+    max_bucket_bytes=64,
+    device="cpu",
+  )
+  active_event = FakeCudaEvent()
+  active_ready_event = CudaReadyEvent(active_event)
+
+  # 该测试只验证 Staging 调度状态机，不申请 CUDA/Pinned Tensor。
+  pool.staging_buffer = object()
+  pool._empty_staging_slots = Queue(maxsize=2)
+  pool._empty_staging_slots.put(1)
+  pool._register_staging_slot(0, 0, active_ready_event)
+
+  acquired_slot = pool._acquire_staging_slot(block=True)
+
+  assert acquired_slot == 1
+  assert active_event.synchronize_count == 0
+
+
+def test_staging_acquire_waits_for_oldest_dma_only_when_ring_is_full():
+  pool = LayerParameterTransferPool(
+    FakeWrappedQwen(),
+    bucket_slot_count=2,
+    max_bucket_bytes=64,
+    device="cpu",
+  )
+  first_event = FakeCudaEvent()
+  second_event = FakeCudaEvent()
+
+  # 两个 Staging Slot 都在途，下一次阻塞申请只能等待最早提交的 Event。
+  pool.staging_buffer = object()
+  pool._empty_staging_slots = Queue(maxsize=2)
+  pool._register_staging_slot(0, 0, CudaReadyEvent(first_event))
+  pool._register_staging_slot(1, 1, CudaReadyEvent(second_event))
+
+  acquired_slot = pool._acquire_staging_slot(block=True)
+
+  assert acquired_slot == 0
+  assert first_event.synchronize_count == 1
+  assert second_event.synchronize_count == 0
 
 
 def test_parameter_transfer_pool_retains_reuse_dependency_when_wait_fails():

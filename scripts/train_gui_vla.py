@@ -22,7 +22,15 @@ warnings.filterwarnings(
   module=r"triton\.language\.core",
 )
 
-from guipilot.training.cli import main
+# 永久 Full Backward Hook 在输入无需梯度时会由 PyTorch 按输出梯度触发；这是参数生命周期设计的预期路径。
+# 只过滤这条固定提示，避免每层、每步重复写日志，其他 Autograd Warning 仍正常显示。
+warnings.filterwarnings(
+  "ignore",
+  message=r"Full backward hook is firing when gradients are computed with respect to module outputs.*",
+  category=UserWarning,
+)
+
+from guipilot.training.cli import main  # noqa: E402
 
 
 if __name__ == "__main__":

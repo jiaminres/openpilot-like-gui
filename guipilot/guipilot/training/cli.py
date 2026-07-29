@@ -10,7 +10,8 @@ import shutil
 import sys
 import time
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
+from collections.abc import Iterator
 
 import torch
 
@@ -366,13 +367,12 @@ def _production_training_output_lock(output_dir: str | Path) -> Iterator[Path]:
             existing_pid = int(existing.get("pid", -1)) if existing else -1
             # 活进程仍持有锁时禁止同目录并发训练。
             if existing_pid > 0 and _process_exists(existing_pid):
-                raise RuntimeError(f"training output directory is already locked by pid {existing_pid}: {lock_path}")
-            try:
-                # 死进程残留锁可以删除，随后重试创建。
+                raise RuntimeError(
+                    f"training output directory is already locked by pid {existing_pid}: {lock_path}"
+                ) from None
+            # 死进程残留锁可以删除；另一个进程已经删除时继续重试即可。
+            with contextlib.suppress(FileNotFoundError):
                 lock_path.unlink()
-            except FileNotFoundError:
-                # 另一个进程刚删除锁时继续循环重试即可。
-                pass
     try:
         # 把锁文件路径交给调用方，训练在 with 块内执行。
         yield lock_path
@@ -381,12 +381,9 @@ def _production_training_output_lock(output_dir: str | Path) -> Iterator[Path]:
         existing = _read_training_lock_payload(lock_path)
         # 只有锁仍属于当前进程时才负责删除。
         if existing is not None and int(existing.get("pid", -1)) == os.getpid():
-            try:
-                # 正常释放训练输出目录锁。
+            # 锁已被外部清理时也视为释放完成。
+            with contextlib.suppress(FileNotFoundError):
                 lock_path.unlink()
-            except FileNotFoundError:
-                # 锁已经被外部清理时无需额外处理。
-                pass
 
 
 def _read_training_lock_payload(path: Path) -> dict[str, Any] | None:

@@ -11,7 +11,7 @@ from pathlib import Path
 # SimpleNamespace 用于返回近似 HuggingFace output 的轻量对象。
 from types import SimpleNamespace
 # Any 用于兼容 HuggingFace 模型透传参数和返回值。
-from typing import Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, cast
 
 # torch 提供张量、损失函数和 dtype/device 能力。
 import torch
@@ -44,14 +44,17 @@ from guipilot.models.qwen3_5_moe_runtime import (
     require_qwen3_5_moe_runtime,
 )
 
+if TYPE_CHECKING:
+    from transformers.cache_utils import DynamicCache
+
+    from guipilot.training.continuous_batch import QwenContinuousCache
+    from guipilot.training.qwen_lora_resident_training import (
+        QwenReadOnlyTrainingCache,
+    )
+    from guipilot.training.resident_window import LayerWindowResidentManager
+
 # 默认路径指向人工下载的 Qwen3.6-35B-A3B 本地模型目录，避免训练时依赖网络。
 DEFAULT_QWEN36_LOCAL_PATH = Path.home() / ".cache" / "huggingface" / "manual_models" / "Qwen3.6-35B-A3B"
-
-
-class QwenResidentController(Protocol):
-    def ensure_layer_resident(self, layer_index: int) -> Any:
-        # 确保指定 Qwen layer 的参数已经 materialize 到计算设备。
-        ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -341,7 +344,12 @@ class GuiVLAModel(nn.Module):
             history_clips: torch.Tensor | None = None,
             frame_indices: torch.LongTensor | None = None,
             position_ids: torch.LongTensor | None = None,
-            past_key_values: Any = None,
+            past_key_values: (
+                DynamicCache
+                | QwenContinuousCache
+                | QwenReadOnlyTrainingCache
+                | None
+            ) = None,
             use_cache: bool | None = None,
             pixel_values: torch.Tensor | None = None,
             pixel_values_videos: torch.Tensor | None = None,
@@ -349,10 +357,9 @@ class GuiVLAModel(nn.Module):
             video_grid_thw: torch.LongTensor | None = None,
             mm_token_type_ids: torch.IntTensor | None = None,
             logits_to_keep: int | torch.Tensor = 0,
-            resident_controller: QwenResidentController | None = None,
+            resident_controller: LayerWindowResidentManager | None = None,
             allow_grad_with_residency: bool = False,
-            **kwargs: Any,
-    ) -> Any:
+    ) -> SimpleNamespace:
         # ------------------------------- 校验 Resident Forward 模式 -------------------------------
 
         # resident_controller 在 autograd 开启时默认不安全，因为前向后可能立即 evict 参数。
@@ -389,7 +396,6 @@ class GuiVLAModel(nn.Module):
             image_grid_thw=image_grid_thw,
             video_grid_thw=video_grid_thw,
             mm_token_type_ids=mm_token_type_ids,
-            **kwargs,
         )
 
         # ------------------------------- 普通非 Resident Forward -------------------------------
@@ -405,7 +411,6 @@ class GuiVLAModel(nn.Module):
                 inputs_embeds=inputs_embeds,
                 use_cache=use_cache,
                 logits_to_keep=logits_to_keep,
-                **kwargs,
             )
 
         # ------------------------------- Resident 路径准备位置与 Mask -------------------------------
@@ -447,11 +452,15 @@ class GuiVLAModel(nn.Module):
             inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,
             past_key_values=past_key_values,
-            position_ids=text_position_ids,
         )
         # causal_mask 通常是 None 或 [B, 1, T, T_cache+T]，供 full attention 使用。
         # linear_attn_mask 是 linear attention 层使用的 mask，通常为 None 或 [B, T]。
-        linear_attn_mask = runtime.update_linear_attention_mask(text_model, attention_mask, past_key_values)
+        linear_attn_mask = runtime.update_linear_attention_mask(
+            text_model,
+            attention_mask,
+            past_key_values,
+            query_length=int(inputs_embeds.shape[1]),
+        )
 
         # hidden_states 初始为融合后的输入 embedding，形状 [B, T, hidden]。
         hidden_states = inputs_embeds
@@ -473,16 +482,13 @@ class GuiVLAModel(nn.Module):
             # layer_type 决定使用 full attention mask 还是 linear attention mask。
             layer_type = layer_types[layer_index]
             layer_mask = linear_attn_mask if layer_type == "linear_attention" else causal_mask
-            # decoder_layer_forward 输入/输出均为 [B, T, D_qwen]。
-            hidden_states = runtime.decoder_layer_forward(
-                decoder_layer,
+            # 直接调用具体 Decoder Layer；其叶子 Module Forward Pre-Hook 会在参数读取前完成 H2D 可见性。
+            hidden_states = decoder_layer(
                 hidden_states,
                 position_embeddings=position_embeddings,
                 attention_mask=layer_mask,
-                text_position_ids=text_position_ids,
+                position_ids=text_position_ids,
                 past_key_values=past_key_values,
-                use_cache=use_cache,
-                **kwargs,
             )
 
         # ------------------------------- Final Norm、LM Head 与 Loss -------------------------------
@@ -515,7 +521,12 @@ def prepare_gui_vla_inputs_embeds(
         input_ids: torch.LongTensor,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Any = None,
+        past_key_values: (
+            DynamicCache
+            | QwenContinuousCache
+            | QwenReadOnlyTrainingCache
+            | None
+        ) = None,
         history_clips: torch.Tensor | None = None,
         frame_indices: torch.LongTensor | None = None,
         pixel_values: torch.Tensor | None = None,
@@ -524,7 +535,6 @@ def prepare_gui_vla_inputs_embeds(
         video_grid_thw: torch.LongTensor | None = None,
         mm_token_type_ids: torch.IntTensor | None = None,
         position_offset: int | None = None,
-        **kwargs: Any,
 ) -> tuple[torch.Tensor, torch.LongTensor | None]:
     """融合文本、历史视觉和当前原生视觉输入，并生成 Qwen 主干使用的位置坐标。"""
 
@@ -556,7 +566,6 @@ def prepare_gui_vla_inputs_embeds(
             pixel_values,
             image_grid_thw,
             inputs_embeds,
-            **kwargs,
         )
 
         # image_mask 从图像占位 [B, T] 沿 Hidden 维广播而来，形状 [B, T, D_qwen]。
@@ -581,7 +590,6 @@ def prepare_gui_vla_inputs_embeds(
             pixel_values_videos,
             video_grid_thw,
             inputs_embeds,
-            **kwargs,
         )
 
         # video_mask 从视频占位 [B, T] 沿 Hidden 维广播而来，形状 [B, T, D_qwen]。

@@ -1,46 +1,61 @@
 from __future__ import annotations
 
 # dataclass 用于封装当前仍由第三方实现提供的 Qwen runtime helper。
+from collections.abc import Callable
 from dataclasses import dataclass
-# Any 兼容 Transformers 内部 helper 的具体类型；TYPE_CHECKING 允许 IDE 读取具体本地模型类型而不产生循环导入。
-from typing import TYPE_CHECKING, Any
+
+from typing import TYPE_CHECKING
 
 import torch
 
 if TYPE_CHECKING:
+    from transformers.cache_utils import DynamicCache
+
     # 仅供静态分析和 IDE 跳转；qwen3_5_moe_local 的部分方法会在运行期反向导入本 Runtime。
     from guipilot.models.qwen3_5_moe_local import (
-        GuiPilotQwen3_5MoeDecoderLayer,
         GuiPilotQwen3_5MoeForConditionalGeneration,
         GuiPilotQwen3_5MoeModel,
         GuiPilotQwen3_5MoeTextModel,
+        LocalQwen3_5MoeTextConfig,
+    )
+
+    from guipilot.training.continuous_batch import QwenContinuousCache
+    from guipilot.training.qwen_lora_resident_training import (
+        QwenReadOnlyTrainingCache,
     )
 
 
 @dataclass(frozen=True, slots=True)
 class Qwen3_5MoeRuntime:
     # DynamicCache 负责持有 Qwen full/linear attention 的 prefix cache 状态。
-    DynamicCache: Any
+    DynamicCache: type[DynamicCache]
     # create_causal_mask 负责生成 full attention 层使用的 causal mask。
-    create_causal_mask: Any
+    create_causal_mask: Callable[..., torch.Tensor | None]
     # apply_mask_to_padding_states 负责在 linear attention 前屏蔽 padding token hidden states。
-    apply_mask_to_padding_states: Any
+    apply_mask_to_padding_states: Callable[
+        [torch.Tensor, torch.Tensor | None],
+        torch.Tensor,
+    ]
     # update_linear_attention_mask 负责生成 linear attention 层使用的 mask。
-    update_linear_attention_mask: Any
+    update_linear_attention_mask: Callable[..., torch.Tensor | None]
     # rotary_position_embeddings 负责生成每层 attention 共享的 RoPE/M-RoPE cos/sin。
-    rotary_position_embeddings: Any
-    # decoder_layer_forward 负责执行单个 Qwen decoder layer。
-    decoder_layer_forward: Any
+    rotary_position_embeddings: Callable[
+        ...,
+        tuple[torch.Tensor, torch.Tensor],
+    ]
     # final_norm 负责执行 Qwen text_model 的最终 norm。
-    final_norm: Any
+    final_norm: Callable[
+        [GuiPilotQwen3_5MoeTextModel, torch.Tensor],
+        torch.Tensor,
+    ]
     # native_image_embeds 负责调用 Qwen 原生图像塔并返回 token embedding。
-    native_image_embeds: Any
+    native_image_embeds: Callable[..., torch.Tensor]
     # native_video_embeds 负责调用 Qwen 原生视频塔并返回 token embedding。
-    native_video_embeds: Any
+    native_video_embeds: Callable[..., torch.Tensor]
     # placeholder_mask 负责定位 image/video placeholder token 位置。
-    placeholder_mask: Any
+    placeholder_mask: Callable[..., tuple[torch.Tensor, torch.Tensor]]
     # compute_3d_position_ids 负责 Qwen native visual 的 M-RoPE 位置编码。
-    compute_3d_position_ids: Any
+    compute_3d_position_ids: Callable[..., torch.LongTensor]
 
 
 def require_qwen3_5_moe_runtime() -> Qwen3_5MoeRuntime:
@@ -61,7 +76,6 @@ def require_qwen3_5_moe_runtime() -> Qwen3_5MoeRuntime:
         apply_mask_to_padding_states=qwen_apply_mask_to_padding_states,
         update_linear_attention_mask=qwen_update_linear_attention_mask,
         rotary_position_embeddings=qwen_rotary_position_embeddings,
-        decoder_layer_forward=qwen_decoder_layer_forward,
         final_norm=qwen_final_norm,
         native_image_embeds=qwen_native_image_embeds,
         native_video_embeds=qwen_native_video_embeds,
@@ -88,11 +102,22 @@ def qwen_apply_mask_to_padding_states(
 def qwen_update_linear_attention_mask(
         text_model: GuiPilotQwen3_5MoeTextModel,
         attention_mask: torch.Tensor | None,
-        past_key_values: Any | None = None,
+        past_key_values: (
+            DynamicCache
+            | QwenContinuousCache
+            | QwenReadOnlyTrainingCache
+            | None
+        ),
+        *,
+        query_length: int,
 ) -> torch.Tensor | None:
     """Return the mask used by a Qwen linear-attention layer."""
 
-    return text_model._update_linear_attn_mask(attention_mask, past_key_values)
+    return text_model._update_linear_attn_mask(
+        attention_mask,
+        past_key_values,
+        query_length=query_length,
+    )
 
 
 def qwen_rotary_position_embeddings(
@@ -105,32 +130,6 @@ def qwen_rotary_position_embeddings(
     # hidden_states: [B, T, D_qwen]；rope_position_ids 通常为 [3, B, T]。
     # 返回 (cos, sin)，两个张量形状均为 [B, T, D_rope]，并与 hidden_states 使用相同 device/dtype。
     return text_model.rotary_emb(hidden_states, rope_position_ids)
-
-
-def qwen_decoder_layer_forward(
-        layer: GuiPilotQwen3_5MoeDecoderLayer,
-        hidden_states: torch.Tensor,
-        *,
-        position_embeddings: tuple[torch.Tensor, torch.Tensor],
-        attention_mask: torch.Tensor | None,
-        text_position_ids: torch.Tensor | None,
-        past_key_values: Any | None,
-        use_cache: bool | None = None,
-        **kwargs: Any,
-) -> torch.Tensor:
-    """Run one Qwen decoder layer through the project runtime boundary."""
-
-    # hidden_states: [B, T, D]；layer 输出仍为 [B, T, D]。
-    # 当前过渡期仍调用 layer.forward；训练主路径不再在各处手写这组参数。
-    return layer(
-        hidden_states,
-        position_embeddings=position_embeddings,
-        attention_mask=attention_mask,
-        position_ids=text_position_ids,
-        past_key_values=past_key_values,
-        use_cache=bool(past_key_values is not None) if use_cache is None else use_cache,
-        **kwargs,
-    )
 
 
 def qwen_final_norm(
@@ -148,7 +147,6 @@ def qwen_native_image_embeds(
         pixel_values: torch.Tensor,
         image_grid_thw: torch.LongTensor | None,
         inputs_embeds: torch.Tensor,
-        **kwargs: Any,
 ) -> torch.Tensor:
     """Encode current native Qwen image inputs into token embeddings."""
 
@@ -171,7 +169,6 @@ def qwen_native_image_embeds(
         pixel_values,
         image_grid_thw,
         return_dict=True,
-        **kwargs,
     )
 
     # cat 沿 Token 维重新拼接各图像，形状变为 [sum_i(S_i / spatial_merge_size^2), D_qwen]。
@@ -187,7 +184,6 @@ def qwen_native_video_embeds(
         pixel_values_videos: torch.Tensor,
         video_grid_thw: torch.LongTensor | None,
         inputs_embeds: torch.Tensor,
-        **kwargs: Any,
 ) -> torch.Tensor:
     """Encode current native Qwen video inputs into token embeddings."""
 
@@ -210,7 +206,6 @@ def qwen_native_video_embeds(
         pixel_values_videos,
         video_grid_thw,
         return_dict=True,
-        **kwargs,
     )
 
     # cat 沿 Token 维拼成 [sum_i(S_i / spatial_merge_size^2), D_qwen]；to 不改变形状。
@@ -249,7 +244,12 @@ def qwen_compute_3d_position_ids(
         image_grid_thw: torch.LongTensor | None,
         video_grid_thw: torch.LongTensor | None,
         attention_mask: torch.Tensor | None,
-        past_key_values: Any | None,
+        past_key_values: (
+            DynamicCache
+            | QwenContinuousCache
+            | QwenReadOnlyTrainingCache
+            | None
+        ),
         mm_token_type_ids: torch.IntTensor | None,
 ) -> torch.LongTensor:
     """Compute Qwen native visual 3D position ids through the runtime boundary."""
@@ -311,100 +311,96 @@ def qwen_layer_types(text_model: GuiPilotQwen3_5MoeTextModel) -> tuple[str, ...]
 
 
 def qwen_create_causal_mask(
-        config: Any,
+        config: LocalQwen3_5MoeTextConfig,
         inputs_embeds: torch.Tensor,
         attention_mask: torch.Tensor | None,
-        past_key_values: Any | None,
-        position_ids: torch.Tensor | None = None,
-        or_mask_function: Any | None = None,
-        and_mask_function: Any | None = None,
-        block_sequence_ids: torch.Tensor | None = None,
+        past_key_values: (
+            DynamicCache
+            | QwenContinuousCache
+            | QwenReadOnlyTrainingCache
+            | None
+        ),
 ) -> torch.Tensor | None:
-    """Create the Qwen full-attention mask without importing Transformers masking helpers."""
+    """构造 Qwen Full Attention 使用的 Causal/Padding Mask。"""
 
-    # inputs_embeds: [B, Q, D]；attention_mask 若存在通常为 [B, KV]。
-    # 当前生产训练不使用额外 mask factory；遇到复杂模式直接失败，避免样本间可见性错误。
-    if or_mask_function is not None or and_mask_function is not None or block_sequence_ids is not None:
-        raise NotImplementedError("custom Qwen mask functions are not supported by the local runtime helper")
+    # ------------------------------- 校验生产 Attention 协议 -------------------------------
+
+    # inputs_embeds 形状为 [B, Q, D]；attention_mask 若存在，通常为 [B, KV]。
     # 生产 flash-attn 路径不接收 HF additive/block 4D mask。
     if attention_mask is not None and attention_mask.ndim == 4:
         raise ValueError("Qwen flash attention does not accept additive 4D masks")
+
     # Qwen3.6 GUI VLA 是 decoder-only causal 模型；双向模式不属于当前生产训练路径。
     if not bool(getattr(config, "is_causal", True)):
-        raise NotImplementedError("non-causal Qwen masks are not supported by the local runtime helper")
+        raise NotImplementedError(
+            "non-causal Qwen masks are not supported by the local runtime helper"
+        )
 
-    # 统一基础元数据。
-    batch_size = int(inputs_embeds.shape[0])
+    # ------------------------------- 解析 Attention 基础元数据 -------------------------------
+
+    # query_length 对应输入的 Q 维。
     query_length = int(inputs_embeds.shape[1])
-    device = inputs_embeds.device
-    attention_impl = str(getattr(config, "_attn_implementation", "flash_attention_2"))
 
-    # 2D padding mask 转成当前设备上的 bool mask，语义为 True=可见 token。
+    # device 是 Mask 最终参与 Attention 计算的设备。
+    device = inputs_embeds.device
+
+    # attention_impl 固定生产 Attention 后端；当前仅支持 flash_attention_2。
+    attention_impl = str(
+        getattr(config, "_attn_implementation", "flash_attention_2")
+    )
+
+    # ------------------------------- 规范化二维 Padding Mask -------------------------------
+
+    # 2D Padding Mask 转成当前设备上的 bool Mask，语义为 True=可见 Token。
     if attention_mask is not None:
         if attention_mask.ndim != 2:
             raise ValueError("Qwen flash attention_mask must be 2D")
+
         attention_mask = attention_mask.to(device=device, dtype=torch.bool)
 
-    # cache 存在时，kv 长度优先由 cache 协议决定。
+    # ------------------------------- 解析 Key/Value 序列长度 -------------------------------
+
+    # Cache 存在时，KV 长度优先由 Cache 协议决定。
     if past_key_values is not None:
+        # query_offset 是当前 Query 之前已经提交到 Cache 的 Token 数。
         query_offset = past_key_values.get_seq_length()
-        # 静态 cache 可能返回 tensor 长度，转换到当前设备方便后续广播。
+
+        # 静态 Cache 可能返回 Tensor 长度，转换到当前设备方便后续广播。
         if isinstance(query_offset, torch.Tensor):
             query_offset = query_offset.to(device=device)
-        # hybrid/full cache 若提供 get_mask_sizes，则使用它给出的 kv 长度和偏移。
+
+        # Hybrid/Full Cache 若提供 get_mask_sizes，则使用 Cache 计算出的真实 KV 长度。
         if hasattr(past_key_values, "get_mask_sizes"):
             key_value_length, _ = past_key_values.get_mask_sizes(query_length, 0)
+
+        # 通用 Cache 没有 get_mask_sizes 时，KV 长度等于已有 Prefix 加当前 Query。
         else:
             key_value_length = int(query_offset) + query_length
+
+    # 没有 Cache 时，KV 长度来自当前 Query 或显式 Padding Mask 宽度。
     else:
-        key_value_length = query_length if attention_mask is None else int(attention_mask.shape[-1])
+        key_value_length = (
+            query_length
+            if attention_mask is None
+            else int(attention_mask.shape[-1])
+        )
+
+    # ------------------------------- 构造 FlashAttention Mask -------------------------------
 
     # FlashAttention 接收 None 或 2D padding mask；全可见时返回 None，让 FA2 走 is_causal fast path。
     if attention_impl == "flash_attention_2":
-        # packing 需要额外 block mask，当前本地 helper 不允许静默忽略。
-        if _qwen_position_ids_indicate_packing(position_ids, batch_size=batch_size):
-            raise NotImplementedError("packed position_ids are not supported with FlashAttention local causal mask")
+        # 没有 Padding 时不构造显式 Mask，由 FlashAttention 直接执行 causal fast path。
         if attention_mask is None:
             return None
-        # 右侧切到 kv 长度，flash_mask: [B, KV]；若没有 padding，返回 None。
+
+        # 生产路径的 Mask 通常只覆盖当前 Suffix，宽度小于逻辑 KV 总长，因此该切片基本原样返回。
+        # 只有 Mask 宽于真实 KV 序列时，才会从右侧截取与 key_value_length 对齐的部分。
         flash_mask = attention_mask[:, -int(key_value_length):]
+
+        # 全部 Token 可见时返回 None；存在 Padding 时返回二维 bool Mask。
         return None if bool(flash_mask.all().item()) else flash_mask
 
+    # ------------------------------- 拒绝非生产 Attention 后端 -------------------------------
+
+    # 当前本地 Runtime 只实现 FlashAttention 2 的 Mask 协议。
     raise RuntimeError("Qwen full attention mask generation requires flash_attention_2")
-
-
-def _qwen_position_ids_indicate_packing(
-        position_ids: torch.Tensor | None,
-        *,
-        batch_size: int,
-) -> bool:
-    # 没有 position_ids 时无法表示 packed segment。
-    if position_ids is None:
-        return False
-    # 只检测 [B, T] 文本 position；[3, B, T] 是 RoPE-only，[4, B, T] 会先在调用层拆出 text 行。
-    if position_ids.ndim != 2:
-        return False
-    # 获取 packed ids；存在非零 segment 即认为发生 packing。
-    packed_ids = _qwen_packed_sequence_ids(position_ids, batch_size=batch_size)
-    return packed_ids is not None
-
-
-def _qwen_packed_sequence_ids(
-        position_ids: torch.Tensor | None,
-        *,
-        batch_size: int,
-) -> torch.Tensor | None:
-    # 无 position_ids 或非 2D position 不检测 packing。
-    if position_ids is None or position_ids.ndim != 2:
-        return None
-    # HF helper 允许 position_ids 未展开到 batch，这里保持兼容。
-    if position_ids.shape[0] != batch_size:
-        position_ids = position_ids.expand(batch_size, -1)
-    # 相邻 position 差值不是 1 时认为进入新的 packed segment。
-    first_dummy_value = position_ids[:, :1] - 1
-    position_diff = torch.diff(position_ids, prepend=first_dummy_value, dim=-1)
-    packed_ids = (position_diff != 1).cumsum(-1)
-    # 全部为 0 表示每个 batch item 内只有一个普通序列。
-    if bool((packed_ids[:, -1] == 0).all().item()):
-        return None
-    return packed_ids

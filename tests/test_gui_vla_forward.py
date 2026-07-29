@@ -132,23 +132,22 @@ class FakeQwenRuntime:
     return hidden_states
 
   @staticmethod
-  def update_linear_attention_mask(text_model, attention_mask, past_key_values=None):
-    return text_model._update_linear_attn_mask(attention_mask, past_key_values)
+  def update_linear_attention_mask(
+    text_model,
+    attention_mask,
+    past_key_values,
+    *,
+    query_length,
+  ):
+    return text_model._update_linear_attn_mask(
+      attention_mask,
+      past_key_values,
+      query_length=query_length,
+    )
 
   @staticmethod
   def rotary_position_embeddings(text_model, hidden_states, rope_position_ids):
     return text_model.rotary_emb(hidden_states, rope_position_ids)
-
-  @staticmethod
-  def decoder_layer_forward(layer, hidden_states, **kwargs):
-    return layer(
-      hidden_states,
-      position_embeddings=kwargs["position_embeddings"],
-      attention_mask=kwargs["attention_mask"],
-      position_ids=kwargs["text_position_ids"],
-      past_key_values=kwargs["past_key_values"],
-      use_cache=kwargs.get("use_cache"),
-    )
 
   @staticmethod
   def final_norm(text_model, hidden_states):
@@ -167,8 +166,16 @@ class FakeQwenMoeTextModel(torch.nn.Module):
     del hidden_states, position_ids
     return None, None
 
-  def _update_linear_attn_mask(self, attention_mask, past_key_values):
+  def _update_linear_attn_mask(
+    self,
+    attention_mask,
+    past_key_values,
+    *,
+    query_length,
+  ):
     del past_key_values
+    if attention_mask is not None:
+      assert query_length == attention_mask.shape[1]
     return attention_mask
 
 

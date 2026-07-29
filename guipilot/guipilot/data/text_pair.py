@@ -532,7 +532,7 @@ def build_continuous_suffix_batch(batch: GuiTextPairBatch) -> GuiTextPairBatch:
         mm_token_type_ids=suffix_mm_token_type_ids,
 
         # ------------------------------- 连续 Cache Token 坐标 -------------------------------
-        # 以下长度仍使用完整样本坐标系，供 Cache Adapter 关联已 Replay 的共享 Prefix。
+        # 以下长度仍使用完整样本坐标系，供 Continuous Cache 关联已 Replay 的共享 Prefix。
         continuous_prefix_lengths=batch.continuous_prefix_lengths,
         continuous_suffix_lengths=batch.continuous_suffix_lengths,
         current_context_suffix_lengths=batch.current_context_suffix_lengths,

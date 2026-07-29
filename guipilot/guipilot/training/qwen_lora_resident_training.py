@@ -5,12 +5,12 @@ import gc
 import logging
 import os
 import threading
-import warnings
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from time import perf_counter
-from typing import Any, Callable, Iterable, Sequence, cast
+from typing import Any, cast
 
 import torch
 from torch.nn import functional as F
@@ -24,8 +24,11 @@ from guipilot.data import (
     continuous_safe_commit_suffix_lengths,
 )
 from guipilot.data.text_pair import IGNORE_INDEX
+from guipilot.models.qwen3_5_moe_local import (
+    GuiPilotQwen3_5MoeDecoderLayer,
+    GuiPilotQwen3_5MoeTextModel,
+)
 from guipilot.models.qwen3_5_moe_runtime import (
-    qwen_decoder_layer_forward,
     qwen_final_norm,
     qwen_layer_type,
     qwen_layer_types,
@@ -52,17 +55,18 @@ from guipilot.training.cpu_adamw import CpuAdamWConfig, CpuAdamWStateStore, CpuA
 from guipilot.training.async_pipeline import LayerParameterTransferPool
 from guipilot.training.continuous_batch import (
     FullAttentionKVBlockPool,
+    QwenCacheLayerSnapshot,
+    QwenContinuousCacheLayer,
+    QwenContinuousCache,
     QwenLinearAttentionCachePool,
-    QwenLinearAttentionCacheSpec,
-    QwenLinearAttentionCacheStore,
     QwenCommittedCacheState,
-    QwenContinuousCacheAdapterBuildResult,
-    build_qwen_continuous_cache_adapter_from_committed_state,
-    build_qwen_continuous_cache_adapter,
+    QwenContinuousCacheBuildResult,
+    build_qwen_continuous_cache_from_committed_state,
+    build_qwen_continuous_cache,
     build_qwen_full_attention_kv_block_pool,
     build_qwen_linear_attention_cache_pool,
-    commit_qwen_cache_adapter_sample_working_state,
-    commit_qwen_cache_adapter_working_state,
+    commit_qwen_continuous_cache_sample_working_state,
+    commit_qwen_continuous_cache_working_state,
 )
 from guipilot.training.layers import (
     TrainabilitySummary,
@@ -110,14 +114,9 @@ _NVML_MODULE: Any | None = None
 # _WINDOWS_GPU_PROCESS_COUNTER_LOCK 保护 Windows PDH counter 单例。
 _WINDOWS_GPU_PROCESS_COUNTER_LOCK = threading.Lock()
 # _WINDOWS_GPU_PROCESS_COUNTER 缓存当前进程显存占用 counter。
-_WINDOWS_GPU_PROCESS_COUNTER: "_WindowsGpuProcessMemoryCounter | None" = None
+_WINDOWS_GPU_PROCESS_COUNTER: _WindowsGpuProcessMemoryCounter | None = None
 # 默认最多将 60GiB 冻结主干 CPU 参数转为 pinned host 参数。
 DEFAULT_PINNED_FROZEN_PARAMETER_BYTES = 60 * 1024 ** 3
-
-
-def ensure_runtime_module(runtime: ParameterBucketExecution, module: torch.nn.Module) -> None:
-    # 生产手写 forward 直接读取 module 参数前，必须通过 bucket runtime 等待对应 H2D 完成。
-    runtime.ensure_module(module)
 
 
 def abort_parameter_execution(
@@ -212,7 +211,7 @@ class QwenLoraResidentTrainingRuntime:
     resident_trainable_modules: torch.nn.ModuleDict
 
     # resident_optimizer 是全部 resident 训练参数对应的 CPU AdamW 优化器。
-    resident_optimizer: "CpuResidentOptimizer"
+    resident_optimizer: CpuResidentOptimizer
 
     # backbone_store 是冻结 Qwen 主干的 CPU bucket store。
     backbone_store: CpuMasterParameterStore
@@ -224,7 +223,7 @@ class QwenLoraResidentTrainingRuntime:
     backbone_store_stats: ResidentWindowStats
 
     # qat_post_materialize_hook 是 routed expert materialize 后处理钩子；未启用 QAT 时为 None。
-    qat_post_materialize_hook: "RoutedExpertQATMaterializeHook | None"
+    qat_post_materialize_hook: RoutedExpertQATMaterializeHook | None
 
     # backbone_resident_manager 负责冻结主干参数 bucket 的 H2D、prefetch 和 evict。
     backbone_resident_manager: ParameterBucketResidentManager
@@ -851,21 +850,21 @@ def run_qwen_lora_resident_training_loop(
             # train_batch 默认就是完整 batch；continuous cache 开启后会替换为 suffix batch。
             train_batch = batch
 
-            # cache_params 是传给 Qwen forward 的 past_key_values/cache adapter。
+            # cache_params 是传给 Qwen forward 的 past_key_values/continuous cache。
             cache_params = None
 
             # prepared_cache_batch_for_release 用于 step 后释放 working KV blocks。
             prepared_cache_batch_for_release: _QwenPreparedContinuousCacheBatch | None = None
 
-            # prepared_cache_batch 保存本 Step Adapter；finally 清除临时引用，但 Runtime Pool 会跨 Step 保留。
+            # prepared_cache_batch 保存本 Step Cache；finally 清除临时引用，但 Runtime Pool 会跨 Step 保留。
             prepared_cache_batch: _QwenPreparedContinuousCacheBatch | None = None
 
             # ------------------------------- 准备 Continuous KV Prefix -------------------------------
             # continuous_cache_metrics 是写入 metrics JSONL 的 cache 统计字段。
             continuous_cache_metrics: dict[str, Any] = {
                 # ------------------------------- Cache 配置与输入规模 -------------------------------
-                # continuous_cache_adapter 标记本 step 使用项目的连续 KV Cache 训练路径。
-                "continuous_cache_adapter": True,
+                # continuous_cache_enabled 标记本 step 使用项目的连续 KV Cache 训练路径。
+                "continuous_cache_enabled": True,
 
                 # continuous_cache_block_size_tokens 是每个 full-attention KV Block 的 Token 容量。
                 "continuous_cache_block_size_tokens": continuous_cache_block_size_tokens,
@@ -894,7 +893,7 @@ def run_qwen_lora_resident_training_loop(
                 "cache_train_suffix_tokens": 0,
 
                 # ------------------------------- KV Cache 基址与工作区 -------------------------------
-                # cache_base_seq_len 是 Suffix 前向开始时 Cache Adapter 已持有的基础序列长度。
+                # cache_base_seq_len 是 Suffix 前向开始时 Continuous Cache 已持有的基础序列长度。
                 "cache_base_seq_len": 0,
 
                 # cache_working_kv_blocks 是当前 Suffix 前向临时占用的 full-attention KV Block 数量。
@@ -952,7 +951,7 @@ def run_qwen_lora_resident_training_loop(
                 # continuous_cache_prepare 阶段可能 replay prefix 或复用 reusable_prefix_state。
                 with step_profile.stage("continuous_cache_prepare"):
 
-                    # prepared_cache_batch 包含 suffix batch、cache adapter 和 safe commit 边界。
+                    # prepared_cache_batch 包含 suffix batch、continuous cache 和 safe commit 边界。
                     prepared_cache_batch = prepare_qwen_session_continuous_cache_training_batch(
                         # ------------------------------- 模型与参数驻留调度 -------------------------------
                         model=model,
@@ -960,12 +959,10 @@ def run_qwen_lora_resident_training_loop(
 
                         # ------------------------------- 当前完整 Batch 与 KV Block 粒度 -------------------------------
                         batch=batch,
-                        cache_block_size_tokens=continuous_cache_block_size_tokens,
 
                         # ------------------------------- 整个数据集的预计算容量上限 -------------------------------
                         max_context_tokens=int(text_pair_cycler.max_context_tokens),
                         max_continuous_suffix_tokens=int(text_pair_cycler.max_continuous_suffix_tokens),
-                        max_batch_size=int(text_pair_cycler.max_batch_size),
 
                         # ------------------------------- 跨 Step 复用的 Full-Attention KV Pool -------------------------------
                         persistent_full_kv_pool=persistent_full_kv_pool,
@@ -976,7 +973,6 @@ def run_qwen_lora_resident_training_loop(
                         # ------------------------------- 当前 State 身份与计算设备 -------------------------------
                         state_id=f"step-{step_index}-prefix",
                         device=resolved_device,
-                        dtype=dtype,
                         layer_types=all_layer_types,
 
                         # ------------------------------- Safe Commit 与现有 Prefix State -------------------------------
@@ -999,8 +995,8 @@ def run_qwen_lora_resident_training_loop(
                 # train_batch 替换为 suffix-only batch，形状 [B, T_suffix]。
                 train_batch = prepared_cache_batch.suffix_batch
 
-                # cache_params 是 suffix forward 使用的 cache adapter。
-                cache_params = prepared_cache_batch.suffix_cache_build.adapter
+                # cache_params 是 suffix forward 使用的 continuous cache。
+                cache_params = prepared_cache_batch.suffix_cache_build.cache
 
                 # safe_commit 描述本 step 后可提交到 reusable prefix 的边界。
                 safe_commit = prepared_cache_batch.safe_commit_boundary
@@ -1021,7 +1017,7 @@ def run_qwen_lora_resident_training_loop(
                         "cache_replay_prefix_tokens": prepared_cache_batch.prefix_token_count,
                         "cache_delta_tokens": prepared_cache_batch.delta_token_count,
                         "cache_train_suffix_tokens": int(train_batch.input_ids.shape[1]),
-                        "cache_base_seq_len": prepared_cache_batch.suffix_cache_build.adapter.get_seq_length(0),
+                        "cache_base_seq_len": prepared_cache_batch.suffix_cache_build.cache.get_seq_length(0),
                         "cache_working_kv_blocks": (
                             prepared_cache_batch.suffix_cache_build.full_kv_working_block_count
                         ),
@@ -1087,7 +1083,7 @@ def run_qwen_lora_resident_training_loop(
                         exc_info=(type(cleanup_error), cleanup_error, cleanup_error.__traceback__),
                     )
 
-                # 解除本 Step Adapter/Build 引用；Runtime 仍独立持有持久 KV Pool。
+                # 解除本 Step Cache/Build 引用；Runtime 仍独立持有持久 KV Pool。
                 cache_params = None
                 prepared_cache_batch_for_release = None
                 prepared_cache_batch = None
@@ -1276,7 +1272,7 @@ def run_qwen_lora_resident_training_loop(
                     except BaseException as exc:
                         # KV 释放失败也不能跳过引用解除和训练 step 清理。
                         cleanup_errors.append(("continuous_cache_working_blocks", exc))
-                # 解除本 step 对 suffix cache build 和 adapter 的引用；reusable state 只保留真正 committed 的 pool。
+                # 解除本 step 对 suffix cache build 和 cache 的引用；reusable state 只保留真正 committed 的 pool。
                 cache_params = None
                 prepared_cache_batch_for_release = None
                 prepared_cache_batch = None
@@ -1904,38 +1900,42 @@ def train_qwen_lora_resident_schedule(
 
 
 def qwen_layer_attention_mask(
-        text_model: torch.nn.Module,
+        text_model: GuiPilotQwen3_5MoeTextModel,
         *,
         layer_type: str,
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor,
-        text_position_ids: torch.Tensor | None,
-        past_key_values: Any | None = None,
+        past_key_values: QwenContinuousCache | QwenReadOnlyTrainingCache | None = None,
 ) -> torch.Tensor | None:
     # linear attention 使用 Qwen 自带线性 attention mask 更新。
     if layer_type == "linear_attention":
         # 返回形状由 Qwen linear attention 实现决定，通常与 [B, T] 对齐。
-        return qwen_update_linear_attention_mask(text_model, attention_mask, past_key_values)
-    # full attention 需要 Qwen causal mask helper；来源统一由项目 runtime adapter 管理。
+        return qwen_update_linear_attention_mask(
+            text_model,
+            attention_mask,
+            past_key_values,
+            query_length=int(hidden_states.shape[1]),
+        )
+
+    # full attention 需要 Qwen causal mask helper；来源统一由项目本地 runtime 管理。
     runtime = require_qwen3_5_moe_runtime()
+
     # create_causal_mask 返回 full attention 所需 causal mask。
     return runtime.create_causal_mask(
         config=text_model.config,
         inputs_embeds=hidden_states,
         attention_mask=attention_mask,
         past_key_values=past_key_values,
-        position_ids=text_position_ids,
     )
 
 
 def qwen_attention_masks_by_layer_type(
-        text_model: torch.nn.Module,
+        text_model: GuiPilotQwen3_5MoeTextModel,
         *,
         layer_types: Sequence[str],
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor,
-        text_position_ids: torch.Tensor | None,
-        past_key_values: Any | None,
+        past_key_values: QwenContinuousCache | QwenReadOnlyTrainingCache | None,
 ) -> dict[str, torch.Tensor | None]:
     # 同一轮 forward 中 mask 只依赖序列/cache 坐标，与具体层号和 hidden 数值无关。
     unique_layer_types = tuple(dict.fromkeys(str(layer_type) for layer_type in layer_types))
@@ -1945,7 +1945,6 @@ def qwen_attention_masks_by_layer_type(
             layer_type=layer_type,
             hidden_states=hidden_states,
             attention_mask=attention_mask,
-            text_position_ids=text_position_ids,
             past_key_values=past_key_values,
         )
         for layer_type in unique_layer_types
@@ -1953,506 +1952,96 @@ def qwen_attention_masks_by_layer_type(
 
 
 def run_qwen_window_layers(
-        text_model: torch.nn.Module,
+        text_model: GuiPilotQwen3_5MoeTextModel,
         hidden_states: torch.Tensor,
         *,
-        window,
+        window: LayerWindow,
         attention_mask: torch.Tensor,
         text_position_ids: torch.Tensor | None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
-        parameter_runtime: ParameterBucketExecution,
-        cache_params: Any | None = None,
+        cache_params: QwenContinuousCache | QwenReadOnlyTrainingCache | None = None,
         attention_masks_by_layer_type: dict[str, torch.Tensor | None] | None = None,
-        profiler: _TrainStepProfiler | None = None,
-        profile_scope: str = "layers",
 ) -> torch.Tensor:
+    # ------------------------------- 准备执行环境 -------------------------------
+
     # CUDA 路径确保 Triton allocator 已安装，避免算子分配走错误路径。
     if hidden_states.device.type == "cuda":
         # hidden_states 形状 [B, T, hidden]，其 device 决定 allocator 设备。
         ensure_triton_allocator_for_cuda(hidden_states.device)
-    # profiler 保留给外层 step/stage profile；layer 内部始终走生产 forward。
-    del profiler, profile_scope
+
     # output 是逐层传递的隐藏状态，形状 [B, T, hidden]。
     output = hidden_states
+
+    # ------------------------------- 解析共享 Attention Mask -------------------------------
+
     # 直接调用本函数时也只按 attention 类型构造一次 mask；生产 chunk runner 会传入跨窗口共享结果。
     resolved_attention_masks = attention_masks_by_layer_type
+
     if resolved_attention_masks is None:
         resolved_attention_masks = qwen_attention_masks_by_layer_type(
             text_model,
             layer_types=window.layer_types,
             hidden_states=hidden_states,
             attention_mask=attention_mask,
-            text_position_ids=text_position_ids,
             past_key_values=cache_params,
         )
-    # 逐层执行窗口。
+
+    # ------------------------------- 按顺序执行 Decoder Layer -------------------------------
+
+    # window.layer_indices 已按模型执行顺序排列，参数 Runtime 据此连续预取后续 Bucket。
     for layer_index in window.layer_indices:
-        # layer 是当前 Qwen decoder layer。
-        layer = text_model.layers[layer_index]
-        # layer_type 是 full_attention 或 linear_attention。
+        # ------------------------------- 解析当前层信息 -------------------------------
+
+        # ModuleList 索引的类型桩只返回 nn.Module；cast 收紧为真实 Decoder Layer，不改变对象。
+        layer = cast(
+            GuiPilotQwen3_5MoeDecoderLayer,
+            text_model.layers[layer_index],
+        )
+
+        # layer_type 是当前层固定的 full_attention 或 linear_attention。
         layer_type = qwen_layer_type(text_model, layer_index)
+
         # 同类型层复用同一个 mask，避免每层重复构造及 full-attention GPU 同步。
         if layer_type not in resolved_attention_masks:
-            raise RuntimeError(f"missing precomputed attention mask for layer type: {layer_type}")
+            raise RuntimeError(
+                "missing precomputed attention mask for layer type: "
+                f"{layer_type}"
+            )
+
+        # layer_mask 是当前 Attention 类型对应的共享 Mask；全可见 Full Attention 通常为 None。
         layer_mask = resolved_attention_masks[layer_type]
-        # 执行当前层 forward。
-        if (
-                layer_type == "linear_attention"
-                and bool(getattr(cache_params, "read_only_training_cache", False))
-        ):
-            # 该路径不会把当前 suffix state 写回 cache，只读取已提交状态。
-            output = run_qwen_linear_attention_decoder_layer_read_only_cache(
-                layer,
-                output,
-                attention_mask=layer_mask,
-                cache_params=cache_params,
-                parameter_runtime=parameter_runtime,
-            )
-        else:
-            # 原始 layer forward 中未必会触发顶层模块 hook，先确保直接参数可用。
-            ensure_runtime_module(parameter_runtime, layer)
-            # 普通 Qwen decoder layer forward，输出形状 [B, T, hidden]。
-            output = qwen_decoder_layer_forward(
-                layer,
-                output,
-                position_embeddings=position_embeddings,
-                attention_mask=layer_mask,
-                text_position_ids=text_position_ids,
-                past_key_values=cache_params,
-            )
+
+        # ------------------------------- 执行标准 Decoder Layer Forward -------------------------------
+
+        # 所有层统一调用真实 Module Forward：
+        # - Full Attention 由 Cache 组合 Committed Prefix KV 与当前 Suffix KV；
+        # - Linear Replay 使用可写 Cache 发布新的 Conv/Recurrent State；
+        # - Linear 训练 Suffix 由 Read-only Cache 保持 Base State 不变，并捕获独立 Safe Boundary。
+        # 直接持有参数的叶子 Module 会自然触发永久 Forward Pre-Hook，H2D 不在此处显式调度。
+        output = layer(
+            output,
+            position_embeddings=position_embeddings,
+            attention_mask=layer_mask,
+            position_ids=text_position_ids,
+            past_key_values=cache_params,
+        )
+
+    # ------------------------------- 返回窗口输出 -------------------------------
+
     # 返回窗口末层输出，形状 [B, T, hidden]。
     return output
-
-
-def run_qwen_linear_attention_decoder_layer_read_only_cache(
-        layer: torch.nn.Module,
-        hidden_states: torch.Tensor,
-        *,
-        attention_mask: torch.Tensor | None,
-        cache_params: Any,
-        parameter_runtime: ParameterBucketExecution,
-) -> torch.Tensor:
-    # residual 保存 layer 输入，形状 [B, T, hidden]。
-    residual = hidden_states
-    # 输入 layernorm。
-    ensure_runtime_module(parameter_runtime, layer.input_layernorm)
-    output = layer.input_layernorm(hidden_states)
-    # read-only linear attention 主体，输出形状 [B, T, hidden]。
-    ensure_runtime_module(parameter_runtime, layer.linear_attn)
-    output = run_qwen_gated_delta_net_read_only_cache(
-        layer.linear_attn,
-        output,
-        cache_params=cache_params,
-        attention_mask=attention_mask,
-        parameter_runtime=parameter_runtime,
-    )
-    # linear attention 后残差。
-    output = residual + output
-    # residual 更新为 MLP 前残差。
-    residual = output
-    # post attention layernorm。
-    ensure_runtime_module(parameter_runtime, layer.post_attention_layernorm)
-    output = layer.post_attention_layernorm(output)
-    # MLP 前向。
-    ensure_runtime_module(parameter_runtime, layer.mlp)
-    output = layer.mlp(output)
-    # 兼容 tuple 返回。
-    if isinstance(output, tuple):
-        # 只取 hidden states。
-        output, _ = output
-    # 返回 MLP 残差输出，形状 [B, T, hidden]。
-    return residual + output
-
-
-def run_qwen_gated_delta_net_read_only_cache(
-        linear_attn: torch.nn.Module,
-        hidden_states: torch.Tensor,
-        *,
-        cache_params: Any,
-        attention_mask: torch.Tensor | None,
-        parameter_runtime: ParameterBucketExecution,
-        profiler: _TrainStepProfiler | None = None,
-        stage_prefix: str | None = None,
-) -> torch.Tensor:
-    # 需要 Qwen linear attention padding mask helper；来源统一由项目 runtime adapter 管理。
-    runtime = require_qwen3_5_moe_runtime()
-
-    # linear_attn 自身可能直接持有 A_log/dt_bias 等参数，先确保可用。
-    ensure_runtime_module(parameter_runtime, linear_attn)
-    # 本函数绕过 linear_attn/conv1d.forward 直接读取参数，需显式把对应 bucket 保留到输入梯度回传完成。
-    if torch.is_grad_enabled() and hidden_states.requires_grad:
-        defer_until_backward = getattr(parameter_runtime, "defer_modules_until_tensor_backward", None)
-        if defer_until_backward is None:
-            raise RuntimeError("parameter runtime does not support manual-module backward lifetime")
-        defer_until_backward((linear_attn, linear_attn.conv1d), hidden_states)
-    # 对 padding token 的 hidden_states 做 mask，形状仍为 [B, T, hidden]。
-    hidden_states = runtime.apply_mask_to_padding_states(hidden_states, attention_mask)
-    # 拆出 batch_size B 和 seq_len T。
-    batch_size, seq_len, _ = hidden_states.shape
-    # layer_idx 是当前 linear attention 层号。
-    layer_idx = int(linear_attn.layer_idx)
-    # use_precomputed_states 表示 cache 中已有该层历史 conv/recurrent state。
-    use_precomputed_states = cache_params is not None and cache_params.has_previous_state(layer_idx)
-    # conv_state 是历史 causal conv 状态，后续形状按 Qwen 实现为 [B, channels, K-1]。
-    conv_state = None
-    # recurrent_state 是历史 gated delta recurrent state，形状 [B, heads, key_dim, value_dim]。
-    recurrent_state = None
-    # 有预计算状态时从 cache 读取。
-    if use_precomputed_states:
-        # 读取该层 conv state。
-        conv_state = cache_params.layers[layer_idx].conv_states
-        # 读取该层 recurrent state。
-        recurrent_state = cache_params.layers[layer_idx].recurrent_states
-
-    # scope 是 profile 指标前缀。
-    scope = stage_prefix or f"layer_{layer_idx}.linear_attention"
-    # projection 阶段生成 q/k/v/z/b/a。
-    with profile_stage(profiler, f"{scope}.read_only.project"):
-        ensure_runtime_module(parameter_runtime, linear_attn.in_proj_qkv)
-        # projected_qkv 从 [B,T,H] 投影后转为 [B, qkv_channels, T]，供 causal conv。
-        projected_qkv = linear_attn.in_proj_qkv(hidden_states).transpose(1, 2)
-        # mixed_qkv 初始为投影结果，后续经过 causal conv。
-        mixed_qkv = projected_qkv
-        ensure_runtime_module(parameter_runtime, linear_attn.in_proj_z)
-        # z 是 output gate，形状 [B, T, v_heads, head_v_dim]。
-        z = linear_attn.in_proj_z(hidden_states).reshape(batch_size, seq_len, -1, linear_attn.head_v_dim)
-        ensure_runtime_module(parameter_runtime, linear_attn.in_proj_b)
-        # b 是 beta 门控，形状 [B, T, num_k_heads] 或兼容 Qwen 头布局。
-        b = linear_attn.in_proj_b(hidden_states)
-        ensure_runtime_module(parameter_runtime, linear_attn.in_proj_a)
-        # a 是 delta 时间门控输入，形状 [B, T, num_k_heads]。
-        a = linear_attn.in_proj_a(hidden_states)
-
-    # causal conv 阶段把历史 conv_state 与当前 qkv 混合。
-    with profile_stage(profiler, f"{scope}.read_only.conv"):
-        ensure_runtime_module(parameter_runtime, linear_attn.conv1d)
-        # 预计算状态且当前只有 1 token 时走增量 update。
-        if use_precomputed_states and seq_len == 1:
-            # causal_conv1d_update 会原地滚动 state；只读训练必须在私有副本上更新，不能污染 committed prefix。
-            working_conv_state = conv_state.clone()
-            # mixed_qkv 输出形状 [B, qkv_channels, 1]。
-            mixed_qkv = linear_attn.causal_conv1d_update(
-                mixed_qkv,
-                working_conv_state,
-                linear_attn.conv1d.weight.squeeze(1),
-                linear_attn.conv1d.bias,
-                linear_attn.activation,
-            )
-        else:
-            # 多 token 时需要把历史 conv_state 拼到当前 qkv 前面。
-            if use_precomputed_states:
-                # 拼接后形状 [B, qkv_channels, K-1+T]。
-                mixed_qkv = torch.cat([conv_state, mixed_qkv], dim=-1)
-            # 生产训练必须有 causal_conv1d fused kernel。
-            if linear_attn.causal_conv1d_fn is None:
-                # 不允许退回慢速路径。
-                raise RuntimeError("Qwen linear attention requires causal_conv1d_fn in production training")
-            # fused causal conv 计算，输出仍是 [B, qkv_channels, K-1+T] 或 [B, qkv_channels, T]。
-            mixed_qkv = linear_attn.causal_conv1d_fn(
-                x=mixed_qkv,
-                weight=linear_attn.conv1d.weight.squeeze(1),
-                bias=linear_attn.conv1d.bias,
-                activation=linear_attn.activation,
-                seq_idx=None,
-            )
-            # 如果拼了历史 conv_state，只保留当前 T 个 token。
-            if use_precomputed_states:
-                # mixed_qkv 恢复为 [B, qkv_channels, T]。
-                mixed_qkv = mixed_qkv[:, :, -seq_len:]
-
-    # 将 conv 后 mixed_qkv 拆成 query/key/value。
-    with profile_stage(profiler, f"{scope}.read_only.prepare_qkv"):
-        # 转回 token-major，形状 [B, T, qkv_channels]。
-        mixed_qkv = mixed_qkv.transpose(1, 2)
-        # 按 key_dim/key_dim/value_dim 拆分最后一维。
-        query, key, value = torch.split(
-            mixed_qkv,
-            [
-                linear_attn.key_dim,
-                linear_attn.key_dim,
-                linear_attn.value_dim,
-            ],
-            dim=-1,
-        )
-        # query 形状 [B, T, k_heads, head_k_dim]。
-        query = query.reshape(batch_size, seq_len, -1, linear_attn.head_k_dim)
-        # key 形状 [B, T, k_heads, head_k_dim]。
-        key = key.reshape(batch_size, seq_len, -1, linear_attn.head_k_dim)
-        # value 形状 [B, T, v_heads, head_v_dim]。
-        value = value.reshape(batch_size, seq_len, -1, linear_attn.head_v_dim)
-
-        # beta 是 b 的 sigmoid 门控，形状 [B, T, heads]。
-        beta = b.sigmoid()
-        # g 是 decay 门控，形状 [B, T, heads]，内部用 fp32 保持稳定。
-        g = -linear_attn.A_log.float().exp() * F.softplus(a.float() + linear_attn.dt_bias)
-        # 如果 value heads 多于 key heads，需要复制 query/key。
-        if linear_attn.num_v_heads // linear_attn.num_k_heads > 1:
-            # repeat 是 v_heads/key_heads 比例。
-            repeat = linear_attn.num_v_heads // linear_attn.num_k_heads
-            # query heads 扩展到 v_heads。
-            query = query.repeat_interleave(repeat, dim=2)
-            # key heads 扩展到 v_heads。
-            key = key.repeat_interleave(repeat, dim=2)
-        # recurrent_state_for_kernel 保留 cache 的 fp32 状态，与 Qwen 原生 linear attention 路径一致。
-        recurrent_state_for_kernel = (
-            recurrent_state.contiguous()
-            if use_precomputed_states and recurrent_state is not None
-            else None
-        )
-
-    # boundary_delta_tokens 表示本次 no_grad replay 中需要捕获的安全边界 token 数。
-    boundary_delta_tokens = int(
-        getattr(cache_params, "boundary_delta_tokens", 0) or 0) if cache_params is not None else 0
-    # 只在 no_grad replay 中捕获 boundary state；训练 suffix 本身不写 cache。
-    if boundary_delta_tokens > 0 and not torch.is_grad_enabled() and hasattr(cache_params,
-                                                                             "capture_linear_attention_boundary"):
-        # boundary_tokens 不能超过当前 seq_len。
-        boundary_tokens = min(boundary_delta_tokens, seq_len)
-        # 有正数边界 token 才捕获。
-        if boundary_tokens > 0:
-            # 有历史 conv_state 时，边界 conv 输入需要包含历史窗口。
-            if use_precomputed_states:
-                # boundary_conv_input 形状 [B, qkv_channels, K-1+boundary_tokens]。
-                boundary_conv_input = torch.cat([conv_state, projected_qkv[:, :, :boundary_tokens]], dim=-1)
-            else:
-                # 无历史时只取当前边界 qkv，形状 [B, qkv_channels, boundary_tokens]。
-                boundary_conv_input = projected_qkv[:, :, :boundary_tokens]
-            # boundary_conv_state 左侧 padding 到 causal conv kernel 所需长度。
-            boundary_conv_state = F.pad(
-                boundary_conv_input,
-                (linear_attn.conv_kernel_size - boundary_conv_input.shape[-1], 0),
-            )
-            # 计算边界 recurrent state。
-            with profile_stage(profiler, f"{scope}.read_only.boundary_state"):
-                # CUDA 使用与 Qwen 主路径相同的 FLA kernel；CPU 单测保留可验证的 PyTorch 参考实现。
-                if query.device.type == "cuda":
-                    with warnings.catch_warnings():
-                        warnings.filterwarnings(
-                            "ignore",
-                            message=r"Input tensor shape suggests potential format mismatch:.*",
-                            category=UserWarning,
-                        )
-                        _, boundary_recurrent_state = linear_attn.chunk_gated_delta_rule(
-                            query[:, :boundary_tokens],
-                            key[:, :boundary_tokens],
-                            value[:, :boundary_tokens],
-                            g=g[:, :boundary_tokens],
-                            beta=beta[:, :boundary_tokens],
-                            initial_state=recurrent_state_for_kernel,
-                            output_final_state=True,
-                            use_qk_l2norm_in_kernel=True,
-                            cu_seqlens=None,
-                        )
-                    if boundary_recurrent_state is None:
-                        raise RuntimeError("Qwen boundary gated delta kernel did not return final state")
-                else:
-                    boundary_recurrent_state = torch_qwen_boundary_gated_delta_state(
-                        query[:, :boundary_tokens],
-                        key[:, :boundary_tokens],
-                        value[:, :boundary_tokens],
-                        g[:, :boundary_tokens],
-                        beta[:, :boundary_tokens],
-                        initial_state=recurrent_state_for_kernel,
-                        use_qk_l2norm_in_kernel=True,
-                    )
-            # 将捕获到的 conv/recurrent 边界状态写入 cache adapter。
-            cache_params.capture_linear_attention_boundary(
-                layer_idx=layer_idx,
-                conv_states=boundary_conv_state,
-                recurrent_states=boundary_recurrent_state,
-            )
-
-    # 运行 gated delta 核心 kernel。
-    with profile_stage(profiler, f"{scope}.read_only.core_kernel"):
-        # 增量单 token 场景使用 recurrent kernel。
-        if use_precomputed_states and seq_len == 1:
-            # core_attn_out 形状 [B, 1, heads, head_v_dim]。
-            core_attn_out, _ = linear_attn.recurrent_gated_delta_rule(
-                query,
-                key,
-                value,
-                g=g,
-                beta=beta,
-                initial_state=recurrent_state_for_kernel,
-                output_final_state=False,
-                use_qk_l2norm_in_kernel=True,
-            )
-        else:
-            # 多 token 场景使用 chunk gated delta kernel。
-            # query/key/value 已是 [B, T, H, D]；FLA 的 T < H 格式猜测在短 replay prefix 下会误报。
-            with warnings.catch_warnings():
-                warnings.filterwarnings(
-                    "ignore",
-                    message=r"Input tensor shape suggests potential format mismatch:.*",
-                    category=UserWarning,
-                )
-                core_attn_out, _ = linear_attn.chunk_gated_delta_rule(
-                    query,
-                    key,
-                    value,
-                    g=g,
-                    beta=beta,
-                    initial_state=recurrent_state_for_kernel if use_precomputed_states else None,
-                    output_final_state=False,
-                    use_qk_l2norm_in_kernel=True,
-                    cu_seqlens=None,
-                )
-
-    # 输出投影阶段。
-    with profile_stage(profiler, f"{scope}.read_only.out"):
-        # core_attn_out 展平成 [B*T*heads, head_v_dim]。
-        core_attn_out = core_attn_out.reshape(-1, linear_attn.head_v_dim)
-        # z 同样展平成 [B*T*heads, head_v_dim]。
-        z = z.reshape(-1, linear_attn.head_v_dim)
-        # norm 融合 z gate。
-        ensure_runtime_module(parameter_runtime, linear_attn.norm)
-        core_attn_out = linear_attn.norm(core_attn_out, z)
-        # 恢复为 [B, T, hidden_like]。
-        core_attn_out = core_attn_out.reshape(batch_size, seq_len, -1)
-        # out_proj 输出 [B, T, hidden]。
-        ensure_runtime_module(parameter_runtime, linear_attn.out_proj)
-        return linear_attn.out_proj(core_attn_out)
-
-
-def torch_qwen_boundary_gated_delta_state(
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        g: torch.Tensor,
-        beta: torch.Tensor,
-        *,
-        initial_state: torch.Tensor | None,
-        use_qk_l2norm_in_kernel: bool,
-        chunk_size: int = 64,
-) -> torch.Tensor:
-    # query/key/value 必须是 [B, T, heads, dim]。
-    if query.ndim != 4 or key.ndim != 4 or value.ndim != 4:
-        # 其他形状无法按 chunk gated delta 计算。
-        raise ValueError("query, key, and value must have shape [batch, tokens, heads, dim]")
-    # beta/g 必须是 [B, T, heads]。
-    if beta.ndim != 3 or g.ndim != 3:
-        # 门控维度必须和 token/head 对齐。
-        raise ValueError("beta and g must have shape [batch, tokens, heads]")
-    # Qwen kernel 内部可对 q/k 做 L2 norm。
-    if use_qk_l2norm_in_kernel:
-        # query 归一化形状不变。
-        query = qwen_l2norm(query, dim=-1, eps=1e-6)
-        # key 归一化形状不变。
-        key = qwen_l2norm(key, dim=-1, eps=1e-6)
-    # 后续状态计算只需要 key/value/beta/g。
-    del query
-    # 转成 [B, heads, T, dim] 并使用 fp32 计算边界状态。
-    key, value, beta, g = [
-        tensor.detach().transpose(1, 2).contiguous().to(torch.float32)
-        for tensor in (key, value, beta, g)
-    ]
-    # 拆出 B、head 数、token 数和 key 头维度。
-    batch_size, head_count, token_count, key_head_dim = key.shape
-    # value_head_dim 是 value 每头维度。
-    value_head_dim = int(value.shape[-1])
-    # pad_size 把 token_count 补齐到 chunk_size 的倍数。
-    pad_size = (chunk_size - token_count % chunk_size) % chunk_size
-    # key padding 后形状 [B, heads, padded_T, key_dim]。
-    key = F.pad(key, (0, 0, 0, pad_size))
-    # value padding 后形状 [B, heads, padded_T, value_dim]。
-    value = F.pad(value, (0, 0, 0, pad_size))
-    # beta padding 后形状 [B, heads, padded_T]。
-    beta = F.pad(beta, (0, pad_size))
-    # g padding 后形状 [B, heads, padded_T]。
-    g = F.pad(g, (0, pad_size))
-    # padded_tokens 是 padding 后 token 数。
-    padded_tokens = token_count + pad_size
-    # v_beta 是 value * beta，形状 [B, heads, padded_T, value_dim]。
-    v_beta = value * beta.unsqueeze(-1)
-    # k_beta 是 key * beta，形状 [B, heads, padded_T, key_dim]。
-    k_beta = key * beta.unsqueeze(-1)
-    # key_chunks 形状 [B, heads, chunks, chunk_size, key_dim]。
-    key_chunks = key.reshape(batch_size, head_count, -1, chunk_size, key_head_dim)
-    # value_chunks 形状 [B, heads, chunks, chunk_size, value_dim]。
-    value_chunks = value.reshape(batch_size, head_count, -1, chunk_size, value_head_dim)
-    # k_beta_chunks 形状 [B, heads, chunks, chunk_size, key_dim]。
-    k_beta_chunks = k_beta.reshape(batch_size, head_count, -1, chunk_size, key_head_dim)
-    # v_beta_chunks 形状 [B, heads, chunks, chunk_size, value_dim]。
-    v_beta_chunks = v_beta.reshape(batch_size, head_count, -1, chunk_size, value_head_dim)
-    # g_chunks 是 chunk 内累计 decay，形状 [B, heads, chunks, chunk_size]。
-    g_chunks = g.reshape(batch_size, head_count, -1, chunk_size).cumsum(dim=-1)
-    # causal_with_diag 是 chunk 内上三角掩码。
-    causal_with_diag = torch.triu(
-        torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=key.device),
-        diagonal=0,
-    )
-    # decay_mask 是 chunk 内 decay 权重矩阵，形状 [B, heads, chunks, chunk, chunk]。
-    decay_mask = ((g_chunks.unsqueeze(-1) - g_chunks.unsqueeze(-2)).tril().exp().float()).tril()
-    # attn 是 chunk 内 delta rule 的三角修正矩阵。
-    attn = -((k_beta_chunks @ key_chunks.transpose(-1, -2)) * decay_mask).masked_fill(causal_with_diag, 0)
-    # 逐行累积 chunk 内递推项。
-    for index in range(1, chunk_size):
-        # row 是当前行左侧历史注意力。
-        row = attn[..., index, :index].clone()
-        # sub 是已经构造好的左上子矩阵。
-        sub = attn[..., :index, :index].clone()
-        # 更新当前行的递推修正。
-        attn[..., index, :index] = row + (row.unsqueeze(-1) * sub).sum(-2)
-    # eye 是单位矩阵，用于保留当前 token。
-    eye = torch.eye(chunk_size, dtype=attn.dtype, device=attn.device)
-    # attn 加单位阵得到最终 chunk 内变换矩阵。
-    attn = attn + eye
-    # value_chunks 必须替换为 chunk 三角变换后的 value；后续 state delta 不能继续使用原始 value。
-    value_chunks = attn @ v_beta_chunks
-    # k_cumdecay 是带累计 decay 的 key。
-    k_cumdecay = attn @ (k_beta_chunks * g_chunks.exp().unsqueeze(-1))
-    # 没有初始状态时从零状态开始。
-    if initial_state is None:
-        # recurrent_state 形状 [B, heads, key_dim, value_dim]。
-        recurrent_state = torch.zeros(
-            batch_size,
-            head_count,
-            key_head_dim,
-            value_head_dim,
-            dtype=value.dtype,
-            device=value.device,
-        )
-    else:
-        # initial_state 转到当前 device/dtype 并 clone，避免原 cache 被改写。
-        recurrent_state = initial_state.detach().to(device=value.device, dtype=value.dtype).clone()
-    # 按 chunk 递推到边界状态。
-    for chunk_index in range(0, padded_tokens // chunk_size):
-        # k_i 是当前 chunk 的 key，形状 [B, heads, chunk, key_dim]。
-        k_i = key_chunks[:, :, chunk_index]
-        # v_i 是当前 chunk 的 value，形状 [B, heads, chunk, value_dim]。
-        v_i = value_chunks[:, :, chunk_index]
-        # v_prime 是旧 recurrent_state 预测出的 value。
-        v_prime = k_cumdecay[:, :, chunk_index] @ recurrent_state
-        # v_delta 是真实 value 与预测值的差。
-        v_delta = v_i - v_prime
-        # 更新 recurrent_state 到当前 chunk 末尾。
-        recurrent_state = (
-                recurrent_state * g_chunks[:, :, chunk_index, -1, None, None].exp()
-                + (k_i * (g_chunks[:, :, chunk_index, -1, None] - g_chunks[:, :, chunk_index]).exp()[
-            ..., None]).transpose(-1, -2)
-                @ v_delta
-        )
-    # 返回连续布局的边界 recurrent state。
-    return recurrent_state.contiguous()
-
-
-def qwen_l2norm(x: torch.Tensor, *, dim: int = -1, eps: float = 1e-6) -> torch.Tensor:
-    # inv_norm 是 rsqrt(sum(x^2)+eps)，保持 keepdim 便于广播。
-    inv_norm = torch.rsqrt((x * x).sum(dim=dim, keepdim=True).to(torch.float32) + eps)
-    # 归一化后形状与 x 相同。
-    return x * inv_norm.to(dtype=x.dtype)
 
 
 def run_qwen_no_grad_backbone(
         *,
         manager: ParameterBucketResidentManager,
-        text_model: torch.nn.Module,
+        text_model: GuiPilotQwen3_5MoeTextModel,
         hidden_states: torch.Tensor,
         layer_types: tuple[str, ...],
         attention_mask: torch.Tensor,
         text_position_ids: torch.Tensor | None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
-        cache_params: Any | None = None,
+        cache_params: QwenContinuousCache | None = None,
         attention_masks_by_layer_type: dict[str, torch.Tensor | None] | None = None,
         profiler: _TrainStepProfiler | None = None,
         profile_scope: str = "no_grad",
@@ -2481,7 +2070,6 @@ def run_qwen_no_grad_backbone(
             layer_types=layer_types,
             hidden_states=hidden_states,
             attention_mask=attention_mask,
-            text_position_ids=text_position_ids,
             past_key_values=cache_params,
         )
 
@@ -2500,25 +2088,43 @@ def run_qwen_no_grad_backbone(
 
     try:
         # Replay 需要把完整 Prefix 写入 Cache，因此该路径不执行 Checkpoint Cache Snapshot/Restore。
-        with torch.no_grad():
-            with profile_stage(profiler, f"layers.{profile_scope}.nograd.compute"):
-                # output 依次经过全部 Decoder Layer，层内参数由永久 Module Hook 按需加载。
-                output = run_qwen_window_layers(
-                    text_model,
-                    output,
-                    window=backbone_span,
-                    attention_mask=attention_mask,
-                    text_position_ids=text_position_ids,
-                    position_embeddings=position_embeddings,
-                    cache_params=cache_params,
-                    attention_masks_by_layer_type=resolved_attention_masks,
-                    profiler=profiler,
-                    profile_scope=f"layers.{profile_scope}.nograd",
-                    parameter_runtime=parameter_runtime,
-                )
+        with (
+                torch.no_grad(),
+                profile_stage(profiler, f"layers.{profile_scope}.nograd.compute"),
+        ):
+            # output 依次经过全部 Decoder Layer，层内参数由永久 Module Hook 按需加载。
+            output = run_qwen_window_layers(
+                # ------------------------------- 模型与隐藏状态 -------------------------------
 
-        # no_grad 输出要 detach，截断前缀计算图。
-        output = output.detach()
+                # text_model 提供完整 Decoder Layer 列表和 Attention 配置。
+                text_model,
+
+                # output 是当前逐层传递的 Prefix Hidden State，形状为 [1, T, D_qwen]。
+                output,
+
+                # ------------------------------- 层范围与注意力位置 -------------------------------
+
+                # backbone_span 覆盖全部 Decoder Layer，只描述执行范围，不控制参数驻留数量。
+                window=backbone_span,
+
+                # attention_mask 是 Replay Prefix 的有效 Token Mask，形状为 [1, T]。
+                attention_mask=attention_mask,
+
+                # Replay 的原始 position_ids 为 None，但 split helper 会生成从 0 到 T-1 的
+                # text_position_ids，因此传到这里时不是 None，形状为 [1, T]。
+                text_position_ids=text_position_ids,
+
+                # position_embeddings=(cos, sin)，形状均为 [1, T, D_rope]，由所有 Full Attention 层复用。
+                position_embeddings=position_embeddings,
+
+                # ------------------------------- Cache 与预计算 Mask -------------------------------
+
+                # cache_params 接收本轮 Replay 写出的 Full KV 和 Linear Attention State。
+                cache_params=cache_params,
+
+                # resolved_attention_masks 已按 Attention 类型预计算，避免每个 Decoder Layer 重复构造。
+                attention_masks_by_layer_type=resolved_attention_masks,
+            )
 
     except BaseException as primary_error:
         # 执行域异常退出会归还全局 Bucket，但不会拆除 Runtime 级永久 Hook。
@@ -2540,13 +2146,13 @@ def run_qwen_no_grad_backbone(
 def run_qwen_checkpointed_chunks(
         *,
         manager: ParameterBucketResidentManager,
-        text_model: torch.nn.Module,
+        text_model: GuiPilotQwen3_5MoeTextModel,
         hidden_states: torch.Tensor,
         segments: tuple[LayerWindow, ...],
         attention_mask: torch.Tensor,
         text_position_ids: torch.Tensor | None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
-        cache_params: Any | None = None,
+        cache_params: QwenReadOnlyTrainingCache | None = None,
         attention_masks_by_layer_type: dict[str, torch.Tensor | None] | None = None,
         profiler: _TrainStepProfiler | None = None,
         profile_scope: str = "checkpoint",
@@ -2561,7 +2167,6 @@ def run_qwen_checkpointed_chunks(
             layer_types=tuple(layer_type for segment in segments for layer_type in segment.layer_types),
             hidden_states=hidden_states,
             attention_mask=attention_mask,
-            text_position_ids=text_position_ids,
             past_key_values=cache_params,
         )
     # 首次 checkpoint Forward 覆盖完整主干，只建立一个全局无梯度参数执行域。
@@ -3000,11 +2605,6 @@ def apply_pinned_host_parameter_plan(
     )
 
 
-def gb_to_bytes(value: float) -> int:
-    # GiB -> bytes。
-    return int(value * 1024 ** 3)
-
-
 def build_shared_parameter_transfer_pool(
         training_model: torch.nn.Module,
         backbone_store: CpuMasterParameterStore,
@@ -3048,14 +2648,14 @@ class _CheckpointedQwenSegment:
     def __init__(
             self,
             manager: ParameterBucketResidentManager,
-            text_model: torch.nn.Module,
+            text_model: GuiPilotQwen3_5MoeTextModel,
             segment: LayerWindow,
             attention_mask: torch.Tensor,
             text_position_ids: torch.Tensor | None,
             position_embeddings: tuple[torch.Tensor, torch.Tensor],
             *,
             next_backward_layer_indices: tuple[int, ...],
-            cache_params: Any | None = None,
+            cache_params: QwenReadOnlyTrainingCache | None = None,
             attention_masks_by_layer_type: dict[str, torch.Tensor | None] | None = None,
             profiler: _TrainStepProfiler | None = None,
             profile_scope: str = "checkpoint",
@@ -3074,7 +2674,7 @@ class _CheckpointedQwenSegment:
         self.position_embeddings = position_embeddings
         # 当前 Segment 反向释放 Slot 后，可提前预取它前面的下一重算 Segment。
         self.next_backward_layer_indices = next_backward_layer_indices
-        # cache_params 是 Qwen cache adapter。
+        # cache_params 是 Qwen continuous cache。
         self.cache_params = cache_params
         # attention_masks_by_layer_type 在所有 resident chunk 和 checkpoint 重算之间复用。
         self.attention_masks_by_layer_type = attention_masks_by_layer_type
@@ -3118,9 +2718,6 @@ class _CheckpointedQwenSegment:
                     position_embeddings=self.position_embeddings,
                     cache_params=self.cache_params,
                     attention_masks_by_layer_type=self.attention_masks_by_layer_type,
-                    profiler=self.profiler,
-                    profile_scope=f"layers.{self.profile_scope}.{mode}",
-                    parameter_runtime=parameter_runtime,
                 )
         except BaseException as primary_error:
             try:
@@ -3155,7 +2752,10 @@ class _CheckpointedQwenSegment:
             return output
 
 
-def snapshot_qwen_cache_layers_for_checkpoint(cache_params: Any | None, layer_indices: Sequence[int]) -> Any | None:
+def snapshot_qwen_cache_layers_for_checkpoint(
+        cache_params: QwenContinuousCache | QwenReadOnlyTrainingCache | None,
+        layer_indices: Sequence[int],
+) -> tuple[QwenCacheLayerSnapshot, ...] | tuple[int, ...] | None:
     # 没有 cache 时无需 snapshot。
     if cache_params is None:
         # 返回 None 表示无状态。
@@ -3168,7 +2768,10 @@ def snapshot_qwen_cache_layers_for_checkpoint(cache_params: Any | None, layer_in
     return cache_params.snapshot_layers(tuple(layer_indices))
 
 
-def restore_qwen_cache_layers_after_checkpoint(cache_params: Any | None, snapshot: Any | None) -> None:
+def restore_qwen_cache_layers_after_checkpoint(
+        cache_params: QwenContinuousCache | QwenReadOnlyTrainingCache | None,
+        snapshot: tuple[QwenCacheLayerSnapshot, ...] | tuple[int, ...] | None,
+) -> None:
     # 没有 cache 时无需恢复。
     if cache_params is None:
         # 直接返回。
@@ -3181,43 +2784,47 @@ def restore_qwen_cache_layers_after_checkpoint(cache_params: Any | None, snapsho
     cache_params.restore_layers(snapshot)
 
 
-class _ReadOnlyQwenTrainingCacheLayer:
-    def __init__(self, parent: "_ReadOnlyQwenTrainingCache", layer: Any) -> None:
+class QwenReadOnlyTrainingCacheLayer:
+    def __init__(
+            self,
+            parent: QwenReadOnlyTrainingCache,
+            layer: QwenContinuousCacheLayer,
+    ) -> None:
         # parent 是 read-only cache 总包装器。
         self._parent = parent
         # layer 是原始 cache layer。
         self._layer = layer
         # layer_type 记录 full_attention/linear_attention。
-        self.layer_type = getattr(layer, "layer_type", "")
+        self.layer_type = layer.layer_type
         # model_layer_index 是模型中的全局层号。
-        self.model_layer_index = getattr(layer, "model_layer_index", None)
+        self.model_layer_index = layer.model_layer_index
         # has_previous_state 表示该层已有历史状态。
-        self.has_previous_state = bool(getattr(layer, "has_previous_state", False))
+        self.has_previous_state = layer.has_previous_state
 
     @property
     def conv_states(self) -> torch.Tensor:
-        # 返回只读 linear attention conv state。
-        return self._layer.conv_states
+        # 单 Token causal-conv Kernel 会原位滚动状态，因此只读路径必须返回私有副本。
+        return self._layer.conv_states.detach().clone()
 
     @property
     def recurrent_states(self) -> torch.Tensor:
-        # 返回只读 linear attention recurrent state。
+        # Gated Delta Kernel 只读取 initial state 并返回新状态，可以直接复用 Committed View。
         return self._layer.recurrent_states
 
     def update_full_attention(self, key_states: torch.Tensor, value_states: torch.Tensor) -> tuple[
         torch.Tensor, torch.Tensor]:
         # full_layer_index 是 full attention cache pool 中的层号。
-        full_layer_index = getattr(self._layer, "full_layer_index", None)
+        full_layer_index = self._layer.full_layer_index
         # 该方法只能用于 full attention 层。
         if full_layer_index is None:
             # 防止 linear attention 层误调用。
             raise ValueError("full-attention update called on a non-full-attention layer")
         # base_token_count 是 committed prefix 的 token 数。
-        base_token_count = int(getattr(self._layer, "base_full_kv_token_count", 0))
+        base_token_count = int(self._layer.base_full_kv_token_count)
         # base_block_table 是 committed prefix KV block 表。
-        base_block_table = tuple(getattr(self._layer, "base_full_kv_block_table", ()))
+        base_block_table = tuple(self._layer.base_full_kv_block_table)
         # pool 是 full attention KV block pool。
-        pool = getattr(self._layer, "full_kv_pool")
+        pool = self._layer.full_kv_pool
         # batch_size 是 suffix batch 行数 B。
         batch_size = int(key_states.shape[0])
         # base_keys 初始为空。
@@ -3281,42 +2888,51 @@ class _ReadOnlyQwenTrainingCacheLayer:
         return self._layer.get_mask_sizes(query_length)
 
 
-class _ReadOnlyQwenTrainingCache:
+class QwenReadOnlyTrainingCache:
     # checkpoint_safe=True 表示该 wrapper 自身支持 snapshot/restore 语义。
     checkpoint_safe = True
     # read_only_training_cache=True 让 layer forward 选择只读 cache 路径。
     read_only_training_cache = True
 
-    def __init__(self, cache: Any) -> None:
-        # _cache 是原始 continuous cache adapter。
+    def __init__(self, cache: QwenContinuousCache) -> None:
+        # _cache 是原始 continuous cache。
         self._cache = cache
         # boundary_delta_tokens 表示需要捕获的 safe commit delta token 数。
-        self.boundary_delta_tokens = int(getattr(cache, "_training_boundary_delta_tokens", 0) or 0)
+        self.boundary_delta_tokens = int(cache.safe_commit_delta_tokens)
         # boundary_sample_index 表示从 batch 中哪一行捕获 safe boundary。
-        self.boundary_sample_index = int(getattr(cache, "_training_boundary_sample_index", 0) or 0)
-        # layers 为每个原始 cache layer 包一层 read-only adapter。
-        self.layers = [_ReadOnlyQwenTrainingCacheLayer(self, layer) for layer in cache.layers]
+        self.boundary_sample_index = int(cache.safe_commit_sample_index)
+        # layers 为每个原始 cache layer 包一层 read-only view。
+        self.layers = [
+            QwenReadOnlyTrainingCacheLayer(self, layer)
+            for layer in cache.layers
+        ]
 
     def __len__(self) -> int:
         # 返回 cache layer 数。
         return len(self.layers)
 
-    def update(self, key_states: torch.Tensor, value_states: torch.Tensor, layer_idx: int, *args, **kwargs) -> tuple[
-        torch.Tensor, torch.Tensor]:
-        # full attention update 额外参数在 read-only 路径不使用。
-        del args, kwargs
+    def update(
+            self,
+            key_states: torch.Tensor,
+            value_states: torch.Tensor,
+            layer_idx: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         # 委托对应 layer 拼接 base KV，但不把 suffix 写回 committed cache。
         return self.layers[layer_idx].update_full_attention(key_states, value_states)
 
-    def update_conv_state(self, conv_states: torch.Tensor, layer_idx: int, **kwargs) -> torch.Tensor:
-        # 额外参数不使用。
-        del kwargs
+    def update_conv_state(
+            self,
+            conv_states: torch.Tensor,
+            layer_idx: int,
+    ) -> torch.Tensor:
         # 返回 committed conv state，不接受本次 forward 写入。
         return self.layers[layer_idx].update_conv_state(conv_states)
 
-    def update_recurrent_state(self, recurrent_states: torch.Tensor, layer_idx: int, **kwargs) -> torch.Tensor:
-        # 额外参数不使用。
-        del kwargs
+    def update_recurrent_state(
+            self,
+            recurrent_states: torch.Tensor,
+            layer_idx: int,
+    ) -> torch.Tensor:
         # 返回 committed recurrent state，不接受本次 forward 写入。
         return self.layers[layer_idx].update_recurrent_state(recurrent_states)
 
@@ -3356,7 +2972,7 @@ class _ReadOnlyQwenTrainingCache:
     def capture_full_attention_boundary(
             self,
             *,
-            layer: Any,
+            layer: QwenContinuousCacheLayer,
             batch_index: int,
             key_states: torch.Tensor,
             value_states: torch.Tensor,
@@ -3370,7 +2986,7 @@ class _ReadOnlyQwenTrainingCache:
             # 其他样本是 batch 冗余训练行。
             return
         # full_layer_index 是 full KV pool 中的层号。
-        full_layer_index = getattr(layer, "full_layer_index", None)
+        full_layer_index = layer.full_layer_index
         # 非 full attention 层跳过。
         if full_layer_index is None:
             # 没有 full KV 可写。
@@ -3384,7 +3000,7 @@ class _ReadOnlyQwenTrainingCache:
         # 按 batch_index 取得该样本唯一的 Working Block 表。
         block_table = layer.full_kv_block_tables[int(batch_index)]
         # pool 是 full attention KV block pool。
-        pool = getattr(layer, "full_kv_pool")
+        pool = layer.full_kv_pool
         # sequence_keys 转成 [token_count, heads, head_dim]；保留转置 view，目标 copy_ 可直接按 stride 读取。
         sequence_keys = key_states[:, :token_count, :].permute(1, 0, 2)
         # sequence_values 同样保留转置 view，避免边界捕获前额外复制整段 V。
@@ -3397,11 +3013,10 @@ class _ReadOnlyQwenTrainingCache:
             value_states=sequence_values,
         )
         # captured 记录已经捕获 boundary 的 full attention 层。
-        captured = getattr(self._cache, "_training_boundary_captured_full_attention_layers", None)
-        # 如果原 cache 提供集合，则标记该层已捕获。
-        if captured is not None:
-            # 后续 commit 会检查哪些层完成捕获。
-            captured.add(int(full_layer_index))
+        # 后续 commit 会检查所有 Full Attention 层是否完成捕获。
+        self._cache.safe_commit_captured_full_attention_layers.add(
+            int(full_layer_index)
+        )
 
     def capture_linear_attention_boundary(
             self,
@@ -3417,36 +3032,17 @@ class _ReadOnlyQwenTrainingCache:
         # 取原始 cache layer。
         layer = self.layers[int(layer_idx)]._layer
         # linear_layer_index 是 linear cache store 中的层号。
-        linear_layer_index = getattr(layer, "linear_layer_index", None)
+        linear_layer_index = layer.linear_layer_index
         # 非 linear attention 层跳过。
         if linear_layer_index is None:
             # 没有 linear cache 可写。
             return
-        # store 是专门保存 safe boundary linear state 的临时 store。
-        store = getattr(self._cache, "_training_boundary_linear_cache_store", None)
-        # 首次捕获时按原 cache spec 创建 batch_size=1 的 store。
+        # store 是 Runtime 双槽中专门保存本轮 Safe Boundary 的单行状态槽。
+        store = self._cache.safe_commit_linear_cache_store
         if store is None:
-            # source_store 是原始 linear cache store。
-            source_store = getattr(self._cache, "linear_cache_store")
-            # spec 描述 conv/recurrent state 形状和 dtype。
-            spec = source_store.spec
-            # 创建只保存 boundary 样本的 linear cache store。
-            store = QwenLinearAttentionCacheStore(
-                QwenLinearAttentionCacheSpec(
-                    layer_count=spec.layer_count,
-                    batch_size=1,
-                    conv_dim=spec.conv_dim,
-                    conv_kernel_size=spec.conv_kernel_size,
-                    num_value_heads=spec.num_value_heads,
-                    key_head_dim=spec.key_head_dim,
-                    value_head_dim=spec.value_head_dim,
-                    conv_dtype=spec.conv_dtype,
-                    recurrent_dtype=spec.recurrent_dtype,
-                    device=source_store.device,
-                )
+            raise RuntimeError(
+                "safe boundary capture is missing the runtime linear cache store"
             )
-            # 缓存在原 cache 上，供后续 commit 使用。
-            setattr(self._cache, "_training_boundary_linear_cache_store", store)
         # sample 是需要提交的 batch 行。
         sample = self.boundary_sample_index
         # 写入该层 boundary conv/recurrent state，形状批维为 [1, ...]。
@@ -3457,17 +3053,19 @@ class _ReadOnlyQwenTrainingCache:
         )
 
 
-def read_only_qwen_training_cache(cache_params: Any | None) -> Any | None:
-    # 没有 cache 或 cache 已 checkpoint_safe 时直接返回。
-    if cache_params is None or bool(getattr(cache_params, "checkpoint_safe", False)):
-        # 不需要 read-only wrapper。
+def read_only_qwen_training_cache(
+        cache_params: QwenContinuousCache | QwenReadOnlyTrainingCache | None,
+) -> QwenReadOnlyTrainingCache | None:
+    # 没有 cache 时无需构造只读包装。
+    if cache_params is None:
         return cache_params
-    # 没有 layers 属性说明不是 Qwen cache adapter。
-    if not hasattr(cache_params, "layers"):
-        # 保持原对象。
+
+    # 已经是只读训练 Cache 时直接复用。
+    if isinstance(cache_params, QwenReadOnlyTrainingCache):
         return cache_params
+
     # 包装成 read-only cache，避免训练 suffix forward 写回 committed state。
-    return _ReadOnlyQwenTrainingCache(cache_params)
+    return QwenReadOnlyTrainingCache(cache_params)
 
 
 @dataclass(frozen=True, slots=True)
@@ -3545,7 +3143,7 @@ class _CudaProcessMemorySampler:
         # _samples 是采样点数。
         self._samples = 0
 
-    def start(self) -> "_CudaProcessMemorySampler":
+    def start(self) -> _CudaProcessMemorySampler:
         # 不允许重复启动。
         if self._started:
             # 重复启动会污染峰值统计。
@@ -3788,8 +3386,8 @@ def profile_stage(profiler: _TrainStepProfiler | None, name: str):
 
 @dataclass(frozen=True, slots=True)
 class _QwenDetachedReplayCacheResult:
-    # cache_build 是 replay 后得到的 continuous cache adapter 构建结果。
-    cache_build: QwenContinuousCacheAdapterBuildResult
+    # cache_build 是 replay 后得到的 continuous cache 构建结果。
+    cache_build: QwenContinuousCacheBuildResult
     # committed_state 是 replay prefix 后可提交的 cache state。
     committed_state: QwenCommittedCacheState
     # context_token_count 是 committed_state 对应的上下文 token 数。
@@ -3818,8 +3416,8 @@ class _QwenPreparedContinuousCacheBatch:
     replay: _QwenDetachedReplayCacheResult | None
     # suffix_batch 是真正参与训练的 suffix batch，形状 [B, T_suffix]。
     suffix_batch: GuiTextPairBatch
-    # suffix_cache_build 是 suffix forward 使用的 cache adapter 构建结果。
-    suffix_cache_build: QwenContinuousCacheAdapterBuildResult
+    # suffix_cache_build 是 suffix forward 使用的 continuous cache 构建结果。
+    suffix_cache_build: QwenContinuousCacheBuildResult
     # committed_prefix_state 是 suffix 前的 base cache state。
     committed_prefix_state: QwenCommittedCacheState
     # prefix_token_count 是共享 prefix token 数。
@@ -4015,26 +3613,18 @@ def prepare_qwen_session_continuous_cache_training_batch(
         model: GuiVLAModel,
         manager: ParameterBucketResidentManager,
         batch: GuiTextPairBatch,
-        cache_block_size_tokens: int,
         max_context_tokens: int,
         max_continuous_suffix_tokens: int,
-        max_batch_size: int,
         persistent_full_kv_pool: FullAttentionKVBlockPool,
-        persistent_linear_cache_pool: QwenLinearAttentionCachePool | None = None,
+        persistent_linear_cache_pool: QwenLinearAttentionCachePool,
         state_id: str,
         device: torch.device,
-        dtype: torch.dtype,
         layer_types: Sequence[str],
         allow_safe_commit: bool = True,
         reusable_prefix_state: _QwenReusableContinuousPrefixState | None = None,
         profiler: _TrainStepProfiler | None = None,
 ) -> _QwenPreparedContinuousCacheBatch:
     # ------------------------------- 校验 Cache 容量配置 -------------------------------
-    # cache block size 必须为正。
-    if cache_block_size_tokens <= 0:
-        # 0 token block 无法分配 KV cache。
-        raise ValueError("cache_block_size_tokens must be positive")
-
     # max_context_tokens 是 Cycler 的训练输入长度上限，包含 Prefix、当前上下文和 Target。
     if max_context_tokens <= 0:
         raise ValueError("max_context_tokens must be positive")
@@ -4042,10 +3632,6 @@ def prepare_qwen_session_continuous_cache_training_batch(
     # max_continuous_suffix_tokens 是整轮 batch 计划中的最大私有 Suffix 宽度。
     if max_continuous_suffix_tokens <= 0:
         raise ValueError("max_continuous_suffix_tokens must be positive")
-
-    # max_batch_size 覆盖本 epoch 真实 batch 计划中的最大行数。
-    if max_batch_size <= 0:
-        raise ValueError("max_batch_size must be positive")
 
     # ------------------------------- 校验 Batch Continuous 元数据 -------------------------------
     # batch 必须有 continuous prefix 元数据。
@@ -4068,13 +3654,6 @@ def prepare_qwen_session_continuous_cache_training_batch(
     if len(batch.continuous_suffix_lengths) != batch_size:
         raise ValueError("continuous_suffix_lengths must have one entry per sample")
 
-    # 首个 batch 可能因 segment 边界而较小，pool 仍必须覆盖后续最大 batch。
-    if batch_size > max_batch_size:
-        raise ValueError(
-            "batch size exceeds max_batch_size: "
-            f"batch={batch_size} maximum={max_batch_size}"
-        )
-
     # ------------------------------- 校验共享 Prefix 与训练 Suffix 边界 -------------------------------
     # prefix_len 是共享 prefix token 数。
     prefix_len = int(batch.continuous_prefix_lengths[0])
@@ -4096,11 +3675,6 @@ def prepare_qwen_session_continuous_cache_training_batch(
     # ------------------------------- 解析层类型与 Safe Commit 边界 -------------------------------
     # layer_types 由 runtime 初始化时读取一次，后续 cache 构造复用同一层类型表。
     all_layer_types = tuple(str(layer_type) for layer_type in layer_types)
-
-    # expected_full_attention_layers 是需要完成 Safe Commit 捕获的 Full Attention 层总数。
-    expected_full_attention_layers = sum(
-        1 for layer_type in all_layer_types if layer_type == "full_attention"
-    )
 
     # reusable_prefix_state 已由 Cycler helper 校验；这里只验证其 Block 表属于当前 Runtime Pool。
     if (
@@ -4146,7 +3720,7 @@ def prepare_qwen_session_continuous_cache_training_batch(
 
         # ------------------------------- 复用路径分配 Suffix Working Cache -------------------------------
         # 构造函数内部负责回滚自身分配失败；正常返回值始终是非空 BuildResult。
-        reused_suffix_cache_build = build_qwen_continuous_cache_adapter_from_committed_state(
+        reused_suffix_cache_build = build_qwen_continuous_cache_from_committed_state(
             committed_state=reusable_prefix_state.committed_state,
             layer_types=all_layer_types,
             suffix_token_count=current_suffix_tokens,
@@ -4162,12 +3736,11 @@ def prepare_qwen_session_continuous_cache_training_batch(
             configure_qwen_safe_boundary_capture(
                 reused_suffix_cache_build,
                 safe_commit_boundary=safe_commit_boundary,
-                expected_full_attention_layers=expected_full_attention_layers,
             )
         except BaseException:
             # reused_suffix_cache_build 尚未转交调用方，异常时仍由当前函数负责释放。
             try:
-                # adapter 尚未交给调用方，所有新分配的 suffix working block 都可直接释放。
+                # cache 尚未交给调用方，所有新分配的 suffix working block 都可直接释放。
                 release_qwen_suffix_working_blocks(reused_suffix_cache_build)
             except BaseException as cleanup_error:
                 # 保留 cache 构造原始异常；释放故障作为附加诊断写入日志。
@@ -4187,7 +3760,7 @@ def prepare_qwen_session_continuous_cache_training_batch(
             # suffix_batch 只包含 committed Prefix 后的 Delta 和本轮训练 Suffix。
             suffix_batch=suffix_batch,
 
-            # reused_suffix_cache_build 持有本轮 Suffix 前向使用的 Cache Adapter 和 Working Block。
+            # reused_suffix_cache_build 持有本轮 Suffix 前向使用的 Continuous Cache 和 Working Block。
             suffix_cache_build=reused_suffix_cache_build,
 
             # committed_prefix_state 继续引用调用方传入的稳定 Prefix Cache。
@@ -4216,26 +3789,13 @@ def prepare_qwen_session_continuous_cache_training_batch(
     # current_suffix_tokens 是当前 Suffix Forward 的右侧补齐宽度。
     current_suffix_tokens = int(suffix_batch.input_ids.shape[1])
 
-    # ------------------------------- 规划 Replay 与 Suffix KV Block 容量 -------------------------------
+    # ------------------------------- 校验当前 Batch 容量边界 -------------------------------
     # 当前 Suffix 不可能超过 Cycler 从完整数据集预计算出的最大值；越界说明容量元数据已经错位。
     if current_suffix_tokens > max_continuous_suffix_tokens:
         raise ValueError(
             "current suffix exceeds max_continuous_suffix_tokens: "
             f"current={current_suffix_tokens} maximum={max_continuous_suffix_tokens}"
         )
-
-    # suffix_working_blocks_per_row 是每个 Batch 行最多同时占用的私有 Suffix KV Block 数。
-    suffix_working_blocks_per_row = (
-        max_continuous_suffix_tokens + cache_block_size_tokens - 1
-    ) // cache_block_size_tokens
-
-    # replay_prefix_tokens 是本轮 Detached Replay 即将写入 Committed Cache 的共享 Prefix 长度。
-    replay_prefix_tokens = int(prefix_replay_batch.input_ids.shape[1])
-
-    # replay_committed_blocks 是上述共享 Prefix 当前实际需要的 KV Block 数。
-    replay_committed_blocks = (
-        replay_prefix_tokens + cache_block_size_tokens - 1
-    ) // cache_block_size_tokens
 
     # current_batch_width 是当前 Batch 右侧补齐后的输入宽度，正常情况下不会超过数据集上限。
     current_batch_width = int(batch.input_ids.shape[1])
@@ -4247,52 +3807,35 @@ def prepare_qwen_session_continuous_cache_training_batch(
             f"current={current_batch_width} maximum={max_context_tokens}"
         )
 
-    # max_context_blocks 是训练输入达到上限时对应的最大 KV Block 数。
-    max_context_blocks = (
-        max_context_tokens + cache_block_size_tokens - 1
-    ) // cache_block_size_tokens
-
-    # future_committed_blocks 是扣除当前 Replay 后，为后续 Safe Commit 增长保留的 Block 数。
-    future_committed_blocks = max_context_blocks - replay_committed_blocks
-
-    # additional_full_kv_blocks 同时覆盖最大 Batch 的私有 Suffix 和未来 Committed Prefix 增长空间。
-    additional_full_kv_blocks = (
-        suffix_working_blocks_per_row * max_batch_size
-        + future_committed_blocks
-    )
-
     # ------------------------------- Detached Replay 共享 Prefix -------------------------------
     # detached replay 将 prefix 前向写入 committed cache，不保留训练图。
     replay = run_qwen_detached_replay_to_cache(
         model=model,
         manager=manager,
         batch=prefix_replay_batch,
-        cache_block_size_tokens=cache_block_size_tokens,
         state_id=state_id,
         device=device,
-        dtype=dtype,
         layer_types=all_layer_types,
         persistent_full_kv_pool=persistent_full_kv_pool,
         persistent_linear_cache_pool=persistent_linear_cache_pool,
-        additional_full_kv_blocks=additional_full_kv_blocks,
         profiler=profiler,
     )
 
     # ------------------------------- Replay 路径构造 Suffix Cache -------------------------------
     # replay 成功后 committed block 的所有权暂时仍在本函数；只有 prepared result 返回后才转交给调用方。
-    replay_suffix_cache_for_cleanup: QwenContinuousCacheAdapterBuildResult | None = None
+    replay_suffix_cache_for_cleanup: QwenContinuousCacheBuildResult | None = None
 
     try:
         # replay 后的 context 长度必须等于 prefix_len。
         if replay.context_token_count != prefix_len:
-            # 不一致说明 prefix replay batch 或 cache adapter 构造错误。
+            # 不一致说明 prefix replay batch 或 continuous cache 构造错误。
             raise RuntimeError(
                 "detached replay context length does not match continuous prefix: "
                 f"replay={replay.context_token_count} prefix={prefix_len}"
             )
 
-        # 从 replay committed state 构造 suffix cache adapter。
-        replay_suffix_cache_build = build_qwen_continuous_cache_adapter_from_committed_state(
+        # 从 replay committed state 构造 suffix continuous cache。
+        replay_suffix_cache_build = build_qwen_continuous_cache_from_committed_state(
             committed_state=replay.committed_state,
             layer_types=all_layer_types,
             suffix_token_count=current_suffix_tokens,
@@ -4309,7 +3852,6 @@ def prepare_qwen_session_continuous_cache_training_batch(
         configure_qwen_safe_boundary_capture(
             replay_suffix_cache_build,
             safe_commit_boundary=safe_commit_boundary,
-            expected_full_attention_layers=expected_full_attention_layers,
         )
 
         # ------------------------------- 发布 Replay 路径 Prepared Batch -------------------------------
@@ -4321,7 +3863,7 @@ def prepare_qwen_session_continuous_cache_training_batch(
             # suffix_batch 是 Replay Prefix 后真正执行带梯度前向的输入。
             suffix_batch=suffix_batch,
 
-            # replay_suffix_cache_build 持有本轮 Suffix Cache Adapter 与 Working Block。
+            # replay_suffix_cache_build 持有本轮 Suffix Continuous Cache 与 Working Block。
             suffix_cache_build=replay_suffix_cache_build,
 
             # committed_prefix_state 由本轮 Replay 新建，返回后所有权转交训练循环。
@@ -4518,50 +4060,42 @@ def make_reusable_prefix_state_at_boundary(
 
 
 def configure_qwen_safe_boundary_capture(
-        build_result: QwenContinuousCacheAdapterBuildResult,
+        build_result: QwenContinuousCacheBuildResult,
         *,
         safe_commit_boundary: _QwenContinuousSafeCommitBoundary | None,
-        expected_full_attention_layers: int,
 ) -> None:
-    # adapter 是 suffix forward 使用的 cache adapter。
-    adapter = build_result.adapter
-    # 清理旧的 boundary capture 属性。
-    for name in (
-            "_training_safe_commit_boundary",
-            "_training_boundary_delta_tokens",
-            "_training_boundary_sample_index",
-            "_training_boundary_expected_full_attention_layers",
-            "_training_boundary_captured_full_attention_layers",
-            "_training_boundary_linear_cache_store",
-    ):
-        # 只有存在才删除。
-        if hasattr(adapter, name):
-            # 避免上一次 step 的边界信息残留。
-            delattr(adapter, name)
+    # cache 是 suffix forward 使用的 continuous cache。
+    cache = build_result.cache
+
+    # ------------------------------- 清理上一次捕获状态 -------------------------------
+
+    cache.safe_commit_delta_tokens = 0
+    cache.safe_commit_sample_index = 0
+    cache.safe_commit_captured_full_attention_layers.clear()
+    cache.safe_commit_linear_cache_store = None
+
     # 没有 safe boundary 时不配置捕获。
     if safe_commit_boundary is None or safe_commit_boundary.suffix_token_count <= 0:
         # suffix 没有可提交 token。
         return
-    # 保存 safe boundary 元数据。
-    setattr(adapter, "_training_safe_commit_boundary", safe_commit_boundary)
+
+    # ------------------------------- 配置本轮捕获边界 -------------------------------
+
     # 保存需要捕获的 delta token 数。
-    setattr(adapter, "_training_boundary_delta_tokens", int(safe_commit_boundary.suffix_token_count))
+    cache.safe_commit_delta_tokens = int(safe_commit_boundary.suffix_token_count)
+
     # 保存需要捕获的样本行。
-    setattr(adapter, "_training_boundary_sample_index", int(safe_commit_boundary.sample_index))
-    # 记录预期 full attention 层数量。
-    setattr(adapter, "_training_boundary_expected_full_attention_layers", int(expected_full_attention_layers))
-    # 初始化已捕获 full attention 层集合。
-    setattr(adapter, "_training_boundary_captured_full_attention_layers", set())
+    cache.safe_commit_sample_index = int(safe_commit_boundary.sample_index)
 
     # 生产 Runtime 从另一套单行状态槽捕获 Linear Boundary，禁止覆盖当前 Committed Base。
-    if adapter.linear_cache_pool is not None:
-        if adapter.base_linear_cache_store is None:
-            raise RuntimeError("safe boundary capture requires a committed linear cache base store")
-        setattr(
-            adapter,
-            "_training_boundary_linear_cache_store",
-            adapter.linear_cache_pool.boundary_store(adapter.base_linear_cache_store),
+    if cache.linear_cache_pool is None or cache.base_linear_cache_store is None:
+        raise RuntimeError(
+            "safe boundary capture requires the runtime linear cache pool and committed base"
         )
+
+    cache.safe_commit_linear_cache_store = cache.linear_cache_pool.boundary_store(
+        cache.base_linear_cache_store
+    )
 
 
 def continuous_prefix_history_lengths(batch: GuiTextPairBatch) -> tuple[int, ...]:
@@ -4668,7 +4202,7 @@ def batch_omitted_prefix_token_count(batch: GuiTextPairBatch, row: int) -> int:
 
 
 def release_qwen_suffix_working_blocks(
-        build_result: QwenContinuousCacheAdapterBuildResult,
+        build_result: QwenContinuousCacheBuildResult,
         *,
         keep_blocks: Iterable[int] = (),
 ) -> None:
@@ -4702,27 +4236,23 @@ def commit_qwen_safe_boundary_working_state(
         return None
     # build_result 是 suffix cache build。
     build_result = prepared.suffix_cache_build
-    # adapter 是 suffix forward 使用的 cache adapter。
-    adapter = build_result.adapter
-    # expected_full_layers 是需要捕获 boundary KV 的 full attention 层数。
-    expected_full_layers = int(getattr(adapter, "_training_boundary_expected_full_attention_layers", 0) or 0)
+    # cache 是 suffix forward 使用的 continuous cache。
+    cache = build_result.cache
+    # expected_full_layers 直接来自 Runtime Pool 的 Full Attention 层数。
+    expected_full_layers = int(cache.full_kv_pool.spec.layer_count)
+
     # captured_full_layers 是实际捕获到的 full attention 层集合。
-    captured_full_layers = getattr(adapter, "_training_boundary_captured_full_attention_layers", None)
-    # 如果存在 full attention 层，必须全部捕获。
-    if expected_full_layers > 0:
-        # 集合必须初始化。
-        if captured_full_layers is None:
-            # 未初始化说明配置错误。
-            raise RuntimeError("safe commit boundary capture did not initialize full-attention tracking")
-        # 捕获数量必须匹配。
-        if len(captured_full_layers) != expected_full_layers:
-            # 否则 committed full KV 不完整。
-            raise RuntimeError(
-                "safe commit boundary did not capture every full-attention layer: "
-                f"captured={len(captured_full_layers)} expected={expected_full_layers}"
-            )
+    captured_full_layers = cache.safe_commit_captured_full_attention_layers
+
+    # 如果存在 full attention 层，实际捕获数量必须完整匹配。
+    if expected_full_layers > 0 and len(captured_full_layers) != expected_full_layers:
+        # 否则 committed full KV 不完整。
+        raise RuntimeError(
+            "safe commit boundary did not capture every full-attention layer: "
+            f"captured={len(captured_full_layers)} expected={expected_full_layers}"
+        )
     # linear attention boundary store 必须存在。
-    boundary_linear_cache_store = getattr(adapter, "_training_boundary_linear_cache_store", None)
+    boundary_linear_cache_store = cache.safe_commit_linear_cache_store
     # 没有 linear state 不能提交。
     if boundary_linear_cache_store is None:
         # linear attention recurrent state 会缺失。
@@ -4734,7 +4264,7 @@ def commit_qwen_safe_boundary_working_state(
     # sample_index 是要提交的样本行。
     sample_index = int(safe_commit_boundary.sample_index)
     # 将指定样本 working state 提交为新的 committed state。
-    committed_state = commit_qwen_cache_adapter_sample_working_state(
+    committed_state = commit_qwen_continuous_cache_sample_working_state(
         build_result=build_result,
         state_id=state_id,
         sample_index=sample_index,
@@ -4755,21 +4285,14 @@ def run_qwen_detached_replay_to_cache(
         model: GuiVLAModel,
         manager: ParameterBucketResidentManager,
         batch: GuiTextPairBatch,
-        cache_block_size_tokens: int,
         state_id: str,
         device: torch.device,
-        dtype: torch.dtype,
         layer_types: Sequence[str],
         persistent_full_kv_pool: FullAttentionKVBlockPool,
-        persistent_linear_cache_pool: QwenLinearAttentionCachePool | None = None,
-        additional_full_kv_blocks: int = 0,
+        persistent_linear_cache_pool: QwenLinearAttentionCachePool,
         profiler: _TrainStepProfiler | None = None,
 ) -> _QwenDetachedReplayCacheResult:
     # ------------------------------- 校验 Detached Replay 输入 -------------------------------
-
-    # cache_block_size_tokens 必须能表示 full attention KV block 容量。
-    if cache_block_size_tokens <= 0:
-        raise ValueError("cache_block_size_tokens must be positive")
 
     # detached replay 用于单条历史前缀，不承担 micro-batch 训练。
     if int(batch.input_ids.shape[0]) != 1:
@@ -4803,11 +4326,23 @@ def run_qwen_detached_replay_to_cache(
         position_offset=0,
     )
 
-    # 拆分文本位置和 RoPE 三维位置，供 Qwen decoder layer 使用。
+    # ------------------------------- 拆分 Replay 位置坐标 -------------------------------
+
+    # 生产 Detached Replay 已排除当前 Qwen 原生图像，因此上一步返回的 position_ids 为 None。
+    # split helper 会生成 text_position_ids=[1, T] 和 rope_position_ids=[3, 1, T]，
+    # 两者都使用从 0 到 T-1 的普通文本位置。
+    # 训练 Suffix 含原生图像时则直接使用 [3, B, T] M-RoPE，并返回 text_position_ids=None。
     text_position_ids, rope_position_ids = split_qwen_text_and_rope_position_ids(
+        # 当前 Replay 固定传入 None；参数保留变量形式以维持统一输入构造接口。
         position_ids=position_ids,
+
+        # Detached Replay 固定为单行 Batch。
         batch_size=batch_size,
+
+        # replay_token_count 是需要写入 Committed Cache 的完整 Prefix Token 数。
         seq_len=replay_token_count,
+
+        # 文本位置和三维 RoPE 张量直接在训练设备上生成。
         device=device,
     )
 
@@ -4826,44 +4361,37 @@ def run_qwen_detached_replay_to_cache(
     # ------------------------------- 构造 Replay Working Cache -------------------------------
 
     # replay_cache_build 为完整共享 Prefix 建立可写的 Full KV 与 Linear Attention Working State。
-    replay_cache_build = build_qwen_continuous_cache_adapter(
-        # Qwen 配置决定 Full KV 和 Linear Attention State 的张量形状。
-        text_config=text_model.config,
-
-        # 本轮从空 Base 开始写入完整 Replay Prefix。
+    replay_cache_build = build_qwen_continuous_cache(
+        # ------------------------------- Replay 输入规模 -------------------------------
+        # 本轮从空 Base 开始写入完整共享 Prefix。
         suffix_token_count=replay_token_count,
         base_full_kv_token_count=0,
 
-        # KV Block 几何与当前单行 Replay Batch。
-        kv_block_size_tokens=cache_block_size_tokens,
+        # Detached Replay 固定为单行 Batch。
         batch_size=batch_size,
 
-        # Cache 存储设备、层类型和各类 State 精度。
-        device=device,
+        # ------------------------------- 模型层布局 -------------------------------
+        # 层类型决定每层读取 Full KV 还是 Linear State。
         layer_types=resolved_layer_types,
-        full_kv_dtype=dtype,
-        linear_conv_dtype=dtype,
-        linear_recurrent_dtype=torch.float32,
 
-        # 额外 Block 同时供后续训练 Suffix 和 Committed Prefix 增长使用。
-        additional_full_kv_blocks=additional_full_kv_blocks,
-
-        # replay 必须完整成功后才能 commit；每层 write_sequence 会覆盖有效 KV 并清零尾部。
-        zero_initialize_working_blocks=False,
-
-        # Runtime Pool 首次为 None 时在 builder 内分配，后续 Replay 只重新领取并覆盖同一批 Block。
+        # ------------------------------- Runtime 固定 Pool -------------------------------
+        # Full KV Storage 已在 Runtime 初始化时按训练上界一次性分配。
         full_kv_pool=persistent_full_kv_pool,
 
-        # Linear State 同样写入 Runtime 固定状态槽，不在 Replay 热路径申请新张量。
+        # Linear State 双槽与 Batch 工作区同样由 Runtime 预分配。
         linear_cache_pool=persistent_linear_cache_pool,
+
+        # ------------------------------- 初始化策略 -------------------------------
+        # replay 必须完整成功后才能 commit；每层 write_sequence 会覆盖有效 KV 并清零尾部。
+        zero_initialize_working_blocks=False,
     )
 
     # ------------------------------- 执行无梯度 Replay 并提交 Prefix -------------------------------
 
     try:
-        # replay 不训练，只把当前 batch 的输出状态写入 continuous cache adapter。
+        # replay 不训练，只把当前 batch 的输出状态写入 continuous cache。
         with torch.no_grad():
-            # hidden_states 依次穿过所有 Qwen 层，cache adapter 记录每层 state。
+            # hidden_states 依次穿过所有 Qwen 层，continuous cache 记录每层 state。
             run_qwen_no_grad_backbone(
                 # Resident manager 在同一完整前向执行域内按 Module 依赖滚动传输 Bucket。
                 manager=manager,
@@ -4876,8 +4404,8 @@ def run_qwen_detached_replay_to_cache(
                 text_position_ids=text_position_ids,
                 position_embeddings=position_embeddings,
 
-                # Adapter 接收每层 Full KV 与 Linear Attention State。
-                cache_params=replay_cache_build.adapter,
+                # Cache 接收每层 Full KV 与 Linear Attention State。
+                cache_params=replay_cache_build.cache,
 
                 # profiler 只记录阶段耗时，不改变 Replay 计算。
                 profiler=profiler,
@@ -4885,7 +4413,7 @@ def run_qwen_detached_replay_to_cache(
             )
 
         # 将 working state 提交成可复用 prefix state。
-        committed_prefix_state = commit_qwen_cache_adapter_working_state(
+        committed_prefix_state = commit_qwen_continuous_cache_working_state(
             build_result=replay_cache_build,
             state_id=state_id,
             context_token_count=replay_token_count,
@@ -5421,7 +4949,7 @@ def qwen_train_step_once(
         batch: GuiTextPairBatch,
         resident_optimizer: CpuResidentOptimizer,
         all_layer_types: Sequence[str],
-        cache_params: Any | None = None,
+        cache_params: QwenContinuousCache | None = None,
         profile_enabled: bool | None = None,
         reset_resident_gradients: bool = True,
         apply_resident_optimizer: bool = True,
@@ -5598,13 +5126,10 @@ def qwen_train_step_once(
             backward_loss.backward()
             # backward 已完成，立即解除缩放 loss 对 autograd 图的引用。
             del backward_loss
-        # anomaly 模式只在当前 step 开启，用完恢复。
-        if anomaly_enabled:
-            torch.autograd.set_detect_anomaly(False)
-    else:
-        # 无监督 token 也要关闭 anomaly 状态。
-        if anomaly_enabled:
-            torch.autograd.set_detect_anomaly(False)
+
+    # anomaly 模式只在当前 step 开启，无论本批是否执行 backward 都在这里恢复。
+    if anomaly_enabled:
+        torch.autograd.set_detect_anomaly(False)
 
     # ------------------------------- 提前释放前向与反向激活 -------------------------------
 
@@ -5705,7 +5230,7 @@ def prepare_qwen_training_inputs(
         input_ids: torch.LongTensor,
         attention_mask: torch.Tensor,
         device: torch.device,
-        cache_params: Any | None,
+        cache_params: QwenContinuousCache | QwenReadOnlyTrainingCache | None,
         position_offset: int,
 ) -> tuple[torch.Tensor, torch.LongTensor | None]:
     # ------------------------------- 准备 Openpilot 历史视觉 -------------------------------
@@ -6164,12 +5689,12 @@ def build_routed_expert_qat_post_materialize_hook(
     return RoutedExpertQATMaterializeHook(config)
 
 
-def optimizer_state_tensor_count(optimizer: "CpuResidentOptimizer") -> int:
+def optimizer_state_tensor_count(optimizer: CpuResidentOptimizer) -> int:
     # 生产 resident optimizer 直接维护状态张量计数，读取属性不会展开或复制 moment。
     return int(optimizer.state_tensor_count)
 
 
-def optimizer_state_numel(optimizer: "CpuResidentOptimizer") -> int:
+def optimizer_state_numel(optimizer: CpuResidentOptimizer) -> int:
     # 生产 resident optimizer 直接维护状态元素数，避免递归构造完整 state_dict。
     return int(optimizer.state_numel)
 
@@ -6277,7 +5802,7 @@ def liger_fused_linear_cross_entropy(
     # Liger import 放在函数内，避免 CPU 单测强依赖 CUDA 扩展。
     try:
         # Liger 内部需要 torch.distributed.tensor 符号存在。
-        import torch.distributed.tensor  # noqa: F401
+        import torch.distributed.tensor
         # Liger fused linear CE 将 matmul、softmax 和 CE 合并。
         from liger_kernel.transformers.fused_linear_cross_entropy import LigerFusedLinearCrossEntropyLoss
     except ImportError as exc:

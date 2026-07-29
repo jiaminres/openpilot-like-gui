@@ -4,7 +4,6 @@ import pytest
 import torch
 
 from guipilot.models.qwen3_5_moe_runtime import (
-  qwen_decoder_layer_forward,
   qwen_final_norm,
   qwen_apply_mask_to_padding_states,
   qwen_compute_3d_position_ids,
@@ -85,10 +84,9 @@ def test_qwen_create_causal_mask_rejects_eager_additive_mask_path():
     )
 
 
-def test_qwen_create_causal_mask_rejects_eager_packed_segments_path():
+def test_qwen_create_causal_mask_rejects_eager_backend_without_padding():
   config = SimpleNamespace(_attn_implementation="eager", is_causal=True)
   inputs_embeds = torch.zeros((1, 4, 8), dtype=torch.float32)
-  position_ids = torch.tensor([[0, 1, 0, 1]], dtype=torch.long)
 
   with pytest.raises(RuntimeError, match="flash_attention_2"):
     qwen_create_causal_mask(
@@ -96,22 +94,6 @@ def test_qwen_create_causal_mask_rejects_eager_packed_segments_path():
       inputs_embeds=inputs_embeds,
       attention_mask=None,
       past_key_values=None,
-      position_ids=position_ids,
-    )
-
-
-def test_qwen_create_causal_mask_flash_rejects_packed_segments():
-  config = SimpleNamespace(_attn_implementation="flash_attention_2", is_causal=True)
-  inputs_embeds = torch.zeros((1, 4, 8), dtype=torch.float32)
-  position_ids = torch.tensor([[0, 1, 0, 1]], dtype=torch.long)
-
-  with pytest.raises(NotImplementedError, match="packed position_ids"):
-    qwen_create_causal_mask(
-      config=config,
-      inputs_embeds=inputs_embeds,
-      attention_mask=None,
-      past_key_values=None,
-      position_ids=position_ids,
     )
 
 
@@ -122,7 +104,6 @@ def test_require_qwen_runtime_exposes_project_owned_mask_helpers():
   assert runtime.apply_mask_to_padding_states is qwen_apply_mask_to_padding_states
   assert runtime.update_linear_attention_mask is qwen_update_linear_attention_mask
   assert runtime.rotary_position_embeddings is qwen_rotary_position_embeddings
-  assert runtime.decoder_layer_forward is qwen_decoder_layer_forward
   assert runtime.final_norm is qwen_final_norm
   assert runtime.native_image_embeds is qwen_native_image_embeds
   assert runtime.native_video_embeds is qwen_native_video_embeds
@@ -204,7 +185,6 @@ def test_qwen_runtime_layer_helpers_call_project_boundary_methods():
     def forward(self, hidden_states, **kwargs):
       assert kwargs["position_ids"].tolist() == [[0, 1]]
       assert kwargs["past_key_values"] == "cache"
-      assert kwargs["use_cache"] is True
       return hidden_states + 1
 
   class FakeTextModel(torch.nn.Module):
@@ -214,8 +194,15 @@ def test_qwen_runtime_layer_helpers_call_project_boundary_methods():
       self.norm = torch.nn.LayerNorm(2)
       self.config = SimpleNamespace()
 
-    def _update_linear_attn_mask(self, attention_mask, past_key_values):
+    def _update_linear_attn_mask(
+      self,
+      attention_mask,
+      past_key_values,
+      *,
+      query_length,
+    ):
       assert past_key_values == "cache"
+      assert query_length == 2
       return attention_mask + 1
 
     def rotary_emb(self, hidden_states, position_ids):
@@ -229,17 +216,14 @@ def test_qwen_runtime_layer_helpers_call_project_boundary_methods():
 
   assert qwen_layer_type(text_model, 0) == "linear_attention"
   assert qwen_layer_types(text_model) == ("linear_attention",)
-  assert torch.equal(qwen_update_linear_attention_mask(text_model, attention_mask, "cache"), attention_mask + 1)
-  assert qwen_rotary_position_embeddings(text_model, hidden_states, position_ids) == ("rope", position_ids)
   assert torch.equal(
-    qwen_decoder_layer_forward(
-      text_model.layers[0],
-      hidden_states,
-      position_embeddings=("rope", None),
-      attention_mask=attention_mask,
-      text_position_ids=position_ids,
-      past_key_values="cache",
+    qwen_update_linear_attention_mask(
+      text_model,
+      attention_mask,
+      "cache",
+      query_length=2,
     ),
-    hidden_states + 1,
+    attention_mask + 1,
   )
+  assert qwen_rotary_position_embeddings(text_model, hidden_states, position_ids) == ("rope", position_ids)
   assert qwen_final_norm(text_model, hidden_states).shape == hidden_states.shape

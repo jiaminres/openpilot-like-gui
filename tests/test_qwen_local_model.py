@@ -31,6 +31,43 @@ from guipilot.models.qwen_vision_ops import (
 )
 
 
+def test_causal_conv_module_forward_triggers_parameter_pre_hook(monkeypatch):
+  kernel_calls = []
+
+  def chunk_kernel(*, x, weight, bias, activation, seq_idx):
+    kernel_calls.append(("chunk", weight, bias, activation, seq_idx))
+    return x
+
+  def update_kernel(hidden_states, state, weight, bias, activation):
+    kernel_calls.append(("update", weight, bias, activation, state))
+    return hidden_states
+
+  monkeypatch.setattr(qwen_local, "causal_conv1d_fn", chunk_kernel)
+  monkeypatch.setattr(qwen_local, "causal_conv1d_update", update_kernel)
+
+  convolution = qwen_local.GuiPilotQwen3_5MoeCausalConv1d(
+    channels=3,
+    kernel_size=2,
+    activation="silu",
+  )
+  pre_hook_calls = []
+  convolution.register_forward_pre_hook(
+    lambda module, inputs: pre_hook_calls.append((module, inputs))
+  )
+
+  hidden_states = torch.ones((1, 3, 4), dtype=torch.float32)
+  convolution(hidden_states)
+  convolution(
+    hidden_states[:, :, -1:],
+    state=torch.zeros((1, 3, 2), dtype=torch.float32),
+  )
+
+  assert len(pre_hook_calls) == 2
+  assert [call[0] for call in kernel_calls] == ["chunk", "update"]
+  assert all(call[1].untyped_storage().data_ptr() == convolution.weight.untyped_storage().data_ptr()
+             for call in kernel_calls)
+
+
 class _FakeLocalQwenForTest(torch.nn.Module):
   def __init__(self, vocab_size: int, hidden_size: int, num_layers: int = 1) -> None:
     super().__init__()
@@ -69,6 +106,58 @@ class _FakeLocalQwenForTest(torch.nn.Module):
     self.config.vocab_size = new_num_tokens
     self.config.text_config.vocab_size = new_num_tokens
     return self.embed_tokens
+
+
+class _FakeLinearAttentionStateCache:
+  def __init__(self, has_previous_state: bool) -> None:
+    self._has_previous_state = has_previous_state
+
+  def has_previous_state(self, layer_idx: int | None = None) -> bool:
+    del layer_idx
+    return self._has_previous_state
+
+
+def test_linear_attention_cached_mask_keeps_current_query_padding() -> None:
+  attention_mask = torch.tensor(
+    [
+      [0, 0, 1, 1],
+      [0, 1, 1, 0],
+    ],
+    dtype=torch.long,
+  )
+  cache = _FakeLinearAttentionStateCache(has_previous_state=True)
+
+  linear_mask = qwen_local.GuiPilotQwen3_5MoeTextModel._update_linear_attn_mask(
+    None,
+    attention_mask,
+    cache,
+    query_length=2,
+  )
+
+  assert torch.equal(
+    linear_mask,
+    torch.tensor(
+      [
+        [1, 1],
+        [1, 0],
+      ],
+      dtype=torch.long,
+    ),
+  )
+
+
+def test_linear_attention_cached_mask_is_omitted_when_current_query_is_fully_valid() -> None:
+  attention_mask = torch.tensor([[0, 0, 1, 1]], dtype=torch.long)
+  cache = _FakeLinearAttentionStateCache(has_previous_state=True)
+
+  linear_mask = qwen_local.GuiPilotQwen3_5MoeTextModel._update_linear_attn_mask(
+    None,
+    attention_mask,
+    cache,
+    query_length=2,
+  )
+
+  assert linear_mask is None
 
 
 def test_load_qwen3_5_moe_config_from_local_json_sets_training_backends(tmp_path: Path) -> None:

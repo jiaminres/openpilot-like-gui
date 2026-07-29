@@ -4289,7 +4289,7 @@ def run_desktop_app(args: argparse.Namespace) -> None:
         epoch_position = metrics.get("epoch_position", "-")
         epoch_steps = metrics.get("epoch_steps", "-")
         checkpoint = metrics.get("checkpoint_path") or "-"
-        cache_enabled = metrics.get("continuous_cache_adapter", "-")
+        cache_enabled = metrics.get("continuous_cache_enabled", "-")
         cache_replayed = metrics.get("continuous_cache_prefix_replayed", "-")
         cache_base = metrics.get("cache_base_seq_len", "-")
         cache_suffix = metrics.get("cache_train_suffix_tokens", "-")

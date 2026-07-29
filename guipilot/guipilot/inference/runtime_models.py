@@ -35,21 +35,6 @@ class RuntimeModelHandle:
   expected_rgb_width: int | None = None
   expected_rgb_height: int | None = None
 
-  @property
-  def call_count(self) -> int | None:
-    # scripted 和 gui-vla 都暴露 call_count；其它模型可不提供。
-    return getattr(self.model, "call_count", None)
-
-  @property
-  def last_history_shape(self):
-    # 测试用：查看最近一次传入模型的历史视觉张量形状。
-    return getattr(self.model, "last_history_shape", None)
-
-  @property
-  def last_frame_indices(self):
-    # 测试用：查看最近一次传入模型的 frame_indices。
-    return getattr(self.model, "last_frame_indices", None)
-
   def close(self) -> None:
     # 生产模型持有 resident manager，需要显式 close；脚本模型没有 close 时直接跳过。
     close = getattr(self.model, "close", None)
@@ -175,14 +160,15 @@ class GuiVLARuntimeModel:
       model_path=self.model_path,
     )
 
-    # resident_parameters 常驻设备，包括 embedding/lm_head、视觉模块与 GUI 扩展参数。
-    self.resident_parameters = load_qwen_resident_parameters(
+    # 加载结果中的 Store 常驻设备；推理生命周期不保留仅供初始化使用的统计和 Manifest。
+    resident_parameter_load = load_qwen_resident_parameters(
       self.model,
       model_path=self.model_path,
       device=self.torch_device,
       dtype=dtype,
       include_qwen_visual=False,
     )
+    self.resident_parameter_store = resident_parameter_load.store
 
     # 推理路径复用训练 resident manager；bucket slot 上限由 qwen_resident_chunk_layers 兼容映射。
     schedule = TrainingScheduleConfig(resident_bucket_slots=max(1, int(qwen_resident_chunk_layers)))
@@ -225,9 +211,9 @@ class GuiVLARuntimeModel:
     self.resident_manager.close()
 
     # 再从模型对象上 evict resident 参数，避免 runtime 结束后继续占用显存。
-    self.resident_parameters.store.evict_from_model(
+    self.resident_parameter_store.evict_from_model(
       self.model,
-      self.resident_parameters.names,
+      self.resident_parameter_store.names,
     )
 
     # 标记关闭状态，后续 __call__ 会直接报错。

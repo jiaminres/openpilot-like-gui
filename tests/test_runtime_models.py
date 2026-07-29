@@ -8,7 +8,7 @@ def test_build_runtime_model_scripted_records_calls():
 
   assert handle.name == "scripted"
   assert handle.device == "cpu"
-  assert handle.call_count == 0
+  assert handle.model.call_count == 0
   assert handle.expected_rgb_width is None
 
 

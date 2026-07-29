@@ -77,7 +77,7 @@ def test_load_non_backbone_resident_pads_extended_vocab_and_skips_layers(tmp_pat
     dtype=torch.float32,
   )
 
-  assert "qwen.model.language_model.layers.0.input_layernorm.weight" not in resident.names
+  assert "qwen.model.language_model.layers.0.input_layernorm.weight" not in resident.store.names
   assert resident.stats.tensor_count == 4
   assert resident.stats.padded_tensor_count == 2
   assert resident.stats.skipped_tensor_count == 0
@@ -101,8 +101,8 @@ def test_load_non_backbone_resident_uses_qwen_name_mapping(tmp_path):
     name_mapping=QwenWeightNameMapping(model_prefix="local."),
   )
 
-  assert "local.model.language_model.embed_tokens.weight" in resident.names
-  assert "local.lm_head.weight" in resident.names
+  assert "local.model.language_model.embed_tokens.weight" in resident.store.names
+  assert "local.lm_head.weight" in resident.store.names
   assert model.local.model.language_model.embed_tokens.weight.is_meta is False
   assert model.local.lm_head.weight.is_meta is False
 
@@ -119,9 +119,9 @@ def test_load_non_backbone_resident_initializes_missing_gui_local_modules(tmp_pa
     dtype=torch.float32,
   )
 
-  assert "memory_encoder.weight" in resident.names
-  assert "memory_encoder.bias" in resident.names
-  assert "memory_bridge.weight" in resident.names
+  assert "memory_encoder.weight" in resident.store.names
+  assert "memory_encoder.bias" in resident.store.names
+  assert "memory_bridge.weight" in resident.store.names
   assert model.memory_encoder.weight.is_meta is False
   assert model.memory_encoder.bias.is_meta is False
   assert model.memory_bridge.weight.is_meta is False
@@ -148,8 +148,8 @@ def test_load_non_backbone_resident_initializes_missing_meta_lora(tmp_path):
 
   lora_a_name = "qwen.model.language_model.layers.0.self_attn.q_proj.lora_a"
   lora_b_name = "qwen.model.language_model.layers.0.self_attn.q_proj.lora_b"
-  assert lora_a_name in resident.names
-  assert lora_b_name in resident.names
+  assert lora_a_name in resident.store.names
+  assert lora_b_name in resident.store.names
   assert model.qwen.model.language_model.layers[0].self_attn.q_proj.lora_a.is_meta is False
   assert model.qwen.model.language_model.layers[0].self_attn.q_proj.lora_b.is_meta is False
   assert tuple(resident.store.tensor(lora_a_name).shape) == (1, 2)

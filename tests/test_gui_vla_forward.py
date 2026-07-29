@@ -24,9 +24,6 @@ def test_gui_vla_creates_request_cache_before_preparing_multimodal_positions(mon
     def __init__(self, *, config):
       self.config = config
 
-  class FakeRuntimeWithCache:
-    DynamicCache = FakeDynamicCache
-
   qwen = FakeQwenMoeForRuntimeLoss()
   model = GuiVLAModel(qwen=qwen, resize_qwen_vocab=False)
   input_ids = torch.tensor([[0, 1, 2]], dtype=torch.long)
@@ -37,7 +34,7 @@ def test_gui_vla_creates_request_cache_before_preparing_multimodal_positions(mon
     captured["cache"] = past_key_values
     return model.prepare_inputs_embeds(input_ids=input_ids), None
 
-  monkeypatch.setattr(qwen_gui_vla_mod, "require_qwen3_5_moe_runtime", lambda: FakeRuntimeWithCache)
+  monkeypatch.setattr(qwen_gui_vla_mod, "DynamicCache", FakeDynamicCache)
   monkeypatch.setattr(qwen_gui_vla_mod, "prepare_gui_vla_inputs_embeds", fake_prepare_inputs)
 
   output = model(input_ids=input_ids, use_cache=True)
@@ -52,8 +49,6 @@ def test_gui_vla_resident_forward_keeps_explicit_layer_management(monkeypatch):
   model = GuiVLAModel(qwen=qwen, resize_qwen_vocab=False)
   input_ids = torch.tensor([[0, 1, 2, 3]], dtype=torch.long)
   labels = torch.tensor([[-100, -100, -100, 2]], dtype=torch.long)
-
-  monkeypatch.setattr(qwen_gui_vla_mod, "require_qwen3_5_moe_runtime", lambda: FakeQwenRuntime)
 
   output = model(
     input_ids=input_ids,
@@ -116,42 +111,6 @@ def test_split_qwen_text_positions_starts_after_committed_prefix():
 
   assert torch.equal(text_positions, torch.tensor([[11, 12, 13], [11, 12, 13]]))
   assert torch.equal(rope_positions, text_positions.unsqueeze(0).expand(3, 2, 3))
-
-
-class FakeQwenRuntime:
-  DynamicCache = object
-
-  @staticmethod
-  def create_causal_mask(**kwargs):
-    del kwargs
-    return None
-
-  @staticmethod
-  def apply_mask_to_padding_states(hidden_states, attention_mask):
-    del attention_mask
-    return hidden_states
-
-  @staticmethod
-  def update_linear_attention_mask(
-    text_model,
-    attention_mask,
-    past_key_values,
-    *,
-    query_length,
-  ):
-    return text_model._update_linear_attn_mask(
-      attention_mask,
-      past_key_values,
-      query_length=query_length,
-    )
-
-  @staticmethod
-  def rotary_position_embeddings(text_model, hidden_states, rope_position_ids):
-    return text_model.rotary_emb(hidden_states, rope_position_ids)
-
-  @staticmethod
-  def final_norm(text_model, hidden_states):
-    return text_model.norm(hidden_states)
 
 
 class FakeQwenMoeTextModel(torch.nn.Module):

@@ -1,7 +1,6 @@
 ﻿import pytest
 
 from guipilot.inference import (
-  GuiVisualMemorySlot,
   build_gui_prompt,
   gui_dt_bucket_index_for_ms,
   gui_dt_token_id_for_ms,
@@ -17,10 +16,7 @@ def test_build_gui_prompt_places_visual_memory_pads_and_side_metadata():
   ]
   prompt = build_gui_prompt(
     task_token_ids=[101, 102, 103],
-    visual_memory_slots=[
-      GuiVisualMemorySlot(frame_index=10),
-      GuiVisualMemorySlot(),
-    ],
+    visual_memory_frame_indices=[10, None],
     action_history_token_ids=action_history,
     include_current_image_block=True,
   )
@@ -53,5 +49,5 @@ def test_build_gui_prompt_rejects_non_gui_action_history_tokens():
 
 
 def test_build_gui_prompt_rejects_bad_slot_values():
-  with pytest.raises(ValueError, match="frame_index must be non-negative"):
-    build_gui_prompt(task_token_ids=[101], visual_memory_slots=[GuiVisualMemorySlot(frame_index=-1)])
+  with pytest.raises(ValueError, match=r"visual_memory_frame_indices\[0\] must be non-negative"):
+    build_gui_prompt(task_token_ids=[101], visual_memory_frame_indices=[-1])

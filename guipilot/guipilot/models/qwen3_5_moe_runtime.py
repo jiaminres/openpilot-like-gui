@@ -1,9 +1,5 @@
 from __future__ import annotations
 
-# dataclass 用于封装当前仍由第三方实现提供的 Qwen runtime helper。
-from collections.abc import Callable
-from dataclasses import dataclass
-
 from typing import TYPE_CHECKING
 
 import torch
@@ -22,65 +18,6 @@ if TYPE_CHECKING:
     from guipilot.training.continuous_batch import QwenContinuousCache
     from guipilot.training.qwen_lora_resident_training import (
         QwenReadOnlyTrainingCache,
-    )
-
-
-@dataclass(frozen=True, slots=True)
-class Qwen3_5MoeRuntime:
-    # DynamicCache 负责持有 Qwen full/linear attention 的 prefix cache 状态。
-    DynamicCache: type[DynamicCache]
-    # create_causal_mask 负责生成 full attention 层使用的 causal mask。
-    create_causal_mask: Callable[..., torch.Tensor | None]
-    # apply_mask_to_padding_states 负责在 linear attention 前屏蔽 padding token hidden states。
-    apply_mask_to_padding_states: Callable[
-        [torch.Tensor, torch.Tensor | None],
-        torch.Tensor,
-    ]
-    # update_linear_attention_mask 负责生成 linear attention 层使用的 mask。
-    update_linear_attention_mask: Callable[..., torch.Tensor | None]
-    # rotary_position_embeddings 负责生成每层 attention 共享的 RoPE/M-RoPE cos/sin。
-    rotary_position_embeddings: Callable[
-        ...,
-        tuple[torch.Tensor, torch.Tensor],
-    ]
-    # final_norm 负责执行 Qwen text_model 的最终 norm。
-    final_norm: Callable[
-        [GuiPilotQwen3_5MoeTextModel, torch.Tensor],
-        torch.Tensor,
-    ]
-    # native_image_embeds 负责调用 Qwen 原生图像塔并返回 token embedding。
-    native_image_embeds: Callable[..., torch.Tensor]
-    # native_video_embeds 负责调用 Qwen 原生视频塔并返回 token embedding。
-    native_video_embeds: Callable[..., torch.Tensor]
-    # placeholder_mask 负责定位 image/video placeholder token 位置。
-    placeholder_mask: Callable[..., tuple[torch.Tensor, torch.Tensor]]
-    # compute_3d_position_ids 负责 Qwen native visual 的 M-RoPE 位置编码。
-    compute_3d_position_ids: Callable[..., torch.LongTensor]
-
-
-def require_qwen3_5_moe_runtime() -> Qwen3_5MoeRuntime:
-    """返回 Qwen3.5/3.6 MoE 运行期 helper 的项目内适配对象。"""
-
-    # DynamicCache 仍是过渡边界：它是通用 cache 协议，不再从 qwen3_5_moe modeling 模块导入。
-    try:
-        # transformers.cache_utils 提供 Qwen layer 当前仍接受的 cache 协议对象。
-        from transformers.cache_utils import DynamicCache
-    except ImportError as exc:
-        # 缺少 cache 协议时，use_cache=True 的过渡路径不能正确执行。
-        raise RuntimeError("Qwen3.5 MoE runtime helpers are required") from exc
-
-    # 返回不可变适配对象，mask helper 已经由项目本地实现接管。
-    return Qwen3_5MoeRuntime(
-        DynamicCache=DynamicCache,
-        create_causal_mask=qwen_create_causal_mask,
-        apply_mask_to_padding_states=qwen_apply_mask_to_padding_states,
-        update_linear_attention_mask=qwen_update_linear_attention_mask,
-        rotary_position_embeddings=qwen_rotary_position_embeddings,
-        final_norm=qwen_final_norm,
-        native_image_embeds=qwen_native_image_embeds,
-        native_video_embeds=qwen_native_video_embeds,
-        placeholder_mask=qwen_placeholder_mask,
-        compute_3d_position_ids=qwen_compute_3d_position_ids,
     )
 
 

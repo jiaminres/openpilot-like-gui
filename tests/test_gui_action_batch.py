@@ -8,7 +8,6 @@ from guipilot.capture import (
   rgb_frames_to_yuv420_history_clips,
 )
 from guipilot.data import GuiActionBatchCycler, GuiActionSupervisedSample, SequencePackingConfig
-from guipilot.inference.prompt import GuiVisualMemorySlot
 from guipilot.models.gui_tokens import gui_token_id
 
 
@@ -109,10 +108,7 @@ def _write_gui_action_sample(
 
   return GuiActionSupervisedSample.from_sequences(
     task_token_ids=[101],
-    visual_memory_slots=[
-      GuiVisualMemorySlot(frame_index=frame_values[index])
-      for index in range(len(frames))
-    ],
+    visual_memory_frame_indices=frame_values,
     visual_memory_paths=visual_paths,
     current_image_token_ids=[QWEN_NATIVE_IMAGE_TOKEN_ID] * native_features.image_token_count,
     include_current_image_block=True,

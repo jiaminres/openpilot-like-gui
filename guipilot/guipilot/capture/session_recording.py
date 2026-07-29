@@ -82,18 +82,6 @@ class RecordingStep:
     input_observation: dict[str, Any] | None = None
 
 
-@dataclass(frozen=True, slots=True)
-class RecordingWriteResult:
-    # step 是刚写入 steps.jsonl 的结构化记录。
-    step: RecordingStep
-
-    # frame_path 是实际落盘 PNG 路径。
-    frame_path: Path
-
-    # thumbnail_path 是缩略图路径；未启用缩略图时为 None。
-    thumbnail_path: Path | None
-
-
 class RecordingStepCommitError(RuntimeError):
     """steps.jsonl 提交失败；rollback_succeeded 表示本次半写行已确认回滚。"""
 
@@ -469,7 +457,7 @@ class RecordingSessionWriter:
             assistant_intent: Mapping[str, Any] | None = None,
             input_observation: Mapping[str, Any] | None = None,
             timestamp_ms: int | None = None,
-    ) -> RecordingWriteResult:
+    ) -> RecordingStep:
         # 写 step 前必须确认 writer 仍处于打开状态。
         self.ensure_open()
 
@@ -582,7 +570,8 @@ class RecordingSessionWriter:
             self._dt_min_ms = dt_ms if self._dt_min_ms is None else min(self._dt_min_ms, dt_ms)
             self._dt_max_ms = dt_ms if self._dt_max_ms is None else max(self._dt_max_ms, dt_ms)
 
-        return RecordingWriteResult(step=step, frame_path=frame_path, thumbnail_path=thumbnail_path)
+        # 调用方只需要已经提交到 JSONL 的结构化 Step；图片路径可由 output_dir 与 step.frame.path 直接定位。
+        return step
 
     def start_task(self, user_instruction: str, *, color: str = "", notes: str = "") -> dict[str, Any]:
         # task segment 用于记录用户任务范围。

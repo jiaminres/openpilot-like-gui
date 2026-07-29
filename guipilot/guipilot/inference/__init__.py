@@ -5,7 +5,6 @@
 )
 from guipilot.inference.prompt import (
   GuiPrompt,
-  GuiVisualMemorySlot,
   build_gui_prompt,
   gui_dt_bucket_index_for_ms,
   gui_dt_token_id_for_ms,
@@ -23,7 +22,6 @@ __all__ = [
   "GuiAgentRuntimeConfig",
   "GuiAgentStepResult",
   "GuiPrompt",
-  "GuiVisualMemorySlot",
   "GuiVisualMemoryBuffer",
   "QwenActionLogitsProvider",
   "GuiVLARuntimeModel",

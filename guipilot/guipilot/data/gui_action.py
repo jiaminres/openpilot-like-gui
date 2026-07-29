@@ -21,7 +21,7 @@ from guipilot.data.text_pair import (
 )
 
 # prompt 构造负责把任务、历史视觉 memory、历史 action 和当前图像占位组织成上下文 token。
-from guipilot.inference.prompt import GuiPrompt, GuiVisualMemorySlot, build_gui_prompt
+from guipilot.inference.prompt import GuiPrompt, build_gui_prompt
 
 # GUI token 范围用于拒绝非 GUI action token 混入 target。
 from guipilot.models.gui_tokens import GUI_BASE_TOKEN_ID, GUI_TOKEN_COUNT
@@ -50,7 +50,7 @@ class GuiActionSupervisedSample:
             *,
             task_token_ids: Sequence[int],
             target_action_ids: Sequence[int],
-            visual_memory_slots: Sequence[GuiVisualMemorySlot] = (),
+            visual_memory_frame_indices: Sequence[int | None] = (),
             visual_memory_paths: Sequence[str] = (),
             action_history_token_ids: Sequence[int] = (),
             current_image_token_ids: Sequence[int] = (),
@@ -65,8 +65,11 @@ class GuiActionSupervisedSample:
         parse_gui_action_tokens(target, strict=True)
 
         # visual_memory_paths 为空表示没有历史视觉文件；非空时必须和 prompt slot 数一致。
-        if len(visual_memory_paths) not in (0, len(visual_memory_slots)):
-            raise ValueError("visual_memory_paths length must match visual_memory_slots when provided")
+        if len(visual_memory_paths) not in (0, len(visual_memory_frame_indices)):
+            raise ValueError(
+                "visual_memory_paths length must match "
+                "visual_memory_frame_indices when provided"
+            )
 
         # native_path 规范化为空字符串或路径字符串。
         native_path = str(native_current_image_path or "")
@@ -88,7 +91,7 @@ class GuiActionSupervisedSample:
         # 构造完整 GUI prompt token 序列。
         prompt = build_gui_prompt(
             task_token_ids=task_token_ids,
-            visual_memory_slots=visual_memory_slots,
+            visual_memory_frame_indices=visual_memory_frame_indices,
             action_history_token_ids=action_history_token_ids,
             current_image_token_ids=current_image_token_ids,
             include_current_image_block=include_current_image_block,

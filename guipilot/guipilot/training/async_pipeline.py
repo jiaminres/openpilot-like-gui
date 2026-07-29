@@ -68,32 +68,20 @@ class StagedTensorSpec:
 class LayerParameterTransferResult:
     """一次 Bucket 装载提交后交给计算调度器的结果。"""
 
-    # slot 是已提交 H2D 并标记 READY 的参数 Slot；实际完成状态由 ready_event 表达。
-    slot: LayerParameterSlot
+    # slot_id 是本次 H2D 占用的参数 Ring 槽位。
+    slot_id: int
 
-    # names 是本次加载进 slot 的参数名列表。
-    names: tuple[str, ...]
+    # bucket_index 是该槽位当前绑定的 CPU 参数 Bucket。
+    bucket_index: int
 
-    # specs 描述每个参数在 slot storage 中的 view 位置和形状。
+    # specs 描述各参数在 Slot Storage 中的 View 布局。
     specs: tuple[StagedTensorSpec, ...]
 
-    # bytes_used 是该层参数实际占用的 slot 字节数。
+    # bytes_used 是该 Bucket 实际占用的 Slot 字节数。
     bytes_used: int
-
-    # staged_tensor_count 是经过 pinned staging buffer 的张量数量。
-    staged_tensor_count: int
-
-    # direct_tensor_count 是直接从 pinned CPU master H2D 的张量数量。
-    direct_tensor_count: int
 
     # ready_event 是 H2D 完成事件。
     ready_event: ReadyEvent
-
-    # bucket_index 是本次传输的连续参数 bucket 编号。
-    bucket_index: int
-
-    # staging_slot_id 是占用的 staging ring 槽位；直接传输时为 None。
-    staging_slot_id: int | None = None
 
 
 class CpuReadyEvent:
@@ -494,16 +482,13 @@ class LayerParameterTransferPool:
     ) -> LayerParameterTransferResult:
         # ------------------------------- 解析 Bucket 布局 -------------------------------
 
-        # bucket_names 是该 bucket 中当前 store 可见的参数名。
-        selected_names = parameter_store.bucket_names(bucket_index)
+        # bucket_specs 直接复用 CPU master bucket 的 offset，保证 CPU/GPU View 布局一致。
+        bucket_specs = parameter_store.bucket_tensor_specs(bucket_index)
 
         # bucket 必须至少包含一个可见参数。
-        if not selected_names:
+        if not bucket_specs:
             # 空 bucket 不应该进入 H2D 调度链。
             raise ValueError(f"No parameter names found for bucket {bucket_index}")
-
-        # bucket_specs 直接复用 CPU master bucket 的 offset，保证 CPU/GPU view 布局一致。
-        bucket_specs = parameter_store.bucket_tensor_specs(bucket_index)
 
         # staged specs 是 GPU slot 内 view 元数据。
         specs = tuple(_bucket_tensor_spec_to_staged_spec(spec) for spec in bucket_specs)
@@ -546,13 +531,12 @@ class LayerParameterTransferPool:
             storage = self._slot_storage[slot.slot_id]
 
             # 从 CPU 连续 bucket storage 到 GPU slot 进行整段 H2D。
-            ready_event, staged_count, direct_count, staging_slot_id = (
+            ready_event, staging_slot_id = (
                 self._copy_bucket_storage_to_slot(
                     slot.slot_id,
                     storage,
                     parameter_store.bucket_storage(bucket_index),
                     bytes_used=bytes_used,
-                    tensor_count=len(selected_names),
                     block=block,
                 )
             )
@@ -568,26 +552,18 @@ class LayerParameterTransferPool:
 
             # ------------------------------- 发布传输结果 -------------------------------
 
-            # 返回值同时携带 Parameter Slot、完成事件和可选的 Pinned Staging Slot。
+            # 返回值只发布计算调度需要的槽位身份、布局、字节数和完成事件。
             return LayerParameterTransferResult(
-                # slot 是当前 Bucket 占用的 GPU/CPU Parameter Slot。
-                slot=ready_slot,
-                # names 是本次装载的模型参数名称，顺序与 CPU Bucket 一致。
-                names=selected_names,
+                # slot_id 是当前 Bucket 占用的 GPU/CPU Parameter Slot 编号。
+                slot_id=ready_slot.slot_id,
+                # bucket_index 标识该 Slot 当前承载的源参数 Bucket。
+                bucket_index=bucket_index,
                 # specs 用于把扁平 Slot Storage 解释为各个参数 View。
                 specs=specs,
                 # bytes_used 是该 Bucket 实际覆盖的 Slot 字节前缀长度。
                 bytes_used=bytes_used,
-                # staged_tensor_count 统计经 Pinned Staging 中转的参数数量。
-                staged_tensor_count=staged_count,
-                # direct_tensor_count 统计直接从 Pinned CPU Bucket 发起 H2D 的参数数量。
-                direct_tensor_count=direct_count,
                 # ready_event 表示本次异步 H2D 的完成边界；CPU 路径是已置位事件。
                 ready_event=ready_event,
-                # bucket_index 绑定结果与 CPU Store 中的源 Bucket。
-                bucket_index=bucket_index,
-                # staging_slot_id 仅在 Pageable CPU 源需要中转时非空。
-                staging_slot_id=staging_slot_id,
             )
         except BaseException as primary_error:
             # ------------------------------- 原子清理失败传输 -------------------------------
@@ -778,9 +754,8 @@ class LayerParameterTransferPool:
             source_storage: torch.Tensor,
             *,
             bytes_used: int,
-            tensor_count: int,
             block: bool,
-    ) -> tuple[ReadyEvent, int, int, int | None]:
+    ) -> tuple[ReadyEvent, int | None]:
         # ------------------------------- 校验并切出有效字节区间 -------------------------------
 
         # source_storage 必须是 CPU uint8 bucket storage。
@@ -826,11 +801,6 @@ class LayerParameterTransferPool:
                         # non_blocking=True 让 Copy 与主计算 Stream 并行。
                         target_slice.copy_(source_slice, non_blocking=True)
 
-                        # Direct 路径没有参数经过额外 Staging Copy。
-                        staged_count = 0
-
-                        # 整个 Bucket 中的参数都属于 Direct H2D。
-                        direct_count = tensor_count
                     else:
                         # 先同步写入 pinned staging，再异步 H2D。
                         if staging_buffer is None:
@@ -862,12 +832,6 @@ class LayerParameterTransferPool:
                         # 从 Pinned Staging View 异步复制到目标 Parameter Slot。
                         target_slice.copy_(staging_slice, non_blocking=True)
 
-                        # 整个 Bucket 中的参数都经过 Staging 中转。
-                        staged_count = tensor_count
-
-                        # Staging 路径没有 Direct H2D 参数。
-                        direct_count = 0
-
                     # event 记录整段 bucket H2D 完成。
                     event = torch.cuda.Event()
 
@@ -881,8 +845,8 @@ class LayerParameterTransferPool:
                     # staging slot 需要等待 H2D 完成后释放。
                     self._register_staging_slot(slot_id, staging_slot_id, ready_event)
 
-                # 返回完成事件、传输路径统计和可选 Staging Slot 所有权。
-                return ready_event, staged_count, direct_count, staging_slot_id
+                # 返回完成事件和内部 Staging Slot 标识；后者只用于异常回滚。
+                return ready_event, staging_slot_id
             except BaseException as primary_error:
                 # ------------------------------- 清理 CUDA 提交失败 -------------------------------
 
@@ -920,8 +884,8 @@ class LayerParameterTransferPool:
         # CPU 验证路径执行同一段连续 bucket copy，不维护另一套逐张量传输语义。
         target_slice.copy_(source_slice)
 
-        # CPU Copy 返回时已经完成，因此使用已置位事件并把全部参数计入 Direct。
-        return CpuReadyEvent(), 0, tensor_count, None
+        # CPU Copy 返回时已经完成，因此使用已置位事件。
+        return CpuReadyEvent(), None
 
     def _acquire_staging_slot(self, *, block: bool) -> int:
         # ------------------------------- 校验 Staging Ring -------------------------------

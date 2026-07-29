@@ -4,7 +4,6 @@ import pytest
 import torch
 
 from guipilot.inference import (
-  GuiVisualMemorySlot,
   QwenActionLogitsProvider,
   build_gui_prompt,
   generate_gui_action_from_model,
@@ -61,8 +60,8 @@ def test_generate_gui_action_from_model_uses_prompt_plus_generated_prefix():
     gui_token_id(4373),
   ]
   assert model.input_id_history[-1][-1] == gui_token_id(3215 + 512)
-  assert result.control_plan.controls[0].mouse_dx == 8
-  assert result.control_plan.controls[0].mouse_dy == 0
+  assert result.controls[0].mouse_dx == 8
+  assert result.controls[0].mouse_dy == 0
 
 
 def test_generate_gui_action_from_prompt_uses_structured_prefix():
@@ -93,7 +92,7 @@ def test_generate_gui_action_from_prompt_uses_structured_prefix():
 def test_generate_gui_action_from_prompt_passes_visual_memory_metadata():
   prompt = build_gui_prompt(
     task_token_ids=[101],
-    visual_memory_slots=[GuiVisualMemorySlot(frame_index=3), GuiVisualMemorySlot(frame_index=4)],
+    visual_memory_frame_indices=[3, 4],
   )
   history_clips = torch.zeros((1, 2, 12, 4, 4), dtype=torch.uint8)
   pixel_values = torch.ones((1, 3, 2, 2), dtype=torch.float32)
@@ -107,7 +106,7 @@ def test_generate_gui_action_from_prompt_passes_visual_memory_metadata():
     device="cpu",
   )
 
-  assert result.control_plan.controls[0].mouse_dx == 0
+  assert result.controls[0].mouse_dx == 0
   assert model.memory_call_count == 5
   assert model.last_frame_indices == [[3, 4]]
   assert model.last_history_shape == (1, 2, 12, 4, 4)
@@ -115,7 +114,7 @@ def test_generate_gui_action_from_prompt_passes_visual_memory_metadata():
 
 
 def test_qwen_action_logits_provider_rejects_history_clip_slot_mismatch():
-  prompt = build_gui_prompt(task_token_ids=[101], visual_memory_slots=[GuiVisualMemorySlot()])
+  prompt = build_gui_prompt(task_token_ids=[101], visual_memory_frame_indices=[None])
   provider = QwenActionLogitsProvider.from_prompt(
     ScriptedLogitModel([4373]),
     prompt,

@@ -112,9 +112,9 @@ def main(argv: list[str] | None = None) -> int:
     "target_size": [args.width, args.height],
     "region_bbox": _region_bbox_for_payload(args),
     "steps": step_payloads,
-    "model_call_count": handle.call_count,
-    "last_history_shape": handle.last_history_shape,
-    "last_frame_indices": handle.last_frame_indices,
+    "model_call_count": getattr(handle.model, "call_count", None),
+    "last_history_shape": getattr(handle.model, "last_history_shape", None),
+    "last_frame_indices": getattr(handle.model, "last_frame_indices", None),
     "eval_gate": None if eval_gate is None else eval_gate.to_json_dict(),
   }
   if args.json_output:

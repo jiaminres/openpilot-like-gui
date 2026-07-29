@@ -10,7 +10,7 @@ import torch
 
 from guipilot.actions import GuiActionDecodeConfig, GuiActionDecodeResult, GuiActionTokenController
 from guipilot.capture.preprocess import rgb_frames_to_yuv420_history_clips
-from guipilot.inference.prompt import GuiPrompt, GuiVisualMemorySlot, build_gui_prompt
+from guipilot.inference.prompt import GuiPrompt, build_gui_prompt
 from guipilot.inference.qwen_action import generate_gui_action_from_prompt
 
 
@@ -110,7 +110,7 @@ class GuiVisualMemoryBuffer:
     self._frames.append(frame.copy())
     self._frame_indices.append(frame_index)
 
-  def clips_and_slots(self) -> tuple[torch.Tensor, tuple[GuiVisualMemorySlot, ...]]:
+  def clips_and_frame_indices(self) -> tuple[torch.Tensor, tuple[int, ...]]:
     # 至少要有一帧才能构造历史视觉输入。
     if not self._frames:
       raise ValueError("visual memory buffer is empty")
@@ -123,9 +123,8 @@ class GuiVisualMemoryBuffer:
       frame_indices.insert(0, frame_indices[0])
     # 输出 clips: [M, 12, H/2, W/2]，随后补 batch 维得到 [1, M, 12, H/2, W/2]。
     clips = rgb_frames_to_yuv420_history_clips(frames)
-    # slots 元数据与 clips 的 M 维一一对应，只保留帧序号。
-    slots = tuple(GuiVisualMemorySlot(frame_index=index) for index in frame_indices)
-    return torch.from_numpy(clips).unsqueeze(0), slots
+    # frame_indices 与 clips 的 M 维一一对应，无需再包装成单字段对象。
+    return torch.from_numpy(clips).unsqueeze(0), tuple(frame_indices)
 
 
 class GuiAgentRuntime:
@@ -162,8 +161,8 @@ class GuiAgentRuntime:
     # 当前帧先进入历史 buffer；本步 prompt 会使用包含当前帧在内的最近历史。
     self.visual_memory.append(rgb_frame, frame_index=self.step_index)
 
-    # history_clips 是 openpilot_like 历史视觉输入，visual_slots 是对应帧序号元数据。
-    history_clips, visual_slots = self.visual_memory.clips_and_slots()
+    # history_clips 是 openpilot_like 历史视觉输入，visual_frame_indices 是对应帧序号。
+    history_clips, visual_frame_indices = self.visual_memory.clips_and_frame_indices()
 
     # 记录本步之前的动作历史长度，便于结果和测试校验。
     history_before = len(self.action_history_token_ids)
@@ -171,7 +170,7 @@ class GuiAgentRuntime:
     # 构造结构化 prompt：任务 + 历史视觉 pad + 可选当前图像块 + 历史动作。
     prompt = build_gui_prompt(
       task_token_ids=self.config.task_token_ids,
-      visual_memory_slots=visual_slots,
+      visual_memory_frame_indices=visual_frame_indices,
       action_history_token_ids=tuple(self.action_history_token_ids),
       include_current_image_block=self.config.include_current_image_block,
     )
@@ -187,7 +186,7 @@ class GuiAgentRuntime:
     )
 
     # 逐条执行控制计划；executor 内部决定是真实鼠标键盘还是测试替身。
-    for control in action_result.control_plan.controls:
+    for control in action_result.controls:
       self.executor.execute(control)
 
     # drain 读取本步执行产生的事件，避免事件在 executor 中无限堆积。

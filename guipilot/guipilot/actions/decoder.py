@@ -5,7 +5,8 @@ from dataclasses import dataclass
 from math import inf
 from typing import Any
 
-from guipilot.actions.adapter import GuiActionControlPlan, GuiActionTokenController
+from guipilot.actions.adapter import GuiActionTokenController
+from guipilot.common.datatypes import GuiControl
 from guipilot.models.gui_tokens import (
   ABS_X_END,
   ABS_X_START,
@@ -113,8 +114,8 @@ class GuiActionDecodeResult:
   # traces 保存每个位置的选择记录。
   traces: tuple[GuiActionDecodeTrace, ...]
 
-  # control_plan 是把 step token 解析后得到的执行计划。
-  control_plan: GuiActionControlPlan
+  # controls 是 step token 解析后得到的可执行控制序列。
+  controls: tuple[GuiControl, ...]
 
   @property
   def token_offsets(self) -> tuple[int, ...]:
@@ -167,11 +168,15 @@ class GuiActionConstrainedDecoder:
       # step 内部稀疏生成：模型直接选择 mode/key/mouse button/step_end。
       _decode_sparse_step_items(cursor, token_ids, traces, self.config, step_index)
 
-    # 控制器只解析 step-only action 片段。
+    # 控制器只解析 step-only action 片段；DecodeResult 不继续传播仅供解析调试使用的 Plan。
     control_plan = self.controller.plan_tokens(tuple(token_ids[action_start:]), strict=True)
 
-    # 返回完整 token、trace 和执行计划。
-    return GuiActionDecodeResult(token_ids=tuple(token_ids), traces=tuple(traces), control_plan=control_plan)
+    # 返回完整 token、trace 和可执行控制序列。
+    return GuiActionDecodeResult(
+      token_ids=tuple(token_ids),
+      traces=tuple(traces),
+      controls=control_plan.controls,
+    )
 
 
 def decode_gui_action_logits(

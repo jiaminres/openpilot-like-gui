@@ -44,7 +44,6 @@ from guipilot.models.qwen3_5_moe_local import (
   load_qwen3_5_moe_config_from_local_json,
   local_qwen3_5_moe_model_class,
 )
-from guipilot.models.qwen3_5_moe_runtime import Qwen3_5MoeRuntime, require_qwen3_5_moe_runtime
 from guipilot.models.qwen_gui_vla import (
   GuiVLAModel,
   GuiVLAModelConfig,
@@ -93,8 +92,6 @@ __all__ = [
   "load_local_qwen3_5_moe_config",
   "load_qwen3_5_moe_config_from_local_json",
   "local_qwen3_5_moe_model_class",
-  "Qwen3_5MoeRuntime",
-  "require_qwen3_5_moe_runtime",
   "GuiVLAModel",
   "GuiVLAModelConfig",
   "prepare_gui_vla_inputs_embeds",

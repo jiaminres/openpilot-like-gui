@@ -579,7 +579,7 @@ class ParameterBucketResidentManager:
 
         # 可选实时日志记录 Bucket、Slot、字节数和剩余容量。
         _bucket_live_trace(
-            f"全局 Bucket H2D 已提交 | Bucket：{bucket_index} | 槽位：{result.slot.slot_id} | "
+            f"全局 Bucket H2D 已提交 | Bucket：{bucket_index} | 槽位：{result.slot_id} | "
             f"字节数：{result.bytes_used} | 空闲槽位：{self.free_parameter_transfer_slots}"
         )
 
@@ -714,7 +714,7 @@ class ParameterBucketResidentManager:
 
         # 逻辑归还 Slot；下一次 H2D 会在专用 Stream 等待 reuse_ready_event。
         self.parameter_transfer_pool.release_loaded_slot(
-            result.slot.slot_id,
+            result.slot_id,
             reuse_ready_event=reuse_ready_event,
         )
 
@@ -731,7 +731,7 @@ class ParameterBucketResidentManager:
 
         # 可选实时日志记录归还后的 Slot 容量。
         _bucket_live_trace(
-            f"全局 Bucket 已归还 | Bucket：{bucket_index} | 槽位：{result.slot.slot_id} | "
+            f"全局 Bucket 已归还 | Bucket：{bucket_index} | 槽位：{result.slot_id} | "
             f"空闲槽位：{self.free_parameter_transfer_slots}"
         )
 

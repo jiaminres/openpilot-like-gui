@@ -29,12 +29,12 @@ from guipilot.models.qwen3_5_moe_local import (
     GuiPilotQwen3_5MoeTextModel,
 )
 from guipilot.models.qwen3_5_moe_runtime import (
+    qwen_create_causal_mask,
     qwen_final_norm,
     qwen_layer_type,
     qwen_layer_types,
     qwen_rotary_position_embeddings,
     qwen_update_linear_attention_mask,
-    require_qwen3_5_moe_runtime,
 )
 from guipilot.models.qwen_gui_vla import (
     DEFAULT_QWEN36_LOCAL_PATH,
@@ -60,7 +60,6 @@ from guipilot.training.continuous_batch import (
     QwenContinuousCache,
     QwenLinearAttentionCachePool,
     QwenCommittedCacheState,
-    QwenContinuousCacheBuildResult,
     build_qwen_continuous_cache_from_committed_state,
     build_qwen_continuous_cache,
     build_qwen_full_attention_kv_block_pool,
@@ -76,7 +75,6 @@ from guipilot.training.layers import (
 from guipilot.training.metrics import TrainingMetricsJsonlWriter, TrainingMetricsRecord
 from guipilot.training.non_backbone import (
     ResidentParameterLoadStats,
-    ResidentParameterStore,
     load_qwen_resident_parameters,
 )
 from guipilot.training.operators import require_training_operator_stack
@@ -160,8 +158,8 @@ class QwenLoraResidentTrainingLoopResult:
     losses: tuple[float, ...]
     # metrics_path 是训练 metrics JSONL 路径。
     metrics_path: Path | None
-    # resident_parameters 是 LoRA、Qwen 非主干模块和 GUI 自有模块的加载统计。
-    resident_parameters: ResidentParameterLoadStats
+    # resident_parameter_load_stats 是 LoRA、Qwen 非主干模块和 GUI 自有模块的加载统计。
+    resident_parameter_load_stats: ResidentParameterLoadStats
     # backbone_resident 是冻结主干 CPU master/resident 统计。
     backbone_resident: ResidentWindowStats
     # resident_update_params 是 resident optimizer 最近一次更新的参数元素数。
@@ -204,8 +202,11 @@ class QwenLoraResidentTrainingRuntime:
     # trainability 记录冻结主干、训练 LoRA 和非主干参数后的参数分布。
     trainability: TrainabilitySummary
 
-    # resident_parameters 保存 LoRA、Qwen 非主干模块和 GUI 自有模块的 CPU master store 与加载统计。
-    resident_parameters: ResidentParameterStore
+    # resident_parameter_store 保存 LoRA、Qwen 非主干模块和 GUI 自有模块的 CPU Master 参数。
+    resident_parameter_store: CpuMasterParameterStore
+
+    # resident_parameter_load_stats 保存上述参数的加载、补齐和 Materialize 统计。
+    resident_parameter_load_stats: ResidentParameterLoadStats
 
     # resident_trainable_modules 是需要训练并常驻设备的模块集合。
     resident_trainable_modules: torch.nn.ModuleDict
@@ -303,9 +304,9 @@ class QwenLoraResidentTrainingRuntime:
         # 驱逐 resident 训练参数，释放 embedding/norm/lm_head/LoRA/视觉模块等显存。
         run_cleanup(
             "resident_parameters",
-            lambda: self.resident_parameters.store.evict_from_model(
+            lambda: self.resident_parameter_store.evict_from_model(
                 self.model,
-                self.resident_parameters.names,
+                self.resident_parameter_store.names,
             ),
         )
 
@@ -429,7 +430,7 @@ def build_qwen_lora_resident_training_runtime(
         # -------- 加载 Resident 训练参数, 包括CPU fp32 和 GPU bf16 -------------------------------
 
         # 加载 LoRA、Qwen 非主干模块和 GUI 自有模块，并保留本次读取的 source manifest。
-        resident_parameters = load_qwen_resident_parameters(
+        resident_parameter_load = load_qwen_resident_parameters(
             training_model,
             model_path=resolved_model_path,
             device=resolved_device,
@@ -439,9 +440,9 @@ def build_qwen_lora_resident_training_runtime(
         # 构造失败时把已经 materialize 的 resident 参数恢复为 meta，立即释放其设备 storage。
         register_cleanup(
             "resident_parameters",
-            lambda: resident_parameters.store.evict_from_model(
+            lambda: resident_parameter_load.store.evict_from_model(
                 training_model,
-                resident_parameters.names,
+                resident_parameter_load.store.names,
             ),
         )
 
@@ -454,7 +455,7 @@ def build_qwen_lora_resident_training_runtime(
             device=resolved_device,
             dtype=dtype,
             learning_rate=learning_rate,
-            resident_parameter_store=resident_parameters.store,
+            resident_parameter_store=resident_parameter_load.store,
         )
 
         # optimizer 可能持有线程池和 pinned gradient/reload storage，后续任一步失败都必须关闭。
@@ -475,7 +476,7 @@ def build_qwen_lora_resident_training_runtime(
                 training_model=training_model,
                 model_path=resolved_model_path,
                 dtype=dtype,
-                model_manifest=resident_parameters.source_manifest,
+                model_manifest=resident_parameter_load.source_manifest,
             )
         )
 
@@ -545,7 +546,7 @@ def build_qwen_lora_resident_training_runtime(
         backbone_resident_manager = build_qwen_parameter_bucket_resident_manager(
             training_model,
             model_path=resolved_model_path,
-            model_manifest=resident_parameters.source_manifest,
+            model_manifest=resident_parameter_load.source_manifest,
             resolved_schedule=resolved_schedule,
             target_device=resolved_device,
             backbone_store=backbone_store,
@@ -622,7 +623,8 @@ def build_qwen_lora_resident_training_runtime(
             model=training_model,
             lora_summary=lora_attach_summary,
             trainability=trainability_summary,
-            resident_parameters=resident_parameters,
+            resident_parameter_store=resident_parameter_load.store,
+            resident_parameter_load_stats=resident_parameter_load.stats,
             resident_trainable_modules=resident_trainable_modules,
             resident_optimizer=resident_optimizer,
             backbone_store=backbone_store,
@@ -717,8 +719,8 @@ def run_qwen_lora_resident_training_loop(
     # trainability 记录冻结主干、可训练 LoRA、可训练非主干参数的数量分布，主要用于 metrics。
     trainability = runtime.trainability
 
-    # resident_parameters 保存 LoRA、Qwen 非主干模块和 GUI 自有模块的 CPU store 与加载统计。
-    resident_parameters = runtime.resident_parameters
+    # resident_parameter_load_stats 保存 Resident 参数加载和设备常驻统计。
+    resident_parameter_load_stats = runtime.resident_parameter_load_stats
 
     # resident_optimizer 管理 LoRA、embedding、lm_head、视觉塔等常驻训练参数的 CPU AdamW。
     resident_optimizer = runtime.resident_optimizer
@@ -842,7 +844,10 @@ def run_qwen_lora_resident_training_loop(
                 # segment/offset 失配时 helper 会返回 None；新 Replay 分配前归还旧 State 的 Committed Block。
                 if previous_reusable_prefix_state is not None and reusable_prefix_state is None:
                     # 只归还旧 State 的 Committed Block；Runtime Pool 本身继续服务新 Segment/Epoch。
-                    release_qwen_reusable_prefix_state_blocks(previous_reusable_prefix_state)
+                    release_qwen_reusable_prefix_state_blocks(
+                        previous_reusable_prefix_state,
+                        full_kv_pool=persistent_full_kv_pool,
+                    )
 
             # batch_metrics 来自 cycler 最近一次 batch 的 session/epoch 信息。
             batch_metrics = text_pair_cycler.metrics_for_last_batch()
@@ -987,7 +992,7 @@ def run_qwen_lora_resident_training_loop(
                 prepared_cache_batch_for_release = prepared_cache_batch
 
                 # Prepare 只能领取 Runtime 预分配 Pool 中的 Block，禁止在训练热路径替换 Storage。
-                prepared_full_kv_pool = prepared_cache_batch.suffix_cache_build.full_kv_pool
+                prepared_full_kv_pool = prepared_cache_batch.suffix_cache.full_kv_pool
 
                 if prepared_full_kv_pool is not persistent_full_kv_pool:
                     raise RuntimeError("continuous cache prepare replaced the runtime full KV pool")
@@ -996,7 +1001,13 @@ def run_qwen_lora_resident_training_loop(
                 train_batch = prepared_cache_batch.suffix_batch
 
                 # cache_params 是 suffix forward 使用的 continuous cache。
-                cache_params = prepared_cache_batch.suffix_cache_build.cache
+                cache_params = prepared_cache_batch.suffix_cache
+
+                # Prepared Suffix Cache 必须直接持有其 Committed Prefix Base，不能在外层重复保存同一引用。
+                prepared_base_state = cache_params.base_state
+
+                if prepared_base_state is None:
+                    raise RuntimeError("prepared suffix cache is missing its committed prefix base")
 
                 # safe_commit 描述本 step 后可提交到 reusable prefix 的边界。
                 safe_commit = prepared_cache_batch.safe_commit_boundary
@@ -1006,7 +1017,7 @@ def run_qwen_lora_resident_training_loop(
                     # reusable_prefix_state 记录当前 batch prefix 的 committed cache。
                     reusable_prefix_state = make_reusable_prefix_state(
                         batch,
-                        prepared_cache_batch.committed_prefix_state,
+                        prepared_base_state,
                     )
 
                 # 更新 continuous cache metrics。
@@ -1017,9 +1028,9 @@ def run_qwen_lora_resident_training_loop(
                         "cache_replay_prefix_tokens": prepared_cache_batch.prefix_token_count,
                         "cache_delta_tokens": prepared_cache_batch.delta_token_count,
                         "cache_train_suffix_tokens": int(train_batch.input_ids.shape[1]),
-                        "cache_base_seq_len": prepared_cache_batch.suffix_cache_build.cache.get_seq_length(0),
+                        "cache_base_seq_len": prepared_cache_batch.suffix_cache.get_seq_length(0),
                         "cache_working_kv_blocks": (
-                            prepared_cache_batch.suffix_cache_build.full_kv_working_block_count
+                            prepared_cache_batch.suffix_cache.full_kv_working_block_count
                         ),
                         "cache_safe_commit_sample_index": (
                             None if safe_commit is None else safe_commit.sample_index
@@ -1048,22 +1059,28 @@ def run_qwen_lora_resident_training_loop(
                 )
 
                 # 准备失败后旧 State 不再可复用；只归还其 Block，Runtime Pool 的 K/V Storage 保持常驻。
-                release_qwen_reusable_prefix_state_blocks(reusable_prefix_state)
+                release_qwen_reusable_prefix_state_blocks(
+                    reusable_prefix_state,
+                    full_kv_pool=persistent_full_kv_pool,
+                )
                 reusable_prefix_state = None
 
                 # Replay 已成功但 Reusable State 尚未发布时，Replay Committed Block 需要单独归还。
                 if (
                         prepared_cache_batch is not None
                         and not prepared_cache_batch.prefix_reused
-                        and prepared_cache_batch.committed_prefix_state is not released_committed_state
+                        and prepared_cache_batch.suffix_cache.base_state is not released_committed_state
                 ):
-                    release_qwen_committed_cache_state_blocks(prepared_cache_batch.committed_prefix_state)
+                    release_qwen_committed_cache_state_blocks(
+                        prepared_cache_batch.suffix_cache.base_state,
+                        full_kv_pool=persistent_full_kv_pool,
+                    )
 
                 if prepared_cache_batch_for_release is not None:
                     try:
                         # 尚未进入训练，不存在可保留的 safe-commit block，全部 working block 都应归还。
                         release_qwen_suffix_working_blocks(
-                            prepared_cache_batch_for_release.suffix_cache_build,
+                            prepared_cache_batch_for_release.suffix_cache,
                         )
                     except BaseException as cleanup_error:
                         # 清理异常只记录，不能覆盖 cache prepare 的原始错误和 traceback。
@@ -1221,7 +1238,10 @@ def run_qwen_lora_resident_training_loop(
                         )
                 elif step.resident_optimizer_step_applied:
                     # 参数更新只使旧 Cache 内容失效；归还 Committed Block 后仍保留 Runtime Pool 显存。
-                    release_qwen_reusable_prefix_state_blocks(reusable_prefix_state)
+                    release_qwen_reusable_prefix_state_blocks(
+                        reusable_prefix_state,
+                        full_kv_pool=persistent_full_kv_pool,
+                    )
                     reusable_prefix_state = None
                     continuous_cache_metrics["cache_invalidated_after_parameter_update"] = True
             except BaseException as exc:
@@ -1235,7 +1255,10 @@ def run_qwen_lora_resident_training_loop(
                 if training_error is not None:
                     # 失败 step 不可复用 Committed State；归还其 Block，Pool Storage 由 Runtime 继续持有。
                     try:
-                        release_qwen_reusable_prefix_state_blocks(reusable_prefix_state)
+                        release_qwen_reusable_prefix_state_blocks(
+                            reusable_prefix_state,
+                            full_kv_pool=persistent_full_kv_pool,
+                        )
                     except BaseException as exc:
                         cleanup_errors.append(("continuous_cache_committed_blocks", exc))
                     reusable_prefix_state = None
@@ -1266,7 +1289,7 @@ def run_qwen_lora_resident_training_loop(
                     try:
                         # keep_blocks 会保留 safe commit 后仍被 reusable state 引用的 blocks。
                         release_qwen_suffix_working_blocks(
-                            prepared_cache_batch_for_release.suffix_cache_build,
+                            prepared_cache_batch_for_release.suffix_cache,
                             keep_blocks=keep_working_blocks,
                         )
                     except BaseException as exc:
@@ -1459,7 +1482,10 @@ def run_qwen_lora_resident_training_loop(
                 writer.write(metric_record)
             except BaseException:
                 # 持久化失败会终止 Loop；归还最后一个 Committed Block，但保留 Runtime Pool 统一收尾。
-                release_qwen_reusable_prefix_state_blocks(reusable_prefix_state)
+                release_qwen_reusable_prefix_state_blocks(
+                    reusable_prefix_state,
+                    full_kv_pool=persistent_full_kv_pool,
+                )
                 reusable_prefix_state = None
                 raise
 
@@ -1486,7 +1512,10 @@ def run_qwen_lora_resident_training_loop(
 
     # ------------------------------- 正常结束后的资源收尾 -------------------------------
     # Loop 不向外暴露依赖当前参数版本的 KV State；归还最终 Committed Block，Pool Storage 由 Runtime 继续持有。
-    release_qwen_reusable_prefix_state_blocks(reusable_prefix_state)
+    release_qwen_reusable_prefix_state_blocks(
+        reusable_prefix_state,
+        full_kv_pool=persistent_full_kv_pool,
+    )
 
     # ------------------------------- 返回 Loop 汇总结果 -------------------------------
     # 返回训练 loop 汇总结果。
@@ -1499,7 +1528,7 @@ def run_qwen_lora_resident_training_loop(
         steps=steps,
         losses=tuple(losses),
         metrics_path=Path(metrics_jsonl_path),
-        resident_parameters=resident_parameters.stats,
+        resident_parameter_load_stats=resident_parameter_load_stats,
         backbone_resident=backbone_resident_stats,
         resident_update_params=int(resident_optimizer.last_update.updated_params),
         resident_optimizer_state_tensors=optimizer_state_tensor_count(resident_optimizer),
@@ -1793,7 +1822,7 @@ def train_qwen_lora_resident_schedule(
                 int(absolute_completed_step),
                 schedule_runtime.backbone_store,
                 schedule_runtime.frozen_passthrough_store,
-                schedule_runtime.resident_parameters.store,
+                schedule_runtime.resident_parameter_store,
                 schedule_runtime.resident_optimizer,
             )
 
@@ -1917,11 +1946,8 @@ def qwen_layer_attention_mask(
             query_length=int(hidden_states.shape[1]),
         )
 
-    # full attention 需要 Qwen causal mask helper；来源统一由项目本地 runtime 管理。
-    runtime = require_qwen3_5_moe_runtime()
-
     # create_causal_mask 返回 full attention 所需 causal mask。
-    return runtime.create_causal_mask(
+    return qwen_create_causal_mask(
         config=text_model.config,
         inputs_embeds=hidden_states,
         attention_mask=attention_mask,
@@ -2794,12 +2820,21 @@ class QwenReadOnlyTrainingCacheLayer:
         self._parent = parent
         # layer 是原始 cache layer。
         self._layer = layer
-        # layer_type 记录 full_attention/linear_attention。
-        self.layer_type = layer.layer_type
-        # model_layer_index 是模型中的全局层号。
-        self.model_layer_index = layer.model_layer_index
-        # has_previous_state 表示该层已有历史状态。
-        self.has_previous_state = layer.has_previous_state
+
+    @property
+    def layer_type(self) -> str:
+        # Layer 类型由原始 Continuous Cache 的唯一类型表提供。
+        return self._layer.layer_type
+
+    @property
+    def model_layer_index(self) -> int:
+        # 模型层号直接读取原始 Cache Layer。
+        return self._layer.model_layer_index
+
+    @property
+    def has_previous_state(self) -> bool:
+        # Previous-State 标记随原始 Cache Layer 更新，不在包装层复制。
+        return self._layer.has_previous_state
 
     @property
     def conv_states(self) -> torch.Tensor:
@@ -2819,12 +2854,26 @@ class QwenReadOnlyTrainingCacheLayer:
         if full_layer_index is None:
             # 防止 linear attention 层误调用。
             raise ValueError("full-attention update called on a non-full-attention layer")
+
+        # base_state 是当前只读 Cache 绑定的 Committed Prefix。
+        base_state = self._layer.cache.base_state
+
         # base_token_count 是 committed prefix 的 token 数。
-        base_token_count = int(self._layer.base_full_kv_token_count)
+        base_token_count = (
+            0
+            if base_state is None
+            else int(base_state.context_token_count)
+        )
+
         # base_block_table 是 committed prefix KV block 表。
-        base_block_table = tuple(self._layer.base_full_kv_block_table)
+        base_block_table = (
+            ()
+            if base_state is None
+            else base_state.full_kv_block_table
+        )
+
         # pool 是 full attention KV block pool。
-        pool = self._layer.full_kv_pool
+        pool = self._layer.cache.full_kv_pool
         # batch_size 是 suffix batch 行数 B。
         batch_size = int(key_states.shape[0])
         # base_keys 初始为空。
@@ -2897,10 +2946,6 @@ class QwenReadOnlyTrainingCache:
     def __init__(self, cache: QwenContinuousCache) -> None:
         # _cache 是原始 continuous cache。
         self._cache = cache
-        # boundary_delta_tokens 表示需要捕获的 safe commit delta token 数。
-        self.boundary_delta_tokens = int(cache.safe_commit_delta_tokens)
-        # boundary_sample_index 表示从 batch 中哪一行捕获 safe boundary。
-        self.boundary_sample_index = int(cache.safe_commit_sample_index)
         # layers 为每个原始 cache layer 包一层 read-only view。
         self.layers = [
             QwenReadOnlyTrainingCacheLayer(self, layer)
@@ -2910,6 +2955,11 @@ class QwenReadOnlyTrainingCache:
     def __len__(self) -> int:
         # 返回 cache layer 数。
         return len(self.layers)
+
+    @property
+    def boundary_delta_tokens(self) -> int:
+        # Safe-Boundary 长度始终读取原始 Cache，避免包装层复制后发生状态分叉。
+        return int(self._cache.safe_commit_delta_tokens)
 
     def update(
             self,
@@ -2978,11 +3028,11 @@ class QwenReadOnlyTrainingCache:
             value_states: torch.Tensor,
     ) -> None:
         # 只有 no_grad boundary replay 才捕获 full attention boundary。
-        if self.boundary_delta_tokens <= 0 or torch.is_grad_enabled():
+        if self._cache.safe_commit_delta_tokens <= 0 or torch.is_grad_enabled():
             # 训练 suffix 期间不能写 committed boundary。
             return
         # 只捕获指定样本行。
-        if int(batch_index) != self.boundary_sample_index:
+        if int(batch_index) != self._cache.safe_commit_sample_index:
             # 其他样本是 batch 冗余训练行。
             return
         # full_layer_index 是 full KV pool 中的层号。
@@ -2992,15 +3042,20 @@ class QwenReadOnlyTrainingCache:
             # 没有 full KV 可写。
             return
         # token_count 是本次要写入 boundary 的 token 数。
-        token_count = min(self.boundary_delta_tokens, int(key_states.shape[1]))
+        token_count = min(
+            self._cache.safe_commit_delta_tokens,
+            int(key_states.shape[1]),
+        )
         # token_count 必须为正。
         if token_count <= 0:
             # 没有 delta token 可提交。
             return
+
         # 按 batch_index 取得该样本唯一的 Working Block 表。
-        block_table = layer.full_kv_block_tables[int(batch_index)]
+        block_table = layer.cache.full_kv_working_block_tables[int(batch_index)]
+
         # pool 是 full attention KV block pool。
-        pool = layer.full_kv_pool
+        pool = layer.cache.full_kv_pool
         # sequence_keys 转成 [token_count, heads, head_dim]；保留转置 view，目标 copy_ 可直接按 stride 读取。
         sequence_keys = key_states[:, :token_count, :].permute(1, 0, 2)
         # sequence_values 同样保留转置 view，避免边界捕获前额外复制整段 V。
@@ -3026,7 +3081,7 @@ class QwenReadOnlyTrainingCache:
             recurrent_states: torch.Tensor,
     ) -> None:
         # 只有 no_grad boundary replay 才捕获 linear attention boundary。
-        if self.boundary_delta_tokens <= 0 or torch.is_grad_enabled():
+        if self._cache.safe_commit_delta_tokens <= 0 or torch.is_grad_enabled():
             # 训练 suffix 期间不能写 committed linear state。
             return
         # 取原始 cache layer。
@@ -3044,7 +3099,7 @@ class QwenReadOnlyTrainingCache:
                 "safe boundary capture is missing the runtime linear cache store"
             )
         # sample 是需要提交的 batch 行。
-        sample = self.boundary_sample_index
+        sample = self._cache.safe_commit_sample_index
         # 写入该层 boundary conv/recurrent state，形状批维为 [1, ...]。
         store.replace_layer_state(
             int(linear_layer_index),
@@ -3385,18 +3440,6 @@ def profile_stage(profiler: _TrainStepProfiler | None, name: str):
 
 
 @dataclass(frozen=True, slots=True)
-class _QwenDetachedReplayCacheResult:
-    # cache_build 是 replay 后得到的 continuous cache 构建结果。
-    cache_build: QwenContinuousCacheBuildResult
-    # committed_state 是 replay prefix 后可提交的 cache state。
-    committed_state: QwenCommittedCacheState
-    # context_token_count 是 committed_state 对应的上下文 token 数。
-    context_token_count: int
-    # batch_size 是 replay batch 行数。
-    batch_size: int
-
-
-@dataclass(frozen=True, slots=True)
 class _QwenContinuousSafeCommitBoundary:
     # sample_index 是 continuous batch 中作为 safe commit 边界的样本行。
     sample_index: int
@@ -3412,14 +3455,10 @@ class _QwenContinuousSafeCommitBoundary:
 
 @dataclass(frozen=True, slots=True)
 class _QwenPreparedContinuousCacheBatch:
-    # replay 是本次 prefix replay 结果；复用 prefix 时为 None。
-    replay: _QwenDetachedReplayCacheResult | None
     # suffix_batch 是真正参与训练的 suffix batch，形状 [B, T_suffix]。
     suffix_batch: GuiTextPairBatch
-    # suffix_cache_build 是 suffix forward 使用的 continuous cache 构建结果。
-    suffix_cache_build: QwenContinuousCacheBuildResult
-    # committed_prefix_state 是 suffix 前的 base cache state。
-    committed_prefix_state: QwenCommittedCacheState
+    # suffix_cache 是 suffix forward 使用的可写 Continuous Cache。
+    suffix_cache: QwenContinuousCache
     # prefix_token_count 是共享 prefix token 数。
     prefix_token_count: int
     # delta_token_count 是本次相对 reusable prefix 新增的 prefix token 数。
@@ -3440,7 +3479,11 @@ class _QwenReusableContinuousPrefixState:
     segment_id: int
 
 
-def release_qwen_committed_cache_state_blocks(committed_state: QwenCommittedCacheState | None) -> None:
+def release_qwen_committed_cache_state_blocks(
+        committed_state: QwenCommittedCacheState | None,
+        *,
+        full_kv_pool: FullAttentionKVBlockPool,
+) -> None:
     """把一个 Committed State 占用的 Block 归还 Runtime Pool，但保留 Pool Storage。"""
     # None 没有任何 Committed Block 所有权需要归还。
     if committed_state is None:
@@ -3451,14 +3494,20 @@ def release_qwen_committed_cache_state_blocks(committed_state: QwenCommittedCach
     committed_blocks = committed_state.full_kv_block_table
     if committed_blocks:
         # release 只更新 Block 分配表，不释放 keys/values Storage；下一次 Replay 会覆盖相同位置。
-        committed_state.full_kv_pool.release(committed_blocks)
+        full_kv_pool.release(committed_blocks)
 
 
 def release_qwen_reusable_prefix_state_blocks(
-        reusable_prefix_state: _QwenReusableContinuousPrefixState | None) -> None:
+        reusable_prefix_state: _QwenReusableContinuousPrefixState | None,
+        *,
+        full_kv_pool: FullAttentionKVBlockPool,
+) -> None:
     """使一个 Reusable Prefix State 失效，并把其 Committed Block 归还 Runtime Pool。"""
     committed_state = None if reusable_prefix_state is None else reusable_prefix_state.committed_state
-    release_qwen_committed_cache_state_blocks(committed_state)
+    release_qwen_committed_cache_state_blocks(
+        committed_state,
+        full_kv_pool=full_kv_pool,
+    )
 
 
 def select_qwen_continuous_safe_commit_boundary(
@@ -3676,13 +3725,6 @@ def prepare_qwen_session_continuous_cache_training_batch(
     # layer_types 由 runtime 初始化时读取一次，后续 cache 构造复用同一层类型表。
     all_layer_types = tuple(str(layer_type) for layer_type in layer_types)
 
-    # reusable_prefix_state 已由 Cycler helper 校验；这里只验证其 Block 表属于当前 Runtime Pool。
-    if (
-            reusable_prefix_state is not None
-            and reusable_prefix_state.committed_state.full_kv_pool is not persistent_full_kv_pool
-    ):
-        raise RuntimeError("reusable prefix state does not belong to the runtime full KV pool")
-
     # 参数不更新的 step 才需要捕获可复用边界；更新步的旧权重 cache 必然会被清空。
     safe_commit_boundary = (
         select_qwen_continuous_safe_commit_boundary(
@@ -3719,12 +3761,13 @@ def prepare_qwen_session_continuous_cache_training_batch(
             )
 
         # ------------------------------- 复用路径分配 Suffix Working Cache -------------------------------
-        # 构造函数内部负责回滚自身分配失败；正常返回值始终是非空 BuildResult。
-        reused_suffix_cache_build = build_qwen_continuous_cache_from_committed_state(
+        # 构造函数内部负责回滚自身分配失败；正常返回后 Cache 直接拥有本轮 Working Block。
+        reused_suffix_cache = build_qwen_continuous_cache_from_committed_state(
             committed_state=reusable_prefix_state.committed_state,
             layer_types=all_layer_types,
             suffix_token_count=current_suffix_tokens,
             batch_size=batch_size,
+            full_kv_pool=persistent_full_kv_pool,
             linear_cache_pool=persistent_linear_cache_pool,
             # 训练只会发布已完成 safe-boundary 捕获的 block，未提交表会在 finally 直接释放。
             zero_initialize_working_blocks=False,
@@ -3734,14 +3777,14 @@ def prepare_qwen_session_continuous_cache_training_batch(
         try:
             # 配置 safe boundary 捕获元数据。
             configure_qwen_safe_boundary_capture(
-                reused_suffix_cache_build,
+                reused_suffix_cache,
                 safe_commit_boundary=safe_commit_boundary,
             )
         except BaseException:
-            # reused_suffix_cache_build 尚未转交调用方，异常时仍由当前函数负责释放。
+            # reused_suffix_cache 尚未转交调用方，异常时仍由当前函数负责释放。
             try:
                 # cache 尚未交给调用方，所有新分配的 suffix working block 都可直接释放。
-                release_qwen_suffix_working_blocks(reused_suffix_cache_build)
+                release_qwen_suffix_working_blocks(reused_suffix_cache)
             except BaseException as cleanup_error:
                 # 保留 cache 构造原始异常；释放故障作为附加诊断写入日志。
                 LOG.error(
@@ -3754,17 +3797,11 @@ def prepare_qwen_session_continuous_cache_training_batch(
         # ------------------------------- 发布复用路径 Prepared Batch -------------------------------
         # 返回复用 prefix 的 prepared batch。
         return _QwenPreparedContinuousCacheBatch(
-            # 复用路径没有执行 Detached Replay。
-            replay=None,
-
             # suffix_batch 只包含 committed Prefix 后的 Delta 和本轮训练 Suffix。
             suffix_batch=suffix_batch,
 
-            # reused_suffix_cache_build 持有本轮 Suffix 前向使用的 Continuous Cache 和 Working Block。
-            suffix_cache_build=reused_suffix_cache_build,
-
-            # committed_prefix_state 继续引用调用方传入的稳定 Prefix Cache。
-            committed_prefix_state=reusable_prefix_state.committed_state,
+            # reused_suffix_cache 持有本轮 Suffix 前向使用的 Working Block。
+            suffix_cache=reused_suffix_cache,
 
             # prefix_token_count 是当前 Batch 要达到的完整共享 Prefix 长度。
             prefix_token_count=prefix_len,
@@ -3809,7 +3846,7 @@ def prepare_qwen_session_continuous_cache_training_batch(
 
     # ------------------------------- Detached Replay 共享 Prefix -------------------------------
     # detached replay 将 prefix 前向写入 committed cache，不保留训练图。
-    replay = run_qwen_detached_replay_to_cache(
+    replay_state = run_qwen_detached_replay_to_cache(
         model=model,
         manager=manager,
         batch=prefix_replay_batch,
@@ -3823,51 +3860,46 @@ def prepare_qwen_session_continuous_cache_training_batch(
 
     # ------------------------------- Replay 路径构造 Suffix Cache -------------------------------
     # replay 成功后 committed block 的所有权暂时仍在本函数；只有 prepared result 返回后才转交给调用方。
-    replay_suffix_cache_for_cleanup: QwenContinuousCacheBuildResult | None = None
+    replay_suffix_cache_for_cleanup: QwenContinuousCache | None = None
 
     try:
         # replay 后的 context 长度必须等于 prefix_len。
-        if replay.context_token_count != prefix_len:
+        if replay_state.context_token_count != prefix_len:
             # 不一致说明 prefix replay batch 或 continuous cache 构造错误。
             raise RuntimeError(
                 "detached replay context length does not match continuous prefix: "
-                f"replay={replay.context_token_count} prefix={prefix_len}"
+                f"replay={replay_state.context_token_count} prefix={prefix_len}"
             )
 
         # 从 replay committed state 构造 suffix continuous cache。
-        replay_suffix_cache_build = build_qwen_continuous_cache_from_committed_state(
-            committed_state=replay.committed_state,
+        replay_suffix_cache = build_qwen_continuous_cache_from_committed_state(
+            committed_state=replay_state,
             layer_types=all_layer_types,
             suffix_token_count=current_suffix_tokens,
             batch_size=batch_size,
+            full_kv_pool=persistent_full_kv_pool,
             linear_cache_pool=persistent_linear_cache_pool,
             # 训练只会发布已完成 safe-boundary 捕获的 block，未提交表会在 finally 直接释放。
             zero_initialize_working_blocks=False,
         )
 
         # 保存清理引用；从这里到 Prepared Batch 发布前发生异常时必须归还 Working Block。
-        replay_suffix_cache_for_cleanup = replay_suffix_cache_build
+        replay_suffix_cache_for_cleanup = replay_suffix_cache
 
         # 配置 safe boundary 捕获。
         configure_qwen_safe_boundary_capture(
-            replay_suffix_cache_build,
+            replay_suffix_cache,
             safe_commit_boundary=safe_commit_boundary,
         )
 
         # ------------------------------- 发布 Replay 路径 Prepared Batch -------------------------------
         # prepared result 构造成功后，replay committed block 和 suffix working block 一并转交给调用方。
         return _QwenPreparedContinuousCacheBatch(
-            # replay 保存本次 Detached Replay 结果及其 committed Prefix State。
-            replay=replay,
-
             # suffix_batch 是 Replay Prefix 后真正执行带梯度前向的输入。
             suffix_batch=suffix_batch,
 
-            # replay_suffix_cache_build 持有本轮 Suffix Continuous Cache 与 Working Block。
-            suffix_cache_build=replay_suffix_cache_build,
-
-            # committed_prefix_state 由本轮 Replay 新建，返回后所有权转交训练循环。
-            committed_prefix_state=replay.committed_state,
+            # replay_suffix_cache 持有本轮 Suffix Continuous Cache 与 Working Block。
+            suffix_cache=replay_suffix_cache,
 
             # 完整 Replay 覆盖当前全部 Prefix Token。
             prefix_token_count=prefix_len,
@@ -3896,7 +3928,10 @@ def prepare_qwen_session_continuous_cache_training_batch(
 
         try:
             # replay committed block 同样尚未发布；suffix 清理后归还 base，恢复整个临时 pool 的空闲状态。
-            release_qwen_committed_cache_state_blocks(replay.committed_state)
+            release_qwen_committed_cache_state_blocks(
+                replay_state,
+                full_kv_pool=persistent_full_kv_pool,
+            )
         except BaseException as cleanup_error:
             cleanup_errors.append(cleanup_error)
 
@@ -4060,13 +4095,10 @@ def make_reusable_prefix_state_at_boundary(
 
 
 def configure_qwen_safe_boundary_capture(
-        build_result: QwenContinuousCacheBuildResult,
+        cache: QwenContinuousCache,
         *,
         safe_commit_boundary: _QwenContinuousSafeCommitBoundary | None,
 ) -> None:
-    # cache 是 suffix forward 使用的 continuous cache。
-    cache = build_result.cache
-
     # ------------------------------- 清理上一次捕获状态 -------------------------------
 
     cache.safe_commit_delta_tokens = 0
@@ -4087,14 +4119,12 @@ def configure_qwen_safe_boundary_capture(
     # 保存需要捕获的样本行。
     cache.safe_commit_sample_index = int(safe_commit_boundary.sample_index)
 
-    # 生产 Runtime 从另一套单行状态槽捕获 Linear Boundary，禁止覆盖当前 Committed Base。
-    if cache.linear_cache_pool is None or cache.base_linear_cache_store is None:
-        raise RuntimeError(
-            "safe boundary capture requires the runtime linear cache pool and committed base"
-        )
+    # Safe Commit 只能在已存在 Committed Prefix 的 Suffix Cache 上捕获。
+    if cache.base_state is None:
+        raise RuntimeError("safe boundary capture requires a committed base state")
 
     cache.safe_commit_linear_cache_store = cache.linear_cache_pool.boundary_store(
-        cache.base_linear_cache_store
+        cache.linear_cache_pool.state_store(cache.base_state.linear_cache_slot)
     )
 
 
@@ -4202,12 +4232,12 @@ def batch_omitted_prefix_token_count(batch: GuiTextPairBatch, row: int) -> int:
 
 
 def release_qwen_suffix_working_blocks(
-        build_result: QwenContinuousCacheBuildResult,
+        cache: QwenContinuousCache,
         *,
         keep_blocks: Iterable[int] = (),
 ) -> None:
-    # working_block_ids 已由 BuildResult 统一展平，调用方不再处理单样本/多样本两种表形态。
-    working_block_ids = build_result.full_kv_working_block_ids
+    # Cache 统一展平单样本或多样本 Working Block Table。
+    working_block_ids = cache.full_kv_working_block_ids
     # 没有 working blocks 时无需释放。
     if not working_block_ids:
         # 直接返回。
@@ -4222,7 +4252,9 @@ def release_qwen_suffix_working_blocks(
     )
     # 有可释放 block 时一次归还，避免某行失败留下前几行已经释放的半清理状态。
     if releasable:
-        build_result.full_kv_pool.release(releasable)
+        cache.full_kv_pool.release(releasable)
+
+
 def commit_qwen_safe_boundary_working_state(
         prepared: _QwenPreparedContinuousCacheBatch,
         *,
@@ -4234,10 +4266,8 @@ def commit_qwen_safe_boundary_working_state(
     if safe_commit_boundary is None or safe_commit_boundary.suffix_token_count <= 0:
         # 返回 None 表示没有 commit。
         return None
-    # build_result 是 suffix cache build。
-    build_result = prepared.suffix_cache_build
-    # cache 是 suffix forward 使用的 continuous cache。
-    cache = build_result.cache
+    # cache 是 Suffix Forward 使用并持有 Working Block 的 Continuous Cache。
+    cache = prepared.suffix_cache
     # expected_full_layers 直接来自 Runtime Pool 的 Full Attention 层数。
     expected_full_layers = int(cache.full_kv_pool.spec.layer_count)
 
@@ -4258,14 +4288,14 @@ def commit_qwen_safe_boundary_working_state(
         # linear attention recurrent state 会缺失。
         raise RuntimeError("safe commit boundary did not capture linear-attention state")
     # block_size 是 full KV block token 容量。
-    block_size = int(build_result.full_kv_pool.spec.block_size_tokens)
+    block_size = int(cache.full_kv_pool.spec.block_size_tokens)
     # committed_working_block_count 是 safe boundary 覆盖的 working block 数。
     committed_working_block_count = (int(safe_commit_boundary.suffix_token_count) + block_size - 1) // block_size
     # sample_index 是要提交的样本行。
     sample_index = int(safe_commit_boundary.sample_index)
     # 将指定样本 working state 提交为新的 committed state。
     committed_state = commit_qwen_continuous_cache_sample_working_state(
-        build_result=build_result,
+        cache=cache,
         state_id=state_id,
         sample_index=sample_index,
         context_token_count=int(safe_commit_boundary.total_token_count),
@@ -4273,7 +4303,14 @@ def commit_qwen_safe_boundary_working_state(
         committed_working_block_count=committed_working_block_count,
     )
     # base_blocks 是提交前已存在的 committed blocks。
-    base_blocks = {int(block) for block in build_result.base_full_kv_block_table}
+    base_blocks = {
+        int(block)
+        for block in (
+            ()
+            if cache.base_state is None
+            else cache.base_state.full_kv_block_table
+        )
+    }
     # keep_blocks 只能来自新 committed state 实际新增引用的 working blocks；packing 可能让数量少于 committed_working_block_count。
     keep_blocks = tuple(block for block in committed_state.full_kv_block_table if int(block) not in base_blocks)
     # 返回新 committed state 和需要保留的 block。
@@ -4291,7 +4328,7 @@ def run_qwen_detached_replay_to_cache(
         persistent_full_kv_pool: FullAttentionKVBlockPool,
         persistent_linear_cache_pool: QwenLinearAttentionCachePool,
         profiler: _TrainStepProfiler | None = None,
-) -> _QwenDetachedReplayCacheResult:
+) -> QwenCommittedCacheState:
     # ------------------------------- 校验 Detached Replay 输入 -------------------------------
 
     # detached replay 用于单条历史前缀，不承担 micro-batch 训练。
@@ -4360,12 +4397,11 @@ def run_qwen_detached_replay_to_cache(
 
     # ------------------------------- 构造 Replay Working Cache -------------------------------
 
-    # replay_cache_build 为完整共享 Prefix 建立可写的 Full KV 与 Linear Attention Working State。
-    replay_cache_build = build_qwen_continuous_cache(
+    # replay_cache 为完整共享 Prefix 建立可写的 Full KV 与 Linear Attention Working State。
+    replay_cache = build_qwen_continuous_cache(
         # ------------------------------- Replay 输入规模 -------------------------------
         # 本轮从空 Base 开始写入完整共享 Prefix。
         suffix_token_count=replay_token_count,
-        base_full_kv_token_count=0,
 
         # Detached Replay 固定为单行 Batch。
         batch_size=batch_size,
@@ -4405,7 +4441,7 @@ def run_qwen_detached_replay_to_cache(
                 position_embeddings=position_embeddings,
 
                 # Cache 接收每层 Full KV 与 Linear Attention State。
-                cache_params=replay_cache_build.cache,
+                cache_params=replay_cache,
 
                 # profiler 只记录阶段耗时，不改变 Replay 计算。
                 profiler=profiler,
@@ -4414,7 +4450,7 @@ def run_qwen_detached_replay_to_cache(
 
         # 将 working state 提交成可复用 prefix state。
         committed_prefix_state = commit_qwen_continuous_cache_working_state(
-            build_result=replay_cache_build,
+            cache=replay_cache,
             state_id=state_id,
             context_token_count=replay_token_count,
         )
@@ -4424,20 +4460,15 @@ def run_qwen_detached_replay_to_cache(
 
         try:
             # replay 结果尚未发布，全部 working KV block 都归当前函数所有，失败时必须原子归还。
-            release_qwen_suffix_working_blocks(replay_cache_build)
+            release_qwen_suffix_working_blocks(replay_cache)
         except BaseException as cleanup_error:
             primary_error.add_note(f"detached replay KV cleanup also failed: {cleanup_error}")
         raise
 
     # ------------------------------- 返回已提交的 Prefix Cache -------------------------------
 
-    # 返回 cache 构建结果和 committed prefix 元数据。
-    return _QwenDetachedReplayCacheResult(
-        cache_build=replay_cache_build,
-        committed_state=committed_prefix_state,
-        context_token_count=replay_token_count,
-        batch_size=batch_size,
-    )
+    # 调用方只需要跨 Step 的 Prefix 所有权，不再返回已经完成使命的 Replay Cache。
+    return committed_prefix_state
 
 
 class CpuResidentOptimizer:

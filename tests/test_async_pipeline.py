@@ -6,7 +6,6 @@ from queue import Queue
 from guipilot.training import CpuMasterParameterStore, LayerParameterTransferPool
 from guipilot.training.async_pipeline import (
   CudaReadyEvent,
-  LayerParameterSlot,
   LayerParameterTransferResult,
   LayerSlotStatus,
 )
@@ -104,14 +103,11 @@ def test_parameter_transfer_pool_loads_contiguous_bucket_and_binds_views():
   parameter = target.model.language_model.layers[1].weight
   spec_by_name = {spec.name: spec for spec in result.specs}
   parameter_spec = spec_by_name["model.language_model.layers.1.weight"]
-  slot_view = pool._slot_storage[result.slot.slot_id][
+  slot_view = pool._slot_storage[result.slot_id][
     parameter_spec.offset_bytes: parameter_spec.offset_bytes + parameter_spec.num_bytes
   ].view(parameter_spec.dtype).view(parameter_spec.shape)
   assert result.bucket_index == bucket_index
-  assert result.slot.bucket_index == bucket_index
-  assert result.slot.status == LayerSlotStatus.READY
-  assert result.direct_tensor_count == len(result.names)
-  assert result.staged_tensor_count == 0
+  assert pool.slot_pool.slot(result.slot_id).status == LayerSlotStatus.READY
   assert torch.equal(parameter.detach(), torch.full((2, 2), 11.0))
   assert parameter.detach().data_ptr() == slot_view.data_ptr()
 
@@ -161,10 +157,10 @@ def test_parameter_transfer_pool_waits_for_reuse_event_before_h2d():
   first = pool.load_bucket(store, bucket_index=bucket_index)
   pool.wait_ready(first)
   event = CountingReadyEvent()
-  pool.release_loaded_slot(first.slot.slot_id, reuse_ready_event=event)
+  pool.release_loaded_slot(first.slot_id, reuse_ready_event=event)
   second = pool.load_bucket(store, bucket_index=bucket_index)
 
-  assert second.slot.slot_id == first.slot.slot_id
+  assert second.slot_id == first.slot_id
   assert event.wait_count == 1
 
 
@@ -201,19 +197,11 @@ def test_staging_wait_ready_only_enqueues_compute_stream_dependency(monkeypatch)
   fake_event = FakeCudaEvent()
   ready_event = CudaReadyEvent(fake_event)
   result = LayerParameterTransferResult(
-    slot=LayerParameterSlot(
-      slot_id=0,
-      bucket_index=0,
-      status=LayerSlotStatus.READY,
-    ),
-    names=(),
+    slot_id=0,
+    bucket_index=0,
     specs=(),
     bytes_used=0,
-    staged_tensor_count=1,
-    direct_tensor_count=0,
     ready_event=ready_event,
-    bucket_index=0,
-    staging_slot_id=0,
   )
 
   pool.device = torch.device("cuda")
@@ -285,15 +273,15 @@ def test_parameter_transfer_pool_retains_reuse_dependency_when_wait_fails():
   first = pool.load_bucket(store, bucket_index=bucket_index)
   pool.wait_ready(first)
   event = FailOnceReadyEvent()
-  pool.release_loaded_slot(first.slot.slot_id, reuse_ready_event=event)
+  pool.release_loaded_slot(first.slot_id, reuse_ready_event=event)
 
   with pytest.raises(RuntimeError, match="reuse event failed"):
     pool.load_bucket(store, bucket_index=bucket_index)
 
   assert pool.free_parameter_slots == 1
-  assert pool._slot_reuse_events == {first.slot.slot_id: event}
+  assert pool._slot_reuse_events == {first.slot_id: event}
   recovered = pool.load_bucket(store, bucket_index=bucket_index)
-  assert recovered.slot.status == LayerSlotStatus.READY
+  assert pool.slot_pool.slot(recovered.slot_id).status == LayerSlotStatus.READY
   assert event.wait_count == 2
   assert pool._slot_reuse_events == {}
 
@@ -396,8 +384,6 @@ def test_parameter_transfer_pool_stages_pageable_bucket_before_h2d():
   result = pool.load_bucket(store, bucket_index=bucket_index)
   pool.wait_ready(result)
 
-  assert result.staged_tensor_count == len(result.names)
-  assert result.direct_tensor_count == 0
   assert target.model.language_model.layers[0].weight.device.type == "cuda"
 
 
@@ -420,7 +406,5 @@ def test_parameter_transfer_pool_uses_direct_h2d_for_pinned_bucket():
   result = pool.load_bucket(store, bucket_index=bucket_index)
   pool.wait_ready(result)
 
-  assert result.direct_tensor_count == len(result.names)
-  assert result.staged_tensor_count == 0
   assert target.model.language_model.layers[0].weight.device.type == "cuda"
   assert torch.equal(target.model.language_model.layers[0].weight.detach().cpu(), torch.full((2, 2), 8.0))

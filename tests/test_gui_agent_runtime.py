@@ -14,10 +14,10 @@ def test_visual_memory_buffer_pads_until_full():
   buffer = GuiVisualMemoryBuffer(slots=2)
   buffer.append(_frame(0), frame_index=7)
 
-  clips, slots = buffer.clips_and_slots()
+  clips, frame_indices = buffer.clips_and_frame_indices()
 
   assert clips.shape == (1, 2, 12, 4, 8)
-  assert [slot.frame_index for slot in slots] == [7, 7]
+  assert frame_indices == (7, 7)
 
 
 def test_gui_agent_runtime_runs_two_online_steps_and_updates_action_history():

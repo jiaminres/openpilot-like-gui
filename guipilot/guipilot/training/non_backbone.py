@@ -54,8 +54,8 @@ class ResidentParameterLoadStats:
 
 
 @dataclass(slots=True)
-class ResidentParameterStore:
-    """绑定 resident CPU master store、加载统计和本次权重来源 manifest。"""
+class ResidentParameterLoadResult:
+    """Resident 参数一次加载操作产生的 Store、统计与权重来源。"""
 
     # store 保存 LoRA、Qwen 非主干模块和 GUI 自有模块的 CPU master copy。
     store: CpuMasterParameterStore
@@ -65,11 +65,6 @@ class ResidentParameterStore:
 
     # source_manifest 是本次参数加载使用的模型权重目录清单，后续冻结主干和 resident manager 直接复用。
     source_manifest: SafetensorsModelManifest
-
-    @property
-    def names(self) -> tuple[str, ...]:
-        # names 透传 store 中的参数名。
-        return self.store.names
 
 
 def load_qwen_resident_parameters(
@@ -82,7 +77,7 @@ def load_qwen_resident_parameters(
         model_name_prefix: str = "qwen.",
         name_mapping: QwenWeightNameMapping | None = None,
         master_dtype: torch.dtype = torch.float32,
-) -> ResidentParameterStore:
+) -> ResidentParameterLoadResult:
     """从一个 HF 兼容模型目录加载全部 resident 参数，并保留可复用的权重 manifest。"""
 
     # source_manifest 只读取一次模型 index/header；调用方会把它继续交给冻结主干和 resident manager。
@@ -111,7 +106,7 @@ def load_resident_parameters_from_manifest(
         model_name_prefix: str = "qwen.",
         name_mapping: QwenWeightNameMapping | None = None,
         master_dtype: torch.dtype = torch.float32,
-) -> ResidentParameterStore:
+) -> ResidentParameterLoadResult:
     """从已解析 manifest 加载 LoRA、Qwen 非主干参数和 GUI 自有参数。"""
 
     # ------------------------------- 建立目标模型参数索引 -------------------------------
@@ -286,7 +281,7 @@ def load_resident_parameters_from_manifest(
     )
 
     # source_manifest 随 store 返回，避免同一 Runtime 初始化链再次扫描模型 index/header。
-    return ResidentParameterStore(
+    return ResidentParameterLoadResult(
         store=resident_store,
         stats=load_stats,
         source_manifest=manifest,

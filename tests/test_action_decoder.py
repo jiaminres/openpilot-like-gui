@@ -30,8 +30,8 @@ def test_constrained_decoder_outputs_valid_relative_mouse_action():
     138,
     5,
   )
-  assert len(result.control_plan.controls) == 1
-  control = result.control_plan.controls[0]
+  assert len(result.controls) == 1
+  control = result.controls[0]
   assert control.mouse_dx == 28
   assert control.mouse_dy == -22
   assert control.keys_down == ["gui_key_007"]
@@ -47,7 +47,7 @@ def test_constrained_decoder_can_emit_empty_wait_step():
   )
 
   assert result.token_offsets == (4, 4373, 5)
-  control = result.control_plan.controls[0]
+  control = result.controls[0]
   assert control.mouse_dx == 0
   assert control.mouse_dy == 0
   assert control.keys_down == []
@@ -65,7 +65,7 @@ def test_constrained_decoder_respects_key_limit():
   )
 
   assert result.token_offsets == (4, 4373, 10 + 7, 5)
-  assert result.control_plan.controls[0].keys_down == ["gui_key_007"]
+  assert result.controls[0].keys_down == ["gui_key_007"]
 
 
 def test_constrained_decoder_rejects_short_logits_sequence():
@@ -100,7 +100,7 @@ def test_constrained_decoder_can_pull_logits_from_incremental_provider():
   assert calls[1].prefix_token_ids == (gui_token_id(4), gui_token_id(4373))
   assert calls[-1].prefix_token_ids[-1] == gui_token_id(3215 + 520)
   assert {7, 8, 9, 5}.issubset(set(calls[1].allowed_token_offsets))
-  assert result.control_plan.controls[0].mouse_dy == 8
+  assert result.controls[0].mouse_dy == 8
 
 
 def test_constrained_decoder_keeps_pre_action_prefix_out_of_control_plan():
@@ -131,8 +131,8 @@ def test_constrained_decoder_keeps_pre_action_prefix_out_of_control_plan():
     INTENTION_END_TOKEN_ID,
     gui_token_id(4),
   )
-  assert result.control_plan.controls[0].mouse_dx == 0
-  assert result.control_plan.controls[0].mouse_dy == 0
+  assert result.controls[0].mouse_dx == 0
+  assert result.controls[0].mouse_dy == 0
 
 
 def _scores(best_offset: int, *extra_offsets: int) -> dict[int, float]:

@@ -10,7 +10,6 @@ from guipilot.training.continuous_batch import (
   QwenCacheLayerSnapshot,
   QwenCommittedCacheState,
   QwenContinuousCache,
-  QwenContinuousCacheBuildResult,
   QwenLinearAttentionCachePool,
   QwenLinearAttentionCacheSpec,
   QwenLinearAttentionCacheStore,
@@ -36,8 +35,8 @@ from guipilot.training.metrics import (
   load_training_metrics_jsonl,
 )
 from guipilot.training.non_backbone import (
+  ResidentParameterLoadResult,
   ResidentParameterLoadStats,
-  ResidentParameterStore,
   load_qwen_resident_parameters,
   load_resident_parameters_from_manifest,
 )
@@ -125,8 +124,8 @@ __all__ = [
   "LayerWindowResidentManager",
   "ParameterBucketExecution",
   "ParameterBucketResidentManager",
+  "ResidentParameterLoadResult",
   "ResidentParameterLoadStats",
-  "ResidentParameterStore",
   "ParameterBucket",
   "ParameterBucketLayout",
   "ParameterBucketTensorSpec",
@@ -138,7 +137,6 @@ __all__ = [
   "QwenCacheLayerSnapshot",
   "QwenCommittedCacheState",
   "QwenContinuousCache",
-  "QwenContinuousCacheBuildResult",
   "QwenLinearAttentionCachePool",
   "QwenLinearAttentionCacheSpec",
   "QwenLinearAttentionCacheStore",

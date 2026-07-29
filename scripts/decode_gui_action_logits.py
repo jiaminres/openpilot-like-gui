@@ -60,7 +60,7 @@ def main(argv: list[str] | None = None) -> int:
     arming_phrase=args.real_input_arming_phrase,
     safety_limits=controller.limits,
   )
-  for control in result.control_plan.controls:
+  for control in result.controls:
     executor.execute(control)
   events = executor.drain()
 
@@ -68,7 +68,7 @@ def main(argv: list[str] | None = None) -> int:
     "ok": True,
     "token_ids": list(result.token_ids),
     "token_offsets": list(result.token_offsets),
-    "controls": [_control_to_dict(control) for control in result.control_plan.controls],
+    "controls": [_control_to_dict(control) for control in result.controls],
     "events": events,
     "executor": args.executor,
     "traces": [_trace_to_dict(trace) for trace in result.traces],
@@ -79,7 +79,7 @@ def main(argv: list[str] | None = None) -> int:
     print("GUI action constrained decode")
     print(f"executor={args.executor}")
     print(f"token_offsets={payload['token_offsets']}")
-    for control_index, control in enumerate(result.control_plan.controls):
+    for control_index, control in enumerate(result.controls):
       print(f"control[{control_index}]={control.summary()}")
     for event in events:
       print(f"event={event}")

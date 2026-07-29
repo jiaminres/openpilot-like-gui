@@ -15,7 +15,6 @@ from guipilot.models.qwen3_5_moe_runtime import (
   qwen_placeholder_mask,
   qwen_rotary_position_embeddings,
   qwen_update_linear_attention_mask,
-  require_qwen3_5_moe_runtime,
 )
 
 
@@ -95,20 +94,6 @@ def test_qwen_create_causal_mask_rejects_eager_backend_without_padding():
       attention_mask=None,
       past_key_values=None,
     )
-
-
-def test_require_qwen_runtime_exposes_project_owned_mask_helpers():
-  runtime = require_qwen3_5_moe_runtime()
-
-  assert runtime.create_causal_mask is qwen_create_causal_mask
-  assert runtime.apply_mask_to_padding_states is qwen_apply_mask_to_padding_states
-  assert runtime.update_linear_attention_mask is qwen_update_linear_attention_mask
-  assert runtime.rotary_position_embeddings is qwen_rotary_position_embeddings
-  assert runtime.final_norm is qwen_final_norm
-  assert runtime.native_image_embeds is qwen_native_image_embeds
-  assert runtime.native_video_embeds is qwen_native_video_embeds
-  assert runtime.placeholder_mask is qwen_placeholder_mask
-  assert runtime.compute_3d_position_ids is qwen_compute_3d_position_ids
 
 
 def test_qwen_runtime_native_visual_helpers_call_project_boundary_methods():

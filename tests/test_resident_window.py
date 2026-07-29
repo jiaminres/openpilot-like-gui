@@ -155,7 +155,7 @@ def test_resident_manager_can_materialize_with_parameter_transfer_slots():
   assert len(active.transfer_results) == 1
   assert torch.equal(parameter.detach(), torch.full((2, 2), 6.0))
   result = active.transfer_results[0]
-  slot_storage = active.transfer_pool._slot_storage[result.slot.slot_id]
+  slot_storage = active.transfer_pool._slot_storage[result.slot_id]
   parameter_offset = result.specs[0].offset_bytes
   assert parameter.detach().data_ptr() == slot_storage.data_ptr() + parameter_offset
 
@@ -186,12 +186,12 @@ def test_resident_manager_reuses_shared_parameter_transfer_slot_after_evict():
   )
 
   first = manager.materialize_window(0)
-  first_slot_id = first.transfer_results[0].slot.slot_id
+  first_slot_id = first.transfer_results[0].slot_id
   manager.evict_active()
   second = manager.materialize_window(1)
 
   assert second.transfer_pool is transfer_pool
-  assert second.transfer_results[0].slot.slot_id == first_slot_id
+  assert second.transfer_results[0].slot_id == first_slot_id
   assert torch.equal(
     dict(target.named_parameters())["model.language_model.layers.1.weight"].detach(),
     torch.full((2, 2), 5.0),

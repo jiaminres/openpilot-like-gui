@@ -11,10 +11,6 @@ from guipilot.data.gui_action import GuiActionSupervisedSample
 # GuiTextPairSample 是通用 context/target 训练样本。
 from guipilot.data.text_pair import GuiTextPairSample
 
-# GuiVisualMemorySlot 保存历史视觉 memory 的时间间隔和帧序号。
-from guipilot.inference.prompt import GuiVisualMemorySlot
-
-
 @dataclass(frozen=True, slots=True)
 class TextPairJsonlRecord:
   # line_number 保存原始 JSONL 行号，用于错误报告和定位数据。
@@ -187,8 +183,8 @@ def _parse_gui_action_jsonl_record(payload: Any, *, line_number: int, path: Path
   if not isinstance(visual_memory_payload, list):
     raise ValueError(f"{path}:{line_number}: visual_memory must be a list when provided")
 
-  # visual_memory_slots 写入 prompt；visual_memory_paths 写入样本加载路径。
-  visual_memory_slots: list[GuiVisualMemorySlot] = []
+  # visual_memory_frame_indices 写入 prompt；visual_memory_paths 写入样本加载路径。
+  visual_memory_frame_indices: list[int | None] = []
   visual_memory_paths: list[str] = []
   for slot_index, slot_payload in enumerate(visual_memory_payload):
     # 每个 slot 必须是 object。
@@ -198,15 +194,17 @@ def _parse_gui_action_jsonl_record(payload: Any, *, line_number: int, path: Path
     # dt_ms 旧字段不再进入视觉 memory；历史时间跨度由 action history 的 dt token 表达。
     frame_index = slot_payload.get("frame_index", None)
 
-    # GuiVisualMemorySlot 自身会校验 frame_index。
-    try:
-      if frame_index is None:
-        slot = GuiVisualMemorySlot()
-      else:
-        slot = GuiVisualMemorySlot(frame_index=frame_index)
-    except (TypeError, ValueError) as exc:
-      raise ValueError(f"{path}:{line_number}: visual_memory[{slot_index}]: {exc}") from exc
-    visual_memory_slots.append(slot)
+    # 显式帧序号必须是非负整数；None 表示按 Prompt 槽位序号自动补齐。
+    if frame_index is not None and (
+      isinstance(frame_index, bool)
+      or not isinstance(frame_index, int)
+      or frame_index < 0
+    ):
+      raise ValueError(
+        f"{path}:{line_number}: visual_memory[{slot_index}].frame_index "
+        "must be a non-negative integer when provided"
+      )
+    visual_memory_frame_indices.append(frame_index)
 
     # path 是可选字符串；空表示只有 prompt memory pad，没有磁盘 clip。
     path_value = slot_payload.get("path", "")
@@ -278,7 +276,7 @@ def _parse_gui_action_jsonl_record(payload: Any, *, line_number: int, path: Path
   try:
     sample = GuiActionSupervisedSample.from_sequences(
       task_token_ids=task_token_ids,
-      visual_memory_slots=visual_memory_slots,
+      visual_memory_frame_indices=visual_memory_frame_indices,
       visual_memory_paths=visual_memory_paths,
       action_history_token_ids=action_history_ids,
       current_image_token_ids=current_image_ids,

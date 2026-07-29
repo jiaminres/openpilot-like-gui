@@ -27,12 +27,6 @@ GUI_FRAME_MEMORY_PAD = GUI_FRAME_MEMORY_PAD_ID
 
 
 @dataclass(frozen=True, slots=True)
-class GuiVisualMemorySlot:
-  # frame_index 是原始视频/推理流中的帧序号；None 时按槽位顺序自动填充。
-  frame_index: int | None = None
-
-
-@dataclass(frozen=True, slots=True)
 class GuiPrompt:
   # token_ids 是最终送入 Qwen 的 prompt token 序列。
   token_ids: tuple[int, ...]
@@ -74,7 +68,7 @@ def gui_dt_token_id_for_ms(dt_ms: int) -> int:
 def build_gui_prompt(
   *,
   task_token_ids: Sequence[int],
-  visual_memory_slots: Sequence[GuiVisualMemorySlot] = (),
+  visual_memory_frame_indices: Sequence[int | None] = (),
   action_history_token_ids: Sequence[int] = (),
   current_image_token_ids: Sequence[int] = (),
   include_current_image_block: bool = False,
@@ -110,9 +104,16 @@ def build_gui_prompt(
   memory_pad_positions: list[int] = []
   frame_indices: list[int] = []
   # 每个历史视觉槽位只写一个 frame_memory_pad；历史时间跨度由交替 action step 的 dt token 表达。
-  for ordinal, slot in enumerate(visual_memory_slots):
+  for ordinal, frame_index_value in enumerate(visual_memory_frame_indices):
     # 未显式传 frame_index 时，使用当前槽位序号作为稳定默认位置。
-    frame_index = ordinal if slot.frame_index is None else _validate_non_negative_int(slot.frame_index, "frame_index")
+    frame_index = (
+      ordinal
+      if frame_index_value is None
+      else _validate_non_negative_int(
+        frame_index_value,
+        f"visual_memory_frame_indices[{ordinal}]",
+      )
+    )
 
     # pad 位置会在模型 forward 中替换成 VisualMemoryBridge 输出的 embedding。
     memory_pad_positions.append(len(tokens))

@@ -170,8 +170,9 @@ def test_recording_session_writer_saves_png_steps_and_annotations(tmp_path):
     "reference_width": 1500,
     "reference_height": 1500,
   }
-  assert first.frame_path == output_dir / "frames" / "frame_000000.png"
-  assert second.thumbnail_path == output_dir / "thumbnails" / "frame_000001.png"
+  assert output_dir / first.frame.path == output_dir / "frames" / "frame_000000.png"
+  assert second.step_index == 1
+  assert (output_dir / "thumbnails" / "frame_000001.png").exists()
   with Image.open(output_dir / "frames" / "frame_000001.png") as image:
     assert image.format == "PNG"
     assert image.size == (16, 8)
@@ -270,8 +271,8 @@ def test_recording_session_writer_append_reuses_persisted_frame_output_config(tm
     )
 
   session = load_recording_session(output_dir)
-  assert result.thumbnail_path == output_dir / "thumbnails" / "frame_000001.png"
-  assert result.thumbnail_path.exists()
+  assert result.step_index == 1
+  assert (output_dir / "thumbnails" / "frame_000001.png").exists()
   assert session["session"]["recorder"]["frame_storage"]["compression_level"] == 1
   assert session["session"]["recorder"]["thumbnail_enabled"] is True
   assert session["session"]["recorder"]["thumbnail_max_side"] == 96
@@ -535,7 +536,7 @@ def test_recording_session_writer_removes_frame_after_confirmed_jsonl_rollback(t
       timestamp_ms=0,
     )
 
-    assert result.step.step_index == 0
+    assert result.step_index == 0
     assert writer.step_count == 1
 
   assert [step["step_index"] for step in iter_recording_steps(output_dir)] == [0]

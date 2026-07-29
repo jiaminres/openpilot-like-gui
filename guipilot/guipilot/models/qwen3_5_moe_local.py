@@ -14,17 +14,17 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from transformers.activations import ACT2FN
+from transformers.cache_utils import DynamicCache
 from transformers.integrations.moe import use_experts_implementation
 from transformers.modeling_outputs import BaseModelOutputWithPooling
 
+from guipilot.models.qwen3_5_moe_runtime import qwen_create_causal_mask
 from guipilot.models.qwen_vision_ops import (
     apply_flash_attn_vision_rotary,
     qwen_vision_position_embedding,
 )
 
 if TYPE_CHECKING:
-    from transformers.cache_utils import DynamicCache
-
     from guipilot.training.continuous_batch import QwenContinuousCache
     from guipilot.training.qwen_lora_resident_training import (
         QwenReadOnlyTrainingCache,
@@ -2760,14 +2760,9 @@ class GuiPilotQwen3_5MoeTextModel(nn.Module):
         if inputs_embeds is None:
             raise RuntimeError("Qwen text inputs_embeds initialization failed")
 
-        # runtime helper 提供当前项目统一的 cache/mask 适配。
-        from guipilot.models.qwen3_5_moe_runtime import require_qwen3_5_moe_runtime
-
-        runtime = require_qwen3_5_moe_runtime()
-
         # use_cache=True 且没有外部 cache 时创建通用 DynamicCache。
         if use_cache and past_key_values is None:
-            past_key_values = runtime.DynamicCache(config=self.config)
+            past_key_values = DynamicCache(config=self.config)
 
         # 拆分普通文本位置和 RoPE/MRoPE 位置。
         text_position_ids, rope_position_ids = _qwen_text_and_rope_position_ids(
@@ -2777,7 +2772,7 @@ class GuiPilotQwen3_5MoeTextModel(nn.Module):
         )
 
         # full attention mask 和 linear attention mask 分开计算。
-        causal_mask = runtime.create_causal_mask(
+        causal_mask = qwen_create_causal_mask(
             config=self.config,
             inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,
@@ -3150,10 +3145,7 @@ class GuiPilotQwen3_5MoeModel(nn.Module):
         # GUI openpilot 历史视觉 memory 仍由 GuiVLAModel 在调用本模块前写入 inputs_embeds。
         if use_cache and past_key_values is None:
             # 多模态位置计算发生在文本主干之前，因此必须先创建当前请求独占的 cache。
-            from guipilot.models.qwen3_5_moe_runtime import require_qwen3_5_moe_runtime
-
-            runtime = require_qwen3_5_moe_runtime()
-            past_key_values = runtime.DynamicCache(config=self.language_model.config)
+            past_key_values = DynamicCache(config=self.language_model.config)
 
         if inputs_embeds is None:
             if input_ids is None:

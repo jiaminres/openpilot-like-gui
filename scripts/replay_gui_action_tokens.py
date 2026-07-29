@@ -69,7 +69,7 @@ def main(argv: list[str] | None = None) -> int:
           "ok": True,
           "token_count": len(token_ids),
           "control_count": len(plan.controls),
-          "warnings": list(plan.parse.warnings),
+          "warnings": list(plan.warnings),
           "executor": args.executor,
           "controls": [_control_to_dict(control) for control in plan.controls],
           "events": events,
@@ -82,7 +82,7 @@ def main(argv: list[str] | None = None) -> int:
     print("GUI action token replay")
     print(f"token_count={len(token_ids)}")
     print(f"control_count={len(plan.controls)}")
-    print(f"warnings={list(plan.parse.warnings)}")
+    print(f"warnings={list(plan.warnings)}")
     print(f"executor={args.executor}")
     for index, control in enumerate(plan.controls):
       print(f"control[{index}]={control.summary()}")

@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import Iterable
 
 # parser 负责把 GUI action token 序列解析为结构化 step。
-from guipilot.actions.parser import GuiActionParse, GuiActionStep, parse_gui_action_tokens
+from guipilot.actions.parser import GuiActionStep, parse_gui_action_tokens
 
 # GuiControl 是执行层消费的统一控制结构，ActionMode 描述执行模式。
 from guipilot.common.datatypes import ActionMode, GuiControl
@@ -19,17 +19,14 @@ GUI_KEY_NAMES: tuple[str, ...] = tuple(f"gui_key_{index:03d}" for index in range
 
 @dataclass(frozen=True, slots=True)
 class GuiActionControlPlan:
-  # parse 保存原始 token 解析结果，便于调试 token->control 的全过程。
-  parse: GuiActionParse
+  # steps 是 Token Parser 还原出的原始动作步骤。
+  steps: tuple[GuiActionStep, ...]
+
+  # warnings 保存非严格解析产生的兼容性提示。
+  warnings: tuple[str, ...]
 
   # controls 是每个 action step 对应的执行控制。
   controls: tuple[GuiControl, ...]
-
-  @property
-  def committed_controls(self) -> tuple[GuiControl, ...]:
-    # safety_stop=True 的控制不会真正提交给执行器。
-    return tuple(control for control in self.controls if not control.safety_stop)
-
 
 class GuiActionTokenController:
   def __init__(self, *, native_library: str | None = None, limits: SafetyLimits | None = None):
@@ -51,8 +48,12 @@ class GuiActionTokenController:
     # 每个 step 独立转换成 GuiControl。
     controls = tuple(self.plan_step(step) for step in parsed.steps)
 
-    # 返回解析结果和控制计划，供执行器或测试检查。
-    return GuiActionControlPlan(parse=parsed, controls=controls)
+    # 直接返回调用方使用的解析字段和控制序列，避免再嵌套一层 GuiActionParse。
+    return GuiActionControlPlan(
+      steps=parsed.steps,
+      warnings=parsed.warnings,
+      controls=controls,
+    )
 
   def plan_step(self, step: GuiActionStep) -> GuiControl:
     # 从单个 action step 构造执行控制。

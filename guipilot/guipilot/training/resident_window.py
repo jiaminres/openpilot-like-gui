@@ -64,12 +64,6 @@ class ActiveResidentWindow:
     # transfer_results 记录本窗口每个 bucket 的 ready event 和 slot 信息。
     transfer_results: tuple[LayerParameterTransferResult, ...] = ()
 
-    @property
-    def names(self) -> tuple[str, ...]:
-        # 参数名直接来自 CPU master store。
-        return self.store.names
-
-
 class LayerWindowResidentManager:
     """管理单个主干 layer window 的 materialize/sync/evict 生命周期。"""
 
@@ -175,13 +169,18 @@ class LayerWindowResidentManager:
             # materialize_seconds 是 materialize 阶段耗时。
             materialize_seconds = perf_counter() - materialize_started
 
-            # materialized 统计当前模型中实际非 meta 的参数数量。
-            materialized = _count_materialized_parameters(self.model, store.names)
+            # 统计当前模型中实际非 Meta 的 Tensor 数量和参数元素数。
+            materialized_tensor_count, materialized_parameter_count = (
+                _count_materialized_parameters(self.model, store.names)
+            )
+
             # 所有目标参数都必须成功 materialize。
-            if materialized.tensor_count != len(store.names):
+            if materialized_tensor_count != len(store.names):
                 # 数量不一致说明某些参数仍在 meta 或替换失败。
                 raise RuntimeError(
-                    f"Materialized {materialized.tensor_count}/{len(store.names)} tensors for window {window_index}")
+                    f"Materialized {materialized_tensor_count}/{len(store.names)} "
+                    f"tensors for window {window_index}"
+                )
         except BaseException:
             # hook 或完整性校验失败时回滚模型 view、slot 与当前窗口临时 pool。
             _discard_transfer_materialization(
@@ -198,8 +197,8 @@ class LayerWindowResidentManager:
             window_index=window.index,
             layer_indices=window.layer_indices,
             names=store.names,
-            tensor_count=materialized.tensor_count,
-            total_params=materialized.total_params,
+            tensor_count=materialized_tensor_count,
+            total_params=materialized_parameter_count,
             load_seconds=load_seconds,
             materialize_seconds=materialize_seconds,
         )
@@ -224,7 +223,11 @@ class LayerWindowResidentManager:
         # started 统计 D2H/CPU 同步耗时。
         started = perf_counter()
         # sync_from_model 将模型工作副本参数写回 CPU master store。
-        self._active.store.sync_from_model(self.model, self._active.names, non_blocking=self.non_blocking)
+        self._active.store.sync_from_model(
+            self.model,
+            self._active.store.names,
+            non_blocking=self.non_blocking,
+        )
         # CUDA 路径同步设备，确保 CPU master 已经完成更新。
         if self.device.type == "cuda":
             # 等待所有 copy 完成。
@@ -247,7 +250,7 @@ class LayerWindowResidentManager:
         # started 统计 evict 耗时。
         started = perf_counter()
         # evict_from_model 把模型参数替换回 meta，释放真实 storage 引用。
-        active.store.evict_from_model(self.model, active.names)
+        active.store.evict_from_model(self.model, active.store.names)
         # 如果参数来自 transfer slot，在当前 CUDA stream 记录 reuse event。
         reuse_ready_event = _record_cuda_reuse_event_if_transfer_slot_active(active, self.device)
         # 非 transfer slot 或没有 event 时，同步当前 stream 确认 evict 安全。
@@ -258,11 +261,14 @@ class LayerWindowResidentManager:
         evict_seconds = perf_counter() - started
 
         # evicted_count 统计已经回到 meta 的参数数量。
-        evicted_count = _count_meta_parameters(self.model, active.names)
+        evicted_count = _count_meta_parameters(self.model, active.store.names)
         # 所有目标参数都必须 evict 成 meta。
-        if evicted_count != len(active.names):
+        if evicted_count != len(active.store.names):
             # 数量不一致说明仍有参数占用真实 storage。
-            raise RuntimeError(f"Evicted {evicted_count}/{len(active.names)} tensors for window {active.window.index}")
+            raise RuntimeError(
+                f"Evicted {evicted_count}/{len(active.store.names)} tensors "
+                f"for window {active.window.index}"
+            )
 
         # 释放 transfer slot；如果有 reuse_ready_event，下一次复用前会等待。
         _release_transfer_slots(active, reuse_ready_event=reuse_ready_event)
@@ -410,15 +416,10 @@ def _qwen_store_factory(
     return factory
 
 
-@dataclass(frozen=True, slots=True)
-class _MaterializedCount:
-    # tensor_count 是非 meta 参数张量数量。
-    tensor_count: int
-    # total_params 是这些参数的元素数。
-    total_params: int
-
-
-def _count_materialized_parameters(model: nn.Module, names: tuple[str, ...]) -> _MaterializedCount:
+def _count_materialized_parameters(
+        model: nn.Module,
+        names: tuple[str, ...],
+) -> tuple[int, int]:
     # params 是模型参数名到 Parameter 的映射。
     params = dict(model.named_parameters())
     # tensor_count 累计非 meta 张量数量。
@@ -435,8 +436,8 @@ def _count_materialized_parameters(model: nn.Module, names: tuple[str, ...]) -> 
             tensor_count += 1
             # 累加元素数。
             total_params += parameter.numel()
-    # 返回统计结果。
-    return _MaterializedCount(tensor_count=tensor_count, total_params=total_params)
+    # 返回非 Meta Tensor 数量和对应参数元素数。
+    return tensor_count, total_params
 
 
 def _count_meta_parameters(model: nn.Module, names: tuple[str, ...]) -> int:
@@ -550,7 +551,10 @@ def _release_transfer_slots(active: ActiveResidentWindow, *, reuse_ready_event: 
     # 逐个 transfer result 释放对应参数 slot。
     for result in active.transfer_results:
         # reuse_ready_event 不为空时，slot 下一次 acquire 前会等待它。
-        active.transfer_pool.release_loaded_slot(result.slot.slot_id, reuse_ready_event=reuse_ready_event)
+        active.transfer_pool.release_loaded_slot(
+            result.slot_id,
+            reuse_ready_event=reuse_ready_event,
+        )
     # 临时推理 pool 只属于当前窗口，归还全部 slot 后立即释放设备 ring 和 pinned staging。
     if active.owns_transfer_pool:
         active.transfer_pool.close()
@@ -565,13 +569,17 @@ def _discard_transfer_materialization(
         owns_transfer_pool: bool,
 ) -> None:
     # 已成功绑定的参数 view 全部替换回 meta，解除模型对 transfer slot storage 的引用。
-    loaded_names = tuple(name for result in transfer_results for name in result.names)
+    loaded_names = tuple(
+        spec.name
+        for result in transfer_results
+        for spec in result.specs
+    )
     if loaded_names:
         store.evict_from_model(model, loaded_names)
     # 等待在途 H2D 并归还每个已取得的参数 slot；wait_ready 同时归还 staging slot。
     for result in transfer_results:
         transfer_pool.wait_ready(result)
-        transfer_pool.release_loaded_slot(result.slot.slot_id)
+        transfer_pool.release_loaded_slot(result.slot_id)
     # 当前窗口临时创建的 pool 由回滚路径负责关闭；共享 pool 继续供其它窗口使用。
     if owns_transfer_pool:
         transfer_pool.close()

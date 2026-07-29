@@ -18,8 +18,6 @@ from guipilot.training.continuous_batch import (
   FullAttentionKVBlockPool,
   FullAttentionKVCacheSpec,
   QwenLinearAttentionCachePool,
-  QwenLinearAttentionCacheSpec,
-  QwenLinearAttentionCacheStore,
 )
 from guipilot.training.parameter_store import CpuMasterParameterStore
 from guipilot.training.production_checkpoint import save_parameter_store_hf_folder
@@ -219,41 +217,54 @@ def build_test_qwen_continuous_cache(
       device=device,
     )
 
+  if base_full_kv_token_count > 0:
+    base_linear_store = linear_cache_pool.replay_store()
+    base_state = training_mod.QwenCommittedCacheState(
+      state_id="test-base",
+      context_token_count=base_full_kv_token_count,
+      linear_cache_slot=linear_cache_pool.state_slot(base_linear_store),
+      full_kv_block_table=full_kv_pool.allocate(base_block_count),
+    )
+    return training_mod.build_qwen_continuous_cache_from_committed_state(
+      committed_state=base_state,
+      layer_types=resolved_layer_types,
+      suffix_token_count=suffix_token_count,
+      batch_size=batch_size,
+      full_kv_pool=full_kv_pool,
+      linear_cache_pool=linear_cache_pool,
+      zero_initialize_working_blocks=zero_initialize_working_blocks,
+    )
+
   return training_mod.build_qwen_continuous_cache(
     layer_types=resolved_layer_types,
     suffix_token_count=suffix_token_count,
     batch_size=batch_size,
     full_kv_pool=full_kv_pool,
     linear_cache_pool=linear_cache_pool,
-    base_full_kv_token_count=base_full_kv_token_count,
     zero_initialize_working_blocks=zero_initialize_working_blocks,
   )
 
 
 def patch_fake_continuous_cache_prepare(monkeypatch, *, cache=None, captured=None):
-  fake_cache = cache or SimpleNamespace(get_seq_length=lambda layer_idx=0: 1)
 
   def fake_prepare(**kwargs):
     if captured is not None:
       captured.update(kwargs)
     batch = kwargs["batch"]
     full_kv_pool = kwargs["persistent_full_kv_pool"]
+    fake_cache = cache or SimpleNamespace(get_seq_length=lambda layer_idx=0: 1)
+    fake_cache.full_kv_pool = full_kv_pool
+    fake_cache.full_kv_working_block_ids = ()
+    fake_cache.full_kv_working_block_count = 0
     committed_prefix_state = SimpleNamespace(
       context_token_count=int(batch.continuous_prefix_lengths[0]),
       full_kv_pool=full_kv_pool,
       full_kv_block_table=(),
     )
+    fake_cache.base_state = committed_prefix_state
     return SimpleNamespace(
-      replay=None,
       suffix_batch=batch,
-      suffix_cache_build=training_mod.QwenContinuousCacheBuildResult(
-        cache=fake_cache,
-        full_kv_pool=full_kv_pool,
-        linear_cache_store=SimpleNamespace(),
-        base_full_kv_block_table=(),
-        full_kv_working_block_tables=(),
-      ),
-      committed_prefix_state=committed_prefix_state,
+      suffix_cache=fake_cache,
       prefix_token_count=int(batch.continuous_prefix_lengths[0]),
       delta_token_count=0,
       prefix_reused=True,
@@ -276,7 +287,7 @@ def install_fake_schedule_runtime(monkeypatch):
     resolved_device=torch.device("cpu"),
     backbone_store=SimpleNamespace(name="runtime-backbone-store"),
     frozen_passthrough_store=SimpleNamespace(name="runtime-passthrough-store"),
-    resident_parameters=SimpleNamespace(store=SimpleNamespace(name="runtime-resident-store")),
+    resident_parameter_store=SimpleNamespace(name="runtime-resident-store"),
     resident_optimizer=SimpleNamespace(name="runtime-resident-optimizer"),
   )
 
@@ -311,7 +322,7 @@ def fake_training_loop_result(
     steps=steps,
     losses=losses,
     metrics_path=metrics_path,
-    resident_parameters=SimpleNamespace(),
+    resident_parameter_load_stats=SimpleNamespace(),
     backbone_resident=SimpleNamespace(),
     resident_update_params=1,
     resident_optimizer_state_tensors=2,
@@ -1078,28 +1089,26 @@ def test_detached_replay_to_cache_commits_cache_working_state(monkeypatch):
   monkeypatch.setattr(training_mod, "prepare_qwen_training_inputs", fake_prepare)
   monkeypatch.setattr(training_mod, "run_qwen_no_grad_backbone", fake_run_no_grad_backbone)
 
+  full_kv_pool = make_full_kv_pool(
+    text_model.config,
+    max_context_tokens=3,
+    max_continuous_suffix_tokens=1,
+  )
   result = run_qwen_detached_replay_to_cache(
     model=model,
     manager=FakeClosableManager(),
     batch=batch,
     state_id="base-1",
     device=torch.device("cpu"),
-    persistent_full_kv_pool=make_full_kv_pool(
-      text_model.config,
-      max_context_tokens=3,
-      max_continuous_suffix_tokens=1,
-    ),
+    persistent_full_kv_pool=full_kv_pool,
     persistent_linear_cache_pool=make_linear_cache_pool(text_model.config),
     layer_types=("full_attention", "linear_attention"),
   )
 
-  assert captured["cache_params"] is result.cache_build.cache
+  assert captured["cache_params"].full_kv_working_block_tables[0] == result.full_kv_block_table
+  assert result.state_id == "base-1"
   assert result.context_token_count == 3
-  assert result.batch_size == 1
-  assert result.committed_state.state_id == "base-1"
-  assert result.committed_state.context_token_count == 3
-  assert result.committed_state.full_kv_block_table == result.cache_build.full_kv_working_block_tables[0]
-  assert result.cache_build.full_kv_pool.free_block_count == 1
+  assert full_kv_pool.free_block_count == 1
 
 
 def test_detached_replay_to_cache_releases_working_blocks_on_forward_failure(monkeypatch):
@@ -1188,7 +1197,7 @@ def test_reusable_prefix_invalidation_recycles_blocks_without_replacing_pool_sto
     additional_full_kv_blocks=3,
   )
   committed_state = training_mod.commit_qwen_continuous_cache_working_state(
-    build_result=replay,
+    cache=replay,
     state_id="before-parameter-update",
     context_token_count=4,
   )
@@ -1197,11 +1206,14 @@ def test_reusable_prefix_invalidation_recycles_blocks_without_replacing_pool_sto
     history_count=0,
     segment_id=0,
   )
-  pool = committed_state.full_kv_pool
+  pool = replay.full_kv_pool
   keys_pointer = pool.keys.data_ptr()
   values_pointer = pool.values.data_ptr()
 
-  training_mod.release_qwen_reusable_prefix_state_blocks(reusable_state)
+  training_mod.release_qwen_reusable_prefix_state_blocks(
+    reusable_state,
+    full_kv_pool=pool,
+  )
 
   assert pool.allocated_block_count == 0
   assert pool.free_block_count == pool.spec.block_count
@@ -1261,16 +1273,11 @@ def test_prepare_session_continuous_cache_training_batch_replays_prefix_then_bui
       linear_cache_pool=kwargs["persistent_linear_cache_pool"],
     )
     committed_state = training_mod.commit_qwen_continuous_cache_working_state(
-      build_result=build_result,
+      cache=build_result,
       state_id=kwargs["state_id"],
       context_token_count=int(replay_batch.input_ids.shape[1]),
     )
-    return training_mod._QwenDetachedReplayCacheResult(
-      cache_build=build_result,
-      committed_state=committed_state,
-      context_token_count=int(replay_batch.input_ids.shape[1]),
-      batch_size=1,
-    )
+    return committed_state
 
   monkeypatch.setattr(training_mod, "run_qwen_detached_replay_to_cache", fake_replay)
 
@@ -1294,10 +1301,11 @@ def test_prepare_session_continuous_cache_training_batch_replays_prefix_then_bui
   assert prepared.suffix_batch.input_ids.tolist() == [[21, 22, 23]]
   assert prepared.suffix_batch.labels.tolist() == [[-100, 22, 23]]
   assert prepared.suffix_batch.context_lengths == (1,)
-  assert prepared.suffix_cache_build.cache.get_seq_length(0) == 2
-  assert prepared.suffix_cache_build.base_full_kv_block_table == prepared.replay.committed_state.full_kv_block_table
-  assert len(prepared.suffix_cache_build.full_kv_working_block_tables[0]) == 2
-  assert prepared.suffix_cache_build.full_kv_pool.free_block_count == 2
+  assert prepared.suffix_cache.get_seq_length(0) == 2
+  assert prepared.suffix_cache.base_state is not None
+  assert prepared.suffix_cache.base_state.context_token_count == 2
+  assert len(prepared.suffix_cache.full_kv_working_block_tables[0]) == 2
+  assert prepared.suffix_cache.full_kv_pool.free_block_count == 2
 
 
 def test_prepare_session_cache_releases_replay_and_suffix_blocks_when_configuration_fails(monkeypatch):
@@ -1338,17 +1346,12 @@ def test_prepare_session_cache_releases_replay_and_suffix_blocks_when_configurat
       linear_cache_pool=kwargs["persistent_linear_cache_pool"],
     )
     committed_state = training_mod.commit_qwen_continuous_cache_working_state(
-      build_result=build_result,
+      cache=build_result,
       state_id=kwargs["state_id"],
       context_token_count=int(replay_batch.input_ids.shape[1]),
     )
     captured["pool"] = build_result.full_kv_pool
-    return training_mod._QwenDetachedReplayCacheResult(
-      cache_build=build_result,
-      committed_state=committed_state,
-      context_token_count=int(replay_batch.input_ids.shape[1]),
-      batch_size=1,
-    )
+    return committed_state
 
   monkeypatch.setattr(training_mod, "run_qwen_detached_replay_to_cache", fake_replay)
   monkeypatch.setattr(
@@ -1499,7 +1502,7 @@ def test_prepare_session_continuous_cache_training_batch_accepts_prebuilt_delta_
     additional_full_kv_blocks=2,
   )
   committed = training_mod.commit_qwen_continuous_cache_working_state(
-    build_result=base_build,
+    cache=base_build,
     state_id="base",
     context_token_count=2,
   )
@@ -1534,18 +1537,17 @@ def test_prepare_session_continuous_cache_training_batch_accepts_prebuilt_delta_
     max_context_tokens=5,
     max_continuous_suffix_tokens=3,
     persistent_full_kv_pool=base_build.full_kv_pool,
-    persistent_linear_cache_pool=base_build.cache.linear_cache_pool,
+    persistent_linear_cache_pool=base_build.linear_cache_pool,
     state_id="delta-1",
     device=torch.device("cpu"),
     layer_types=("full_attention", "linear_attention"),
     reusable_prefix_state=reusable,
   )
 
-  assert prepared.replay is None
   assert prepared.suffix_batch is batch
   assert prepared.prefix_reused is True
   assert prepared.delta_token_count == 0
-  assert prepared.suffix_cache_build.cache.get_seq_length(0) == 2
+  assert prepared.suffix_cache.get_seq_length(0) == 2
 
 
 def test_prepare_session_continuous_cache_training_batch_releases_working_blocks_when_configuration_fails(
@@ -1572,7 +1574,7 @@ def test_prepare_session_continuous_cache_training_batch_releases_working_blocks
     history_count=0,
     segment_id=0,
   )
-  cache_build = SimpleNamespace(
+  cache = SimpleNamespace(
     full_kv_pool=runtime_pool,
     full_kv_working_block_tables=((3, 4),),
   )
@@ -1581,7 +1583,7 @@ def test_prepare_session_continuous_cache_training_batch_releases_working_blocks
   monkeypatch.setattr(
     training_mod,
     "build_qwen_continuous_cache_from_committed_state",
-    lambda **_kwargs: cache_build,
+    lambda **_kwargs: cache,
   )
   monkeypatch.setattr(
     training_mod,
@@ -1609,7 +1611,7 @@ def test_prepare_session_continuous_cache_training_batch_releases_working_blocks
       reusable_prefix_state=reusable,
     )
 
-  assert released == [cache_build]
+  assert released == [cache]
 
 
 def test_prepare_session_continuous_cache_training_batch_reports_safe_commit_boundary(monkeypatch):
@@ -1669,16 +1671,11 @@ def test_prepare_session_continuous_cache_training_batch_reports_safe_commit_bou
       linear_cache_pool=kwargs["persistent_linear_cache_pool"],
     )
     committed_state = training_mod.commit_qwen_continuous_cache_working_state(
-      build_result=build_result,
+      cache=build_result,
       state_id=kwargs["state_id"],
       context_token_count=int(replay_batch.input_ids.shape[1]),
     )
-    return training_mod._QwenDetachedReplayCacheResult(
-      cache_build=build_result,
-      committed_state=committed_state,
-      context_token_count=int(replay_batch.input_ids.shape[1]),
-      batch_size=1,
-    )
+    return committed_state
 
   monkeypatch.setattr(training_mod, "run_qwen_detached_replay_to_cache", fake_replay)
 
@@ -1708,11 +1705,11 @@ def test_prepare_session_continuous_cache_training_batch_reports_safe_commit_bou
   assert prepared.safe_commit_boundary.total_token_count == 3
   assert prepared.safe_commit_boundary.suffix_token_count == 1
   assert prepared.suffix_batch.input_ids.tolist() == [[21, 22, 23, 248044], [31, 32, 33, 34]]
-  assert prepared.suffix_cache_build.cache.get_seq_length(0) == 2
-  assert prepared.suffix_cache_build.cache.safe_commit_delta_tokens == 1
-  assert prepared.suffix_cache_build.cache.safe_commit_sample_index == 1
-  assert prepared.suffix_cache_build.cache.full_kv_pool.spec.layer_count == 1
-  assert prepared.suffix_cache_build.cache.safe_commit_captured_full_attention_layers == set()
+  assert prepared.suffix_cache.get_seq_length(0) == 2
+  assert prepared.suffix_cache.safe_commit_delta_tokens == 1
+  assert prepared.suffix_cache.safe_commit_sample_index == 1
+  assert prepared.suffix_cache.full_kv_pool.spec.layer_count == 1
+  assert prepared.suffix_cache.safe_commit_captured_full_attention_layers == set()
 
   disabled = prepare_qwen_session_continuous_cache_training_batch(
     model=model,
@@ -1737,8 +1734,8 @@ def test_prepare_session_continuous_cache_training_batch_reports_safe_commit_bou
   )
 
   assert disabled.safe_commit_boundary is None
-  assert disabled.suffix_cache_build.cache.safe_commit_delta_tokens == 0
-  assert disabled.suffix_cache_build.cache.safe_commit_linear_cache_store is None
+  assert disabled.suffix_cache.safe_commit_delta_tokens == 0
+  assert disabled.suffix_cache.safe_commit_linear_cache_store is None
 
 
 def test_read_only_single_token_conv_does_not_mutate_committed_state():
@@ -1799,10 +1796,6 @@ def test_read_only_single_token_conv_does_not_mutate_committed_state():
         has_previous_state=True,
         linear_layer_index=0,
         full_layer_index=None,
-        base_full_kv_token_count=0,
-        base_full_kv_block_table=(),
-        full_kv_pool=None,
-        full_kv_block_tables=(),
         conv_states=committed_conv_state,
         recurrent_states=committed_recurrent_state,
       )],
@@ -1850,7 +1843,7 @@ def test_prepare_session_continuous_cache_training_batch_reuses_prebuilt_delta_w
     additional_full_kv_blocks=4,
   )
   committed = training_mod.commit_qwen_continuous_cache_working_state(
-    build_result=base_build,
+    cache=base_build,
     state_id="base-a",
     context_token_count=2,
   )
@@ -1892,18 +1885,17 @@ def test_prepare_session_continuous_cache_training_batch_reuses_prebuilt_delta_w
     max_context_tokens=6,
     max_continuous_suffix_tokens=4,
     persistent_full_kv_pool=base_build.full_kv_pool,
-    persistent_linear_cache_pool=base_build.cache.linear_cache_pool,
+    persistent_linear_cache_pool=base_build.linear_cache_pool,
     state_id="step-1-prefix",
     device=torch.device("cpu"),
     layer_types=("full_attention", "linear_attention"),
     reusable_prefix_state=reusable,
   )
 
-  assert prepared.replay is None
   assert prepared.prefix_reused is True
   assert prepared.prefix_token_count == 4
   assert prepared.delta_token_count == 2
-  assert prepared.suffix_cache_build.cache.get_seq_length(0) == 2
+  assert prepared.suffix_cache.get_seq_length(0) == 2
   assert prepared.suffix_batch is batch
   assert prepared.suffix_batch.input_ids.tolist() == [[21, GUI_FRAME_MEMORY_PAD_ID, 31, 32]]
   assert prepared.suffix_batch.labels.tolist() == [[-100, -100, -100, 32]]
@@ -1917,7 +1909,7 @@ def test_prepare_session_continuous_cache_training_batch_reuses_prebuilt_delta_w
   assert prepared.safe_commit_boundary.suffix_token_count == 2
   assert prepared.safe_commit_boundary.history_count == 2
   assert prepared.safe_commit_boundary.suffix_history_count == 1
-  assert prepared.suffix_cache_build.cache.safe_commit_delta_tokens == 2
+  assert prepared.suffix_cache.safe_commit_delta_tokens == 2
 
 
 def test_usable_reusable_prefix_state_requires_exact_token_and_history_offsets():
@@ -1989,7 +1981,7 @@ def test_read_only_qwen_training_cache_captures_full_attention_boundary_per_samp
     linear_cache_pool=linear_cache_pool,
   )
   committed = training_mod.commit_qwen_continuous_cache_working_state(
-    build_result=base_build,
+    cache=base_build,
     state_id="base",
     context_token_count=2,
   )
@@ -1998,6 +1990,7 @@ def test_read_only_qwen_training_cache_captures_full_attention_boundary_per_samp
     layer_types=("full_attention", "linear_attention"),
     suffix_token_count=3,
     batch_size=2,
+    full_kv_pool=base_build.full_kv_pool,
     linear_cache_pool=linear_cache_pool,
   )
   boundary = training_mod._QwenContinuousSafeCommitBoundary(
@@ -2011,8 +2004,8 @@ def test_read_only_qwen_training_cache_captures_full_attention_boundary_per_samp
     build,
     safe_commit_boundary=boundary,
   )
-  assert build.cache.safe_commit_linear_cache_store is linear_cache_pool.state_stores[1]
-  read_only_cache = training_mod.QwenReadOnlyTrainingCache(build.cache)
+  assert build.safe_commit_linear_cache_store is linear_cache_pool.state_stores[1]
+  read_only_cache = training_mod.QwenReadOnlyTrainingCache(build)
   key_states = torch.arange(2 * 2 * 3 * 3, dtype=torch.float32).view(2, 2, 3, 3)
 
   with torch.no_grad():
@@ -2038,7 +2031,7 @@ def test_read_only_qwen_training_cache_captures_full_attention_boundary_per_samp
   assert torch.equal(combined_keys[:, :, :2], torch.zeros_like(combined_keys[:, :, :2]))
   assert torch.equal(combined_keys[:, :, 2:], key_states)
   assert torch.equal(combined_values[:, :, 2:], key_states + 100)
-  assert build.cache.safe_commit_captured_full_attention_layers == {0}
+  assert build.safe_commit_captured_full_attention_layers == {0}
 
 
 def test_commit_qwen_safe_boundary_keeps_only_committed_delta_blocks():
@@ -2065,7 +2058,7 @@ def test_commit_qwen_safe_boundary_keeps_only_committed_delta_blocks():
     linear_cache_max_batch_size=2,
   )
   committed = training_mod.commit_qwen_continuous_cache_working_state(
-    build_result=base_build,
+    cache=base_build,
     state_id="base",
     context_token_count=2,
   )
@@ -2074,21 +2067,11 @@ def test_commit_qwen_safe_boundary_keeps_only_committed_delta_blocks():
     layer_types=("full_attention", "linear_attention"),
     suffix_token_count=5,
     batch_size=2,
-    linear_cache_pool=base_build.cache.linear_cache_pool,
+    full_kv_pool=base_build.full_kv_pool,
+    linear_cache_pool=base_build.linear_cache_pool,
   )
-  boundary_store = QwenLinearAttentionCacheStore(
-    QwenLinearAttentionCacheSpec(
-      layer_count=1,
-      batch_size=1,
-      conv_dim=2 * (2 * 5) + (3 * 7),
-      conv_kernel_size=4,
-      num_value_heads=3,
-      key_head_dim=5,
-      value_head_dim=7,
-      conv_dtype=torch.float32,
-      recurrent_dtype=torch.float32,
-      device="cpu",
-    )
+  boundary_store = build.linear_cache_pool.boundary_store(
+    build.linear_cache_pool.state_store(committed.linear_cache_slot)
   )
   boundary = training_mod._QwenContinuousSafeCommitBoundary(
     sample_index=1,
@@ -2097,8 +2080,8 @@ def test_commit_qwen_safe_boundary_keeps_only_committed_delta_blocks():
     history_count=1,
     suffix_history_count=1,
   )
-  build.cache.safe_commit_captured_full_attention_layers = {0}
-  build.cache.safe_commit_linear_cache_store = boundary_store
+  build.safe_commit_captured_full_attention_layers = {0}
+  build.safe_commit_linear_cache_store = boundary_store
   batch = GuiTextPairBatch(
     input_ids=torch.tensor([[11, 12, 21, 22, 31, 32]], dtype=torch.long),
     labels=torch.tensor([[-100, -100, -100, -100, -100, 32]], dtype=torch.long),
@@ -2108,10 +2091,8 @@ def test_commit_qwen_safe_boundary_keeps_only_committed_delta_blocks():
     target_chunk_starts=(0,),
   )
   prepared = training_mod._QwenPreparedContinuousCacheBatch(
-    replay=None,
     suffix_batch=batch,
-    suffix_cache_build=build,
-    committed_prefix_state=committed,
+    suffix_cache=build,
     prefix_token_count=4,
     delta_token_count=2,
     prefix_reused=True,
@@ -2433,7 +2414,7 @@ def test_qwen_schedule_keeps_one_loop_across_epoch_and_fixed_save_boundaries(mon
       10,
       runtime.backbone_store,
       runtime.frozen_passthrough_store,
-      runtime.resident_parameters.store,
+      runtime.resident_parameter_store,
       runtime.resident_optimizer,
     ),
     (
@@ -2442,7 +2423,7 @@ def test_qwen_schedule_keeps_one_loop_across_epoch_and_fixed_save_boundaries(mon
       11,
       runtime.backbone_store,
       runtime.frozen_passthrough_store,
-      runtime.resident_parameters.store,
+      runtime.resident_parameter_store,
       runtime.resident_optimizer,
     ),
   ]
@@ -2621,6 +2602,8 @@ def test_training_runtime_close_can_retry_failed_cleanup():
       calls.append(self.name)
 
   class ResidentStore:
+    names = ("weight",)
+
     def evict_from_model(self, model, names):
       del model, names
       calls.append("resident")
@@ -2634,7 +2617,8 @@ def test_training_runtime_close_can_retry_failed_cleanup():
     model=SimpleNamespace(),
     lora_summary=SimpleNamespace(),
     trainability=SimpleNamespace(),
-    resident_parameters=SimpleNamespace(store=ResidentStore(), names=("weight",)),
+    resident_parameter_store=ResidentStore(),
+    resident_parameter_load_stats=SimpleNamespace(),
     resident_trainable_modules=torch.nn.ModuleDict(),
     resident_optimizer=RepeatableCleanup("optimizer"),
     backbone_store=SimpleNamespace(),
@@ -2966,7 +2950,7 @@ def test_qwen_train_loop_rejects_supervised_token_preview_mismatch(monkeypatch, 
     model=SimpleNamespace(),
     lora_summary=SimpleNamespace(),
     trainability=SimpleNamespace(),
-    resident_parameters=SimpleNamespace(),
+    resident_parameter_load_stats=SimpleNamespace(),
     resident_optimizer=SimpleNamespace(),
     backbone_store_stats=SimpleNamespace(),
     qat_post_materialize_hook=None,
@@ -3055,9 +3039,7 @@ def test_qwen_train_loop_releases_previous_batch_before_loading_next(monkeypatch
     model=SimpleNamespace(),
     lora_summary=SimpleNamespace(rank=4, parameter_count=0),
     trainability=SimpleNamespace(trainable_params=0, trainable_lora_params=0),
-    resident_parameters=SimpleNamespace(
-      stats=SimpleNamespace(total_params=0, tensor_count=0),
-    ),
+    resident_parameter_load_stats=SimpleNamespace(total_params=0, tensor_count=0),
     resident_optimizer=SimpleNamespace(
       last_update=SimpleNamespace(updated_params=0),
       state_tensor_count=0,
@@ -3346,17 +3328,16 @@ def test_qwen_train_loop_prepares_nonzero_session_prefix_before_cache_train_step
       current_context_suffix_lengths=(1,),
       continuous_suffix_lengths=(2,),
     )
+    committed_prefix_state = SimpleNamespace(context_token_count=1)
     return SimpleNamespace(
-      replay=SimpleNamespace(context_token_count=1),
       suffix_batch=suffix_batch,
-      suffix_cache_build=training_mod.QwenContinuousCacheBuildResult(
-        cache=SimpleNamespace(get_seq_length=lambda layer_idx=0: 1),
+      suffix_cache=SimpleNamespace(
+        get_seq_length=lambda layer_idx=0: 1,
         full_kv_pool=runtime_pool,
-        linear_cache_store=SimpleNamespace(),
-        base_full_kv_block_table=(),
-        full_kv_working_block_tables=(working_blocks,),
+        full_kv_working_block_ids=working_blocks,
+        full_kv_working_block_count=len(working_blocks),
+        base_state=committed_prefix_state,
       ),
-      committed_prefix_state=SimpleNamespace(context_token_count=1),
       prefix_token_count=1,
       delta_token_count=1,
       prefix_reused=True,
@@ -3447,19 +3428,18 @@ def test_qwen_train_loop_releases_candidate_safe_commit_blocks_when_state_publis
   def fake_prepare(**kwargs):
     batch = kwargs["batch"]
     full_kv_pool = kwargs["persistent_full_kv_pool"] or SimpleNamespace(release=lambda _blocks: None)
+    committed_prefix_state = SimpleNamespace(
+      context_token_count=1,
+      full_kv_pool=full_kv_pool,
+      full_kv_block_table=(),
+    )
     return SimpleNamespace(
       suffix_batch=batch,
-      suffix_cache_build=training_mod.QwenContinuousCacheBuildResult(
-        cache=SimpleNamespace(get_seq_length=lambda layer_idx=0: 1),
+      suffix_cache=SimpleNamespace(
+        get_seq_length=lambda layer_idx=0: 1,
         full_kv_pool=full_kv_pool,
-        linear_cache_store=SimpleNamespace(),
-        base_full_kv_block_table=(),
-        full_kv_working_block_tables=((7,),),
-      ),
-      committed_prefix_state=SimpleNamespace(
-        context_token_count=1,
-        full_kv_pool=full_kv_pool,
-        full_kv_block_table=(),
+        full_kv_working_block_count=1,
+        base_state=committed_prefix_state,
       ),
       prefix_token_count=1,
       delta_token_count=0,
@@ -3523,10 +3503,11 @@ def test_qwen_train_loop_releases_prepared_cache_when_initial_state_publish_fail
   manager.reset_execution_state = reset_manager
   released = []
   runtime_kv_pool = FakeRuntimeKVPool()
-  cache_build = SimpleNamespace(
-    cache=SimpleNamespace(get_seq_length=lambda layer_idx=0: 1),
+  cache = SimpleNamespace(
+    get_seq_length=lambda layer_idx=0: 1,
     full_kv_pool=runtime_kv_pool,
     full_kv_working_block_tables=((5,),),
+    full_kv_working_block_count=1,
   )
 
   runtime = SimpleNamespace(
@@ -3537,7 +3518,7 @@ def test_qwen_train_loop_releases_prepared_cache_when_initial_state_publish_fail
     model=SimpleNamespace(),
     lora_summary=SimpleNamespace(rank=4, parameter_count=1),
     trainability=SimpleNamespace(trainable_params=1, trainable_lora_params=1),
-    resident_parameters=SimpleNamespace(stats=SimpleNamespace()),
+    resident_parameter_load_stats=SimpleNamespace(),
     resident_optimizer=SimpleNamespace(last_update=SimpleNamespace(updated_params=0)),
     backbone_store_stats=SimpleNamespace(),
     qat_post_materialize_hook=None,
@@ -3549,14 +3530,14 @@ def test_qwen_train_loop_releases_prepared_cache_when_initial_state_publish_fail
 
   def fake_prepare(**kwargs):
     batch = kwargs["batch"]
+    cache.base_state = SimpleNamespace(
+      context_token_count=1,
+      full_kv_pool=cache.full_kv_pool,
+      full_kv_block_table=(),
+    )
     return SimpleNamespace(
       suffix_batch=batch,
-      suffix_cache_build=cache_build,
-      committed_prefix_state=SimpleNamespace(
-        context_token_count=1,
-        full_kv_pool=cache_build.full_kv_pool,
-        full_kv_block_table=(),
-      ),
+      suffix_cache=cache,
       prefix_token_count=1,
       delta_token_count=1,
       prefix_reused=False,
@@ -3583,7 +3564,7 @@ def test_qwen_train_loop_releases_prepared_cache_when_initial_state_publish_fail
       metrics_jsonl_path=tmp_path / "metrics.jsonl",
     )
 
-  assert released == [cache_build]
+  assert released == [cache]
   assert manager.reset is True
 
 

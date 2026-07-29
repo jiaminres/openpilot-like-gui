@@ -36,8 +36,8 @@ class QwenActionLogitsProvider:
   # attention_mask_token 默认全 1，表示 prompt 和已生成前缀都是有效 token。
   attention_mask_token: int = 1
 
-  # prompt 保存结构化 prompt 元信息；有 history_clips 时需要读取 frame_indices。
-  prompt: GuiPrompt | None = None
+  # frame_indices 与历史视觉 Slot 一一对应；空 tuple 表示没有历史视觉输入。
+  frame_indices: tuple[int, ...] = ()
 
   # history_clips 是 openpilot_like 历史视觉输入，可为 [1, M, C, H, W] 或 [1, C, H, W]。
   history_clips: torch.Tensor | None = None
@@ -73,16 +73,16 @@ class QwenActionLogitsProvider:
     model_kwargs: dict[str, Any] | None = None,
     device: str | torch.device = "cpu",
   ) -> "QwenActionLogitsProvider":
-    # 先复用 from_sequences 做 token 和 device 校验。
-    provider = cls.from_sequences(model, prompt.token_ids, device=device)
+    # Prompt Token 与视觉帧序号在构造时拆成 Provider 真正需要的两个不可变字段。
+    prompt_token_ids = tuple(int(token_id) for token_id in prompt.token_ids)
+    if not prompt_token_ids:
+      raise ValueError("prompt token_ids cannot be empty")
 
-    # 返回携带结构化 prompt、history clips 和静态模型参数的 provider。
     return cls(
-      model=provider.model,
-      prompt_token_ids=provider.prompt_token_ids,
-      device=provider.device,
-      attention_mask_token=provider.attention_mask_token,
-      prompt=prompt,
+      model=model,
+      prompt_token_ids=prompt_token_ids,
+      device=torch.device(device),
+      frame_indices=tuple(int(frame_index) for frame_index in prompt.frame_indices),
       history_clips=history_clips,
       static_model_kwargs=dict(model_kwargs or {}),
     )
@@ -136,18 +136,18 @@ class QwenActionLogitsProvider:
     if self.history_clips is None:
       return model_kwargs
 
-    # history_clips 需要结构化 prompt 提供 visual memory slot 元信息。
-    if self.prompt is None:
-      raise ValueError("history_clips require a GuiPrompt")
-
-    # 校验 history_clips 形状和 prompt 中的 memory slot 数一致。
-    _validate_history_clips(self.history_clips, self.prompt.visual_memory_count)
+    # 校验 history_clips 形状和 Prompt 提供的帧序号数量一致。
+    _validate_history_clips(self.history_clips, len(self.frame_indices))
 
     # history_clips 写入模型 kwargs。
     model_kwargs["history_clips"] = self.history_clips.to(self.device)
 
-    # frame_indices 来自 prompt slot metadata，形状 [1, M]。
-    model_kwargs["frame_indices"] = torch.tensor([self.prompt.frame_indices], dtype=torch.long, device=self.device)
+    # frame_indices 形状 [1, M]，与 history_clips 的 Slot 维一一对应。
+    model_kwargs["frame_indices"] = torch.tensor(
+      [self.frame_indices],
+      dtype=torch.long,
+      device=self.device,
+    )
     return model_kwargs
 
 

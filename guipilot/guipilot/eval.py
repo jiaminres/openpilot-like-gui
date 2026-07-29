@@ -153,7 +153,7 @@ def _evaluate_record(
 
   # 控制计划用 summary 文本比较，方便报告可读。
   target_controls = tuple(control.summary() for control in target_plan.controls)
-  predicted_controls = tuple(control.summary() for control in predicted.control_plan.controls)
+  predicted_controls = tuple(control.summary() for control in predicted.controls)
 
   # 返回逐样本评估结果。
   return GuiActionEvalSampleResult(

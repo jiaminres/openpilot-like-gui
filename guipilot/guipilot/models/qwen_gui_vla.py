@@ -18,6 +18,7 @@ import torch
 # nn 是 PyTorch 模块基类，GuiVLAModel 需要以 nn.Module 形式接入训练流程。
 from torch import nn
 from torch.nn import functional as F
+from transformers.cache_utils import DynamicCache
 
 # FINAL_VOCAB_SIZE 是加入 GUI 特殊 token 后的最终词表大小。
 # GUI_FRAME_MEMORY_PAD_ID 是文本序列中等待替换为历史视觉 memory embedding 的占位 token。
@@ -38,15 +39,16 @@ from guipilot.models.qwen3_5_moe_local import (
 )
 from guipilot.models.qwen3_5_moe_runtime import (
     qwen_compute_3d_position_ids,
+    qwen_create_causal_mask,
+    qwen_final_norm,
     qwen_native_image_embeds,
     qwen_native_video_embeds,
     qwen_placeholder_mask,
-    require_qwen3_5_moe_runtime,
+    qwen_rotary_position_embeddings,
+    qwen_update_linear_attention_mask,
 )
 
 if TYPE_CHECKING:
-    from transformers.cache_utils import DynamicCache
-
     from guipilot.training.continuous_batch import QwenContinuousCache
     from guipilot.training.qwen_lora_resident_training import (
         QwenReadOnlyTrainingCache,
@@ -377,8 +379,7 @@ class GuiVLAModel(nn.Module):
 
         # MRoPE 位置在进入 Qwen 文本主干前计算；启用 cache 时必须先创建当前请求的 cache。
         if use_cache and past_key_values is None:
-            runtime = require_qwen3_5_moe_runtime()
-            past_key_values = runtime.DynamicCache(config=qwen.model.language_model.config)
+            past_key_values = DynamicCache(config=qwen.model.language_model.config)
 
         # inputs_embeds 是融合文本 token、openpilot_like 历史视觉和 Qwen native 当前图像后的 embedding。
         # input_ids: [B, T] -> inputs_embeds: [B, T, D_qwen]。
@@ -418,8 +419,6 @@ class GuiVLAModel(nn.Module):
         # resident 路径保持原来的显式逐层管理逻辑，确保 resident_controller 能逐层 materialize/evict。
         text_model = qwen.model.language_model
 
-        # runtime 封装当前 Qwen cache/mask helper，模型 forward 不直接依赖 Transformers 内部模块路径。
-        runtime = require_qwen3_5_moe_runtime()
         config = text_model.config
 
         # 没有 position_ids 时按当前序列长度和已有 cache 长度生成位置。
@@ -447,7 +446,7 @@ class GuiVLAModel(nn.Module):
             rope_position_ids = position_ids
 
         # causal_mask 是 full attention 层使用的注意力 mask。
-        causal_mask = runtime.create_causal_mask(
+        causal_mask = qwen_create_causal_mask(
             config=config,
             inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,
@@ -455,7 +454,7 @@ class GuiVLAModel(nn.Module):
         )
         # causal_mask 通常是 None 或 [B, 1, T, T_cache+T]，供 full attention 使用。
         # linear_attn_mask 是 linear attention 层使用的 mask，通常为 None 或 [B, T]。
-        linear_attn_mask = runtime.update_linear_attention_mask(
+        linear_attn_mask = qwen_update_linear_attention_mask(
             text_model,
             attention_mask,
             past_key_values,
@@ -465,7 +464,11 @@ class GuiVLAModel(nn.Module):
         # hidden_states 初始为融合后的输入 embedding，形状 [B, T, hidden]。
         hidden_states = inputs_embeds
         # position_embeddings=(cos, sin)，两个张量形状均为 [B, T, D_rope]，供所有 Full Attention 层复用。
-        position_embeddings = runtime.rotary_position_embeddings(text_model, hidden_states, rope_position_ids)
+        position_embeddings = qwen_rotary_position_embeddings(
+            text_model,
+            hidden_states,
+            rope_position_ids,
+        )
         # layer_types 指示每层 full_attention/linear_attention。
         layer_types = tuple(config.layer_types)
         # num_layers 是实际执行的 decoder layer 数量。
@@ -494,7 +497,7 @@ class GuiVLAModel(nn.Module):
         # ------------------------------- Final Norm、LM Head 与 Loss -------------------------------
 
         # 通过最终 RMSNorm/LayerNorm，形状保持 [B, T, hidden]。
-        hidden_states = runtime.final_norm(text_model, hidden_states)
+        hidden_states = qwen_final_norm(text_model, hidden_states)
         # slice_indices 控制只保留最后 logits_to_keep 个 token 的 logits。
         slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
         # lm_head: [B, T_keep, D_qwen] -> logits [B, T_keep, vocab]。

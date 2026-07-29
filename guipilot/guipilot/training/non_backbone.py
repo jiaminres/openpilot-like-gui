@@ -511,12 +511,11 @@ def _initialize_gui_local_parameter(
     # 先用 fp32 初始化，再转换到 CPU master dtype，避免 CPU bf16 随机初始化路径精度和兼容性问题。
     tensor = torch.empty(shape, device="cpu", dtype=torch.float32)
 
-    # Linear.weight/bias 使用 PyTorch Linear.reset_parameters 的 kaiming/bias 规则。
-    if _is_linear_like_parameter(owner_module, leaf_name):
-        _init_linear_or_conv_parameter(tensor, owner_module, leaf_name)
-
-    # Conv2d/NonOverlappingPatchConv2d.weight/bias 使用 PyTorch Conv.reset_parameters 规则。
-    elif _is_conv_like_parameter(owner_module, leaf_name):
+    # Linear、Conv2d 和 NonOverlappingPatchConv2d 使用相同的 kaiming/bias 初始化规则。
+    if (
+            _is_linear_like_parameter(owner_module, leaf_name)
+            or _is_conv_like_parameter(owner_module, leaf_name)
+    ):
         _init_linear_or_conv_parameter(tensor, owner_module, leaf_name)
 
     # Embedding.weight 默认正态初始化；padding 行需要清零，保持 nn.Embedding 语义。
@@ -579,7 +578,7 @@ def _init_linear_or_conv_parameter(tensor: torch.Tensor, owner_module: nn.Module
     if leaf_name == "weight":
         nn.init.kaiming_uniform_(tensor, a=math.sqrt(5))
         return
-    weight = getattr(owner_module, "weight")
+    weight = owner_module.weight
     fan_in, _fan_out = nn.init._calculate_fan_in_and_fan_out(weight)
     bound = 1 / math.sqrt(fan_in) if fan_in > 0 else 0
     nn.init.uniform_(tensor, -bound, bound)

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import Callable, Iterable
+from collections.abc import Callable, Iterable
 
 import torch
 from torch import nn
@@ -163,7 +163,7 @@ class ParameterBucketLayout:
         self, layer_indices: Iterable[int]
     ) -> tuple[int, ...]:
         # layers 是目标主干层集合。
-        layers = set(int(layer_index) for layer_index in layer_indices)
+        layers = {int(layer_index) for layer_index in layer_indices}
 
         # 按 bucket 链顺序返回覆盖这些层的 bucket。
         return tuple(
@@ -267,7 +267,7 @@ class CpuMasterParameterStore:
         names: Iterable[str] | None = None,
         bucket_max_bytes: int = DEFAULT_PARAMETER_BUCKET_MAX_BYTES,
         pack_buckets: bool = True,
-    ) -> "CpuMasterParameterStore":
+    ) -> CpuMasterParameterStore:
         # ------------------------------- 初始化筛选与输出容器 -------------------------------
 
         # tensors 累积从模型参数复制出的 CPU master 张量。
@@ -342,7 +342,7 @@ class CpuMasterParameterStore:
         load_tensor: Callable[[str], torch.Tensor],
         *,
         bucket_max_bytes: int = DEFAULT_PARAMETER_BUCKET_MAX_BYTES,
-    ) -> "CpuMasterParameterStore":
+    ) -> CpuMasterParameterStore:
         # ------------------------------- 规划无真实 Storage 的 Bucket 布局 -------------------------------
 
         # 该入口用于大模型 safetensors 加载：直接写入连续 bucket，避免先保留一份全量临时 tensor dict。
@@ -552,7 +552,7 @@ class CpuMasterParameterStore:
         # 返回连续 CPU bucket storage。
         return self._bucket_storages
 
-    def subset(self, names: Iterable[str]) -> "CpuMasterParameterStore":
+    def subset(self, names: Iterable[str]) -> CpuMasterParameterStore:
         # ------------------------------- 固化并校验参数集合 -------------------------------
 
         # selected 固定调用方请求的参数名顺序。
@@ -1003,7 +1003,7 @@ class CpuMasterParameterStore:
             source.dtype == target.dtype
             and source.offset_bytes == target.offset_bytes
             and source.num_bytes == target.num_bytes
-            for source, target in zip(source_specs, target_specs)
+            for source, target in zip(source_specs, target_specs, strict=True)
         ):
             # 直接返回 CPU Master Bucket 的有效字节前缀，不产生临时副本。
             return self.bucket_storage(bucket_index)[:total_bytes]

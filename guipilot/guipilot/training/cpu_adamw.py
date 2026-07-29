@@ -4,7 +4,7 @@ import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Iterable
+from collections.abc import Iterable
 
 import torch
 
@@ -357,10 +357,11 @@ class CpuAdamWStateStore:
         for name in prepared:
             # parameter_numel 是当前参数 flatten 后的一维长度。
             parameter_numel = self._parameter_numels[name]
-            # 每个 chunk 覆盖 [start, end)，最后一个 chunk 可短于 chunk。
-            for start in range(0, parameter_numel, chunk):
-                # 追加一个参数内的连续更新任务。
-                tasks.append((name, start, min(start + chunk, parameter_numel)))
+            # 每个任务覆盖 [start, end)，最后一个 chunk 可短于 chunk。
+            tasks.extend(
+                (name, start, min(start + chunk, parameter_numel))
+                for start in range(0, parameter_numel, chunk)
+            )
 
         # 根据任务数和 CPU 核心数选择 worker 数。
         worker_count = _choose_cpu_adam_workers(len(tasks), max_workers=max_workers)
@@ -459,8 +460,10 @@ class CpuAdamWStateStore:
             if not self._can_update_entire_bucket(bucket_index, bucket_names, gradient_bucket_storages[bucket_index]):
                 continue
             bucket_numel = int(self._bucket_exp_avg_flat[bucket_index].numel())
-            for start in range(0, bucket_numel, chunk):
-                bucket_tasks.append((bucket_index, start, min(start + chunk, bucket_numel)))
+            bucket_tasks.extend(
+                (bucket_index, start, min(start + chunk, bucket_numel))
+                for start in range(0, bucket_numel, chunk)
+            )
             remaining.difference_update(bucket_names)
 
         parameter_tasks: list[tuple[str, int, int]] = []
@@ -468,8 +471,10 @@ class CpuAdamWStateStore:
             if name not in remaining:
                 continue
             parameter_numel = self._parameter_numels[name]
-            for start in range(0, parameter_numel, chunk):
-                parameter_tasks.append((name, start, min(start + chunk, parameter_numel)))
+            parameter_tasks.extend(
+                (name, start, min(start + chunk, parameter_numel))
+                for start in range(0, parameter_numel, chunk)
+            )
 
         task_count = len(bucket_tasks) + len(parameter_tasks)
         worker_count = _choose_cpu_adam_workers(task_count, max_workers=max_workers)

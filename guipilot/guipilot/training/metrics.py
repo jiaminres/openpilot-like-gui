@@ -52,7 +52,7 @@ class TrainingMetricsJsonlWriter:
         # _handle 延迟到上下文管理器打开，避免构造对象时就占用文件句柄。
         self._handle = None
 
-    def __enter__(self) -> "TrainingMetricsJsonlWriter":
+    def __enter__(self) -> TrainingMetricsJsonlWriter:
         # 写入前创建父目录，保证训练输出目录首次使用时不依赖外部预创建。
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -276,26 +276,28 @@ def format_training_metrics_bottleneck_summary(summary: dict[str, Any]) -> str:
     if stage_group_top:
         # 添加分组标题，区分后续列表来自 group 聚合。
         lines.append("stage_group_top:")
-        # 按汇总阶段逐行渲染 total/mean/max/count。
-        for item in stage_group_top:
-            # 每一行保留总耗时、平均耗时、最大耗时和样本数，方便判断稳定性。
-            lines.append(
+        # 每行保留总耗时、平均耗时、最大耗时和样本数。
+        lines.extend(
+            (
                 "  "
                 f"{item['name']}: total={item['total_seconds']:.3f}s "
                 f"mean={item['mean_seconds']:.3f}s max={item['max_seconds']:.3f}s count={item['count']}"
             )
+            for item in stage_group_top
+        )
     # 再渲染原始 stage 排行，用于进一步定位具体 layer 或具体函数阶段。
     if stage_top:
         # 添加原始 stage 标题，避免和 group 结果混淆。
         lines.append("stage_top:")
-        # 按原始阶段逐行渲染性能统计。
-        for item in stage_top:
-            # 原始 stage 名可能很长，但保留它可以直接映射到 profile 代码路径。
-            lines.append(
+        # 保留原始 stage 名，便于直接映射到 profile 代码路径。
+        lines.extend(
+            (
                 "  "
                 f"{item['name']}: total={item['total_seconds']:.3f}s "
                 f"mean={item['mean_seconds']:.3f}s max={item['max_seconds']:.3f}s count={item['count']}"
             )
+            for item in stage_top
+        )
     # notes 保存摘要时发现的异常或信息不足提示。
     notes = summary.get("notes", ())
     # 只有存在提示时才渲染 notes 行，保持正常输出简洁。

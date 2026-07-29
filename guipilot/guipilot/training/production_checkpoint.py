@@ -5,7 +5,8 @@ import shutil
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any
+from collections.abc import Iterable, Mapping
 
 import torch
 from safetensors import SafetensorError, safe_open
@@ -323,7 +324,7 @@ def load_named_tensor_state_hf_folder(
     expected_names = set(targets)
 
     # actual_names 是 checkpoint 索引实际声明的完整 tensor 名集合。
-    actual_names = set(str(name) for name in weight_map)
+    actual_names = {str(name) for name in weight_map}
 
     # 两组名字必须严格一一对应，禁止缺状态或把未知状态静默加载进当前 optimizer。
     if expected_names != actual_names:

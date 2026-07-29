@@ -8,7 +8,6 @@ import time
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Protocol
 
 # Raw Input 鼠标按钮输出使用 MOUSE_* 名称，这里定义稳定排序顺序。
 RAW_INPUT_MOUSE_BUTTON_ORDER = ("MOUSE_LEFT", "MOUSE_RIGHT", "MOUSE_MIDDLE", "MOUSE_X1", "MOUSE_X2")
@@ -59,16 +58,6 @@ _SW_SHOWNORMAL = 1
 MAX_PENDING_RAW_INPUT_EVENTS = 4096
 
 
-class InputStateBackend(Protocol):
-  # key_is_down 查询某个 Windows VK 当前是否处于按下状态。
-  def key_is_down(self, vk: int) -> bool:
-    ...
-
-  # cursor_pos 返回当前屏幕鼠标坐标。
-  def cursor_pos(self) -> tuple[int, int]:
-    ...
-
-
 def consume_windows_wheel_delta(raw_delta: int) -> tuple[int, int]:
   """从累计 Win32 原始滚轮量中取出完整 detent，并返回尚不足一格的有符号余数。"""
 
@@ -84,7 +73,7 @@ def consume_windows_wheel_delta(raw_delta: int) -> tuple[int, int]:
 
 
 def pressed_input_state_from_backend(
-  backend: InputStateBackend,
+  backend: WindowsAsyncInputStateBackend,
   *,
   key_by_vk: Mapping[int, str],
 ) -> tuple[set[str], set[str]]:
@@ -184,7 +173,7 @@ class WindowsRawInputStatePoller:
   def __init__(
     self,
     *,
-    cursor_backend: InputStateBackend | None = None,
+    cursor_backend: WindowsAsyncInputStateBackend | None = None,
     key_vk_map: Mapping[str, int] | None = None,
     visible_window: bool = False,
   ):

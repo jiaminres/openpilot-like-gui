@@ -4,7 +4,6 @@ import ctypes
 import sys
 import time
 from dataclasses import dataclass, field
-from typing import Protocol
 
 from guipilot.common.datatypes import GuiControl
 from guipilot.controls.safety import NativeActionGuard, SafetyLimits
@@ -16,44 +15,6 @@ REAL_INPUT_ARMING_PHRASE = "I_UNDERSTAND_THIS_SENDS_REAL_INPUT"
 
 # Windows 滚轮一格的标准 delta 值是 120。
 WHEEL_DELTA = 120
-
-
-class InputBackend(Protocol):
-  # key_down 发送键盘按下事件。
-  def key_down(self, vk: int) -> None:
-    ...
-
-  # key_up 发送键盘抬起事件。
-  def key_up(self, vk: int) -> None:
-    ...
-
-  # mouse_button_down 发送鼠标按钮按下事件。
-  def mouse_button_down(self, button: str) -> None:
-    ...
-
-  # mouse_button_up 发送鼠标按钮抬起事件。
-  def mouse_button_up(self, button: str) -> None:
-    ...
-
-  # move_relative 发送相对鼠标移动。
-  def move_relative(self, dx: int, dy: int) -> None:
-    ...
-
-  # move_absolute 发送归一化绝对坐标移动。
-  def move_absolute(self, x_norm: float, y_norm: float) -> None:
-    ...
-
-  # wheel 发送水平/垂直滚轮。
-  def wheel(self, x_units: int, y_units: int) -> None:
-    ...
-
-  # current_x_norm 返回当前鼠标 X 归一化坐标。
-  def current_x_norm(self) -> float:
-    ...
-
-  # current_y_norm 返回当前鼠标 Y 归一化坐标。
-  def current_y_norm(self) -> float:
-    ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,7 +37,7 @@ class WindowsKeyboardMouseExecutor:
     self,
     config: WindowsKeyboardMouseExecutorConfig | None = None,
     *,
-    backend: InputBackend | None = None,
+    backend: WindowsSendInputBackend | None = None,
   ):
     # 未传配置时使用默认安全配置，默认不会允许真实输入。
     self.config = config or WindowsKeyboardMouseExecutorConfig()

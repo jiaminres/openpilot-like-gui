@@ -11,7 +11,7 @@ import time
 from datetime import datetime
 from numbers import Integral
 from pathlib import Path
-from typing import Iterator, Protocol
+from typing import Iterator
 
 import numpy as np
 
@@ -29,22 +29,6 @@ from guipilot.capture import (  # noqa: E402
   configure_windows_dpi_awareness,
   recording_output_lock,
 )
-
-
-class FrameSource(Protocol):
-  """录制循环使用的 RGB 截图源最小接口。"""
-
-  def frame(self, step_index: int = 0) -> np.ndarray:
-    # 返回当前时刻独立拥有存储的 [H, W, 3] uint8 RGB 帧。
-    ...
-
-
-class InputPoller(Protocol):
-  """录制循环使用的键鼠快照源最小接口。"""
-
-  def snapshot(self, *, timestamp_s: float | None = None) -> GuiInputSnapshot:
-    # timestamp_s 仅供确定性测试指定时间；生产 Raw Input 使用 perf_counter。
-    ...
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -126,8 +110,8 @@ def main(argv: list[str] | None = None) -> int:
 def run_recording_session(
   args: argparse.Namespace,
   *,
-  frame_source: FrameSource | None = None,
-  input_poller: InputPoller | None = None,
+  frame_source: PillowScreenSource | None = None,
+  input_poller: WindowsRawInputStatePoller | None = None,
   realtime: bool = True,
 ) -> dict[str, object]:
   # ------------------------------- 校验配置并构造采集源 -------------------------------
@@ -147,7 +131,7 @@ def run_recording_session(
   # capture_region 是写入 session.json 的 JSON 可序列化版本。
   capture_region = None if region is None else {"left": region.left, "top": region.top, "width": region.width, "height": region.height}
 
-  # 生产默认使用 Pillow ImageGrab；测试可注入确定性 FrameSource。
+  # 生产固定使用 Pillow ImageGrab；测试可以注入具有相同 frame 方法的确定性截图源。
   source = frame_source or PillowScreenSource(region=region)
 
   # owns_input_poller 标记 poller 是否由本函数创建；外部注入测试 poller 的生命周期仍由调用方负责。
@@ -683,7 +667,11 @@ class AsyncRecordingStepWriter:
 
 
 @contextlib.contextmanager
-def owned_input_poller_lifetime(poller: InputPoller, *, owned: bool) -> Iterator[None]:
+def owned_input_poller_lifetime(
+  poller: WindowsRawInputStatePoller,
+  *,
+  owned: bool,
+) -> Iterator[None]:
   """只关闭 run_recording_session 自行创建的输入 poller。"""
 
   try:
@@ -708,8 +696,8 @@ def owned_input_poller_lifetime(poller: InputPoller, *, owned: bool) -> Iterator
         close()
 
 
-def _source_frame(source: FrameSource, step_index: int) -> np.ndarray:
-  # 所有生产/测试 FrameSource 都遵循同一签名，不能用 TypeError fallback 掩盖 frame 内部真实异常。
+def _source_frame(source: PillowScreenSource, step_index: int) -> np.ndarray:
+  # PillowScreenSource 使用统一 frame(step_index) 签名；step_index 仅供离线测试源复用调用路径。
   return source.frame(step_index)
 
 
@@ -814,18 +802,22 @@ def _validate_args(args: argparse.Namespace) -> None:
     raise ValueError("overwrite must be a boolean")
 
 
-def _initial_snapshot(poller: InputPoller, *, realtime: bool) -> GuiInputSnapshot:
+def _initial_snapshot(
+  poller: WindowsRawInputStatePoller,
+  *,
+  realtime: bool,
+) -> GuiInputSnapshot:
   # Raw Input 线程可能在 writer 扫描旧 JSONL 时积累边缘；录制起点只保留此刻真实保持态。
   discard_pending_events = getattr(poller, "discard_pending_events", None)
   if callable(discard_pending_events):
     return discard_pending_events() if realtime else discard_pending_events(timestamp_s=0.0)
 
-  # 测试或其它最小 InputPoller 没有边界清理接口时使用普通 snapshot。
+  # 注入的确定性测试 poller 没有边界清理方法时使用普通 snapshot。
   return poller.snapshot() if realtime else poller.snapshot(timestamp_s=0.0)
 
 
 def _sample_or_poll_next_input_state(
-  poller: InputPoller,
+  poller: WindowsRawInputStatePoller,
   *,
   baseline: GuiInputSnapshot,
   args: argparse.Namespace,
@@ -863,7 +855,7 @@ def _sample_or_poll_next_input_state(
 
 
 def _sample_next_input_state(
-  poller: InputPoller,
+  poller: WindowsRawInputStatePoller,
   *,
   baseline: GuiInputSnapshot,
   args: argparse.Namespace,
@@ -938,7 +930,7 @@ def _sample_next_input_state(
 
 def _pause_until_resume_or_finish(
   writer: RecordingSessionWriter,
-  poller: InputPoller,
+  poller: WindowsRawInputStatePoller,
   *,
   args: argparse.Namespace,
   pause_started_wall_time: datetime | None = None,
@@ -987,13 +979,13 @@ def _pause_until_resume_or_finish(
 
 
 def _snapshot_after_discarding_pending_events(
-  poller: InputPoller,
+  poller: WindowsRawInputStatePoller,
   *,
   fallback: GuiInputSnapshot,
 ) -> GuiInputSnapshot:
   """在支持的生产 poller 上建立新边界；测试 poller 使用已取得快照。"""
 
-  # WindowsRawInputStatePoller 提供该方法；Protocol 保持最小接口以兼容确定性测试替身。
+  # WindowsRawInputStatePoller 提供该方法；确定性测试 poller 可以省略队列边界能力。
   discard_pending_events = getattr(poller, "discard_pending_events", None)
   if callable(discard_pending_events):
     return discard_pending_events()
@@ -1026,7 +1018,7 @@ def _snapshot_has_non_cursor_input_change(first: GuiInputSnapshot, second: GuiIn
   )
 
 
-def _default_input_poller() -> InputPoller:
+def _default_input_poller() -> WindowsRawInputStatePoller:
   # ------------------------------- 唯一生产输入后端 -------------------------------
   if sys.platform == "win32":
     # 生产录制固定使用 Raw Input；静默退回轮询会丢失滚轮和短促按键边缘。

@@ -10,10 +10,13 @@ from dataclasses import dataclass, field
 from enum import Enum
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import torch
+
+if TYPE_CHECKING:
+    from transformers import PreTrainedTokenizerBase
 
 from guipilot.capture import iter_recording_steps, load_recording_session
 from guipilot.capture.preprocess import qwen_smart_resize, rgb_pair_to_yuv420_12ch
@@ -67,13 +70,6 @@ _TOKENIZER_ENCODE_CACHES: dict[
 
 # GUI 录制和训练预览可能并发构造样本，缓存读写需要串行保护。
 _TOKENIZER_ENCODE_CACHE_LOCK = threading.Lock()
-
-
-class TextTokenizer(Protocol):
-    # encode 是本文件需要的 tokenizer 最小协议，兼容 Qwen tokenizer 和测试 tokenizer。
-    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
-        # Protocol 只声明接口，不提供实现。
-        ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -1031,7 +1027,7 @@ def session_training_dataset_fingerprint(
     return digest.hexdigest()
 
 
-def load_qwen_tokenizer_for_gui(model_path: str | Path) -> TextTokenizer:
+def load_qwen_tokenizer_for_gui(model_path: str | Path) -> PreTrainedTokenizerBase:
     # Qwen tokenizer 来自 transformers，生产训练需要真实词表和特殊 token。
     try:
         # 延迟导入避免没有 transformers 的轻量测试环境导入失败。
@@ -1050,7 +1046,7 @@ def load_qwen_tokenizer_for_gui(model_path: str | Path) -> TextTokenizer:
     # 向 tokenizer 注册 GUI/action/intention 等新增特殊 token。
     extend_tokenizer_for_gui(tokenizer)
 
-    # 返回满足 TextTokenizer 协议的 tokenizer。
+    # 返回扩展完成的 Transformers tokenizer。
     return tokenizer
 
 
@@ -1193,7 +1189,7 @@ def accumulated_history_action_token_ids(accumulator: HistoryTurnAccumulator) ->
 
 
 def history_entry_from_turn_accumulator(
-        tokenizer: TextTokenizer,
+        tokenizer: PreTrainedTokenizerBase,
         accumulator: HistoryTurnAccumulator,
         *,
         include_visual_memory: bool,
@@ -1633,7 +1629,7 @@ def inspect_session_training_sample_markers(sample: SessionTrainingSample) -> tu
 def build_session_training_cycler(
         session_dirs: Sequence[str | Path],
         *,
-        tokenizer: TextTokenizer,
+        tokenizer: PreTrainedTokenizerBase,
         config: SessionTrainingBuildConfig = SessionTrainingBuildConfig(),
         limit: int | None = None,
         micro_batch_size: int = 1,
@@ -1656,7 +1652,7 @@ def build_session_training_cycler(
 def build_session_training_samples(
         session_dirs: Sequence[str | Path],
         *,
-        tokenizer: TextTokenizer,
+        tokenizer: PreTrainedTokenizerBase,
         config: SessionTrainingBuildConfig = SessionTrainingBuildConfig(),
         limit: int | None = None,
 ) -> tuple[SessionTrainingSample, ...]:
@@ -2730,7 +2726,7 @@ def qwen_grid_hw(*, height: int, width: int, patch_size: int = 16, merge_size: i
     return resized_height // patch_size, resized_width // patch_size
 
 
-def encode_text(tokenizer: TextTokenizer, text: str) -> tuple[int, ...]:
+def encode_text(tokenizer: PreTrainedTokenizerBase, text: str) -> tuple[int, ...]:
     # 普通文本先 strip，避免首尾空白意外产生 token。
     text = text.strip()
 
@@ -2743,7 +2739,7 @@ def encode_text(tokenizer: TextTokenizer, text: str) -> tuple[int, ...]:
     return cached_tokenizer_encode(tokenizer, text, mode="strip")
 
 
-def encode_raw_text(tokenizer: TextTokenizer, text: str) -> tuple[int, ...]:
+def encode_raw_text(tokenizer: PreTrainedTokenizerBase, text: str) -> tuple[int, ...]:
     # raw 文本保留换行等格式，适合 role header 和 message end。
     if not text:
         # 空 raw 文本返回空 tuple。
@@ -2752,7 +2748,7 @@ def encode_raw_text(tokenizer: TextTokenizer, text: str) -> tuple[int, ...]:
     return cached_tokenizer_encode(tokenizer, text, mode="raw")
 
 
-def cached_tokenizer_encode(tokenizer: TextTokenizer, text: str, *, mode: str) -> tuple[int, ...]:
+def cached_tokenizer_encode(tokenizer: PreTrainedTokenizerBase, text: str, *, mode: str) -> tuple[int, ...]:
     # tokenizer_id 只用于定位候选 cache；弱引用还会验证对象身份，避免 Python id 复用造成串词表。
     tokenizer_id = id(tokenizer)
     cache_key = (mode, text)
@@ -2804,17 +2800,17 @@ def cached_tokenizer_encode(tokenizer: TextTokenizer, text: str, *, mode: str) -
     return encoded
 
 
-def message_start_ids(tokenizer: TextTokenizer, role: str) -> tuple[int, ...]:
+def message_start_ids(tokenizer: PreTrainedTokenizerBase, role: str) -> tuple[int, ...]:
     # Qwen chat message 以 im_start + role + newline 开始。
     return (QWEN_IM_START_TOKEN_ID,) + encode_raw_text(tokenizer, f"{role}\n")
 
 
-def message_end_ids(tokenizer: TextTokenizer) -> tuple[int, ...]:
+def message_end_ids(tokenizer: PreTrainedTokenizerBase) -> tuple[int, ...]:
     # Qwen chat message 以 im_end + newline 结束。
     return (QWEN_IM_END_TOKEN_ID,) + encode_raw_text(tokenizer, "\n")
 
 
-def message_ids(tokenizer: TextTokenizer, role: str, content_ids: Sequence[int]) -> tuple[int, ...]:
+def message_ids(tokenizer: PreTrainedTokenizerBase, role: str, content_ids: Sequence[int]) -> tuple[int, ...]:
     # 完整 message = start(role) + content + end。
     return (
             message_start_ids(tokenizer, role) +
@@ -2824,7 +2820,7 @@ def message_ids(tokenizer: TextTokenizer, role: str, content_ids: Sequence[int])
 
 
 def fixed_session_base_ids(
-        tokenizer: TextTokenizer,
+        tokenizer: PreTrainedTokenizerBase,
         *,
         system_prompt: str,
         completed_task_texts: Sequence[str],
@@ -2837,7 +2833,7 @@ def fixed_session_base_ids(
     )
 
 
-def task_history_entry(tokenizer: TextTokenizer, task_text: str) -> HistoryContextEntry:
+def task_history_entry(tokenizer: PreTrainedTokenizerBase, task_text: str) -> HistoryContextEntry:
     # user task 是关键历史边界，压缩前作为流式条目存在，压缩后可折叠进 system 摘要。
     return HistoryContextEntry(
         ids=message_ids(
@@ -2865,7 +2861,7 @@ def system_prompt_with_completed_tasks(system_prompt: str, completed_task_texts:
     return "\n".join(lines).strip()
 
 
-def tool_response_message_ids(tokenizer: TextTokenizer, content_ids: Sequence[int]) -> tuple[int, ...]:
+def tool_response_message_ids(tokenizer: PreTrainedTokenizerBase, content_ids: Sequence[int]) -> tuple[int, ...]:
     # Qwen chat_template 的 tool role 会渲染为 user message 内的 <tool_response> 块。
     return (
         # 外层仍使用 Qwen 原生 user role，避免引入模型未预训练过的新 role 名称。
@@ -2885,7 +2881,7 @@ def tool_response_message_ids(tokenizer: TextTokenizer, content_ids: Sequence[in
     )
 
 
-def task_content_ids(tokenizer: TextTokenizer, task_text: str) -> tuple[int, ...]:
+def task_content_ids(tokenizer: PreTrainedTokenizerBase, task_text: str) -> tuple[int, ...]:
     # task 内容只用 GUI_TASK 包裹；Qwen message 本身已经提供外层上下文边界。
     return (GUI_TASK_BEGIN,) + encode_text(tokenizer, task_text) + (GUI_TASK_END,)
 
@@ -2909,7 +2905,7 @@ def history_observation_content_ids() -> tuple[int, ...]:
     return history_observation_ids()
 
 
-def assistant_target_ids(tokenizer: TextTokenizer,
+def assistant_target_ids(tokenizer: PreTrainedTokenizerBase,
                          intent_text: str | None,
                          action_token_ids: Sequence[int]) -> tuple[int, ...]:
     # action_ids 是已经生成好的 GUI action token 序列。
@@ -3007,7 +3003,7 @@ def select_retained_history_entries(
 
 def compress_stream_history_for_context_budget(
         *,
-        tokenizer: TextTokenizer,
+        tokenizer: PreTrainedTokenizerBase,
         base_context_ids: tuple[int, ...],
         history_entries: tuple[HistoryContextEntry, ...],
         current_suffix_ids: tuple[int, ...],

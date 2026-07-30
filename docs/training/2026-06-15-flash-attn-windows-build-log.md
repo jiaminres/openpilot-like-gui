@@ -44,7 +44,7 @@
    - 其他组合直接 `TORCH_CHECK` 报明确错误，避免链接阶段引用未编译模板实例。
 
 4. 增加 Windows 构建脚本。
-   - `scripts/build_flash_attn_windows.ps1`
+   - `tools/windows/build_flash_attention.ps1`
    - 默认使用当前项目 `.venv`、CUDA 13.1、`sm_120`、`qwen36_bf16_causal_hdim128`。
    - 默认设置 `MAX_JOBS=1`、`NVCC_THREADS=1`，避免编译期内存压力过高。
    - fresh submodule 如果尚未包含本地 Windows profile 改造，脚本会先应用 `third_party/patches/flash-attention-windows-qwen36-bf16-causal-hdim128.patch`。
@@ -172,7 +172,7 @@ Current project patch:
 
 Current build script behavior:
 
-- `scripts/build_flash_attn_windows.ps1`
+- `tools/windows/build_flash_attention.ps1`
 - defaults to full source compilation
 - defaults to `FLASH_ATTN_CUDA_ARCHS=120`
 - defaults to `FLASH_ATTN_LOCAL_VERSION=winfull`
@@ -189,7 +189,7 @@ The full Windows flash-attn build has now completed and replaced the earlier nar
 
 Build command:
 
-- `scripts/build_flash_attn_windows.ps1 -Clean -MaxJobs 4 -NvccThreads 1`
+- `tools/windows/build_flash_attention.ps1 -Clean -MaxJobs 4 -NvccThreads 1`
 
 Environment:
 

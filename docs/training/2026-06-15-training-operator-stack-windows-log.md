@@ -19,7 +19,7 @@ The project rule is:
 
 Added:
 
-- `guipilot/guipilot/training/operators.py`
+- `guipilot/training/operators.py`
 - `require_training_operator_stack(...)`
 
 The check reports and requires:
@@ -72,7 +72,7 @@ matches the current Transformers Qwen import layout.
 
 Added:
 
-- `scripts/build_causal_conv1d_windows.ps1`
+- `tools/windows/build_causal_conv1d.ps1`
 - `third_party/patches/causal-conv1d-windows-build.patch`
 
 The local `third_party/causal-conv1d` submodule is the official
@@ -90,14 +90,14 @@ Observed built wheel:
 Build/install command shape:
 
 ```powershell
-.\scripts\build_causal_conv1d_windows.ps1 -CudaArchs 120 -LocalVersion win120 -MaxJobs 4 -Install
+.\tools\windows\build_causal_conv1d.ps1 -CudaArchs 120 -LocalVersion win120 -MaxJobs 4 -Install
 ```
 
 ## Development Verification
 
 Added:
 
-- `scripts/verify_training_operators_windows.py`
+- `guipilot-verify-operators`
 
 The script performs real forward/backward checks for the training-relevant
 operator stack.

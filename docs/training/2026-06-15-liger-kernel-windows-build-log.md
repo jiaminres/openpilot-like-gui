@@ -53,7 +53,7 @@ Project compatibility package:
 
 Added:
 
-- `scripts/verify_liger_kernel_windows.py`
+- `guipilot-verify-operators`
 
 The script intentionally imports:
 
@@ -74,7 +74,7 @@ The script sets:
 Command:
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\verify_liger_kernel_windows.py
+& .\.venv\Scripts\guipilot-verify-operators.exe
 ```
 
 Result:

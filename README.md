@@ -13,7 +13,7 @@
 
 | 模块 | 状态 | 说明 |
 | --- | --- | --- |
-| Windows 屏幕与键鼠录制 | 已实现 | 连续截图、输入状态、滚轮、暂停区间和归一化鼠标坐标 |
+| Windows 屏幕与键鼠录制 | 已实现 | 输入边缘截图、可变时间间隔、滚轮、拖拽、暂停区间和归一化鼠标坐标 |
 | Recorder Studio | 已实现 | 录制、session 检查、任务与单帧意图标注、训练页 |
 | Session 数据构造 | 已实现 | current-to-target transition、关键帧监督、历史抽样和上下文 compact |
 | Qwen3.6 本地训练 | 已实现 | 冻结主干 bucket 流式驻留、LoRA、非主干常驻训练、CPU AdamW |
@@ -91,19 +91,21 @@ git submodule update --init --recursive
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
 .\.venv\Scripts\python.exe -m pip install -r requirements-win.txt
+.\.venv\Scripts\python.exe -m pip install -e . --no-deps
 ~~~
 
 默认 CPU AdamW 路径不要求编译项目 C++ 扩展。需要测试 fused CPU AdamW 时，再安装 Visual Studio C++ Build Tools 并执行：
 
 ~~~powershell
+$env:GUIPILOT_BUILD_CPU_ADAMW_EXT = "1"
 .\.venv\Scripts\python.exe setup.py build_ext --inplace
 ~~~
 
 Windows 上的可选算子构建脚本：
 
 ~~~powershell
-.\scripts\build_causal_conv1d_windows.ps1
-.\scripts\build_flash_attn_windows.ps1
+.\tools\windows\build_causal_conv1d.ps1
+.\tools\windows\build_flash_attention.ps1
 ~~~
 
 这些算子不是阅读录制数据或运行普通单元测试的前提。是否把 linear-attention 快速路径作为硬要求，由 preflight 参数决定。
@@ -124,7 +126,7 @@ Qwen3.6-35B-A3B/
 执行环境检查：
 
 ~~~powershell
-.\.venv\Scripts\python.exe scripts\preflight.py --model-path C:\Users\13642\.cache\huggingface\manual_models\Qwen3.6-35B-A3B --min-free-vram-gb 20
+& .\.venv\Scripts\guipilot-preflight.exe --model-path C:\Users\13642\.cache\huggingface\manual_models\Qwen3.6-35B-A3B --min-free-vram-gb 20
 ~~~
 
 检查结果末尾应为：
@@ -136,29 +138,30 @@ overall: ok
 需要强制验证快速 linear-attention 算子时使用：
 
 ~~~powershell
-.\.venv\Scripts\python.exe scripts\preflight.py --model-path C:\Users\13642\.cache\huggingface\manual_models\Qwen3.6-35B-A3B --require-fast-linear-attention
+& .\.venv\Scripts\guipilot-preflight.exe --model-path C:\Users\13642\.cache\huggingface\manual_models\Qwen3.6-35B-A3B --require-fast-linear-attention
 ~~~
 
 ## Recorder Studio
 
-统一桌面录制入口是：
+安装项目后可直接启动桌面客户端：
 
 ~~~powershell
-.\.venv\Scripts\python.exe scripts\gui_recorder_app.py --output-dir D:\dnf-session --task "完成指定桌面任务"
+& .\.venv\Scripts\guipilot-recorder.exe
 ~~~
 
-**--output-dir** 用于新建或继续录制。目录中已有 `session.json` 时默认接着现有 session 录制；`--overwrite` 会清理该目录中的旧 session 元数据、帧和缩略图，只应在确认旧录制不再需要时使用。
+录制目录、已有 session 和训练输出目录都可以在 GUI 内选择，不要求启动时传路径。需要固定初始目录或自动化启动时，仍可使用 **--output-dir**、**--session-dir** 和 **--start-tab**。目录中已有 `session.json` 时默认接着现有 session 录制；`--overwrite` 会清理该目录中的旧 session 元数据、帧和缩略图，只应在确认旧录制不再需要时使用。
 
 要直接打开已有 session 进行检查和标注：
 
 ~~~powershell
-.\.venv\Scripts\python.exe scripts\gui_recorder_app.py --session-dir D:\dnf-session --start-tab review
+& .\.venv\Scripts\guipilot-recorder.exe --session-dir D:\dnf-session --start-tab review
 ~~~
 
 Recorder Studio 当前包含：
 
 - 可调整的录制视口。
-- 连续截图与高频键鼠状态采集。
+- 键盘和鼠标按下/释放、滚轮及拖拽边缘触发截图。
+- 长按期间不生成周期冗余帧，相邻事件的真实间隔写入 `timestamp_ms` 和 `dt_ms`。
 - 暂停、继续和结束录制。
 - 任务边界及完成状态标注。
 - 单帧 assistant intention 标注。
@@ -166,7 +169,7 @@ Recorder Studio 当前包含：
 - 时间轴、画廊、关键帧和 session 统计。
 - 训练配置与训练进程日志页面。
 
-录制默认连续运行，不限制 step 数。**--max-steps** 主要用于调试和自动化测试，不是训练样本数。
+录制默认持续等待输入事件，不限制 step 数。**--max-steps** 主要用于调试和自动化测试，不是训练样本数。普通鼠标悬停移动不会生成帧；鼠标按钮按住后的移动会保留拖拽中间态。
 
 ### Session 目录
 
@@ -240,7 +243,7 @@ target input state at next step
 训练入口只有一条：
 
 ~~~text
-scripts/train_gui_vla.py
+guipilot-train
 ~~~
 
 不再需要 **--backend** 或 **--qwen-mode**。
@@ -271,7 +274,7 @@ $trainArgs = @(
   "--metrics-jsonl", "D:\openpilot-like-gui-train\dnf-session12-long\metrics.jsonl"
   "--device", "cuda"
 )
-.\.venv\Scripts\python.exe scripts\train_gui_vla.py @trainArgs
+& .\.venv\Scripts\guipilot-train.exe @trainArgs
 ~~~
 
 关键参数：
@@ -297,10 +300,10 @@ $trainArgs = @(
 仅检查 CLI 参数并打印解析后的配置：
 
 ~~~powershell
-.\.venv\Scripts\python.exe scripts\train_gui_vla.py --model-path C:\Users\13642\.cache\huggingface\manual_models\Qwen3.6-35B-A3B --output-dir D:\openpilot-like-gui-train\dry-run --max-resident-parameter-gb 4 --dry-run
+& .\.venv\Scripts\guipilot-train.exe --model-path C:\Users\13642\.cache\huggingface\manual_models\Qwen3.6-35B-A3B --output-dir D:\openpilot-like-gui-train\dry-run --max-resident-parameter-gb 4 --dry-run
 ~~~
 
-**--dry-run** 不会加载大模型，也不会验证完整 session 内容。模型文件和 CUDA 环境使用 scripts/preflight.py 检查。
+**--dry-run** 不会加载大模型，也不会验证完整 session 内容。模型文件和 CUDA 环境使用 `guipilot-preflight` 检查。
 
 ### 训练日志
 
@@ -315,7 +318,7 @@ $trainArgs = @(
 每个 step 会写入 loss、完整 step 耗时、训练耗时、显存峰值、cache 指标和可选 profile 阶段数据。汇总命令：
 
 ~~~powershell
-.\.venv\Scripts\python.exe scripts\summarize_training_metrics.py D:\openpilot-like-gui-train\dnf-session12-long\metrics.jsonl --top 10
+& .\.venv\Scripts\guipilot-training-metrics.exe D:\openpilot-like-gui-train\dnf-session12-long\metrics.jsonl --top 10
 ~~~
 
 ## Checkpoint 与恢复
@@ -378,7 +381,7 @@ $resumeArgs = @(
   "--metrics-jsonl", "D:\openpilot-like-gui-train\dnf-session12-long\metrics.jsonl"
   "--device", "cuda"
 )
-.\.venv\Scripts\python.exe scripts\train_gui_vla.py @resumeArgs
+& .\.venv\Scripts\guipilot-train.exe @resumeArgs
 ~~~
 
 恢复会校验 session 内容与顺序、数据集指纹、batch 计划、LoRA 结构和关键训练配置。数据变化时直接失败，不会静默移动 cursor。
@@ -389,7 +392,7 @@ $resumeArgs = @(
 
 GUI token 从 Qwen 原生词表之后追加，定义集中在：
 
-[guipilot/guipilot/models/gui_tokens.py](guipilot/guipilot/models/gui_tokens.py)
+[guipilot/models/gui_tokens.py](guipilot/models/gui_tokens.py)
 
 单个 action step 使用紧凑结构：
 
@@ -421,14 +424,14 @@ GUI token 从 Qwen 原生词表之后追加，定义集中在：
 - Windows SendInput native executor。
 - synthetic/tiny model 运行脚手架。
 
-当前缺少的是训练后大模型 checkpoint 的完整生产推理服务，包括稳定的权重加载、在线 token 生成、每个客户端独立 cache、长时间 session 管理和异常恢复。因此 run_gui_agent_live.py 目前只适合组件联调，不代表生产推理已经完成。
+当前缺少的是训练后大模型 checkpoint 的完整生产推理服务，包括稳定的权重加载、在线 token 生成、每个客户端独立 cache、长时间 session 管理和异常恢复。因此 `guipilot-run-agent` 目前只适合组件联调，不代表生产推理已经完成。
 
 离线检查工具：
 
 ~~~powershell
-.\.venv\Scripts\python.exe scripts\decode_gui_action_logits.py --help
-.\.venv\Scripts\python.exe scripts\replay_gui_action_tokens.py --help
-.\.venv\Scripts\python.exe scripts\run_gui_agent_live.py --help
+& .\.venv\Scripts\guipilot-decode-actions.exe --help
+& .\.venv\Scripts\guipilot-replay-actions.exe --help
+& .\.venv\Scripts\guipilot-run-agent.exe --help
 ~~~
 
 所有执行工具默认使用 dry-run。真实 Windows 输入必须显式选择 native executor、允许真实输入并提供 arming phrase。调试 action token 时应先使用 dry-run，停止或异常退出时执行器会释放仍处于按下状态的键和鼠标按钮。
@@ -436,23 +439,20 @@ GUI token 从 Qwen 原生词表之后追加，定义集中在：
 ## 目录结构
 
 ~~~text
-guipilot/guipilot/
+guipilot/
 ├── capture/       屏幕、输入状态、录制 session 和图像预处理
 ├── data/          session 读取、训练样本、batch 和数据指纹
 ├── models/        Qwen 本地实现、GUI VLA、LoRA、视觉编码器和 token 协议
 ├── training/      resident 调度、continuous cache、CPU AdamW、checkpoint 和 CLI
+├── recorder/      Recorder Studio 桌面界面与录制进程
 ├── actions/       action parser、decoder 与 adapter
 ├── executor/      dry-run 与 Windows 键鼠执行器
 ├── inference/     当前推理脚手架
 ├── controls/      控制与安全限制
 └── quant/         routed expert QAT
 
-scripts/
-├── gui_recorder_app.py
-├── train_gui_vla.py
-├── preflight.py
-├── summarize_training_metrics.py
-└── 录制、标注、回放和算子辅助脚本
+tools/windows/
+└── Windows 可选算子构建脚本
 
 tests/
 └── 录制、数据、模型、训练、checkpoint、cache 和执行器测试
@@ -475,7 +475,7 @@ tests/
 检查 Python 文件可编译：
 
 ~~~powershell
-.\.venv\Scripts\python.exe -m compileall -q guipilot\guipilot scripts tests
+.\.venv\Scripts\python.exe -m compileall -q guipilot tests
 ~~~
 
 真实 CUDA 训练会加载数十亿参数、分配 pinned host memory，并在结束时写出完整 artifact。单元测试通过不能替代目标机器上的 preflight 和短步训练验证。

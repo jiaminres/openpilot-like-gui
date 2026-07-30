@@ -1,18 +1,37 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "openpilot-like-gui"
 version = "0.1.0"
 description = "Openpilot-like GUI VLA research project."
+readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
   "accelerate==1.13.0",
+  "einops==0.8.2",
   "numpy==2.4.6",
   "nvidia-ml-py==13.580.82",
   "pillow==12.2.0",
   "psutil==7.2.2",
   "safetensors==0.7.0",
   "tokenizers==0.22.2",
+  "torch==2.11.0",
   "transformers==5.10.2",
 ]
+
+[project.scripts]
+guipilot-decode-actions = "guipilot.actions.decode_cli:main"
+guipilot-export-session = "guipilot.data.export_cli:main"
+guipilot-inspect-model = "guipilot.models.inspect_cli:main"
+guipilot-preflight = "guipilot.training.preflight:main"
+guipilot-recorder = "guipilot.recorder.app:main"
+guipilot-replay-actions = "guipilot.actions.replay_cli:main"
+guipilot-run-agent = "guipilot.inference.cli:main"
+guipilot-train = "guipilot.training.entrypoint:main"
+guipilot-training-metrics = "guipilot.training.metrics_cli:main"
+guipilot-verify-operators = "guipilot.training.verify_operators:main"
 
 [project.optional-dependencies]
 test = [
@@ -20,9 +39,13 @@ test = [
 ]
 
 [tool.setuptools.packages.find]
-where = ["guipilot"]
+where = ["."]
+include = ["guipilot*"]
+
+[tool.setuptools.package-data]
+guipilot = ["training/csrc/*.cpp"]
 
 [tool.pytest.ini_options]
-pythonpath = ["guipilot"]
+pythonpath = ["."]
 testpaths = ["tests"]
 addopts = "-q"

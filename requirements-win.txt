@@ -6,7 +6,7 @@ triton-windows==3.7.0.post26
 ./third_party/triton-windows-compat
 liger-kernel==0.8.0
 flash-linear-attention==0.3.1
-# Build/install causal-conv1d with scripts/build_causal_conv1d_windows.ps1.
+# Build/install causal-conv1d with tools/windows/build_causal_conv1d.ps1.
 transformers==5.10.2
 accelerate==1.13.0
 safetensors==0.7.0

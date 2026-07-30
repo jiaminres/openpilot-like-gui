@@ -5,8 +5,8 @@ logs/
 checkpoints/
 outputs/
 /build/
-guipilot/build/
-guipilot/.sconsign.dblite
+dist/
+*.egg-info/
 result.jsonl
 
 # Large model files

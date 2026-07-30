@@ -1,6 +1,6 @@
 import pytest
 
-from guipilot.common.datatypes import GuiControl
+from guipilot.actions.control import GuiControl
 from guipilot.executor import (
   REAL_INPUT_ARMING_PHRASE,
   WindowsKeyboardMouseExecutor,

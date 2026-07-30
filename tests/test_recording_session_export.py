@@ -2,7 +2,6 @@ import json
 
 import numpy as np
 
-import scripts.export_recording_session_actions as export_script
 from guipilot.actions import parse_gui_action_tokens
 from guipilot.capture import GuiInputSnapshot, RecordingSessionWriter, load_recording_session
 from guipilot.data import (
@@ -12,6 +11,7 @@ from guipilot.data import (
   iter_recording_session_action_records,
   load_gui_action_jsonl,
 )
+from guipilot.data import export_cli as export_script
 
 
 def test_export_recording_session_gui_action_jsonl_builds_training_records(tmp_path):
@@ -194,6 +194,37 @@ def test_input_state_target_action_token_ids_emits_wheel_only_step():
   assert parsed.steps[0].mode == "wheel"
   assert parsed.steps[0].wheel_x == -2
   assert parsed.steps[0].wheel_y == 5
+
+
+def test_input_state_target_action_token_ids_splits_long_hold_before_release():
+  target_ids = input_state_target_action_token_ids(
+    {
+      "keys_down": [],
+      "mouse_buttons_down": [],
+      "cursor": {
+        "x": 700,
+        "y": 700,
+        "reference_width": 1500,
+        "reference_height": 1500,
+      },
+    },
+    current_input_state={
+      "keys_down": ["KEY_H"],
+      "mouse_buttons_down": [],
+      "cursor": {
+        "x": 700,
+        "y": 700,
+        "reference_width": 1500,
+        "reference_height": 1500,
+      },
+    },
+    dt_ms=8_000,
+  )
+
+  parsed = parse_gui_action_tokens(target_ids, strict=True)
+
+  assert [step.dt_ms for step in parsed.steps] == [3_000, 3_000, 2_000]
+  assert [step.key_down_ids for step in parsed.steps] == [(7,), (7,), ()]
 
 
 def test_input_state_target_action_token_ids_splits_large_wheel_delta_and_preserves_held_state():

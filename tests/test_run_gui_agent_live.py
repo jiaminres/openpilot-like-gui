@@ -2,8 +2,8 @@
 
 import pytest
 
-import scripts.run_gui_agent_live as live
 from guipilot.deployment import EVAL_REPORT_SCHEMA
+from guipilot.inference import cli as live
 from guipilot.inference.runtime_models import RuntimeModelHandle, ScriptedRuntimeModel
 
 

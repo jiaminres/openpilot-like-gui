@@ -1,6 +1,6 @@
 ﻿import json
 
-import scripts.decode_gui_action_logits as decode_script
+from guipilot.actions import decode_cli as decode_script
 
 
 def test_decode_gui_action_logits_script_offsets_json(tmp_path, capsys):

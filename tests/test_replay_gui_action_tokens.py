@@ -2,7 +2,7 @@
 
 import pytest
 
-import scripts.replay_gui_action_tokens as replay
+from guipilot.actions import replay_cli as replay
 
 
 def test_replay_gui_action_tokens_from_offsets_json(capsys):

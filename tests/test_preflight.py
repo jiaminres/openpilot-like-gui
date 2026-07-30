@@ -1,35 +1,35 @@
 import json
 
-import scripts.preflight as preflight
+from guipilot.training import preflight
 
 
-def test_preflight_quick_fails_outside_project_venv(monkeypatch, tmp_path, capsys):
+def test_preflight_quick_fails_outside_virtual_environment(monkeypatch, tmp_path, capsys):
   model_path = _write_required_model_files(tmp_path / "model")
   _patch_cuda_available(monkeypatch)
-  monkeypatch.setattr(preflight, "ROOT", tmp_path)
-  monkeypatch.setattr(preflight.sys, "executable", str(tmp_path / "external" / "python.exe"))
+  monkeypatch.setattr(preflight.sys, "prefix", str(tmp_path / "python"))
+  monkeypatch.setattr(preflight.sys, "base_prefix", str(tmp_path / "python"))
 
   result = preflight.main(["--model-path", str(model_path), "--skip-model-checks"])
 
   output = capsys.readouterr().out
   assert result == 1
-  assert "project_local_venv: fail" in output
+  assert "virtual_environment: fail" in output
   assert "model_deep_checks: ok skipped=True" in output
   assert "overall: fail" in output
 
 
-def test_preflight_quick_json_passes_inside_project_venv(monkeypatch, tmp_path, capsys):
+def test_preflight_quick_json_passes_inside_virtual_environment(monkeypatch, tmp_path, capsys):
   model_path = _write_required_model_files(tmp_path / "model")
   _patch_cuda_available(monkeypatch)
-  monkeypatch.setattr(preflight, "ROOT", tmp_path)
-  monkeypatch.setattr(preflight.sys, "executable", str(tmp_path / ".venv" / "Scripts" / "python.exe"))
+  monkeypatch.setattr(preflight.sys, "prefix", str(tmp_path / ".venv"))
+  monkeypatch.setattr(preflight.sys, "base_prefix", str(tmp_path / "python"))
 
   result = preflight.main(["--model-path", str(model_path), "--skip-model-checks", "--json"])
 
   report = json.loads(capsys.readouterr().out)
   assert result == 0
   assert report["ok"] is True
-  assert report["checks"]["project_local_venv"]["ok"] is True
+  assert report["checks"]["virtual_environment"]["ok"] is True
   assert report["checks"]["torch_cuda"]["ok"] is True
   assert report["checks"]["cuda_free_vram"]["free_gb"] == 24.0
   assert report["checks"]["qwen_linear_attention_fast_path"]["required"] is False
@@ -42,8 +42,8 @@ def test_preflight_can_require_fast_linear_attention(monkeypatch, tmp_path, caps
 
   model_path = _write_required_model_files(tmp_path / "model")
   _patch_cuda_available(monkeypatch)
-  monkeypatch.setattr(preflight, "ROOT", tmp_path)
-  monkeypatch.setattr(preflight.sys, "executable", str(tmp_path / ".venv" / "Scripts" / "python.exe"))
+  monkeypatch.setattr(preflight.sys, "prefix", str(tmp_path / ".venv"))
+  monkeypatch.setattr(preflight.sys, "base_prefix", str(tmp_path / "python"))
   monkeypatch.setattr(hf_utils, "is_flash_linear_attention_available", lambda: False)
   monkeypatch.setattr(hf_utils, "is_causal_conv1d_available", lambda: True)
 

@@ -7,6 +7,7 @@ import pytest
 from PIL import Image
 
 from guipilot.capture import (
+  RECORDING_CAPTURE_MODE_INPUT_EVENTS,
   RECORDING_CURSOR_COORDINATE,
   GuiInputSnapshot,
   RecordingSessionWriter,
@@ -55,6 +56,22 @@ def test_recording_session_writer_advances_metadata_version_with_stalled_clock(t
 
     assert initialized_at > created_at
     assert task_updated_at > initialized_at
+
+
+def test_recording_session_writer_saves_input_event_capture_mode_without_interval(tmp_path):
+  output_dir = tmp_path / "session"
+
+  with RecordingSessionWriter(
+    output_dir,
+    capture_mode=RECORDING_CAPTURE_MODE_INPUT_EVENTS,
+    interval_ms=None,
+    overwrite=True,
+  ):
+    pass
+
+  recorder_payload = load_recording_session(output_dir)["session"]["recorder"]
+  assert recorder_payload["capture_mode"] == RECORDING_CAPTURE_MODE_INPUT_EVENTS
+  assert "interval_ms" not in recorder_payload
 
 
 @pytest.mark.parametrize(

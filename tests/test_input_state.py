@@ -177,8 +177,69 @@ def test_raw_input_poller_preserves_fast_mouse_press_and_release_edges():
 
   assert pressed.mouse_buttons_down == ("MOUSE_LEFT",)
   assert (pressed.cursor_x, pressed.cursor_y) == (17, 29)
+  assert pressed.capture_reason == "mouse_press"
   assert released.mouse_buttons_down == ()
   assert (released.cursor_x, released.cursor_y) == (31, 41)
+  assert released.capture_reason == "mouse_release"
+
+
+def test_raw_input_poller_coalesces_pending_drag_motion_to_latest_cursor():
+  # 拖拽移动包可能远快于截图；尚未消费的连续移动只保留最新端点，但 release 仍单独排队。
+  poller = input_state_module.WindowsRawInputStatePoller.__new__(
+    input_state_module.WindowsRawInputStatePoller
+  )
+  poller.cursor_backend = FakeInputBackend(keys_down=set(), cursor=(10, 10))
+  poller.key_by_vk = {}
+  poller.keys_down = set()
+  poller.mouse_buttons_down = {"MOUSE_LEFT"}
+  poller.wheel_raw_delta_x = 0
+  poller.wheel_raw_delta_y = 0
+  poller.pending_state_events = input_state_module.deque()
+  poller.event_count = 0
+  poller.keyboard_event_count = 0
+  poller.mouse_event_count = 0
+  poller._error = None
+  poller._lock = threading.Lock()
+
+  poller.cursor_backend.cursor = (20, 25)
+  poller._on_raw_mouse(dx=10, dy=15, button_flags=0, button_data=0)
+  poller.cursor_backend.cursor = (40, 45)
+  poller._on_raw_mouse(dx=20, dy=20, button_flags=0, button_data=0)
+
+  assert len(poller.pending_state_events) == 1
+
+  dragged = poller.snapshot()
+  assert dragged.capture_reason == "mouse_drag"
+  assert dragged.mouse_buttons_down == ("MOUSE_LEFT",)
+  assert (dragged.cursor_x, dragged.cursor_y) == (40, 45)
+
+
+def test_raw_input_snapshot_uses_event_arrival_timestamp(monkeypatch):
+  poller = input_state_module.WindowsRawInputStatePoller.__new__(
+    input_state_module.WindowsRawInputStatePoller
+  )
+  poller.cursor_backend = FakeInputBackend(keys_down=set(), cursor=(17, 29))
+  poller.key_by_vk = {}
+  poller.keys_down = set()
+  poller.mouse_buttons_down = set()
+  poller.wheel_raw_delta_x = 0
+  poller.wheel_raw_delta_y = 0
+  poller.pending_state_events = input_state_module.deque()
+  poller.event_count = 0
+  poller.keyboard_event_count = 0
+  poller.mouse_event_count = 0
+  poller._error = None
+  poller._lock = threading.Lock()
+
+  monkeypatch.setattr(input_state_module.time, "perf_counter", lambda: 12.345)
+  poller._on_raw_mouse(
+    dx=0,
+    dy=0,
+    button_flags=input_state_module._RI_MOUSE_LEFT_BUTTON_DOWN,
+    button_data=0,
+  )
+
+  assert poller.snapshot().timestamp_s == 12.345
 
 
 def test_raw_input_poller_keeps_canonical_modifier_pressed_until_both_physical_keys_release():

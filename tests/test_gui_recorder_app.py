@@ -8,8 +8,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-import scripts.gui_recorder_app as app
 from guipilot.capture import GuiInputSnapshot, RecordingSessionWriter, load_recording_session
+from guipilot.recorder import app
 
 
 def test_desktop_review_state_loads_session_stats(tmp_path):
@@ -431,7 +431,6 @@ def test_build_launch_config_from_values_uses_production_values(tmp_path):
     {
       "output_dir": str(tmp_path / "session"),
       "max_steps": "",
-      "interval_ms": "130",
       "input_poll_ms": "5",
       "control_file": str(tmp_path / "session" / "recorder_control.json"),
       "task": "  进图刷怪  ",
@@ -441,7 +440,6 @@ def test_build_launch_config_from_values_uses_production_values(tmp_path):
 
   assert config.output_dir == tmp_path / "session"
   assert config.max_steps is None
-  assert config.interval_ms == 130
   assert config.input_poll_ms == 5
   assert config.control_file == tmp_path / "session" / "recorder_control.json"
   assert config.task == "进图刷怪"
@@ -453,7 +451,6 @@ def test_build_launch_config_from_values_uses_production_values(tmp_path):
   (
     ({"output_dir": ""}, "output directory"),
     ({"max_steps": "0"}, "max steps"),
-    ({"interval_ms": "0"}, "interval-ms"),
     ({"input_poll_ms": "0"}, "input-poll-ms"),
     ({"overwrite": "false"}, "overwrite must be a boolean"),
   ),
@@ -462,7 +459,6 @@ def test_build_launch_config_rejects_invalid_values_before_starting_process(tmp_
   values = {
     "output_dir": str(tmp_path / "session"),
     "max_steps": "",
-    "interval_ms": "130",
     "input_poll_ms": "5",
     "control_file": "",
     "task": "",
@@ -478,7 +474,6 @@ def test_build_record_session_argv_uses_only_production_recording_parameters(tmp
   config = app.RecorderLaunchConfig(
     output_dir=tmp_path / "session",
     max_steps=7,
-    interval_ms=130,
     input_poll_ms=5,
     control_file=tmp_path / "session" / "recorder_control.json",
     task="进图刷怪",
@@ -491,7 +486,7 @@ def test_build_record_session_argv_uses_only_production_recording_parameters(tmp
     python_executable="python",
   )
 
-  assert argv[:2] == ["python", str(app.RECORD_SESSION)]
+  assert argv[:3] == ["python", "-m", app.RECORD_SESSION_MODULE]
   assert _arg_value(argv, "--max-steps") == "7"
   assert _arg_value(argv, "--viewport-left") == "11"
   assert _arg_value(argv, "--viewport-top") == "22"
@@ -503,6 +498,7 @@ def test_build_record_session_argv_uses_only_production_recording_parameters(tmp
   assert _arg_value(argv, "--control-generation") == config.control_generation
   assert _arg_value(argv, "--png-compression-level") == "0"
   assert _arg_value(argv, "--task") == "进图刷怪"
+  assert "--interval-ms" not in argv
   assert "--overwrite" in argv
   assert "--source" not in argv
   assert "--input" not in argv
@@ -518,6 +514,60 @@ def test_build_record_session_argv_rejects_invalid_viewport(tmp_path):
       {"left": 0, "top": 0, "width": 0, "height": 100},
       python_executable="python",
     )
+
+
+def test_clamp_desktop_rectangle_preserves_size_on_negative_coordinate_desktop():
+  # 左侧副屏会产生负坐标；夹紧时应整体平移，不能把 800x600 选区压窄。
+  rectangle = app.clamp_desktop_rectangle(
+    (-2100, -100, -1300, 500),
+    (-1920, 0, 1920, 1080),
+  )
+
+  assert rectangle == (-1920, 0, -1120, 600)
+
+
+def test_snap_desktop_rectangle_edges_aligns_corner_to_window():
+  # 东南角接近目标窗口左上角时，横纵边应在同一次拖拽中分别吸附。
+  rectangle, guide_x, guide_y = app.snap_desktop_rectangle_edges(
+    (100, 100, 492, 394),
+    "se",
+    ((500, 400, 900, 800),),
+    threshold=12,
+  )
+
+  assert rectangle == (100, 100, 500, 400)
+  assert guide_x == (500,)
+  assert guide_y == (400,)
+
+
+def test_snap_desktop_rectangle_ignores_non_overlapping_window_edge():
+  # 目标窗口与当前选区在垂直方向完全分离，不能仅因 X 坐标接近就发生吸附。
+  rectangle, guide_x, guide_y = app.snap_desktop_rectangle_edges(
+    (100, 100, 492, 300),
+    "e",
+    ((500, 800, 900, 1000),),
+    threshold=12,
+  )
+
+  assert rectangle == (100, 100, 492, 300)
+  assert guide_x == ()
+  assert guide_y == ()
+
+
+def test_snap_moved_desktop_rectangle_preserves_dimensions_and_stays_in_bounds():
+  # 整体移动吸附时只允许平移，不能改变已确认的捕获尺寸。
+  rectangle, guide_x, guide_y = app.snap_moved_desktop_rectangle(
+    (608, 308, 1008, 608),
+    ((100, 100, 600, 300),),
+    (0, 0, 1920, 1080),
+    threshold=12,
+  )
+
+  assert rectangle == (600, 300, 1000, 600)
+  assert rectangle[2] - rectangle[0] == 400
+  assert rectangle[3] - rectangle[1] == 300
+  assert guide_x == (600,)
+  assert guide_y == (300,)
 
 
 @pytest.mark.parametrize(
@@ -539,7 +589,6 @@ def test_build_record_session_argv_rejects_lossy_viewport_coercion(tmp_path, vie
   ("updates", "message"),
   (
     ({"max_steps": True}, "max steps must be an integer"),
-    ({"interval_ms": 130.5}, "interval-ms must be an integer"),
     ({"input_poll_ms": "5"}, "input-poll-ms must be an integer"),
     ({"png_compression_level": False}, "png-compression-level must be an integer"),
     ({"task": None}, "task must be a string"),
@@ -994,6 +1043,7 @@ def test_build_production_training_command_uses_production_qwen_path(tmp_path):
   )
 
   assert metrics_path == tmp_path / "train" / "qwen-production-session-metrics.jsonl"
+  assert argv[:3] == [app.sys.executable, "-m", app.TRAINING_MODULE]
   assert "--continuous-cache-block-size-tokens" in argv
   assert argv[argv.index("--continuous-cache-block-size-tokens") + 1] == "128"
   assert "--max-resident-parameter-gb" in argv

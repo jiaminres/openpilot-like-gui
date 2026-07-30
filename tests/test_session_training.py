@@ -4,7 +4,12 @@ from dataclasses import fields
 import numpy as np
 
 import guipilot.data.session_training as session_training_mod
-from guipilot.capture import GuiInputSnapshot, RecordingSessionWriter, load_recording_session
+from guipilot.capture import (
+  RECORDING_CAPTURE_MODE_INPUT_EVENTS,
+  GuiInputSnapshot,
+  RecordingSessionWriter,
+  load_recording_session,
+)
 from guipilot.actions.parser import parse_gui_action_tokens
 from guipilot.data import (
   QWEN_IM_END_TOKEN_ID,
@@ -689,6 +694,62 @@ def test_session_training_aggregates_dt_and_relative_mouse_displacement(tmp_path
   )
   assert parsed.steps[0].dx_bin == expected_dx
   assert parsed.steps[0].dy_bin == expected_dy
+
+
+def test_session_training_preserves_long_event_driven_key_hold_duration(tmp_path):
+  session_dir = tmp_path / "session"
+  frame = np.zeros((8, 16, 3), dtype=np.uint8)
+
+  with RecordingSessionWriter(
+    session_dir,
+    capture_mode=RECORDING_CAPTURE_MODE_INPUT_EVENTS,
+    interval_ms=None,
+    capture_width=16,
+    capture_height=8,
+    overwrite=True,
+  ) as writer:
+    writer.start_task("long hold")
+    writer.write_step(
+      frame,
+      input_snapshot=GuiInputSnapshot(
+        timestamp_s=0.0,
+        cursor_x=0,
+        cursor_y=0,
+      ),
+      timestamp_ms=0,
+    )
+    writer.write_step(
+      frame,
+      input_snapshot=GuiInputSnapshot(
+        timestamp_s=0.01,
+        cursor_x=0,
+        cursor_y=0,
+        keys_down=("KEY_H",),
+      ),
+      timestamp_ms=10,
+    )
+    writer.write_step(
+      frame,
+      input_snapshot=GuiInputSnapshot(
+        timestamp_s=8.01,
+        cursor_x=0,
+        cursor_y=0,
+      ),
+      timestamp_ms=8_010,
+    )
+    writer.finish_task(status="achieved")
+
+  turns, _boundaries = load_turns((session_dir,))
+
+  assert [turn.dt_ms for turn in turns] == [10, 8_000]
+  assert [turn.supervision_reason for turn in turns] == [
+    "key_press+task_boundary",
+    "key_release",
+  ]
+
+  release_steps = parse_gui_action_tokens(turns[1].action_token_ids).steps
+  assert [step.dt_ms for step in release_steps] == [3_000, 3_000, 2_000]
+  assert [step.key_down_ids for step in release_steps] == [(7,), (7,), ()]
 
 
 def test_session_training_truncation_keeps_far_key_history_before_recent_non_key():

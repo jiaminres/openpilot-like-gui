@@ -5,737 +5,821 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from guipilot.capture import GuiInputSnapshot, RecordingSessionWriter, iter_recording_steps, load_recording_session
+from guipilot.capture import (
+    GuiInputSnapshot,
+    RecordingSessionWriter,
+    iter_recording_steps,
+    load_recording_session,
+)
 from guipilot.recorder import record_session as recorder
 
 
 def test_record_session_run_with_fake_dependencies_writes_raw_timeline(tmp_path):
-  output_dir = tmp_path / "session"
+    output_dir = tmp_path / "session"
 
-  payload = recorder.run_recording_session(
-    _args(output_dir, max_steps=3, task="进图杀怪", overwrite=True),
-    frame_source=FakeFrameSource(width=16, height=8),
-    input_poller=SequenceInputPoller(
-      [
-        GuiInputSnapshot(timestamp_s=0.00, cursor_x=10, cursor_y=20),
-        GuiInputSnapshot(timestamp_s=0.05, cursor_x=12, cursor_y=22, keys_down=("KEY_A",)),
-        GuiInputSnapshot(timestamp_s=0.10, cursor_x=18, cursor_y=28, mouse_buttons_down=("left",)),
-        GuiInputSnapshot(timestamp_s=0.15, cursor_x=20, cursor_y=30),
-      ]
-    ),
-    realtime=False,
-  )
+    payload = recorder.run_recording_session(
+        _args(output_dir, task="进图杀怪", overwrite=True),
+        frame_source=FakeFrameSource(width=16, height=8),
+        input_poller=SequenceInputPoller(
+            [
+                GuiInputSnapshot(timestamp_s=0.00, cursor_x=10, cursor_y=20),
+                GuiInputSnapshot(
+                    timestamp_s=0.05, cursor_x=12, cursor_y=22, keys_down=("KEY_A",)
+                ),
+                GuiInputSnapshot(
+                    timestamp_s=0.10,
+                    cursor_x=18,
+                    cursor_y=28,
+                    mouse_buttons_down=("left",),
+                ),
+            ]
+        ),
+        realtime=False,
+    )
 
-  session = load_recording_session(output_dir)
-  steps = tuple(iter_recording_steps(output_dir))
+    session = load_recording_session(output_dir)
+    steps = tuple(iter_recording_steps(output_dir))
 
-  assert payload["ok"] is True
-  assert payload["source"] == "screen"
-  assert payload["input"] == "windows"
-  assert payload["step_count"] == 3
-  assert payload["frame_count"] == 3
-  assert payload["thumbnail_count"] == 0
-  assert payload["task_segments"][0]["user_instruction"] == "进图杀怪"
-  assert payload["task_segments"][0]["status"] == "achieved"
-  assert session["session"]["recorder"]["frame_storage"]["format"] == "png"
-  assert session["session"]["recorder"]["frame_storage"]["compression_level"] == 0
-  assert session["session"]["recorder"]["thumbnail_enabled"] is False
-  assert session["session"]["recorder"]["capture_mode"] == "input_events"
-  assert "interval_ms" not in session["session"]["recorder"]
-  assert [step["timestamp_ms"] for step in steps] == [0, 50, 100]
-  assert steps[0]["input_state"]["keys_down"] == []
-  assert steps[1]["input_state"]["keys_down"] == ["KEY_A"]
-  assert steps[2]["input_state"]["mouse_buttons_down"] == ["MOUSE_LEFT"]
-  assert steps[0]["input_observation"]["strategy"] == "initial_snapshot"
-  assert steps[1]["input_observation"]["strategy"] == "input_event"
-  assert steps[1]["input_observation"]["source_step"] == 0
-  assert steps[1]["input_observation"]["latency_ms"] == 50
-  assert steps[0]["input_state"]["cursor"]["coordinate"] == "recording_viewport_normalized"
-  assert steps[0]["input_state"]["cursor"]["reference_width"] == 1500
-  assert steps[0]["input_state"]["cursor"]["reference_height"] == 1500
-  assert (output_dir / "frames" / "frame_000000.png").exists()
-  assert (output_dir / "steps.jsonl").exists()
+    assert payload["ok"] is True
+    assert payload["source"] == "screen"
+    assert payload["input"] == "windows"
+    assert payload["step_count"] == 3
+    assert payload["frame_count"] == 3
+    assert payload["thumbnail_count"] == 0
+    assert payload["task_segments"][0]["user_instruction"] == "进图杀怪"
+    assert payload["task_segments"][0]["status"] == "achieved"
+    assert session["session"]["recorder"]["frame_storage"]["format"] == "png"
+    assert session["session"]["recorder"]["frame_storage"]["compression_level"] == 0
+    assert session["session"]["recorder"]["thumbnail_enabled"] is False
+    assert session["session"]["recorder"]["capture_mode"] == "input_events"
+    assert "interval_ms" not in session["session"]["recorder"]
+    assert [step["timestamp_ms"] for step in steps] == [0, 50, 100]
+    assert steps[0]["input_state"]["keys_down"] == []
+    assert steps[1]["input_state"]["keys_down"] == ["KEY_A"]
+    assert steps[2]["input_state"]["mouse_buttons_down"] == ["MOUSE_LEFT"]
+    assert steps[0]["input_observation"]["strategy"] == "initial_snapshot"
+    assert steps[1]["input_observation"]["strategy"] == "input_event"
+    assert steps[1]["input_observation"]["source_step"] == 0
+    assert steps[1]["input_observation"]["latency_ms"] == 50
+    assert (
+        steps[0]["input_state"]["cursor"]["coordinate"]
+        == "recording_viewport_normalized"
+    )
+    assert steps[0]["input_state"]["cursor"]["reference_width"] == 1500
+    assert steps[0]["input_state"]["cursor"]["reference_height"] == 1500
+    assert (output_dir / "frames" / "frame_000000.png").exists()
+    assert (output_dir / "steps.jsonl").exists()
 
 
 def test_record_session_uses_actual_input_event_timestamps(tmp_path):
-  output_dir = tmp_path / "session"
+    output_dir = tmp_path / "session"
 
-  payload = recorder.run_recording_session(
-    _args(output_dir, max_steps=2, overwrite=True),
-    frame_source=FakeFrameSource(width=16, height=8),
-    input_poller=SequenceInputPoller(
-      [
-        GuiInputSnapshot(timestamp_s=0.00, cursor_x=0, cursor_y=0),
-        GuiInputSnapshot(timestamp_s=0.13, cursor_x=1, cursor_y=1),
-        GuiInputSnapshot(timestamp_s=0.26, cursor_x=2, cursor_y=2),
-      ]
-    ),
-    realtime=False,
-  )
+    payload = recorder.run_recording_session(
+        _args(output_dir, overwrite=True),
+        frame_source=FakeFrameSource(width=16, height=8),
+        input_poller=SequenceInputPoller(
+            [
+                GuiInputSnapshot(timestamp_s=0.00, cursor_x=0, cursor_y=0),
+                GuiInputSnapshot(timestamp_s=0.13, cursor_x=1, cursor_y=1),
+            ]
+        ),
+        realtime=False,
+    )
 
-  steps = tuple(iter_recording_steps(output_dir))
-  assert [step["timestamp_ms"] for step in steps] == [0, 130]
-  assert payload["recording_metrics"]["dt_max_ms"] == 130
+    steps = tuple(iter_recording_steps(output_dir))
+    assert [step["timestamp_ms"] for step in steps] == [0, 130]
+    assert payload["recording_metrics"]["dt_max_ms"] == 130
 
 
 def test_record_session_long_key_hold_writes_only_press_and_release_frames(tmp_path):
-  output_dir = tmp_path / "session"
+    output_dir = tmp_path / "session"
 
-  recorder.run_recording_session(
-    _args(output_dir, max_steps=3, overwrite=True),
-    frame_source=FakeFrameSource(width=16, height=8),
-    input_poller=SequenceInputPoller(
-      [
-        GuiInputSnapshot(timestamp_s=0.00, cursor_x=0, cursor_y=0),
-        GuiInputSnapshot(
-          timestamp_s=0.01,
-          cursor_x=0,
-          cursor_y=0,
-          keys_down=("KEY_A",),
-          capture_reason="key_press",
+    recorder.run_recording_session(
+        _args(output_dir, overwrite=True),
+        frame_source=FakeFrameSource(width=16, height=8),
+        input_poller=SequenceInputPoller(
+            [
+                GuiInputSnapshot(timestamp_s=0.00, cursor_x=0, cursor_y=0),
+                GuiInputSnapshot(
+                    timestamp_s=0.01,
+                    cursor_x=0,
+                    cursor_y=0,
+                    keys_down=("KEY_A",),
+                    capture_reason="key_press",
+                ),
+                GuiInputSnapshot(
+                    timestamp_s=8.01,
+                    cursor_x=0,
+                    cursor_y=0,
+                    capture_reason="key_release",
+                ),
+            ]
         ),
-        GuiInputSnapshot(
-          timestamp_s=8.01,
-          cursor_x=0,
-          cursor_y=0,
-          capture_reason="key_release",
-        ),
-      ]
-    ),
-    realtime=False,
-  )
+        realtime=False,
+    )
 
-  steps = tuple(iter_recording_steps(output_dir))
-  assert [step["timestamp_ms"] for step in steps] == [0, 10, 8_010]
-  assert [step["dt_ms"] for step in steps] == [0, 10, 8_000]
-  assert [step["input_state"]["keys_down"] for step in steps] == [
-    [],
-    ["KEY_A"],
-    [],
-  ]
+    steps = tuple(iter_recording_steps(output_dir))
+    assert [step["timestamp_ms"] for step in steps] == [0, 10, 8_010]
+    assert [step["dt_ms"] for step in steps] == [0, 10, 8_000]
+    assert [step["input_state"]["keys_down"] for step in steps] == [
+        [],
+        ["KEY_A"],
+        [],
+    ]
 
 
 def test_record_session_resume_compares_normalized_task_text(tmp_path):
-  # session 元数据保存的是去空白任务；续录也必须用同一规范值比较，不能误报任务冲突。
-  output_dir = tmp_path / "session"
-  with RecordingSessionWriter(output_dir, interval_ms=130, source="screen") as writer:
-    writer.start_task("进图杀怪")
+    # session 元数据保存的是去空白任务；续录也必须用同一规范值比较，不能误报任务冲突。
+    output_dir = tmp_path / "session"
+    with RecordingSessionWriter(output_dir, interval_ms=130, source="screen") as writer:
+        writer.start_task("进图杀怪")
 
-  payload = recorder.run_recording_session(
-    _args(output_dir, max_steps=1, task="  进图杀怪  "),
-    frame_source=FakeFrameSource(width=16, height=8),
-    input_poller=SequenceInputPoller(
-      [GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0)]
-    ),
-    realtime=False,
-  )
+    payload = recorder.run_recording_session(
+        _args(output_dir, task="  进图杀怪  "),
+        frame_source=FakeFrameSource(width=16, height=8),
+        input_poller=SequenceInputPoller(
+            [GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0)]
+        ),
+        realtime=False,
+    )
 
-  assert payload["task_segments"] == [
-    {
-      "task_id": "task_000001",
-      "start_step": 0,
-      "end_step": 1,
-      "user_instruction": "进图杀怪",
-      "status": "achieved",
-      "color": "",
-      "notes": "",
-    }
-  ]
-  recorder_payload = load_recording_session(output_dir)["session"]["recorder"]
-  assert recorder_payload["capture_mode"] == "input_events"
-  assert recorder_payload["legacy_fixed_interval_ms"] == 130
-  assert recorder_payload["input_event_mode_start_step"] == 0
+    assert payload["task_segments"] == [
+        {
+            "task_id": "task_000001",
+            "start_step": 0,
+            "end_step": 1,
+            "user_instruction": "进图杀怪",
+            "status": "achieved",
+            "color": "",
+            "notes": "",
+        }
+    ]
+    recorder_payload = load_recording_session(output_dir)["session"]["recorder"]
+    assert recorder_payload["capture_mode"] == "input_events"
+    assert recorder_payload["legacy_fixed_interval_ms"] == 130
+    assert recorder_payload["input_event_mode_start_step"] == 0
 
 
 def test_record_session_requires_explicit_task_when_resuming_active_segment(tmp_path):
-  # 崩溃遗留 active task 时，空任务续录不能把新帧静默归入旧任务区间。
-  output_dir = tmp_path / "session"
-  with RecordingSessionWriter(output_dir, interval_ms=130, source="screen") as writer:
-    writer.start_task("进图杀怪")
+    # 崩溃遗留 active task 时，空任务续录不能把新帧静默归入旧任务区间。
+    output_dir = tmp_path / "session"
+    with RecordingSessionWriter(output_dir, interval_ms=130, source="screen") as writer:
+        writer.start_task("进图杀怪")
 
-  with pytest.raises(ValueError, match="provide the same --task"):
-    recorder.run_recording_session(
-      _args(output_dir, max_steps=1, task=""),
-      frame_source=FakeFrameSource(width=16, height=8),
-      input_poller=SequenceInputPoller(
-        [GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0)]
-      ),
-      realtime=False,
-    )
+    with pytest.raises(ValueError, match="provide the same --task"):
+        recorder.run_recording_session(
+            _args(output_dir, task=""),
+            frame_source=FakeFrameSource(width=16, height=8),
+            input_poller=SequenceInputPoller(
+                [GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0)]
+            ),
+            realtime=False,
+        )
 
-  assert tuple(iter_recording_steps(output_dir)) == ()
+    assert tuple(iter_recording_steps(output_dir)) == ()
 
 
 def test_record_session_viewport_aliases_define_normalized_coordinate_space(tmp_path):
-  output_dir = tmp_path / "session"
+    output_dir = tmp_path / "session"
 
-  payload = recorder.run_recording_session(
-    _args(output_dir, max_steps=1, left=10, top=20, capture_width=16, capture_height=8, overwrite=True),
-    frame_source=FakeFrameSource(width=16, height=8),
-    input_poller=SequenceInputPoller([GuiInputSnapshot(timestamp_s=0.0, cursor_x=10, cursor_y=20)]),
-    realtime=False,
-  )
+    payload = recorder.run_recording_session(
+        _args(
+            output_dir,
+            left=10,
+            top=20,
+            capture_width=16,
+            capture_height=8,
+            overwrite=True,
+        ),
+        frame_source=FakeFrameSource(width=16, height=8),
+        input_poller=SequenceInputPoller(
+            [GuiInputSnapshot(timestamp_s=0.0, cursor_x=10, cursor_y=20)]
+        ),
+        realtime=False,
+    )
 
-  session = load_recording_session(output_dir)
-  steps = tuple(iter_recording_steps(output_dir))
-  assert payload["ok"] is True
-  assert session["session"]["capture"]["recording_viewport"] == {
-    "left": 10,
-    "top": 20,
-    "width": 16,
-    "height": 8,
-    "origin": "top_left",
-    "resizable": True,
-  }
-  assert session["session"]["capture"]["coordinate_space"]["reference_width"] == 1500
-  assert steps[0]["input_state"]["cursor"] == {
-    "mode": "absolute_pointer",
-    "x": 0,
-    "y": 0,
-    "coordinate": "recording_viewport_normalized",
-    "reference_width": 1500,
-    "reference_height": 1500,
-  }
+    session = load_recording_session(output_dir)
+    steps = tuple(iter_recording_steps(output_dir))
+    assert payload["ok"] is True
+    assert session["session"]["capture"]["recording_viewport"] == {
+        "left": 10,
+        "top": 20,
+        "width": 16,
+        "height": 8,
+        "origin": "top_left",
+        "resizable": True,
+    }
+    assert session["session"]["capture"]["coordinate_space"]["reference_width"] == 1500
+    assert steps[0]["input_state"]["cursor"] == {
+        "mode": "absolute_pointer",
+        "x": 0,
+        "y": 0,
+        "coordinate": "recording_viewport_normalized",
+        "reference_width": 1500,
+        "reference_height": 1500,
+    }
 
 
 def test_record_session_append_continues_timestamp_without_process_gap(tmp_path):
-  output_dir = tmp_path / "session"
+    output_dir = tmp_path / "session"
 
-  recorder.run_recording_session(
-    _args(output_dir, max_steps=2, overwrite=True),
-    frame_source=FakeFrameSource(width=16, height=8),
-    input_poller=SequenceInputPoller(
-      [
-        GuiInputSnapshot(timestamp_s=0.00, cursor_x=0, cursor_y=0),
-        GuiInputSnapshot(timestamp_s=0.13, cursor_x=1, cursor_y=1),
-        GuiInputSnapshot(timestamp_s=0.26, cursor_x=2, cursor_y=2),
-      ]
-    ),
-    realtime=False,
-  )
-  recorder.run_recording_session(
-    _args(output_dir, max_steps=2, overwrite=False),
-    frame_source=FakeFrameSource(width=16, height=8),
-    input_poller=SequenceInputPoller(
-      [
-        GuiInputSnapshot(timestamp_s=0.00, cursor_x=3, cursor_y=3),
-        GuiInputSnapshot(timestamp_s=0.13, cursor_x=4, cursor_y=4),
-        GuiInputSnapshot(timestamp_s=0.26, cursor_x=5, cursor_y=5),
-      ]
-    ),
-    realtime=False,
-  )
+    recorder.run_recording_session(
+        _args(output_dir, overwrite=True),
+        frame_source=FakeFrameSource(width=16, height=8),
+        input_poller=SequenceInputPoller(
+            [
+                GuiInputSnapshot(timestamp_s=0.00, cursor_x=0, cursor_y=0),
+                GuiInputSnapshot(timestamp_s=0.13, cursor_x=1, cursor_y=1),
+            ]
+        ),
+        realtime=False,
+    )
+    recorder.run_recording_session(
+        _args(output_dir, overwrite=False),
+        frame_source=FakeFrameSource(width=16, height=8),
+        input_poller=SequenceInputPoller(
+            [
+                GuiInputSnapshot(timestamp_s=0.00, cursor_x=3, cursor_y=3),
+                GuiInputSnapshot(timestamp_s=0.13, cursor_x=4, cursor_y=4),
+            ]
+        ),
+        realtime=False,
+    )
 
-  steps = tuple(iter_recording_steps(output_dir))
-  assert [step["step_index"] for step in steps] == [0, 1, 2, 3]
-  assert [step["timestamp_ms"] for step in steps] == [0, 130, 131, 261]
-  assert [step["dt_ms"] for step in steps] == [0, 130, 1, 130]
+    steps = tuple(iter_recording_steps(output_dir))
+    assert [step["step_index"] for step in steps] == [0, 1, 2, 3]
+    assert [step["timestamp_ms"] for step in steps] == [0, 130, 131, 261]
+    assert [step["dt_ms"] for step in steps] == [0, 130, 1, 130]
 
 
 def test_next_recording_timestamp_ms_resolves_millisecond_rounding_collisions():
-  # 首帧保留真实候选值；后续相同或倒退的取整结果至少前进 1ms。
-  assert recorder.next_recording_timestamp_ms(0, previous_timestamp_ms=None) == 0
-  assert recorder.next_recording_timestamp_ms(10, previous_timestamp_ms=10) == 11
-  assert recorder.next_recording_timestamp_ms(9, previous_timestamp_ms=10) == 11
-  assert recorder.next_recording_timestamp_ms(25, previous_timestamp_ms=10) == 25
+    # 首帧保留真实候选值；后续相同或倒退的取整结果至少前进 1ms。
+    assert recorder.next_recording_timestamp_ms(0, previous_timestamp_ms=None) == 0
+    assert recorder.next_recording_timestamp_ms(10, previous_timestamp_ms=10) == 11
+    assert recorder.next_recording_timestamp_ms(9, previous_timestamp_ms=10) == 11
+    assert recorder.next_recording_timestamp_ms(25, previous_timestamp_ms=10) == 25
 
 
 def test_record_session_closes_internally_created_input_poller(tmp_path, monkeypatch):
-  output_dir = tmp_path / "session"
-  poller = ClosableSequenceInputPoller(
-    [
-      GuiInputSnapshot(timestamp_s=0.00, cursor_x=0, cursor_y=0),
-      GuiInputSnapshot(timestamp_s=0.13, cursor_x=1, cursor_y=1),
-    ]
-  )
-  monkeypatch.setattr(recorder, "_default_input_poller", lambda: poller)
+    output_dir = tmp_path / "session"
+    poller = ClosableSequenceInputPoller(
+        [
+            GuiInputSnapshot(timestamp_s=0.00, cursor_x=0, cursor_y=0),
+        ]
+    )
+    monkeypatch.setattr(recorder, "_default_input_poller", lambda: poller)
 
-  recorder.run_recording_session(
-    _args(output_dir, max_steps=1, overwrite=True),
-    frame_source=FakeFrameSource(width=16, height=8),
-    realtime=False,
-  )
+    recorder.run_recording_session(
+        _args(output_dir, overwrite=True),
+        frame_source=FakeFrameSource(width=16, height=8),
+        realtime=False,
+    )
 
-  assert poller.closed is True
+    assert poller.closed is True
 
 
 def test_owned_input_poller_close_error_does_not_replace_recording_error():
-  class FailingClosePoller:
-    def close(self):
-      raise OSError("close failed")
+    class FailingClosePoller:
+        def close(self):
+            raise OSError("close failed")
 
-  with pytest.raises(ValueError, match="recording failed") as caught:
-    with recorder.owned_input_poller_lifetime(FailingClosePoller(), owned=True):
-      raise ValueError("recording failed")
+    with pytest.raises(ValueError, match="recording failed") as caught:
+        with recorder.owned_input_poller_lifetime(FailingClosePoller(), owned=True):
+            raise ValueError("recording failed")
 
-  assert any("input poller close also failed" in note for note in getattr(caught.value, "__notes__", ()))
+    assert any(
+        "input poller close also failed" in note
+        for note in getattr(caught.value, "__notes__", ())
+    )
 
 
-def test_recording_output_lock_rejects_a_second_writer_and_releases_kernel_lock(tmp_path):
-  # 同一 session 目录同时只能有一个录制进程，避免 PNG、JSONL 和 metadata 交叉写入。
-  output_dir = tmp_path / "session"
+def test_recording_output_lock_rejects_a_second_writer_and_releases_kernel_lock(
+    tmp_path,
+):
+    # 同一 session 目录同时只能有一个录制进程，避免 PNG、JSONL 和 metadata 交叉写入。
+    output_dir = tmp_path / "session"
 
-  with recorder.recording_output_lock(output_dir):
+    with recorder.recording_output_lock(output_dir):
+        assert (output_dir / "recording.lock").exists()
+        with pytest.raises(RuntimeError, match="already locked"):
+            with recorder.recording_output_lock(output_dir):
+                pass
+
+    # 锁文件可长期保留，真正所有权由随文件句柄自动释放的操作系统锁决定。
     assert (output_dir / "recording.lock").exists()
-    with pytest.raises(RuntimeError, match="already locked"):
-      with recorder.recording_output_lock(output_dir):
+
+    # 上一个上下文退出后，同一目录可以立即重新取得锁。
+    with recorder.recording_output_lock(output_dir):
         pass
-
-  # 锁文件可长期保留，真正所有权由随文件句柄自动释放的操作系统锁决定。
-  assert (output_dir / "recording.lock").exists()
-
-  # 上一个上下文退出后，同一目录可以立即重新取得锁。
-  with recorder.recording_output_lock(output_dir):
-    pass
 
 
 def test_recording_output_lock_reuses_unlocked_incomplete_lock_file(tmp_path):
-  # 崩溃残留空文件没有内核锁，下一次录制应直接复用，而不是永久阻塞该目录。
-  output_dir = tmp_path / "session"
-  output_dir.mkdir()
-  (output_dir / "recording.lock").write_text("", encoding="utf-8")
+    # 崩溃残留空文件没有内核锁，下一次录制应直接复用，而不是永久阻塞该目录。
+    output_dir = tmp_path / "session"
+    output_dir.mkdir()
+    (output_dir / "recording.lock").write_text("", encoding="utf-8")
 
-  with recorder.recording_output_lock(output_dir):
-    # Windows 会阻止第二个文件句柄读取已锁定字节；能够进入上下文本身已经证明残留空文件可复用。
-    pass
+    with recorder.recording_output_lock(output_dir):
+        # Windows 会阻止第二个文件句柄读取已锁定字节；能够进入上下文本身已经证明残留空文件可复用。
+        pass
 
-  # 锁释放后再读取诊断 payload，避免把 Windows 字节锁的共享读取限制误判成实现错误。
-  payload = json.loads((output_dir / "recording.lock").read_text(encoding="utf-8"))
-  assert payload["kind"] == "guipilot-production-recording"
+    # 锁释放后再读取诊断 payload，避免把 Windows 字节锁的共享读取限制误判成实现错误。
+    payload = json.loads((output_dir / "recording.lock").read_text(encoding="utf-8"))
+    assert payload["kind"] == "guipilot-production-recording"
 
-  assert (output_dir / "recording.lock").exists()
+    assert (output_dir / "recording.lock").exists()
 
 
-def test_record_session_preserves_loop_error_when_async_writer_close_also_fails(tmp_path, monkeypatch):
-  # 清理失败不能覆盖截图线程的原始异常，否则现场只剩次生错误。
-  class FailingAsyncWriter:
-    def __init__(self, _writer, **_kwargs):
-      pass
+def test_record_session_preserves_loop_error_when_async_writer_close_also_fails(
+    tmp_path, monkeypatch
+):
+    # 清理失败不能覆盖截图线程的原始异常，否则现场只剩次生错误。
+    class FailingAsyncWriter:
+        def __init__(self, _writer, **_kwargs):
+            pass
 
-    def start(self):
-      pass
+        def start(self):
+            pass
 
-    def close(self):
-      raise OSError("异步写入器关闭失败")
+        def close(self):
+            raise OSError("异步写入器关闭失败")
 
-  class FailingFrameSource:
-    def frame(self, step_index=0):
-      raise ValueError(f"截图失败：{step_index}")
+    class FailingFrameSource:
+        def frame(self, step_index=0):
+            raise ValueError(f"截图失败：{step_index}")
 
-  monkeypatch.setattr(recorder, "AsyncRecordingStepWriter", FailingAsyncWriter)
+    monkeypatch.setattr(recorder, "AsyncRecordingStepWriter", FailingAsyncWriter)
 
-  with pytest.raises(ValueError, match="截图失败") as exc_info:
-    recorder.run_recording_session(
-      _args(tmp_path / "session", max_steps=1, overwrite=True),
-      frame_source=FailingFrameSource(),
-      input_poller=SequenceInputPoller([GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0)]),
-      realtime=False,
+    with pytest.raises(ValueError, match="截图失败") as exc_info:
+        recorder.run_recording_session(
+            _args(tmp_path / "session", overwrite=True),
+            frame_source=FailingFrameSource(),
+            input_poller=SequenceInputPoller(
+                [GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0)]
+            ),
+            realtime=False,
+        )
+
+    assert any(
+        "异步写入器关闭失败" in note
+        for note in getattr(exc_info.value, "__notes__", ())
     )
-
-  assert any("异步写入器关闭失败" in note for note in getattr(exc_info.value, "__notes__", ()))
 
 
 def test_record_session_control_file_pause_is_control_event_not_input_change(tmp_path):
-  control_file = tmp_path / "control.json"
-  control_file.write_text('{"command":"pause"}', encoding="utf-8")
-  baseline = GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0)
-  poller = SequenceInputPoller(
-    [
-      GuiInputSnapshot(timestamp_s=0.001, cursor_x=5, cursor_y=6, keys_down=("KEY_A",)),
-    ]
-  )
-  args = SimpleNamespace(input_poll_ms=1, control_file=control_file)
+    control_file = tmp_path / "control.json"
+    control_file.write_text('{"command":"pause"}', encoding="utf-8")
+    baseline = GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0)
+    poller = SequenceInputPoller(
+        [
+            GuiInputSnapshot(
+                timestamp_s=0.001, cursor_x=5, cursor_y=6, keys_down=("KEY_A",)
+            ),
+        ]
+    )
+    args = SimpleNamespace(input_poll_ms=1, control_file=control_file)
 
-  snapshot, observation, control_action = recorder._sample_next_input_state(
-    poller,
-    baseline=baseline,
-    args=args,
-    frame_step=3,
-    frame_timestamp_ms=30,
-  )
+    snapshot, observation, control_action = recorder._sample_next_input_state(
+        poller,
+        baseline=baseline,
+        args=args,
+        frame_step=3,
+        frame_timestamp_ms=30,
+    )
 
-  assert snapshot == baseline
-  assert control_action == "pause"
-  assert observation["strategy"] == "control_pause_after_frame"
-  assert not control_file.exists()
+    assert snapshot == baseline
+    assert control_action == "pause"
+    assert observation["strategy"] == "control_pause_after_frame"
+    assert not control_file.exists()
 
 
-def test_record_session_control_file_finish_is_process_control_not_input_change(tmp_path):
-  control_file = tmp_path / "control.json"
-  control_file.write_text("finish", encoding="utf-8")
-  baseline = GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0)
-  poller = SequenceInputPoller([GuiInputSnapshot(timestamp_s=0.001, cursor_x=5, cursor_y=6)])
-  args = SimpleNamespace(input_poll_ms=1, control_file=control_file)
+def test_record_session_control_file_finish_is_process_control_not_input_change(
+    tmp_path,
+):
+    control_file = tmp_path / "control.json"
+    control_file.write_text("finish", encoding="utf-8")
+    baseline = GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0)
+    poller = SequenceInputPoller(
+        [GuiInputSnapshot(timestamp_s=0.001, cursor_x=5, cursor_y=6)]
+    )
+    args = SimpleNamespace(input_poll_ms=1, control_file=control_file)
 
-  snapshot, observation, control_action = recorder._sample_next_input_state(
-    poller,
-    baseline=baseline,
-    args=args,
-    frame_step=3,
-    frame_timestamp_ms=30,
-  )
+    snapshot, observation, control_action = recorder._sample_next_input_state(
+        poller,
+        baseline=baseline,
+        args=args,
+        frame_step=3,
+        frame_timestamp_ms=30,
+    )
 
-  assert snapshot == baseline
-  assert control_action == "finish"
-  assert observation["strategy"] == "control_finish_after_frame"
-  assert not control_file.exists()
+    assert snapshot == baseline
+    assert control_action == "finish"
+    assert observation["strategy"] == "control_finish_after_frame"
+    assert not control_file.exists()
 
 
 def test_record_session_consumes_queued_control_commands_in_filename_order(tmp_path):
-  control_file = tmp_path / "control.json"
-  pause_path = tmp_path / "control.json.00000000000000000001.a.command"
-  resume_path = tmp_path / "control.json.00000000000000000002.b.command"
-  pause_path.write_text('{"command":"pause"}', encoding="utf-8")
-  resume_path.write_text('{"command":"resume"}', encoding="utf-8")
+    control_file = tmp_path / "control.json"
+    pause_path = tmp_path / "control.json.00000000000000000001.a.command"
+    resume_path = tmp_path / "control.json.00000000000000000002.b.command"
+    pause_path.write_text('{"command":"pause"}', encoding="utf-8")
+    resume_path.write_text('{"command":"resume"}', encoding="utf-8")
 
-  assert recorder._consume_control_file_command(control_file, allowed={"pause", "finish"}) == "pause"
-  assert recorder._consume_control_file_command(control_file, allowed={"resume", "finish"}) == "resume"
-  assert not pause_path.exists()
-  assert not resume_path.exists()
-
-
-def test_record_session_control_command_survives_claim_cleanup_failure(tmp_path, monkeypatch):
-  control_file = tmp_path / "control.json"
-  command_path = tmp_path / "control.json.00000000000000000001.a.command"
-  command_path.write_text('{"command":"pause"}', encoding="utf-8")
-  original_unlink = Path.unlink
-
-  def fail_claim_cleanup(path: Path, *args, **kwargs) -> None:
-    # 模拟 Windows 杀毒软件或索引器在读取后短暂占用已经认领的临时文件。
-    if path.name.endswith(".consuming"):
-      raise PermissionError("claim file is temporarily busy")
-    original_unlink(path, *args, **kwargs)
-
-  monkeypatch.setattr(Path, "unlink", fail_claim_cleanup)
-
-  assert recorder._consume_control_file_command(control_file, allowed={"pause", "finish"}) == "pause"
-  assert not command_path.exists()
+    assert (
+        recorder._consume_control_file_command(
+            control_file, allowed={"pause", "finish"}
+        )
+        == "pause"
+    )
+    assert (
+        recorder._consume_control_file_command(
+            control_file, allowed={"resume", "finish"}
+        )
+        == "resume"
+    )
+    assert not pause_path.exists()
+    assert not resume_path.exists()
 
 
-def test_record_session_preserves_and_consumes_only_current_control_generation(tmp_path):
-  control_file = tmp_path / "control.json"
-  stale_path = tmp_path / "control.json.old.0001.a.command"
-  current_path = tmp_path / "control.json.current.0002.b.command"
-  stale_path.write_text('{"command":"finish","generation":"old"}', encoding="utf-8")
-  current_path.write_text('{"command":"pause","generation":"current"}', encoding="utf-8")
+def test_record_session_control_command_survives_claim_cleanup_failure(
+    tmp_path, monkeypatch
+):
+    control_file = tmp_path / "control.json"
+    command_path = tmp_path / "control.json.00000000000000000001.a.command"
+    command_path.write_text('{"command":"pause"}', encoding="utf-8")
+    original_unlink = Path.unlink
 
-  recorder._clear_control_file(control_file, preserve_generation="current")
+    def fail_claim_cleanup(path: Path, *args, **kwargs) -> None:
+        # 模拟 Windows 杀毒软件或索引器在读取后短暂占用已经认领的临时文件。
+        if path.name.endswith(".consuming"):
+            raise PermissionError("claim file is temporarily busy")
+        original_unlink(path, *args, **kwargs)
 
-  assert not stale_path.exists()
-  assert current_path.exists()
-  assert recorder._consume_control_file_command(
-    control_file,
-    allowed={"pause", "finish"},
-    control_generation="current",
-  ) == "pause"
+    monkeypatch.setattr(Path, "unlink", fail_claim_cleanup)
+
+    assert (
+        recorder._consume_control_file_command(
+            control_file, allowed={"pause", "finish"}
+        )
+        == "pause"
+    )
+    assert not command_path.exists()
+
+
+def test_record_session_preserves_and_consumes_only_current_control_generation(
+    tmp_path,
+):
+    control_file = tmp_path / "control.json"
+    stale_path = tmp_path / "control.json.old.0001.a.command"
+    current_path = tmp_path / "control.json.current.0002.b.command"
+    stale_path.write_text('{"command":"finish","generation":"old"}', encoding="utf-8")
+    current_path.write_text(
+        '{"command":"pause","generation":"current"}', encoding="utf-8"
+    )
+
+    recorder._clear_control_file(control_file, preserve_generation="current")
+
+    assert not stale_path.exists()
+    assert current_path.exists()
+    assert (
+        recorder._consume_control_file_command(
+            control_file,
+            allowed={"pause", "finish"},
+            control_generation="current",
+        )
+        == "pause"
+    )
 
 
 def test_sample_next_input_state_ignores_cursor_only_change_until_non_cursor_input():
-  baseline = GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0)
-  poller = SequenceInputPoller(
-    [
-      GuiInputSnapshot(timestamp_s=0.001, cursor_x=10, cursor_y=0),
-      GuiInputSnapshot(timestamp_s=0.002, cursor_x=20, cursor_y=0, mouse_buttons_down=("left",)),
-    ]
-  )
-  args = SimpleNamespace(input_poll_ms=1, control_file=None)
+    baseline = GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0)
+    poller = SequenceInputPoller(
+        [
+            GuiInputSnapshot(timestamp_s=0.001, cursor_x=10, cursor_y=0),
+            GuiInputSnapshot(
+                timestamp_s=0.002, cursor_x=20, cursor_y=0, mouse_buttons_down=("left",)
+            ),
+        ]
+    )
+    args = SimpleNamespace(input_poll_ms=1, control_file=None)
 
-  snapshot, observation, control_action = recorder._sample_next_input_state(
-    poller,
-    baseline=baseline,
-    args=args,
-    frame_step=3,
-    frame_timestamp_ms=30,
-  )
+    snapshot, observation, control_action = recorder._sample_next_input_state(
+        poller,
+        baseline=baseline,
+        args=args,
+        frame_step=3,
+        frame_timestamp_ms=30,
+    )
 
-  assert control_action is None
-  assert snapshot.cursor_x == 20
-  assert snapshot.mouse_buttons_down == ("left",)
-  assert observation["strategy"] == "input_event"
-  assert observation["changed"] is True
+    assert control_action is None
+    assert snapshot.cursor_x == 20
+    assert snapshot.mouse_buttons_down == ("left",)
+    assert observation["strategy"] == "input_event"
+    assert observation["changed"] is True
 
 
 def test_cursor_only_motion_without_held_button_does_not_require_capture():
-  baseline = GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0)
-  moved = GuiInputSnapshot(
-    timestamp_s=0.003,
-    cursor_x=30,
-    cursor_y=0,
-  )
+    baseline = GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0)
+    moved = GuiInputSnapshot(
+        timestamp_s=0.003,
+        cursor_x=30,
+        cursor_y=0,
+    )
 
-  assert recorder._snapshot_requires_capture(baseline, moved) is False
+    assert recorder._snapshot_requires_capture(baseline, moved) is False
 
 
 def test_record_session_pause_until_resume_records_pause_segment(tmp_path):
-  frame = np.zeros((8, 16, 3), dtype=np.uint8)
-  session_dir = tmp_path / "session"
-  control_file = tmp_path / "control.json"
-  control_file.write_text("resume", encoding="utf-8")
-  poller = SequenceInputPoller([GuiInputSnapshot(timestamp_s=0.001, cursor_x=1, cursor_y=2)])
-  args = SimpleNamespace(input_poll_ms=1, control_file=control_file)
-
-  with RecordingSessionWriter(session_dir, overwrite=True) as writer:
-    writer.write_step(frame, input_snapshot=GuiInputSnapshot(timestamp_s=0, cursor_x=0, cursor_y=0), timestamp_ms=0)
-    snapshot, finish_requested, pause_duration_ms = recorder._pause_until_resume_or_finish(
-      writer,
-      poller,
-      args=args,
+    frame = np.zeros((8, 16, 3), dtype=np.uint8)
+    session_dir = tmp_path / "session"
+    control_file = tmp_path / "control.json"
+    control_file.write_text("resume", encoding="utf-8")
+    poller = SequenceInputPoller(
+        [GuiInputSnapshot(timestamp_s=0.001, cursor_x=1, cursor_y=2)]
     )
+    args = SimpleNamespace(input_poll_ms=1, control_file=control_file)
 
-  session = load_recording_session(session_dir)
-  assert finish_requested is False
-  assert pause_duration_ms >= 0
-  assert snapshot.cursor_x == 1
-  assert len(session["pause_segments"]) == 1
+    with RecordingSessionWriter(session_dir, overwrite=True) as writer:
+        writer.write_step(
+            frame,
+            input_snapshot=GuiInputSnapshot(timestamp_s=0, cursor_x=0, cursor_y=0),
+            timestamp_ms=0,
+        )
+        snapshot, finish_requested, pause_duration_ms = (
+            recorder._pause_until_resume_or_finish(
+                writer,
+                poller,
+                args=args,
+            )
+        )
+
+    session = load_recording_session(session_dir)
+    assert finish_requested is False
+    assert pause_duration_ms >= 0
+    assert snapshot.cursor_x == 1
+    assert len(session["pause_segments"]) == 1
 
 
 def test_recording_loop_enqueues_current_frame_before_waiting_for_next_event(
-        tmp_path,
-        monkeypatch,
+    tmp_path,
+    monkeypatch,
 ):
-  output_dir = tmp_path / "session"
-  operation_order: list[str] = []
-  original_write_step = recorder.AsyncRecordingStepWriter.write_step
+    output_dir = tmp_path / "session"
+    operation_order: list[str] = []
+    original_write_step = recorder.AsyncRecordingStepWriter.write_step
 
-  def record_write_step(self, *args, **kwargs):
-    operation_order.append("write")
-    return original_write_step(self, *args, **kwargs)
+    def record_write_step(self, *args, **kwargs):
+        operation_order.append("write")
+        return original_write_step(self, *args, **kwargs)
 
-  def request_finish(_poller, *, baseline, **_kwargs):
-    operation_order.append("wait")
-    return baseline, {"strategy": "control_finish_after_frame", "changed": False}, "finish"
+    def request_finish(_poller, *, baseline, **_kwargs):
+        operation_order.append("wait")
+        return (
+            baseline,
+            {"strategy": "control_finish_after_frame", "changed": False},
+            "finish",
+        )
 
-  monkeypatch.setattr(recorder.AsyncRecordingStepWriter, "write_step", record_write_step)
-  monkeypatch.setattr(recorder, "_sample_or_poll_next_input_state", request_finish)
+    monkeypatch.setattr(
+        recorder.AsyncRecordingStepWriter, "write_step", record_write_step
+    )
+    monkeypatch.setattr(recorder, "_sample_or_poll_next_input_state", request_finish)
 
-  recorder.run_recording_session(
-    _args(output_dir, max_steps=None, overwrite=True),
-    frame_source=FakeFrameSource(width=16, height=8),
-    input_poller=SequenceInputPoller(
-      [GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0)]
-    ),
-    realtime=False,
-  )
+    recorder.run_recording_session(
+        _args(output_dir, overwrite=True),
+        frame_source=FakeFrameSource(width=16, height=8),
+        input_poller=SequenceInputPoller(
+            [GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0)]
+        ),
+        realtime=False,
+    )
 
-  assert operation_order == ["write", "wait"]
-  assert len(tuple(iter_recording_steps(output_dir))) == 1
+    assert operation_order == ["write", "wait"]
+    assert len(tuple(iter_recording_steps(output_dir))) == 1
 
 
 def test_record_session_parser_no_longer_exposes_test_backend_switches(capsys):
-  with pytest.raises(SystemExit) as exc_info:
-    recorder.main(["--help"])
-  assert exc_info.value.code == 0
-  output = capsys.readouterr().out
-  assert "--source" not in output
-  assert "--input {" not in output
-  assert "--input INPUT" not in output
-  assert "--action-window-ms" not in output
+    with pytest.raises(SystemExit) as exc_info:
+        recorder.main(["--help"])
+    assert exc_info.value.code == 0
+    output = capsys.readouterr().out
+    assert "--source" not in output
+    assert "--input {" not in output
+    assert "--input INPUT" not in output
+    assert "--action-window-ms" not in output
+    assert "--max-steps" not in output
 
 
 def test_wheel_interval_event_is_detected_only_on_the_new_snapshot():
-  consumed = GuiInputSnapshot(
-    timestamp_s=1.0,
-    cursor_x=10,
-    cursor_y=20,
-    wheel_delta_y=1,
-  )
-  idle = GuiInputSnapshot(timestamp_s=1.1, cursor_x=10, cursor_y=20)
-  new_wheel = GuiInputSnapshot(
-    timestamp_s=1.2,
-    cursor_x=10,
-    cursor_y=20,
-    wheel_delta_y=-1,
-  )
+    consumed = GuiInputSnapshot(
+        timestamp_s=1.0,
+        cursor_x=10,
+        cursor_y=20,
+        wheel_delta_y=1,
+    )
+    idle = GuiInputSnapshot(timestamp_s=1.1, cursor_x=10, cursor_y=20)
+    new_wheel = GuiInputSnapshot(
+        timestamp_s=1.2,
+        cursor_x=10,
+        cursor_y=20,
+        wheel_delta_y=-1,
+    )
 
-  # 已消费增量从 1 回到 0 不是新事件，不能额外生成一帧。
-  assert recorder._snapshots_differ(consumed, idle) is False
-  assert recorder._snapshot_has_non_cursor_input_change(consumed, idle) is False
+    # 已消费增量从 1 回到 0 不是新事件，不能额外生成一帧。
+    assert recorder._snapshots_differ(consumed, idle) is False
+    assert recorder._snapshot_has_non_cursor_input_change(consumed, idle) is False
 
-  # 新 snapshot 携带非零增量时才触发当前 transition 的滚轮事件。
-  assert recorder._snapshots_differ(idle, new_wheel) is True
-  assert recorder._snapshot_has_non_cursor_input_change(idle, new_wheel) is True
+    # 新 snapshot 携带非零增量时才触发当前 transition 的滚轮事件。
+    assert recorder._snapshots_differ(idle, new_wheel) is True
+    assert recorder._snapshot_has_non_cursor_input_change(idle, new_wheel) is True
 
 
 def test_validate_args_requires_control_file_for_generation(tmp_path):
-  # generation 只用于隔离 control file 队列，不能作为孤立 CLI 参数出现。
-  args = _args(tmp_path / "session")
-  args.control_generation = "generation-1"
+    # generation 只用于隔离 control file 队列，不能作为孤立 CLI 参数出现。
+    args = _args(tmp_path / "session")
+    args.control_generation = "generation-1"
 
-  with pytest.raises(ValueError, match="requires control-file"):
-    recorder._validate_args(args)
+    with pytest.raises(ValueError, match="requires control-file"):
+        recorder._validate_args(args)
 
 
 @pytest.mark.parametrize("generation", ("", "bad generation", "../escape", "中文"))
 def test_validate_args_rejects_unsafe_control_generation(tmp_path, generation):
-  # generation 会进入文件名，生产 CLI 仅接受不会改变目录或 glob 语义的 ASCII 字符。
-  args = _args(tmp_path / "session")
-  args.control_file = tmp_path / "recording-control.json"
-  args.control_generation = generation
+    # generation 会进入文件名，生产 CLI 仅接受不会改变目录或 glob 语义的 ASCII 字符。
+    args = _args(tmp_path / "session")
+    args.control_file = tmp_path / "recording-control.json"
+    args.control_generation = generation
 
-  with pytest.raises(ValueError, match="ASCII letters"):
-    recorder._validate_args(args)
+    with pytest.raises(ValueError, match="ASCII letters"):
+        recorder._validate_args(args)
 
 
 @pytest.mark.parametrize(
-  ("field", "value", "message"),
-  (
-    ("max_steps", True, "max steps must be an integer"),
-    ("input_poll_ms", "5", "input-poll-ms must be an integer"),
-    ("coordinate_reference_width", False, "coordinate reference width/height must be integers"),
-    ("capture_width", 16.5, "viewport coordinates and dimensions must be integers"),
-    ("task", None, "title, description, and task must be strings"),
-    ("overwrite", 1, "overwrite must be a boolean"),
-  ),
+    ("field", "value", "message"),
+    (
+        ("input_poll_ms", "5", "input-poll-ms must be an integer"),
+        (
+            "coordinate_reference_width",
+            False,
+            "coordinate reference width/height must be integers",
+        ),
+        ("capture_width", 16.5, "viewport coordinates and dimensions must be integers"),
+        ("task", None, "title, description, and task must be strings"),
+        ("overwrite", 1, "overwrite must be a boolean"),
+    ),
 )
 def test_validate_args_rejects_lossy_type_coercion(tmp_path, field, value, message):
-  args = _args(
-    tmp_path / "session",
-    max_steps=1,
-    left=0,
-    top=0,
-    capture_width=16,
-    capture_height=8,
-  )
-  setattr(args, field, value)
+    args = _args(
+        tmp_path / "session",
+        left=0,
+        top=0,
+        capture_width=16,
+        capture_height=8,
+    )
+    setattr(args, field, value)
 
-  with pytest.raises(ValueError, match=message):
-    recorder._validate_args(args)
+    with pytest.raises(ValueError, match=message):
+        recorder._validate_args(args)
 
 
 def test_record_session_refuses_unconfirmed_dpi_coordinate_mode(tmp_path, monkeypatch):
-  # DPI awareness 失败时继续录制会让选框、截图和鼠标坐标使用不同单位，必须在创建 session 前停止。
-  monkeypatch.setattr(recorder, "configure_windows_dpi_awareness", lambda: False)
+    # DPI awareness 失败时继续录制会让选框、截图和鼠标坐标使用不同单位，必须在创建 session 前停止。
+    monkeypatch.setattr(recorder, "configure_windows_dpi_awareness", lambda: False)
 
-  with pytest.raises(RuntimeError, match="DPI"):
-    recorder.run_recording_session(
-      _args(tmp_path / "session", max_steps=1),
-      frame_source=FakeFrameSource(width=16, height=8),
-      input_poller=SequenceInputPoller(
-        [GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0)]
-      ),
-      realtime=False,
-    )
+    with pytest.raises(RuntimeError, match="DPI"):
+        recorder.run_recording_session(
+            _args(tmp_path / "session"),
+            frame_source=FakeFrameSource(width=16, height=8),
+            input_poller=SequenceInputPoller(
+                [GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0)]
+            ),
+            realtime=False,
+        )
 
-  assert not (tmp_path / "session").exists()
+    assert not (tmp_path / "session").exists()
 
 
 @pytest.mark.parametrize("queue_size", (True, 1.5, "4"))
-def test_async_recording_writer_rejects_non_integer_queue_capacity(tmp_path, queue_size):
-  with RecordingSessionWriter(tmp_path / "session", overwrite=True) as writer:
-    with pytest.raises(ValueError, match="must be an integer"):
-      recorder.AsyncRecordingStepWriter(writer, max_queue_size=queue_size)
+def test_async_recording_writer_rejects_non_integer_queue_capacity(
+    tmp_path, queue_size
+):
+    with RecordingSessionWriter(tmp_path / "session", overwrite=True) as writer:
+        with pytest.raises(ValueError, match="must be an integer"):
+            recorder.AsyncRecordingStepWriter(writer, max_queue_size=queue_size)
 
 
 def test_async_recording_writer_rejects_non_boolean_full_queue_policy(tmp_path):
-  with RecordingSessionWriter(tmp_path / "session", overwrite=True) as writer:
-    with pytest.raises(ValueError, match="fail_on_full must be a boolean"):
-      recorder.AsyncRecordingStepWriter(writer, fail_on_full=1)
+    with RecordingSessionWriter(tmp_path / "session", overwrite=True) as writer:
+        with pytest.raises(ValueError, match="fail_on_full must be a boolean"):
+            recorder.AsyncRecordingStepWriter(writer, fail_on_full=1)
 
 
 def test_async_recording_writer_can_fail_instead_of_waiting_on_full_queue(tmp_path):
-  # 不启动真实消费者，直接构造“线程存活且队列已满”的稳定状态，验证生产对齐保护分支。
-  with RecordingSessionWriter(tmp_path / "session", overwrite=True) as writer:
-    async_writer = recorder.AsyncRecordingStepWriter(
-      writer,
-      max_queue_size=1,
-      fail_on_full=True,
-    )
-    async_writer.started = True
-    async_writer.thread.is_alive = lambda: True
-    async_writer.queue.put_nowait(object())
+    # 不启动真实消费者，直接构造“线程存活且队列已满”的稳定状态，验证生产对齐保护分支。
+    with RecordingSessionWriter(tmp_path / "session", overwrite=True) as writer:
+        async_writer = recorder.AsyncRecordingStepWriter(
+            writer,
+            max_queue_size=1,
+            fail_on_full=True,
+        )
+        async_writer.started = True
+        async_writer.thread.is_alive = lambda: True
+        async_writer.queue.put_nowait(object())
 
-    with pytest.raises(RuntimeError, match="input/frame misalignment"):
-      async_writer.write_step(
-        frame=np.zeros((8, 16, 3), dtype=np.uint8),
-        input_snapshot=GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0),
-        timestamp_ms=0,
-        input_observation={"strategy": "test"},
-      )
+        with pytest.raises(RuntimeError, match="input/frame misalignment"):
+            async_writer.write_step(
+                frame=np.zeros((8, 16, 3), dtype=np.uint8),
+                input_snapshot=GuiInputSnapshot(
+                    timestamp_s=0.0, cursor_x=0, cursor_y=0
+                ),
+                timestamp_ms=0,
+                input_observation={"strategy": "test"},
+            )
 
-    # 测试直接操纵内部状态，手工恢复后再离开 writer context。
-    async_writer.started = False
-    async_writer.closed = True
+        # 测试直接操纵内部状态，手工恢复后再离开 writer context。
+        async_writer.started = False
+        async_writer.closed = True
 
 
 def test_async_recording_writer_cannot_restart_after_close(tmp_path):
-  with RecordingSessionWriter(tmp_path / "session", overwrite=True) as writer:
-    async_writer = recorder.AsyncRecordingStepWriter(writer)
-    async_writer.close()
+    with RecordingSessionWriter(tmp_path / "session", overwrite=True) as writer:
+        async_writer = recorder.AsyncRecordingStepWriter(writer)
+        async_writer.close()
 
-    with pytest.raises(RuntimeError, match="is closed"):
-      async_writer.start()
+        with pytest.raises(RuntimeError, match="is closed"):
+            async_writer.start()
 
 
 def _args(
-  output_dir,
-  *,
-  max_steps=None,
-  input_poll_ms=5,
-  left=None,
-  top=None,
-  capture_width=None,
-  capture_height=None,
-  task="",
-  task_status="achieved",
-  overwrite=False,
+    output_dir,
+    *,
+    input_poll_ms=5,
+    left=None,
+    top=None,
+    capture_width=None,
+    capture_height=None,
+    task="",
+    task_status="achieved",
+    overwrite=False,
 ):
-  return SimpleNamespace(
-    output_dir=output_dir,
-    max_steps=max_steps,
-    input_poll_ms=input_poll_ms,
-    control_file=None,
-    left=left,
-    top=top,
-    capture_width=capture_width,
-    capture_height=capture_height,
-    coordinate_reference_width=1500,
-    coordinate_reference_height=1500,
-    title="",
-    description="",
-    task=task,
-    task_status=task_status,
-    overwrite=overwrite,
-    json_output=False,
-  )
-
-
-class FakeFrameSource:
-  def __init__(self, *, width: int, height: int):
-    self.width = width
-    self.height = height
-
-  def frame(self, step_index=0):
-    frame = np.zeros((self.height, self.width, 3), dtype=np.uint8)
-    frame[:, :, 0] = step_index
-    return frame
-
-
-class SequenceInputPoller:
-  def __init__(self, snapshots):
-    self.snapshots = list(snapshots)
-    self.index = 0
-
-  def snapshot(self, *, timestamp_s=None):
-    snapshot = self.snapshots[min(self.index, len(self.snapshots) - 1)]
-    self.index += 1
-    if timestamp_s is None:
-      return snapshot
-    return GuiInputSnapshot(
-      timestamp_s=timestamp_s,
-      cursor_x=snapshot.cursor_x,
-      cursor_y=snapshot.cursor_y,
-      keys_down=snapshot.keys_down,
-      mouse_buttons_down=snapshot.mouse_buttons_down,
-      wheel_delta_x=snapshot.wheel_delta_x,
-      wheel_delta_y=snapshot.wheel_delta_y,
-      capture_reason=snapshot.capture_reason,
+    return SimpleNamespace(
+        output_dir=output_dir,
+        input_poll_ms=input_poll_ms,
+        control_file=None,
+        left=left,
+        top=top,
+        capture_width=capture_width,
+        capture_height=capture_height,
+        coordinate_reference_width=1500,
+        coordinate_reference_height=1500,
+        title="",
+        description="",
+        task=task,
+        task_status=task_status,
+        overwrite=overwrite,
+        json_output=False,
     )
 
 
-class ClosableSequenceInputPoller(SequenceInputPoller):
-  def __init__(self, snapshots):
-    super().__init__(snapshots)
-    self.closed = False
+class FakeFrameSource:
+    def __init__(self, *, width: int, height: int):
+        self.width = width
+        self.height = height
 
-  def close(self):
-    self.closed = True
+    def frame(self, step_index=0):
+        frame = np.zeros((self.height, self.width, 3), dtype=np.uint8)
+        frame[:, :, 0] = step_index
+        return frame
+
+
+class SequenceInputPoller:
+    def __init__(self, snapshots):
+        self.snapshots = list(snapshots)
+        self.index = 0
+
+    def snapshot(self, *, timestamp_s=None):
+        if self.index >= len(self.snapshots):
+            raise StopIteration
+        snapshot = self.snapshots[self.index]
+        self.index += 1
+        if timestamp_s is None:
+            return snapshot
+        return GuiInputSnapshot(
+            timestamp_s=timestamp_s,
+            cursor_x=snapshot.cursor_x,
+            cursor_y=snapshot.cursor_y,
+            keys_down=snapshot.keys_down,
+            mouse_buttons_down=snapshot.mouse_buttons_down,
+            wheel_delta_x=snapshot.wheel_delta_x,
+            wheel_delta_y=snapshot.wheel_delta_y,
+            capture_reason=snapshot.capture_reason,
+        )
+
+
+class ClosableSequenceInputPoller(SequenceInputPoller):
+    def __init__(self, snapshots):
+        super().__init__(snapshots)
+        self.closed = False
+
+    def close(self):
+        self.closed = True

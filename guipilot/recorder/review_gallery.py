@@ -1,0 +1,1889 @@
+"""审核进度条、缩略图画廊和输入状态检查器。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+import tkinter as tk
+from typing import TYPE_CHECKING, Mapping
+
+from PIL import Image, ImageTk
+
+if TYPE_CHECKING:
+    from .desktop_controller import GuiRecorderDesktopApp
+
+from .constants import TRAINING_MODE_EXCLUDE
+from .desktop_widgets import softened_hex_color
+from .review_metadata import resolved_training_validity
+from .review_steps import (
+    action_preview_for_step,
+    format_ms,
+    gallery_keyframe_index_for_step,
+    target_input_state_for_step,
+)
+
+
+class ReviewGalleryMixin:
+    """绘制审核时间轴、虚拟化关键帧画廊和输入状态检查器。"""
+
+    def render_progress(self: GuiRecorderDesktopApp) -> None:
+        """重绘审核页顶部任务进度条和当前帧手柄。"""
+
+        # ------------------------------- 清理旧进度对象 -------------------------------
+
+        # 顶部进度条每次选帧只重建少量任务线段、排除纹理和一个当前位置手柄。
+        canvas = self.progress_canvas
+
+        # 进度 Canvas 的对象数量很少，整页删除比逐对象更新更直接。
+        canvas.delete("all")
+
+        # 边界命中框必须和本轮绘制坐标同步重建。
+        self.progress_boundary_hitboxes = []
+
+        # ------------------------------- 计算进度轨几何 -------------------------------
+
+        # width 是当前 Canvas 可绘制宽度。
+        width = canvas.winfo_width()
+
+        # Tk 首次布局前可能报告 1 像素，等待后续 Configure 事件重绘。
+        if width <= 1:
+            return
+
+        # 左右各留 10 像素给手柄圆角和边界命中区域。
+        left = 10
+        right = max(left + 1, width - 10)
+
+        # y 是进度轨中心线。
+        y = 14
+
+        # ------------------------------- 绘制任务轨和边界 -------------------------------
+
+        self._draw_task_progress_track(
+            # canvas 是播放器任务进度轨绘图面。
+            canvas,
+            # left 是进度轨左端。
+            left,
+            # right 是进度轨右端。
+            right,
+            # y 是进度轨中心纵坐标。
+            y,
+            # draw_boundaries=True 同时绘制可编辑任务边界。
+            draw_boundaries=True,
+        )
+
+        # 没有时间轴时只显示任务底轨。
+        if self.review_state is None or not self.review_state.steps:
+            return
+
+        # ------------------------------- 绘制当前帧手柄 -------------------------------
+
+        # count 是完整审核时间轴长度。
+        count = len(self.review_state.steps)
+
+        # handle_x 把 selected_step 映射到进度轨像素；单帧录制固定落在左端。
+        handle_x = left + int((right - left) * self.selected_step / max(1, count - 1))
+
+        # PhotoImage 引用保存到控制器字段，防止 Tk 提前回收手柄图像。
+        self._draw_progress_handle(canvas, handle_x, y, "progress_handle_photo")
+
+    def on_progress_click(
+        self: GuiRecorderDesktopApp,
+        event: tk.Event,
+    ) -> None:
+        """处理任务边界选择或普通进度跳转。"""
+
+        # ------------------------------- 校验审核时间轴 -------------------------------
+
+        # 没有时间轴时进度条点击不产生导航。
+        if self.review_state is None or not self.review_state.steps:
+            return
+
+        # ------------------------------- 优先命中任务边界 -------------------------------
+
+        for x1, y1, x2, y2, step_index in self.progress_boundary_hitboxes:
+            if x1 <= event.x <= x2 and y1 <= event.y <= y2:
+                # 人工跳转先暂停播放，避免下一 tick 立即覆盖选择。
+                self.pause_playback()
+
+                # 选择边界帧并同步画廊视口。
+                self.select_step(
+                    # step_index 是命中的任务边界帧。
+                    step_index,
+                    # 进度条点击不需要立即重建整套画廊卡片。
+                    redraw_gallery=False,
+                    # 人工跳转后取消原来的多选范围。
+                    clear_gallery_selection=True,
+                    # 画廊横向视口需要滚动到新选中帧。
+                    sync_gallery_view=True,
+                )
+
+                # 状态栏明确说明此次命中了任务边界。
+                self.status.set(f"已选择任务边界：帧 {step_index}")
+                return
+
+        # ------------------------------- 映射普通进度位置 -------------------------------
+
+        # width 至少为 1，避免布局初始化期间出现无效除数。
+        width = max(1, self.progress_canvas.winfo_width())
+
+        # count 是完整时间轴长度。
+        count = len(self.review_state.steps)
+
+        # 轨道左右边距必须与 render_progress 完全一致。
+        left = 10
+        right = max(left + 1, width - 10)
+
+        # 点击位置裁剪到有效进度轨范围。
+        x = max(left, min(event.x, right))
+
+        # ------------------------------- 跳转目标帧 -------------------------------
+
+        # 像素比例映射到 [0, count-1]，round 选择距离点击位置最近的帧。
+        self.select_step(
+            # 第一个参数是点击位置对应的最近 Step 下标。
+            int(round((x - left) * (count - 1) / (right - left))),
+            # 进度条点击只更新选中态，不立即重建画廊。
+            redraw_gallery=False,
+            # 普通跳转会结束原来的画廊多选范围。
+            clear_gallery_selection=True,
+            # 画廊视口需要跟随当前 Step。
+            sync_gallery_view=True,
+        )
+
+    def render_gallery(self: GuiRecorderDesktopApp) -> None:
+        """按当前横向视口虚拟化绘制关键帧卡片、缓存进度和选中状态。"""
+
+        # ------------------------------- 合并待执行重绘 -------------------------------
+
+        # 已登记的延迟重绘被本次同步绘制吸收，避免同一状态连续绘制两遍。
+        sync_to_selected = False
+
+        # 有待执行 after 时，本轮同步绘制接管其工作。
+        if self.gallery_render_after_id is not None:
+            # 保留延迟请求中的“同步当前帧”语义。
+            sync_to_selected = self.gallery_render_sync_to_selected
+
+            # 标记已由本轮消费。
+            self.gallery_render_sync_to_selected = False
+
+            try:
+                # 取消尚未触发的旧回调。
+                self.root.after_cancel(self.gallery_render_after_id)
+            except Exception:
+                # 回调已触发或 Tk 正在销毁时无需额外处理。
+                pass
+
+            # 清除 after 句柄，允许后续重新登记。
+            self.gallery_render_after_id = None
+
+        # ------------------------------- 清理上一轮视觉对象 -------------------------------
+
+        # canvas 是画廊唯一绘制表面。
+        canvas = self.gallery_canvas
+
+        # 虚拟化每轮只重建当前视口中的少量对象。
+        canvas.delete("all")
+
+        # 清空 PhotoImage 强引用；本轮可见图片会重新加入。
+        self.gallery_photos = []
+
+        # 真实可见宽度至少按 1 处理。
+        width = max(1, canvas.winfo_width())
+
+        # ------------------------------- 绘制画廊标题 -------------------------------
+
+        canvas.create_text(
+            # x=14 是标题距离 Canvas 左边缘的间距。
+            14,
+            # y=10 是标题距离 Canvas 上边缘的间距。
+            10,
+            # 从左上角向右下排版。
+            anchor="nw",
+            # 固定标题。
+            text="关键帧画廊",
+            # 主文字色。
+            fill="#0F172A",
+            # 紧凑标题字号。
+            font=("Microsoft YaHei UI", 10),
+        )
+
+        # track_y 是任务进度轨中心线。
+        track_y = 42
+
+        # ------------------------------- 处理空会话或空关键帧 -------------------------------
+
+        if self.review_state is None or not self.gallery_keyframes:
+            # viewport_left 是当前 Canvas 横向视口的内容坐标起点。
+            viewport_left = int(canvas.canvasx(0))
+
+            # 进度轨左右边界只覆盖可见视口。
+            track_left = viewport_left + 14
+            track_right = max(track_left + 1, viewport_left + width - 14)
+
+            # 空状态仍绘制任务底轨，保持页面结构稳定。
+            self._draw_task_progress_track(canvas, track_left, track_right, track_y)
+
+            # 未载入和已载入但无关键帧使用不同提示。
+            empty_text = (
+                "载入录制后显示关键帧"
+                if self.review_state is None
+                else "当前录制没有可显示的关键帧"
+            )
+
+            # 在可见视口中央绘制空状态。
+            canvas.create_text(
+                # x 位于当前横向可见视口中心。
+                viewport_left + width // 2,
+                # y=98 位于标题和进度轨下方。
+                98,
+                # 根据当前审核状态选择提示。
+                text=empty_text,
+                # 弱化空状态颜色。
+                fill="#94A3B8",
+                # 正文字号。
+                font=("Microsoft YaHei UI", 9),
+            )
+
+            # 空画廊没有横向可滚动内容。
+            canvas.configure(scrollregion=(0, 0, 0, 0))
+
+            # 同步自动隐藏滚动条所需的完整可见比例。
+            self.gallery_scroll_first = 0.0
+            self.gallery_scroll_last = 1.0
+            return
+
+        # ------------------------------- 读取缩略图构建进度 -------------------------------
+
+        with self.gallery_cache_lock:
+            # 这里只读取进度标量；完整 cache path 表可能随长 session 很大，不能每次重绘都复制。
+            cache_done = int(self.gallery_cache_done)
+            cache_total = int(self.gallery_cache_total)
+            cache_building = bool(self.gallery_cache_building)
+            cache_message = str(self.gallery_cache_message)
+
+        # ------------------------------- 计算卡片与视口几何 -------------------------------
+
+        # y 是卡片顶边。
+        y = 60
+
+        # item_w/item_h 是单张缩略图卡片尺寸。
+        item_w = 118
+        item_h = 74
+
+        # item_gap 是相邻卡片水平间距。
+        item_gap = 12
+
+        # item_stride 是卡片在完整内容坐标中的步长。
+        item_stride = item_w + item_gap
+
+        # count 是真实录制 Step 总数，用于当前位置映射。
+        count = len(self.review_state.steps)
+
+        # scrollregion 至少覆盖当前视口，并为每个关键帧保留固定步长。
+        content_width = max(width, 20 + len(self.gallery_keyframes) * item_stride)
+
+        # 高度固定为标题、进度轨、卡片和时间标签所需空间。
+        canvas.configure(scrollregion=(0, 0, content_width, 152))
+
+        # 外部请求同步时先把选中关键帧移动到视口附近。
+        if sync_to_selected:
+            self._sync_gallery_view_to_selected_step()
+
+        # 同步滚动后重新读取视口内容坐标。
+        viewport_left = int(canvas.canvasx(0))
+        viewport_right = viewport_left + width
+
+        # 任务进度轨只覆盖当前可见区域。
+        track_left = viewport_left + 14
+        track_right = max(track_left + 1, viewport_left + width - 14)
+
+        # 绘制任务分段底轨。
+        self._draw_task_progress_track(canvas, track_left, track_right, track_y)
+
+        # ------------------------------- 绘制当前帧位置 -------------------------------
+
+        if count > 1:
+            # selected_step 按完整时间轴比例映射到当前可见进度轨。
+            handle_x = track_left + int(
+                (track_right - track_left) * self.selected_step / (count - 1)
+            )
+
+            # PhotoImage 强引用保存到控制器字段。
+            self._draw_progress_handle(
+                canvas, handle_x, track_y, "gallery_handle_photo"
+            )
+
+        # ------------------------------- 绘制缩略图缓存进度 -------------------------------
+
+        if cache_total:
+            # progress_x 是已完成缩略图数量对应的轨道位置。
+            progress_x = track_left + int(
+                (track_right - track_left)
+                * min(cache_done, cache_total)
+                / max(1, cache_total)
+            )
+
+            # 灰色线表示完整缓存任务。
+            canvas.create_line(
+                # x1=track_left 是缓存进度轨左端。
+                track_left,
+                # y1 位于任务进度轨下方 12 像素。
+                track_y + 12,
+                # x2=track_right 是缓存进度轨右端。
+                track_right,
+                # y2 与起点纵坐标相同，保持水平。
+                track_y + 12,
+                # fill 是尚未完成部分的中性颜色。
+                fill="#E2E8F0",
+                # width=3 是缓存进度轨线宽。
+                width=3,
+                # capstyle="round" 让进度轨两端圆润。
+                capstyle="round",
+            )
+
+            # 绿色线表示已完成部分。
+            canvas.create_line(
+                # x1=track_left 是已完成进度起点。
+                track_left,
+                # y1 位于任务进度轨下方 12 像素。
+                track_y + 12,
+                # x2=progress_x 按缓存完成比例计算。
+                progress_x,
+                # y2 与起点纵坐标相同，保持水平。
+                track_y + 12,
+                # fill 使用绿色表达已完成状态。
+                fill="#27AE60",
+                # width 与完整缓存底轨一致。
+                width=3,
+                # capstyle="round" 让已完成进度端点圆润。
+                capstyle="round",
+            )
+
+            # 构建尚未结束时在标题右侧显示进度消息。
+            if cache_building or cache_done < cache_total:
+                canvas.create_text(
+                    # x=track_right 让文本右边缘对齐可见轨道终点。
+                    track_right,
+                    # y=10 与画廊标题使用相同顶部基线。
+                    10,
+                    # anchor="ne" 让文本从右上角向左下展开。
+                    anchor="ne",
+                    # 优先使用 worker 提供的具体状态。
+                    text=cache_message or f"正在构建画廊 {cache_done} / {cache_total}",
+                    # 次要文本色。
+                    fill="#64748B",
+                    # 紧凑状态字号。
+                    font=("Microsoft YaHei UI", 9),
+                )
+
+        # ------------------------------- 虚拟化可见关键帧卡片 -------------------------------
+
+        # Canvas scrollregion 保留完整时间轴宽度，但只为视口及左右一个缓冲卡片创建对象和 PhotoImage。
+        first_visible_index = max(0, (viewport_left - 10) // item_stride - 1)
+
+        # 右边界额外包含一个缓冲卡片，横向滚动时不会短暂空白。
+        last_visible_index = min(
+            len(self.gallery_keyframes),
+            max(first_visible_index + 1, (viewport_right - 10) // item_stride + 2),
+        )
+
+        # 只复制当前视口及缓冲区会访问的少量路径，render 成本与可见卡片数而不是总帧数相关。
+        visible_step_indices = self.gallery_keyframes[
+            first_visible_index:last_visible_index
+        ]
+
+        # cache_paths 只复制当前可见 Step 对应的小型路径表。
+        with self.gallery_cache_lock:
+            cache_paths = {
+                int(step_index): self.gallery_cache_paths[int(step_index)]
+                for step_index in visible_step_indices
+                if int(step_index) in self.gallery_cache_paths
+            }
+
+        # ------------------------------- 绘制可见卡片 -------------------------------
+
+        # index 是稀疏关键帧下标，不是完整时间轴 Step 下标。
+        for index in range(first_visible_index, last_visible_index):
+            # x 由全局关键帧下标计算，虚拟化不会改变点击命中和滚动坐标。
+            x = 10 + index * item_stride
+
+            # step_index 映射回完整录制时间轴。
+            step_index = self.gallery_keyframes[index]
+
+            # step 提供时间戳和源帧路径。
+            step = self.review_state.steps[step_index]
+
+            # task 提供卡片所属任务及颜色。
+            task = self._task_for_step(step_index)
+
+            # 缺失任务颜色时使用中性灰。
+            color = task.get("color") or "#CBD5E1"
+
+            # 卡片底色由任务色柔化得到。
+            card_fill = softened_hex_color(str(color), 0.82)
+
+            # gallery_selection 存储关键帧下标。
+            selected = index in self.gallery_selection
+
+            # 选中描边使用产品主色。
+            selected_outline = "#2176D2"
+
+            # 外层圆角矩形提供卡片底色和默认描边。
+            self._draw_round_rect(
+                # 目标 Canvas。
+                canvas,
+                # x1 是卡片内容左侧外扩 4 像素后的边缘。
+                x - 4,
+                # y1 是卡片内容顶部外扩 4 像素后的边缘。
+                y - 4,
+                # x2 是卡片内容右边缘。
+                x + item_w,
+                # y2 是卡片内容下边缘。
+                y + item_h,
+                # 圆角半径。
+                8,
+                # 任务色柔化底色。
+                fill=card_fill,
+                # 选中时外层也使用蓝色描边。
+                outline=selected_outline if selected else card_fill,
+                # 统一 tag 供点击命中。
+                tags=f"gallery_{index}",
+            )
+
+            # 选中卡片增加内层蓝色描边，灰色排除蒙层绘制后仍会重画。
+            if selected:
+                self._draw_round_rect(
+                    # canvas 是关键帧画廊绘图面。
+                    canvas,
+                    # x1 位于卡片内容左侧 1 像素。
+                    x - 1,
+                    # y1 位于卡片内容顶部 1 像素。
+                    y - 1,
+                    # x2 位于卡片右边缘内侧 3 像素。
+                    x + item_w - 3,
+                    # y2 位于卡片下边缘内侧 3 像素。
+                    y + item_h - 3,
+                    # radius=8 与卡片外层圆角一致。
+                    8,
+                    # fill 保持当前任务柔化底色。
+                    fill=card_fill,
+                    # outline 使用选中状态品牌蓝。
+                    outline=selected_outline,
+                    # tags 把内描边绑定到当前卡片点击目标。
+                    tags=f"gallery_{index}",
+                )
+
+            # ------------------------------- 取得卡片缩略图 -------------------------------
+
+            try:
+                photo = self._gallery_photo_for_step(
+                    # 真实 Step 下标。
+                    step_index,
+                    # item_w 是卡片缩略图允许使用的最大宽度。
+                    item_w=item_w,
+                    # item_h 是卡片缩略图允许使用的最大高度。
+                    item_h=item_h,
+                    # 当前视口缓存路径快照。
+                    cache_paths=cache_paths,
+                )
+            except MemoryError:
+                # 一个可见卡片分配失败后立即终止本轮绘制，避免对其余卡片重复触发内存分配。
+                self.handle_image_memory_pressure(source="关键帧画廊")
+                canvas.delete("all")
+
+                # 用稳定错误文本替代部分绘制的画廊。
+                canvas.create_text(
+                    # x 位于当前 Canvas 可见宽度中心。
+                    width // 2,
+                    # y=68 位于画廊标题和轨道下方。
+                    68,
+                    # text 明确说明图片缓存已因内存压力释放。
+                    text="可用内存不足，已释放图片缓存",
+                    # fill 使用错误状态文字色。
+                    fill="#B42318",
+                    # font 指定提示文字字体和字号。
+                    font=("Microsoft YaHei UI", 10),
+                )
+                canvas.configure(scrollregion=(0, 0, 0, 0))
+                return
+
+            # ------------------------------- 绘制缩略图或占位 -------------------------------
+
+            if photo is None:
+                # 缓存尚未生成时绘制任务色占位块。
+                self._draw_round_rect(
+                    # canvas 是关键帧画廊绘图面。
+                    canvas,
+                    # x1 在卡片左侧内缩 18 像素。
+                    x + 18,
+                    # y1 在卡片顶部内缩 16 像素。
+                    y + 16,
+                    # x2 在卡片右侧内缩 22 像素。
+                    x + item_w - 22,
+                    # y2 在卡片底部内缩 16 像素。
+                    y + item_h - 16,
+                    # radius=4 是缩略图占位块圆角。
+                    4,
+                    # fill 使用当前任务色的柔化版本。
+                    fill=softened_hex_color(str(color), 0.55),
+                    # outline 为空，避免占位块出现额外边框。
+                    outline="",
+                    # tags 把占位块绑定到当前卡片点击目标。
+                    tags=f"gallery_{index}",
+                )
+            else:
+                # 保存强引用，防止 Tk 在 Canvas 使用期间回收图片。
+                self.gallery_photos.append(photo)
+
+                # 图片在卡片区域内居中。
+                canvas.create_image(
+                    x + item_w // 2 - 2,
+                    y + item_h // 2,
+                    image=photo,
+                    tags=(f"gallery_{index}",),
+                )
+
+            # ------------------------------- 绘制训练排除状态 -------------------------------
+
+            if self.review_step_is_excluded(step_index):
+                # 灰色斜纹覆盖被排除训练的卡片。
+                self._draw_training_exclusion_card_overlay(
+                    # canvas 是关键帧画廊画布。
+                    canvas,
+                    # 第二个参数是蒙层左边界。
+                    x - 4,
+                    # 第三个参数是蒙层上边界。
+                    y - 4,
+                    # 第四个参数是蒙层右边界。
+                    x + item_w,
+                    # 第五个参数是蒙层下边界。
+                    y + item_h,
+                    # tags 让卡片重绘或删除时可按索引统一操作。
+                    tags=f"gallery_{index}",
+                )
+
+                # 排除蒙层覆盖原描边后，选中卡片重新绘制蓝色边框。
+                if selected:
+                    self._draw_round_rect(
+                        # canvas 是关键帧画廊绘图面。
+                        canvas,
+                        # x1 位于卡片内容左侧 1 像素。
+                        x - 1,
+                        # y1 位于卡片内容顶部 1 像素。
+                        y - 1,
+                        # x2 位于卡片右边缘内侧 3 像素。
+                        x + item_w - 3,
+                        # y2 位于卡片下边缘内侧 3 像素。
+                        y + item_h - 3,
+                        # radius=8 与卡片外层圆角一致。
+                        8,
+                        # fill 为空，只重画选中边界而不覆盖斜纹。
+                        fill="",
+                        # outline 使用选中状态品牌蓝。
+                        outline=selected_outline,
+                        # tags 把重画边界绑定到当前卡片点击目标。
+                        tags=f"gallery_{index}",
+                    )
+
+            # ------------------------------- 绘制卡片时间 -------------------------------
+
+            # ts 是当前录制 Step 的毫秒时间戳。
+            ts = int(step["timestamp_ms"])
+
+            # 时间文本放在卡片下方。
+            canvas.create_text(
+                # x 位于卡片左边缘内侧 4 像素。
+                x + 4,
+                # y 位于卡片底边下方 14 像素。
+                y + item_h + 14,
+                # anchor="w" 让时间文字从给定位置向右展开。
+                anchor="w",
+                # text 是当前 Step 毫秒时间格式化后的显示值。
+                text=f"{format_ms(ts)}",
+                # fill 是卡片时间的次级文字颜色。
+                fill="#334155",
+                # font 使用画廊卡片紧凑字号。
+                font=("Microsoft YaHei UI", 8),
+                # tags 把时间文字绑定到当前卡片点击目标。
+                tags=(f"gallery_{index}",),
+            )
+
+        # ------------------------------- 保持完整滚动范围 -------------------------------
+
+        # scrollregion 始终表示全部关键帧，不受当前可见卡片数量影响。
+        canvas.configure(scrollregion=(0, 0, content_width, 152))
+
+    def _draw_training_exclusion_card_overlay(
+        self: GuiRecorderDesktopApp,
+        canvas: tk.Canvas,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        *,
+        tags: str,
+    ) -> None:
+        """用灰色斜纹覆盖一张被排除训练的画廊卡片。"""
+
+        # ------------------------------- 绘制排除底色 -------------------------------
+
+        # 排除卡片使用灰底和斜线纹理，不能只依赖颜色表达训练状态。
+        self._draw_round_rect(
+            # canvas 是关键帧画廊绘图面。
+            canvas,
+            # x1 是排除蒙层左边缘。
+            x1,
+            # y1 是排除蒙层上边缘。
+            y1,
+            # x2 是排除蒙层右边缘。
+            x2,
+            # y2 是排除蒙层下边缘。
+            y2,
+            # radius=8 与卡片自身圆角一致。
+            8,
+            # fill 是训练排除状态的中性灰底。
+            fill="#D8DEE8",
+            # outline 与填充一致，完整覆盖原卡片边框。
+            outline="#D8DEE8",
+            # tags 沿用卡片标签，保持统一命中和删除行为。
+            tags=tags,
+        )
+
+        # ------------------------------- 绘制斜纹图案 -------------------------------
+
+        # step 是相邻斜纹的水平间距。
+        step = 9
+
+        # diag 是单条斜纹的水平投影长度。
+        diag = 12
+
+        # 从卡片左侧外开始，确保圆角边缘也有连续纹理。
+        sx = x1 - diag
+
+        while sx <= x2:
+            # ax/bx 把当前斜纹裁剪到卡片水平范围。
+            ax = max(x1, sx)
+            bx = min(x2, sx + diag)
+
+            if bx > ax:
+                # 斜线从卡片底部向右上方延伸。
+                canvas.create_line(
+                    # x1=ax 是裁剪后的斜纹左端。
+                    ax,
+                    # y1=y2 位于卡片底边。
+                    y2,
+                    # x2=bx 是裁剪后的斜纹右端。
+                    bx,
+                    # y2=y1 位于卡片顶边。
+                    y1,
+                    # fill 是排除斜纹的高对比颜色。
+                    fill="#111827",
+                    # width=1 保持纹理细密。
+                    width=1,
+                    # tags 沿用卡片标签，便于统一清理。
+                    tags=tags,
+                )
+
+            # 推进到下一条斜纹。
+            sx += step
+
+    def _gallery_photo_for_step(
+        self: GuiRecorderDesktopApp,
+        step_index: int,
+        *,
+        item_w: int,
+        item_h: int,
+        cache_paths: Mapping[int, Path],
+    ) -> ImageTk.PhotoImage | None:
+        """读取或复用指定关键帧尺寸对应的 Tk 缩略图。"""
+
+        # ------------------------------- 查询 PhotoImage LRU -------------------------------
+
+        # LRU key 同时绑定 step 和渲染尺寸，窗口布局变化后不会复用错误大小的 PhotoImage。
+        key = (int(step_index), int(item_w), int(item_h))
+
+        # cached 是仍由 Tcl 持有底层图像资源的 PhotoImage。
+        cached = self.gallery_photo_cache.get(key)
+
+        if cached is not None:
+            # 当前命中项移动到 LRU 尾部。
+            self.gallery_photo_cache.move_to_end(key)
+            return cached
+
+        # ------------------------------- 解析磁盘缓存路径 -------------------------------
+
+        # cache_paths 只包含当前视口及缓冲区需要访问的少量路径。
+        path = cache_paths.get(int(step_index))
+
+        # 缩略图尚未生成或已被清理时由卡片绘制占位内容。
+        if path is None or not path.exists():
+            return None
+
+        # ------------------------------- 解码并缩放缩略图 -------------------------------
+
+        try:
+            # PhotoImage 创建完成后即可关闭 Pillow 对象。
+            with Image.open(path) as source_image:
+                # 转为 RGB，消除源图调色板或透明通道对 Tk 的差异。
+                image = source_image.convert("RGB")
+
+            try:
+                # thumbnail 保持原始宽高比并限制在卡片图片区域内。
+                image.thumbnail(
+                    (item_w - 20, item_h - 12),
+                    Image.Resampling.BILINEAR,
+                )
+
+                # PhotoImage 必须在 Tk 主线程创建。
+                photo = ImageTk.PhotoImage(image)
+            finally:
+                # Tk 已复制像素后立即释放 Pillow 图像内存。
+                image.close()
+        except MemoryError:
+            # 内存不足必须由 Tk 主线程统一报告，不能显示成普通缺图占位后继续分配。
+            raise
+        except Exception:
+            # 单张缓存损坏只让当前卡片显示占位，其他画廊卡片仍可正常审核。
+            return None
+
+        # ------------------------------- 发布有界 LRU -------------------------------
+
+        # 有界 LRU 防止长 session 的画廊滚动把所有缩略图永久留在 Tcl 内存。
+        self.gallery_photo_cache[key] = photo
+
+        # 新建项作为最近使用项放到字典尾部。
+        self.gallery_photo_cache.move_to_end(key)
+
+        # 超过上限时从头部逐个释放最久未使用 PhotoImage 的 Python 引用。
+        while len(self.gallery_photo_cache) > self.gallery_photo_cache_limit:
+            self.gallery_photo_cache.popitem(last=False)
+
+        # 返回本轮可直接交给 Canvas 的 Tk 图像。
+        return photo
+
+    def on_gallery_xscroll(self: GuiRecorderDesktopApp, first: str, last: str) -> None:
+        """响应 Canvas 横向视口变化并调度虚拟化卡片重绘。"""
+
+        # ------------------------------- 解析视口比例 -------------------------------
+
+        # xscrollcommand 在视口移动后提供新的比例范围。
+        next_first = float(first)
+        next_last = float(last)
+
+        # 过滤 Canvas 重复报告的相同比例，避免无效重绘。
+        changed = (
+            abs(next_first - self.gallery_scroll_first) > 1e-6
+            or abs(next_last - self.gallery_scroll_last) > 1e-6
+        )
+
+        # 保存最新视口比例，供下一次回调比较。
+        self.gallery_scroll_first = next_first
+        self.gallery_scroll_last = next_last
+
+        # ------------------------------- 调度虚拟化重绘 -------------------------------
+
+        # 虚拟化画廊需要在滚动后重建新的可见卡片；16ms 合并连续滚轮/拖动事件。
+        if changed and self.current_page == "review" and not self._closing:
+            self._schedule_gallery_render(delay_ms=16)
+
+    def on_gallery_press(
+        self: GuiRecorderDesktopApp,
+        event: tk.Event,
+    ) -> None:
+        """根据按下位置启动进度拖动、卡片选择或清空选择。"""
+
+        # ------------------------------- 命中进度轨 -------------------------------
+
+        # 进度轨和卡片选择使用互斥 drag_mode，拖动过程中不会混淆两种语义。
+        if self._gallery_progress_hit(event.x, event.y):
+            # progress 模式后续拖动持续执行时间轴 seek。
+            self.gallery_drag_mode = "progress"
+
+            # 进度拖动不使用卡片选择起点。
+            self.gallery_drag_start = None
+
+            # 按下时立即跳转一次，不等待鼠标移动。
+            self._seek_gallery_progress(event.x)
+            return
+
+        # ------------------------------- 命中关键帧卡片 -------------------------------
+
+        # index 是当前鼠标位置对应的全局画廊关键帧索引。
+        index = self._gallery_index_at(event.x, event.y)
+
+        if index is None:
+            # 卡片下方空白带用于明确清空当前多选集合。
+            if self._gallery_clear_selection_hit(event.y):
+                self.gallery_selection.clear()
+                self.render_gallery()
+            return
+
+        # selection 模式后续拖动扩展连续卡片范围。
+        self.gallery_drag_mode = "selection"
+
+        # gallery_drag_start 固定为本次按下卡片。
+        self.gallery_drag_start = index
+
+        # 单击先切换该卡片的多选状态。
+        self._toggle_gallery_selection(index)
+
+        # 主播放器跳转到该关键帧，但本次统一在末尾重绘画廊。
+        self.select_step(self.gallery_keyframes[index], redraw_gallery=False)
+
+        # 立即更新卡片选择边框和进度手柄。
+        self.render_gallery()
+
+    def on_gallery_drag(
+        self: GuiRecorderDesktopApp,
+        event: tk.Event,
+    ) -> None:
+        """持续处理画廊进度拖动或连续卡片范围选择。"""
+
+        # ------------------------------- 处理进度拖动 -------------------------------
+
+        # 进度拖动持续 seek；卡片拖动持续扩展一个连续选择区间。
+        if self.gallery_drag_mode == "progress":
+            self._seek_gallery_progress(event.x)
+            return
+
+        # ------------------------------- 校验卡片选择拖动 -------------------------------
+
+        if self.gallery_drag_start is None:
+            return
+
+        # 当前鼠标必须仍命中某张画廊卡片。
+        index = self._gallery_index_at(event.x, event.y)
+
+        if index is None:
+            return
+
+        # ------------------------------- 更新连续选择集合 -------------------------------
+
+        # range 同时包含拖动起点和当前卡片，允许向左或向右选择。
+        self.gallery_selection = set(
+            range(
+                min(self.gallery_drag_start, index),
+                max(self.gallery_drag_start, index) + 1,
+            )
+        )
+
+        # 重绘可见卡片以更新选择边框。
+        self.render_gallery()
+
+    def on_gallery_release(self: GuiRecorderDesktopApp, _event) -> None:
+        # 释放后清空拖动起点和模式，下一次按下重新判定交互类型。
+        self.gallery_drag_start = None
+        self.gallery_drag_mode = None
+
+    def _toggle_gallery_selection(self: GuiRecorderDesktopApp, index: int) -> None:
+        # 单击卡片对其选择状态做集合异或，不影响其它已选卡片。
+        if index in self.gallery_selection:
+            self.gallery_selection.remove(index)
+        else:
+            self.gallery_selection.add(index)
+
+    def _gallery_clear_selection_hit(self: GuiRecorderDesktopApp, y: int) -> bool:
+        # 卡片文字下方空白区作为明确的“清空选择”命中带。
+        return int(y) >= 136
+
+    def _gallery_progress_hit(self: GuiRecorderDesktopApp, _x: int, y: int) -> bool:
+        # 进度轨占据固定垂直带；x 会在 seek 时再夹到可用宽度。
+        if self.review_state is None or not self.review_state.steps:
+            return False
+        return 28 <= int(y) <= 56
+
+    def _seek_gallery_progress(self: GuiRecorderDesktopApp, x: int) -> None:
+        """把画廊固定进度轨的局部 x 坐标映射为真实 step。"""
+
+        # ------------------------------- 校验审核时间轴 -------------------------------
+
+        # 画廊进度轨固定在可见视口内，使用事件局部 x 映射完整时间轴。
+        if self.review_state is None or not self.review_state.steps:
+            return
+
+        # ------------------------------- 计算轨道坐标 -------------------------------
+
+        # width 是可见 Canvas 宽度，不是完整 scrollregion 宽度。
+        width = max(1, self.gallery_canvas.winfo_width())
+
+        # 左右留白与 render_gallery 中固定进度轨一致。
+        left = 14
+        right = max(left + 1, width - 14)
+
+        # 点击位置裁剪到有效轨道范围。
+        bounded_x = max(left, min(int(x), right))
+
+        # count 是完整真实 step 数量。
+        count = len(self.review_state.steps)
+
+        # 线性比例映射到最近的 step 下标。
+        step_index = int(round((bounded_x - left) * (count - 1) / (right - left)))
+
+        # ------------------------------- 跳转并同步画廊 -------------------------------
+
+        self.select_step(
+            # step_index 是拖动进度柄后映射得到的目标帧。
+            step_index,
+            # 拖动结束后立即刷新画廊选中样式。
+            redraw_gallery=True,
+            # 新的单帧选择会清除旧范围选择。
+            clear_gallery_selection=True,
+            # 画廊横向视口跟随新目标帧。
+            sync_gallery_view=True,
+        )
+
+    def _gallery_index_at(self: GuiRecorderDesktopApp, x: int, y: int) -> int | None:
+        """以 O(1) 把 Canvas 事件坐标映射为画廊卡片索引。"""
+
+        # ------------------------------- 转换滚动坐标 -------------------------------
+
+        # 横坐标先转换到可滚动画布坐标，再按固定卡片 stride 做 O(1) 命中测试。
+        canvas_x = int(self.gallery_canvas.canvasx(x))
+
+        # item_w 是卡片主体宽度。
+        item_w = 118
+
+        # gap 是相邻卡片水平间距。
+        gap = 12
+
+        # start 是第一张卡片命中区的水平起点。
+        start = 6
+
+        # ------------------------------- 排除卡片区域外坐标 -------------------------------
+
+        if y < 56 or y > 136 or canvas_x < start:
+            return None
+
+        # ------------------------------- 计算候选卡片 -------------------------------
+
+        # index 是固定 stride 对应的候选全局关键帧索引。
+        index = (canvas_x - start) // (item_w + gap)
+
+        # local 是鼠标在候选 stride 内的水平偏移。
+        local = (canvas_x - start) % (item_w + gap)
+
+        # 允许卡片右侧少量选择边框区域，但不把完整 gap 算作卡片。
+        if 0 <= index < len(self.gallery_keyframes) and local <= item_w + 4:
+            return int(index)
+
+        # 其它位置属于卡片间隙或 scrollregion 空白。
+        return None
+
+    def render_inspector(self: GuiRecorderDesktopApp) -> None:
+        """重绘当前帧的键盘、鼠标、动作、训练状态和意图摘要。"""
+
+        # ------------------------------- 清理空审核状态 -------------------------------
+
+        # 未载入时间轴时清空全部检查器控件，并使下次有效状态强制重绘键盘。
+        if self.review_state is None or not self.review_state.steps:
+            # 清空键盘 Canvas 和渲染签名。
+            self.keyboard_canvas.delete("all")
+            self.keyboard_render_signature = None
+
+            # mouse_canvas 在审核页完整构造后才存在。
+            if hasattr(self, "mouse_canvas"):
+                self.mouse_canvas.delete("all")
+
+            # 动作文本短暂解锁后清空，再恢复只读状态。
+            self.action_text.configure(state="normal")
+            self.action_text.delete("1.0", "end")
+            self.action_text.configure(state="disabled")
+            return
+
+        # ------------------------------- 解析当前目标输入状态 -------------------------------
+
+        # visual_state 是当前 step 对应 target 时刻的完整键鼠保持态和光标坐标。
+        visual_state = target_input_state_for_step(
+            self.review_state.steps,
+            self.selected_step,
+        )
+
+        # keys_down 转为 set，供键帽 O(1) 判断激活状态。
+        keys_down = set(visual_state.get("keys_down", ()))
+        self.render_keyboard(keys_down)
+
+        # mouse_buttons_down 同样转为 set，供鼠标区域渲染。
+        mouse_buttons_down = set(visual_state.get("mouse_buttons_down", ()))
+        self.render_mouse(mouse_buttons_down)
+
+        # ------------------------------- 检查目标光标坐标 -------------------------------
+
+        # cursor 保存当前目标时刻的相对录制区域坐标。
+        cursor = visual_state["cursor"]
+
+        # cursor_x/cursor_y 保留 signed 值，录制区域外坐标不会在审核端丢失。
+        cursor_x = int(cursor["x"])
+        cursor_y = int(cursor["y"])
+
+        # reference_width/reference_height 是录制目标坐标系尺寸。
+        reference_width = int(cursor.get("reference_width", 1500))
+        reference_height = int(cursor.get("reference_height", 1500))
+
+        # outside 标记光标是否落在合法闭区间之外。
+        outside = (
+            cursor_x < 0
+            or cursor_y < 0
+            or cursor_x > reference_width
+            or cursor_y > reference_height
+        )
+
+        # 越界说明同时解释原始数据和训练端 clamp 口径。
+        self.mouse_warning_text = (
+            f"鼠标在录制窗口外：当前为 {cursor_x},{cursor_y} / {reference_width}x{reference_height}。"
+            "原始数据会保留 signed 坐标；训练绝对坐标目标会 clamp 到合法范围。"
+            if outside
+            else ""
+        )
+
+        # 光标恢复合法后立即关闭旧 tooltip。
+        if not outside:
+            self.hide_mouse_warning_tooltip()
+
+        # 鼠标位置标签同时用红色提示越界状态。
+        self.mouse_label.configure(
+            text=f"鼠标位置：{cursor_x}, {cursor_y} / {reference_width} × {reference_height}",
+            foreground="#DC2626" if outside else "#64748B",
+        )
+
+        # ------------------------------- 构造动作预览 -------------------------------
+
+        # events 使用当前训练动作空间解释 selected_step 到下一 step 的动作。
+        events = action_preview_for_step(
+            self.review_state.steps,
+            self.selected_step,
+            action_space=self.training_action_space.get(),
+        )
+
+        # Text 平时保持只读，只在重绘期间短暂解锁并一次替换完整预览。
+        self.action_text.configure(state="normal")
+        self.action_text.delete("1.0", "end")
+
+        if events:
+            # 多个键鼠变化各占一行。
+            action_preview = "\n".join(events)
+        elif self.selected_step >= len(self.review_state.steps) - 1:
+            # 最后一帧没有后续 target。
+            action_preview = "最后一帧无后续操作"
+        else:
+            # 没有边缘变化时，该步只表达持续保持和时间推进。
+            action_preview = "本步仅等待，无键鼠状态变化"
+
+        # 写入完整预览并恢复只读状态。
+        self.action_text.insert("1.0", action_preview)
+        self.action_text.configure(state="disabled")
+
+        # ------------------------------- 展示训练有效性 -------------------------------
+
+        # training 已应用单帧覆盖、后写区间和默认值优先级。
+        training = resolved_training_validity(
+            self.review_state.session,
+            self.selected_step,
+        )
+
+        # 界面将协议值转换为用户可读状态。
+        training_status = (
+            "废弃训练" if training["mode"] == TRAINING_MODE_EXCLUDE else "参与训练"
+        )
+
+        # label 同时显示状态来源，例如“单帧覆盖”或“区间覆盖”。
+        self.effective_training_label.configure(
+            text=f"{training['label']}：{training_status}"
+        )
+
+        # ------------------------------- 展示有效意图 -------------------------------
+
+        # text/source 区分文字覆盖、显式置空和未标注。
+        text, source = self.effective_intent_for_step(self.selected_step)
+        self.effective_intent_label.configure(text=f"{source}：{text or '-'}")
+
+    def _inspector_visual_scale(self: GuiRecorderDesktopApp, width: int) -> float:
+        # 只缩放键鼠几何尺寸，文字字号保持固定；窄检查器也能完整容纳最右侧按键。
+        return max(0.82, min(1.35, width / 300.0))
+
+    def render_mouse(self: GuiRecorderDesktopApp, buttons_down: set[str]) -> None:
+        """按当前目标保持态绘制可点击鼠标按钮示意图。"""
+
+        # ------------------------------- 准备自适应画布 -------------------------------
+
+        # 鼠标示意图只有五个固定按钮区域，按当前检查器宽度同比缩放几何。
+        canvas = self.mouse_canvas
+
+        # 每次状态变化时重建固定数量的鼠标区域。
+        canvas.delete("all")
+
+        # width 至少为 1，兼容 Tk 初次布局阶段。
+        width = max(1, canvas.winfo_width())
+
+        # scale 只影响几何，不随窗口缩放文字字号。
+        scale = self._inspector_visual_scale(width)
+
+        # target_height 让 Canvas 高度与缩放后的鼠标轮廓一致。
+        target_height = int(68 * scale)
+
+        if int(canvas.cget("height")) != target_height:
+            canvas.configure(height=target_height)
+
+        # ------------------------------- 计算鼠标区域几何 -------------------------------
+
+        # body_w/body_h 是完整鼠标示意图尺寸。
+        body_w = int(116 * scale)
+        body_h = int(48 * scale)
+
+        # x 让鼠标轮廓在检查器中水平居中。
+        x = max(int(6 * scale), width // 2 - body_w // 2)
+
+        # y 是鼠标轮廓顶边。
+        y = int(6 * scale)
+
+        # gap 分隔上方三键与下方侧键。
+        gap = max(2, int(4 * scale))
+
+        # radius 是各按钮区域圆角。
+        radius = max(6, int(7 * scale))
+
+        # font_size 保持固定，避免窄面板中文字跳变。
+        font_size = 7
+
+        # top_h 是左键、中键和右键区域高度。
+        top_h = int(24 * scale)
+
+        # lower_y 是两个侧键区域顶边。
+        lower_y = y + top_h + gap
+
+        def active(button: str) -> bool:
+            # ------------------------------- 查询按钮状态 -------------------------------
+
+            # 当前按钮是否属于目标 input_state 的保持集合。
+            return button in buttons_down
+
+        def part(
+            coords: tuple[int, int, int, int],
+            button: str,
+            label: str,
+            part_radius: int | None = None,
+        ) -> None:
+            # ------------------------------- 解析按钮视觉状态 -------------------------------
+
+            # 每个鼠标区域同时绘制状态色、文字和可点击 tag。
+            is_active = active(button)
+
+            # 按住状态使用红底白字，释放状态使用浅底深字。
+            fill = "#EF4B5A" if is_active else "#F8FAFC"
+            outline = "#EF4B5A" if is_active else "#C8D2E2"
+            text_fill = "#FFFFFF" if is_active else "#334155"
+
+            # coords 是当前按钮区域边界。
+            x1, y1, x2, y2 = coords
+
+            # tag 把区域和文字绑定为同一个可点击目标。
+            tag = f"target_mouse_{button}"
+
+            # ------------------------------- 绘制按钮区域 -------------------------------
+
+            self._draw_round_rect(
+                # canvas 是鼠标状态图的目标绘图面。
+                canvas,
+                # x1 是当前鼠标按钮区域左边缘。
+                x1,
+                # y1 是当前鼠标按钮区域上边缘。
+                y1,
+                # x2 是当前鼠标按钮区域右边缘。
+                x2,
+                # y2 是当前鼠标按钮区域下边缘。
+                y2,
+                # part_radius 优先覆盖默认鼠标外形圆角。
+                part_radius or radius,
+                # fill 根据该鼠标按钮是否按下选择颜色。
+                fill=fill,
+                # outline 与当前按钮状态配套。
+                outline=outline,
+                # tags 同时登记通用鼠标图元和具体按钮命中目标。
+                tags=("mouse", tag),
+            )
+
+            # 按钮文字居中显示。
+            canvas.create_text(
+                # x 位于当前鼠标按钮区域水平中心。
+                (x1 + x2) // 2,
+                # y 位于当前鼠标按钮区域垂直中心。
+                (y1 + y2) // 2,
+                # text 是紧凑鼠标按钮标签。
+                text=label,
+                # fill 根据按钮按下状态选择文字颜色。
+                fill=text_fill,
+                # font 随鼠标示意图缩放比例选择字号。
+                font=("Segoe UI", font_size),
+                # tags 与按钮区域一致，文字同样可点击。
+                tags=("mouse", tag),
+            )
+
+            # ------------------------------- 绑定目标状态切换 -------------------------------
+
+            canvas.tag_bind(
+                tag,
+                "<Button-1>",
+                lambda _event, name=button: self.toggle_target_mouse_button_down(name),
+            )
+
+        # ------------------------------- 绘制五个鼠标按钮 -------------------------------
+
+        # 顶部左键。
+        part((x, y, x + int(44 * scale), y + top_h), "MOUSE_LEFT", "L")
+
+        # 顶部右键。
+        part((x + int(72 * scale), y, x + body_w, y + top_h), "MOUSE_RIGHT", "R")
+
+        # 顶部中键/滚轮。
+        part(
+            # bounds 是中键在鼠标示意图中的可点击矩形。
+            (x + int(47 * scale), y, x + int(69 * scale), y + top_h),
+            # MOUSE_MIDDLE 是持久化输入状态中的按钮名称。
+            "MOUSE_MIDDLE",
+            # “滚轮”是按钮内部显示文本。
+            "滚轮",
+            # 最后一个参数收紧中键标签字号。
+            max(5, int(6 * scale)),
+        )
+
+        # 底部第一侧键。
+        part((x, lower_y, x + int(54 * scale), y + body_h), "MOUSE_X1", "侧1")
+
+        # 底部第二侧键。
+        part((x + int(62 * scale), lower_y, x + body_w, y + body_h), "MOUSE_X2", "侧2")
+
+    def show_mouse_warning_tooltip(
+        self: GuiRecorderDesktopApp,
+        _event: tk.Event,
+    ) -> None:
+        """在鼠标坐标标签下方显示录制区域越界说明。"""
+
+        # ------------------------------- 校验提示状态 -------------------------------
+
+        # 仅在存在越界说明且当前没有 tooltip 时创建一个无边框提示窗。
+        if not self.mouse_warning_text or self.mouse_tooltip is not None:
+            return
+
+        # ------------------------------- 创建无边框提示窗 -------------------------------
+
+        # tooltip 依附主窗口，但不进入常规窗口管理边框。
+        tooltip = tk.Toplevel(self.root)
+        tooltip.wm_overrideredirect(True)
+        tooltip.configure(background="#991B1B")
+
+        # ------------------------------- 定位到鼠标标签下方 -------------------------------
+
+        # x 与鼠标标签左边对齐。
+        x = self.mouse_label.winfo_rootx()
+
+        # y 位于标签底部以下 6 像素。
+        y = self.mouse_label.winfo_rooty() + self.mouse_label.winfo_height() + 6
+
+        # geometry 只设置屏幕坐标，窗口尺寸由内部 Label 请求值决定。
+        tooltip.geometry(f"+{x}+{y}")
+
+        # ------------------------------- 绘制警告文本 -------------------------------
+
+        tk.Label(
+            # tooltip 是无标题栏警告窗口。
+            tooltip,
+            # text 是当前鼠标坐标越界说明。
+            text=self.mouse_warning_text,
+            # background 是错误提示深红底色。
+            background="#991B1B",
+            # foreground 是高对比白色文字。
+            foreground="#FFFFFF",
+            # justify="left" 让多行提示内部左对齐。
+            justify="left",
+            # wraplength 限制长提示的最大排版宽度。
+            wraplength=360,
+            # padx 是提示文字左右内边距。
+            padx=10,
+            # pady 是提示文字上下内边距。
+            pady=7,
+            # font 指定提示文字字体和字号。
+            font=("Microsoft YaHei UI", 9),
+        ).pack()
+
+        # 保存引用，防止重复创建并供离开事件销毁。
+        self.mouse_tooltip = tooltip
+
+    def hide_mouse_warning_tooltip(
+        self: GuiRecorderDesktopApp,
+        _event: tk.Event | None = None,
+    ) -> None:
+        """关闭当前鼠标越界提示窗。"""
+
+        # ------------------------------- 校验提示引用 -------------------------------
+
+        # tooltip 不存在时保持幂等。
+        if self.mouse_tooltip is None:
+            return
+
+        # ------------------------------- 销毁提示窗口 -------------------------------
+
+        try:
+            self.mouse_tooltip.destroy()
+        except Exception:
+            # 根窗口或 tooltip 已被 Tk 先行销毁时只需清除 Python 引用。
+            pass
+
+        # 无论 Tk 是否已销毁，都清除控制器引用。
+        self.mouse_tooltip = None
+
+    def render_keyboard(self: GuiRecorderDesktopApp, keys_down: set[str]) -> None:
+        """按当前目标保持态绘制可点击键盘示意图。"""
+
+        # ------------------------------- 判断是否需要重绘 -------------------------------
+
+        # 键盘示意图按当前目标保持态和可见宽度绘制，稳定状态可直接复用旧 Canvas item。
+        canvas = self.keyboard_canvas
+
+        # 按控件真实宽度缩放键帽几何；虚构 280px 宽度会在最小窗口中裁掉右侧按键。
+        canvas_width = max(1, canvas.winfo_width())
+
+        # 回放多数帧的键盘保持态不变；宽度和有序按键集合都相同时直接复用现有 Canvas item。
+        render_signature = (tuple(sorted(str(key) for key in keys_down)), canvas_width)
+        if render_signature == self.keyboard_render_signature:
+            return
+
+        # ------------------------------- 重置并计算键帽几何 -------------------------------
+
+        # 只有真实视觉输入变化时才清空并重建键帽；签名在全部绘制成功后才提交。
+        canvas.delete("all")
+
+        # scale 只调整键帽几何。
+        scale = self._inspector_visual_scale(canvas_width)
+
+        # key_w/key_h 是单单位键帽尺寸。
+        key_w = max(13, int(16 * scale))
+        key_h = max(12, int(13 * scale))
+
+        # gap 是相邻键帽间距。
+        gap = max(2, int(3 * scale))
+
+        # radius 是键帽圆角。
+        radius = max(4, int(4 * scale))
+
+        # 字号固定，避免窗口缩放造成文字跳变。
+        font_size = 6
+
+        # x0/y 是键盘首行起点。
+        x0 = max(4, int(4 * scale))
+        y = max(4, int(4 * scale))
+
+        # target_height 覆盖五行键帽和行间距。
+        target_height = int(116 * scale)
+
+        if int(canvas.cget("height")) != target_height:
+            canvas.configure(height=target_height)
+
+        def key_width(width_units: float) -> int:
+            # ------------------------------- 换算逻辑键宽 -------------------------------
+
+            # 逻辑键宽包含跨越多个单位时内部应占据的 gap。
+            return int(key_w * width_units + gap * max(0, width_units - 1))
+
+        def draw_key_px(label: str, key: str, x: int, y_pos: int, width: int) -> None:
+            # ------------------------------- 解析键帽视觉状态 -------------------------------
+
+            # 使用最终像素宽度绘制单个键帽，并为可编辑规范键绑定点击事件。
+            is_active = key in keys_down
+
+            # 按住状态使用红底白字，释放状态使用浅底深字。
+            fill = "#EF4B5A" if is_active else "#F8FAFC"
+            outline = "#EF4B5A" if is_active else "#C8D2E2"
+            text_fill = "#FFFFFF" if is_active else "#1F2937"
+
+            # 空 key 只作为视觉占位，不注册编辑 tag。
+            tags = ("key", f"target_key_{key}") if key else ("key",)
+
+            # ------------------------------- 绘制键帽和文字 -------------------------------
+
+            self._draw_round_rect(
+                # canvas 是键盘状态图的目标绘图面。
+                canvas,
+                # x1=x 是当前键帽左边缘。
+                x,
+                # y1=y_pos 是当前键帽上边缘。
+                y_pos,
+                # x2 是键帽左边缘加最终像素宽度。
+                x + width,
+                # y2 是键帽上边缘加统一键帽高度。
+                y_pos + key_h,
+                # radius 是按当前缩放比例计算的键帽圆角。
+                radius,
+                # fill 根据该键是否按下选择颜色。
+                fill=fill,
+                # outline 与当前按键状态配套。
+                outline=outline,
+                # tags 同时支持批量重绘和具体按键命中。
+                tags=tags,
+            )
+
+            # 键帽标签在区域内居中。
+            canvas.create_text(
+                # x 位于当前键帽水平中心。
+                x + width // 2,
+                # y 位于当前键帽垂直中心。
+                y_pos + key_h // 2,
+                # text 是当前键帽显示名称。
+                text=label,
+                # fill 根据按键按下状态选择文字颜色。
+                fill=text_fill,
+                # font 随键盘示意图缩放比例选择字号。
+                font=("Segoe UI", font_size),
+                # tags 与键帽区域一致，文字同样可点击。
+                tags=tags,
+            )
+
+            # ------------------------------- 绑定目标状态切换 -------------------------------
+
+            if key:
+                # 点击规范键切换当前 target step 的保持状态。
+                canvas.tag_bind(
+                    f"target_key_{key}",
+                    "<Button-1>",
+                    lambda _event, name=key: self.toggle_target_key_down(name),
+                )
+
+        def draw_key(
+            label: str,
+            key: str,
+            x: int,
+            y_pos: int,
+            width_units: float = 1.0,
+        ) -> int:
+            # ------------------------------- 绘制逻辑宽度键帽 -------------------------------
+
+            # 逻辑宽度转换为像素后绘制，并返回下一键的 x 起点。
+            width = key_width(width_units)
+            draw_key_px(
+                # label 是键帽显示文字。
+                label,
+                # key 是可为空的规范训练按键名。
+                key,
+                # x 是键帽左边缘。
+                x,
+                # y_pos 是键帽上边缘。
+                y_pos,
+                # width 是逻辑单位换算后的最终像素宽度。
+                width,
+            )
+            return x + width + gap
+
+        # ------------------------------- 第一行：Esc 与功能键 -------------------------------
+
+        # Esc 后额外留一个分组间距。
+        x = x0
+        x = (
+            draw_key(
+                # label 是键帽显示文字。
+                "Esc",
+                # key 是 Esc 的规范训练按键名。
+                "KEY_ESC",
+                # x 是当前行下一个键帽左边缘。
+                x,
+                # y 是当前功能键行上边缘。
+                y,
+                # width_units=1.25 让 Esc 略宽于标准字母键。
+                1.25,
+            )
+            + gap
+        )
+
+        # F1-F12 使用标准单单位宽度。
+        for i in range(1, 13):
+            x = draw_key(f"F{i}", f"KEY_F{i}", x, y)
+
+        # 推进到数字行。
+        y += key_h + gap + int(2 * scale)
+
+        # ------------------------------- 第二行：数字键 -------------------------------
+
+        x = x0
+
+        # Backspace 使用 2.45 个逻辑单位，其它数字/符号使用单单位。
+        for label, key in [
+            ("`", ""),
+            *[(str(i), f"KEY_{i}") for i in range(1, 10)],
+            ("0", "KEY_0"),
+            ("-", ""),
+            ("=", ""),
+            ("Backspace", "KEY_BACKSPACE"),
+        ]:
+            x = draw_key(
+                # label 是当前数字行键帽文字。
+                label,
+                # key 是可为空的规范训练按键名。
+                key,
+                # x 是当前行下一个键帽左边缘。
+                x,
+                # y 是数字行上边缘。
+                y,
+                # Backspace 使用 2.45 单位，其它按键使用标准宽度。
+                2.45 if label == "Backspace" else 1.0,
+            )
+
+        # 推进到 QWERTY 行。
+        y += key_h + gap
+
+        # ------------------------------- 第三行：QWERTY -------------------------------
+
+        x = x0
+        x = draw_key(
+            # label 是键帽显示文字。
+            "Tab",
+            # key 是 Tab 的规范训练按键名。
+            "KEY_TAB",
+            # x 是当前行首个键帽左边缘。
+            x,
+            # y 是 QWERTY 行上边缘。
+            y,
+            # width_units=1.5 模拟 Tab 的物理键宽。
+            1.5,
+        )
+
+        # 十个字母键按物理布局顺序绘制。
+        for letter in "QWERTYUIOP":
+            x = draw_key(letter, f"KEY_{letter}", x, y)
+
+        # 末尾符号键仅用于布局展示，不进入当前训练键集合。
+        x = draw_key("[", "", x, y)
+        x = draw_key("]", "", x, y)
+        draw_key(
+            # label 是反斜杠键帽文字。
+            "\\",
+            # 空 key 表示该视觉键不进入当前训练键集合。
+            "",
+            # x 是 QWERTY 行剩余位置左边缘。
+            x,
+            # y 是 QWERTY 行上边缘。
+            y,
+            # width_units=1.35 模拟行末符号键宽。
+            1.35,
+        )
+
+        # 推进到 Home Row。
+        y += key_h + gap
+
+        # ------------------------------- 第四行：Home Row -------------------------------
+
+        x = x0
+        x = draw_key(
+            # label 是键帽显示文字。
+            "Caps",
+            # key 是 Caps Lock 的规范训练按键名。
+            "KEY_CAPSLOCK",
+            # x 是 Home Row 首个键帽左边缘。
+            x,
+            # y 是 Home Row 上边缘。
+            y,
+            # width_units=1.75 模拟 Caps Lock 的物理键宽。
+            1.75,
+        )
+
+        # A-L 字母键。
+        for letter in "ASDFGHJKL":
+            x = draw_key(letter, f"KEY_{letter}", x, y)
+
+        # 行末符号和 Enter。
+        x = draw_key(";", "", x, y)
+        x = draw_key("'", "", x, y)
+        draw_key(
+            # label 是键帽显示文字。
+            "Enter",
+            # key 是 Enter 的规范训练按键名。
+            "KEY_ENTER",
+            # x 是 Home Row 剩余位置左边缘。
+            x,
+            # y 是 Home Row 上边缘。
+            y,
+            # width_units=1.9 模拟 Enter 的物理键宽。
+            1.9,
+        )
+
+        # 推进到 Shift 行。
+        y += key_h + gap
+
+        # ------------------------------- 第五行：Shift 与底排字母 -------------------------------
+
+        x = x0
+        x = draw_key(
+            # label 是键帽显示文字。
+            "Shift",
+            # key 是两侧 Shift 共用的规范训练按键名。
+            "KEY_SHIFT",
+            # x 是 Shift 行首个键帽左边缘。
+            x,
+            # y 是 Shift 行上边缘。
+            y,
+            # width_units=2.15 模拟左 Shift 的物理键宽。
+            2.15,
+        )
+
+        # Z-M 字母键。
+        for letter in "ZXCVBNM":
+            x = draw_key(letter, f"KEY_{letter}", x, y)
+
+        # 行末符号和右 Shift；两侧 Shift 映射同一规范键。
+        x = draw_key(",", "", x, y)
+        x = draw_key(".", "", x, y)
+        x = draw_key("/", "", x, y)
+        draw_key(
+            # label 是键帽显示文字。
+            "Shift",
+            # key 与左 Shift 映射到同一规范训练按键名。
+            "KEY_SHIFT",
+            # x 是 Shift 行剩余位置左边缘。
+            x,
+            # y 是 Shift 行上边缘。
+            y,
+            # width_units=2.15 模拟右 Shift 的物理键宽。
+            2.15,
+        )
+
+        # 推进到底部控制键行。
+        y += key_h + gap
+
+        # ------------------------------- 第六行：控制键、空格和方向键 -------------------------------
+
+        x = x0
+        x = draw_key(
+            # label 是键帽显示文字。
+            "Ctrl",
+            # key 是 Ctrl 的规范训练按键名。
+            "KEY_CTRL",
+            # x 是控制键行首个键帽左边缘。
+            x,
+            # y 是控制键行上边缘。
+            y,
+            # width_units=1.35 模拟 Ctrl 的物理键宽。
+            1.35,
+        )
+        x = draw_key(
+            # label 是键帽显示文字。
+            "Alt",
+            # key 是 Alt 的规范训练按键名。
+            "KEY_ALT",
+            # x 是 Ctrl 后下一个键帽左边缘。
+            x,
+            # y 是控制键行上边缘。
+            y,
+            # width_units=1.35 模拟 Alt 的物理键宽。
+            1.35,
+        )
+
+        # arrow_block_w 是三列方向键的总宽度。
+        arrow_block_w = key_w * 3 + gap * 2
+
+        # 方向键块尽量靠右，但不能覆盖 Ctrl/Alt 后的最小空格键宽度。
+        arrow_x = max(
+            x + key_width(3.0) + gap,
+            canvas_width - arrow_block_w - int(5 * scale),
+        )
+
+        # Space 填充控制键与方向键之间的可用区域。
+        space_width = max(key_width(3.8), arrow_x - x - gap)
+        draw_key_px(
+            # label 是键帽显示文字。
+            "Space",
+            # key 是空格键的规范训练按键名。
+            "KEY_SPACE",
+            # x 是空格键左边缘。
+            x,
+            # y 是控制键行上边缘。
+            y,
+            # space_width 填满 Alt 与方向键块之间的可用区域。
+            space_width,
+        )
+
+        # 上方向键位于三键底排中键上方。
+        draw_key("↑", "KEY_UP", arrow_x + key_w + gap, y - key_h - gap)
+
+        # 左、下、右构成方向键底排。
+        draw_key("←", "KEY_LEFT", arrow_x, y)
+        draw_key("↓", "KEY_DOWN", arrow_x + key_w + gap, y)
+        draw_key("→", "KEY_RIGHT", arrow_x + (key_w + gap) * 2, y)
+
+        # ------------------------------- 发布渲染签名 -------------------------------
+
+        # 完整绘制结束后发布签名，异常中断时下一轮仍会重试。
+        self.keyboard_render_signature = render_signature
+
+    def update_time_label(self: GuiRecorderDesktopApp) -> None:
+        """刷新播放器当前时间与会话总时长标签。"""
+
+        # ------------------------------- 处理空时间轴 -------------------------------
+
+        # 没有时间轴时显示稳定零值，不保留上一 session 的时间。
+        if self.review_state is None or not self.review_state.steps:
+            self.time_label.configure(text="00:00 / 00:00")
+            return
+
+        # ------------------------------- 读取当前与总时长 -------------------------------
+
+        # current 是当前选中 Step 的会话时间戳。
+        current = int(self.review_state.steps[self.selected_step]["timestamp_ms"])
+
+        # total 使用最后一个 Step 的时间戳表示录制总时长。
+        total = int(self.review_state.steps[-1]["timestamp_ms"])
+
+        # ------------------------------- 更新标签 -------------------------------
+
+        # format_ms 把毫秒统一格式化为播放器使用的 mm:ss 文本。
+        self.time_label.configure(text=f"{format_ms(current)} / {format_ms(total)}")
+
+    def select_step(
+        self: GuiRecorderDesktopApp,
+        index: int,
+        *,
+        redraw_gallery: bool = True,
+        clear_gallery_selection: bool | None = None,
+        sync_gallery_view: bool = False,
+    ) -> None:
+        """选择一个真实 step，并按调用场景更新播放器和画廊。"""
+
+        # ------------------------------- 校验并规范目标 Step -------------------------------
+
+        # 没有有效时间轴时不能更新 selected_step 或触发图片解码。
+        if self.review_state is None or not self.review_state.steps:
+            return
+
+        # 默认行为与 redraw_gallery 一致：显式画廊重绘通常来自普通单帧导航，需要清空多选。
+        if clear_gallery_selection is None:
+            clear_gallery_selection = redraw_gallery
+
+        # previous_step 用于判断延迟画廊重绘是否确有状态变化。
+        previous_step = self.selected_step
+
+        # 目标下标裁剪到真实时间轴范围。
+        self.selected_step = max(0, min(int(index), len(self.review_state.steps) - 1))
+
+        # ------------------------------- 更新画廊选择与视口 -------------------------------
+
+        if clear_gallery_selection:
+            # 普通导航不保留批量标注卡片选择。
+            self.gallery_selection.clear()
+
+        if redraw_gallery and sync_gallery_view:
+            # 同步重绘前先把视口移动到当前关键帧附近。
+            self._sync_gallery_view_to_selected_step()
+
+        # ------------------------------- 刷新当前帧工作区 -------------------------------
+
+        # 播放器、进度、检查器、任务文本和时间标签统一由该入口刷新。
+        self.render_selected_step(redraw_gallery=redraw_gallery)
+
+        # ------------------------------- 延迟刷新虚拟化画廊 -------------------------------
+
+        if not redraw_gallery and (
+            previous_step != self.selected_step or sync_gallery_view
+        ):
+            # 高频播放/拖动路径合并画廊重绘，避免每帧重建可见 PhotoImage。
+            self._schedule_gallery_render(sync_to_selected=sync_gallery_view)
+
+    def _schedule_gallery_render(
+        self: GuiRecorderDesktopApp,
+        delay_ms: int = 140,
+        *,
+        sync_to_selected: bool = False,
+    ) -> None:
+        """合并连续画廊重绘请求，并保留是否需要同步当前帧。"""
+
+        # ------------------------------- 合并同步视口请求 -------------------------------
+
+        # 连续滚动/选帧只保留一个延迟重绘，并记住是否需要把视口同步到当前帧。
+        if sync_to_selected:
+            # 任一待合并请求要求同步时，最终回调都必须执行同步。
+            self.gallery_render_sync_to_selected = True
+
+        # ------------------------------- 取消旧定时器 -------------------------------
+
+        if self.gallery_render_after_id is not None:
+            try:
+                self.root.after_cancel(self.gallery_render_after_id)
+            except Exception:
+                # Tk 已执行或销毁旧回调时继续注册新回调。
+                pass
+
+        # ------------------------------- 注册最终重绘 -------------------------------
+
+        self.gallery_render_after_id = self.root.after(
+            delay_ms,
+            self._run_scheduled_gallery_render,
+        )
+
+    def _run_scheduled_gallery_render(self: GuiRecorderDesktopApp) -> None:
+        """执行合并后的画廊重绘，并按需同步当前关键帧位置。"""
+
+        # ------------------------------- 消费待执行状态 -------------------------------
+
+        # 当前 after 已触发，冻结同步标记后执行一次最终状态绘制。
+        self.gallery_render_after_id = None
+
+        # 本地保存同步请求，避免 render_gallery 期间的新请求被本轮清除。
+        sync_to_selected = self.gallery_render_sync_to_selected
+
+        # 清空已消费标记，后续请求可以重新置 True。
+        self.gallery_render_sync_to_selected = False
+
+        # ------------------------------- 重绘画廊 -------------------------------
+
+        # render_gallery 根据最终选择状态执行一次虚拟化绘制。
+        self.render_gallery()
+
+        # ------------------------------- 可选同步视口 -------------------------------
+
+        # 调度期间若请求同步，则把当前关键帧滚动到可见区域。
+        if sync_to_selected:
+            self._sync_gallery_view_to_selected_step()
+
+    def _sync_gallery_view_to_selected_step(self: GuiRecorderDesktopApp) -> None:
+        """把当前关键帧滚动到画廊可见区域中央附近。"""
+
+        # ------------------------------- 定位当前关键帧 -------------------------------
+
+        # 只有当前帧本身属于画廊关键帧时才需要移动横向视口。
+        if self.review_state is None or not self.gallery_keyframes:
+            return
+
+        # keyframe_index 是 selected_step 在稀疏关键帧序列中的精确位置。
+        keyframe_index = gallery_keyframe_index_for_step(
+            self.gallery_keyframes,
+            self.selected_step,
+        )
+
+        # 普通非关键帧播放不强制滚动画廊。
+        if keyframe_index is None:
+            return
+
+        # ------------------------------- 计算目标视口左边界 -------------------------------
+
+        # canvas 是带横向 scrollregion 的画廊画布。
+        canvas = self.gallery_canvas
+
+        # viewport_width 是当前可见宽度。
+        viewport_width = max(1, int(canvas.winfo_width()))
+
+        # 卡片宽度和间距必须与 render_gallery 保持一致。
+        item_w = 118
+        gap = 12
+
+        # item_x/item_center 是当前关键帧卡片在完整 scrollregion 中的位置。
+        item_x = 10 + keyframe_index * (item_w + gap)
+        item_center = item_x + item_w // 2
+
+        # content_width 至少等于视口宽度，避免短画廊产生负滚动范围。
+        content_width = max(
+            viewport_width,
+            20 + len(self.gallery_keyframes) * (item_w + gap),
+        )
+
+        # max_left 是视口左边界能够达到的最大内容坐标。
+        max_left = max(1, content_width - viewport_width)
+
+        # target_left 尽量让目标卡片居中，并裁剪到合法滚动范围。
+        target_left = max(0, min(item_center - viewport_width // 2, max_left))
+
+        # ------------------------------- 应用 Canvas 滚动比例 -------------------------------
+
+        canvas.xview_moveto(target_left / max_left)

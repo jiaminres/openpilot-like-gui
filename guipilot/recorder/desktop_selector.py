@@ -29,31 +29,48 @@ class DesktopRegionSelector:
     snap_threshold = 12
 
     def __init__(
-            self,
-            app: GuiRecorderDesktopApp,
-            *,
-            desktop_bounds: tuple[int, int, int, int],
-            initial_rectangle: tuple[int, int, int, int],
-            monitor_rectangles: Sequence[tuple[int, int, int, int]],
-            window_rectangles: Sequence[tuple[int, int, int, int]],
-            on_complete: Callable[[tuple[int, int, int, int] | None], None],
+        self,
+        app: GuiRecorderDesktopApp,
+        *,
+        desktop_bounds: tuple[int, int, int, int],
+        initial_rectangle: tuple[int, int, int, int],
+        monitor_rectangles: Sequence[tuple[int, int, int, int]],
+        window_rectangles: Sequence[tuple[int, int, int, int]],
+        on_complete: Callable[[tuple[int, int, int, int] | None], None],
     ) -> None:
         # ------------------------------- 固定桌面坐标与吸附目标 -------------------------------
 
         # app 提供唯一 Tk 根窗口、统一按钮工厂和页面状态回调。
         self.app = app
 
-        # desktop_bounds 固化为虚拟桌面物理像素的左闭右开矩形。
-        self.desktop_bounds = tuple(int(value) for value in desktop_bounds)
+        # desktop_bounds 固化为虚拟桌面物理像素的左闭右开四元组。
+        self.desktop_bounds: tuple[int, int, int, int] = (
+            int(desktop_bounds[0]),
+            int(desktop_bounds[1]),
+            int(desktop_bounds[2]),
+            int(desktop_bounds[3]),
+        )
 
         # monitor_rectangles 保存各显示器物理边界，供预览和边缘吸附。
-        self.monitor_rectangles = tuple(
-            tuple(int(value) for value in rectangle) for rectangle in monitor_rectangles
+        self.monitor_rectangles: tuple[tuple[int, int, int, int], ...] = tuple(
+            (
+                int(rectangle[0]),
+                int(rectangle[1]),
+                int(rectangle[2]),
+                int(rectangle[3]),
+            )
+            for rectangle in monitor_rectangles
         )
 
         # window_rectangles 保存当前可见顶层窗口边界，供整窗选择和吸附。
-        self.window_rectangles = tuple(
-            tuple(int(value) for value in rectangle) for rectangle in window_rectangles
+        self.window_rectangles: tuple[tuple[int, int, int, int], ...] = tuple(
+            (
+                int(rectangle[0]),
+                int(rectangle[1]),
+                int(rectangle[2]),
+                int(rectangle[3]),
+            )
+            for rectangle in window_rectangles
         )
 
         # snap_rectangles 合并虚拟桌面、显示器和窗口边界，并按首次出现顺序去重。
@@ -286,8 +303,11 @@ class DesktopRegionSelector:
 
         # ------------------------------- 发布完整取框界面 -------------------------------
 
-        # 先显示输入层并刷新其原生窗口。
+        # 显示此前通过 withdraw() 隐藏的输入层窗口。
         self.input_window.deiconify()
+
+        # 立即处理待执行的布局、尺寸计算和界面重绘任务，
+        # 确保窗口已按 geometry 设置完成，而不是等 mainloop 稍后处理。
         self.input_window.update_idletasks()
 
         # 再显示视觉层并刷新控件请求尺寸。
@@ -325,8 +345,8 @@ class DesktopRegionSelector:
         return x, y
 
     def _local_rectangle(
-            self,
-            rectangle: tuple[int, int, int, int] | None = None,
+        self,
+        rectangle: tuple[int, int, int, int] | None = None,
     ) -> tuple[int, int, int, int]:
         """把物理像素矩形平移为透明 Canvas 的局部坐标。"""
 
@@ -410,15 +430,21 @@ class DesktopRegionSelector:
 
         # Tk 的标准 resize cursor 与当前命中边方向保持一致。
         cursor_by_mode = {
+            # 左上或右下缩放：显示“左上 ↔ 右下”对角双箭头。
             "nw": "size_nw_se",
             "se": "size_nw_se",
+            # 右上或左下缩放：显示“右上 ↔ 左下”对角双箭头。
             "ne": "size_ne_sw",
             "sw": "size_ne_sw",
+            # 上边或下边缩放：显示垂直双箭头。
             "n": "sb_v_double_arrow",
             "s": "sb_v_double_arrow",
+            # 左边或右边缩放：显示水平双箭头。
             "e": "sb_h_double_arrow",
             "w": "sb_h_double_arrow",
+            # 移动整个选区：显示四方向移动光标。
             "move": "fleur",
+            # 新建选区：显示十字准星光标。
             "new": "crosshair",
         }
 
@@ -466,8 +492,11 @@ class DesktopRegionSelector:
         # point 是按下位置对应的桌面物理坐标。
         point = self._desktop_point(event)
 
-        # drag_mode 由按下时的手柄、内部或空白命中结果决定。
-        self.drag_mode = self._hit_test(*point)
+        # drag_mode 由按下时的手柄、内部或空白命中结果决定，局部变量保持非空 str 类型。
+        drag_mode = self._hit_test(*point)
+
+        # 实例字段保存本轮固定模式，供后续 Motion 和 Release 事件读取。
+        self.drag_mode = drag_mode
 
         # drag_origin 作为本轮所有相对位移的固定原点。
         self.drag_origin = point
@@ -480,7 +509,7 @@ class DesktopRegionSelector:
         self.guide_y = ()
 
         # 按固定模式立即更新鼠标指针。
-        self._set_cursor(self.drag_mode)
+        self._set_cursor(drag_mode)
 
     def _on_drag(self, event) -> None:
         """根据固定拖拽快照计算移动、新建或缩放后的选区。"""
@@ -489,9 +518,9 @@ class DesktopRegionSelector:
 
         # 缺少任一按下快照都表示当前 Motion 不属于有效左键拖拽。
         if (
-                self.drag_mode is None
-                or self.drag_origin is None
-                or self.drag_start_rectangle is None
+            self.drag_mode is None
+            or self.drag_origin is None
+            or self.drag_start_rectangle is None
         ):
             return
 
@@ -659,8 +688,8 @@ class DesktopRegionSelector:
                 rectangle
                 for rectangle in self.window_rectangles
                 if (
-                        rectangle[0] <= release_point[0] < rectangle[2]
-                        and rectangle[1] <= release_point[1] < rectangle[3]
+                    rectangle[0] <= release_point[0] < rectangle[2]
+                    and rectangle[1] <= release_point[1] < rectangle[3]
                 )
             ]
 
@@ -957,8 +986,8 @@ class DesktopRegionSelector:
         self._finish(None)
 
     def _finish(
-            self,
-            result: tuple[int, int, int, int] | None,
+        self,
+        result: tuple[int, int, int, int] | None,
     ) -> None:
         """原子关闭两个顶层窗口，并发布唯一完成回调。"""
 

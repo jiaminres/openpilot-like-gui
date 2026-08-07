@@ -19,6 +19,9 @@ class RecorderLaunchConfig:
     # output_dir 是 session.json、steps.jsonl 和 frames/ 的输出目录。
     output_dir: Path
 
+    # system_prompt 是整个会话唯一的系统级模型定位；续录时使用当前值覆盖旧值。
+    system_prompt: str
+
     # png_compression_level 默认 0，优先保证实时落盘吞吐。
     png_compression_level: int = 0
 
@@ -27,9 +30,6 @@ class RecorderLaunchConfig:
 
     # control_generation 隔离不同录制进程的命令队列，防止启动清理误删本轮刚写入的命令。
     control_generation: str = field(default_factory=lambda: uuid.uuid4().hex)
-
-    # task 是本次录制对应的用户任务文本。
-    task: str = ""
 
     # overwrite=False 续录已有且配置一致的 session。
     overwrite: bool = False
@@ -65,6 +65,10 @@ def build_record_session_argv(
         "--output-dir",
         # 输出目录参数值。
         str(config.output_dir),
+        # system prompt 参数名。
+        "--system-prompt",
+        # 同一会话只保存这一份系统级提示词。
+        config.system_prompt.strip(),
         # 控制命令等待周期属于录制进程内部协议，不由 GUI 表单配置。
         "--input-poll-ms",
         # 固定短周期保证暂停和结束命令在无键鼠事件时仍能及时唤醒。
@@ -108,13 +112,6 @@ def build_record_session_argv(
 
         # generation 隔离不同录制进程产生的命令。
         argv.extend(["--control-generation", config.control_generation])
-
-    # 去除任务文本首尾空白，空任务不生成冗余参数。
-    normalized_task = config.task.strip()
-
-    # 非空任务写入 session 元数据，供后续标注和训练使用。
-    if normalized_task:
-        argv.extend(["--task", normalized_task])
 
     # overwrite=True 才显式要求生产录制器清空原会话。
     if config.overwrite:
@@ -176,11 +173,11 @@ def validate_recorder_launch_config(config: RecorderLaunchConfig) -> None:
     if not 0 <= config.png_compression_level <= 9:
         raise ValueError("png-compression-level must be in [0, 9]")
 
-    # ------------------------------- 校验任务与覆盖开关 -------------------------------
+    # ------------------------------- 校验系统提示词与覆盖开关 -------------------------------
 
-    # task 和 overwrite 会原样映射为 CLI 参数，禁止隐式字符串/真值转换。
-    if not isinstance(config.task, str):
-        raise ValueError("task must be a string")
+    # system_prompt 会写入会话级元数据，必须由录制页显式提供非空字符串。
+    if not isinstance(config.system_prompt, str) or not config.system_prompt.strip():
+        raise ValueError("system prompt cannot be empty")
 
     # overwrite 必须是真正的布尔值，不能接受整数或字符串真值。
     if not isinstance(config.overwrite, bool):
@@ -223,6 +220,20 @@ def build_launch_config_from_values(values: Mapping[str, Any]) -> RecorderLaunch
     if not raw_output_dir:
         raise ValueError("output directory cannot be empty")
 
+    # ------------------------------- 解析系统提示词 -------------------------------
+
+    # Tk 正常只会提供 str；其他调用方不能把 None 或复杂对象隐式字符串化后写入会话。
+    raw_system_prompt = values.get("system_prompt", "")
+
+    if not isinstance(raw_system_prompt, str):
+        raise ValueError("system prompt must be a string")
+
+    # 只去除首尾空白，保留系统提示词内部的段落和换行。
+    normalized_system_prompt = raw_system_prompt.strip()
+
+    if not normalized_system_prompt:
+        raise ValueError("system prompt cannot be empty")
+
     # ------------------------------- 解析覆盖模式 -------------------------------
 
     # overwrite 来自 Tk BooleanVar，必须是真正的 bool；字符串 "false" 不能按 Python 真值误判为覆盖模式。
@@ -238,12 +249,12 @@ def build_launch_config_from_values(values: Mapping[str, Any]) -> RecorderLaunch
     config = RecorderLaunchConfig(
         # 输出目录已经去除首尾空白。
         output_dir=Path(raw_output_dir),
+        # 系统提示词是会话级唯一值；续录时该值覆盖目录中的旧值。
+        system_prompt=normalized_system_prompt,
         # 没有控制文件时保持 None，否则转换为 Path。
         control_file=None
         if not values.get("control_file")
         else Path(str(values["control_file"])),
-        # 任务文本去除首尾空白后写入配置。
-        task=str(values.get("task", "")).strip(),
         # 使用前面验证过的真实布尔值。
         overwrite=overwrite,
     )

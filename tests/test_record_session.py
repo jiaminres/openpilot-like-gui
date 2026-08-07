@@ -18,7 +18,7 @@ def test_record_session_run_with_fake_dependencies_writes_raw_timeline(tmp_path)
     output_dir = tmp_path / "session"
 
     payload = recorder.run_recording_session(
-        _args(output_dir, task="进图杀怪", overwrite=True),
+        _args(output_dir, system_prompt="你是地下城桌面操作助手。", overwrite=True),
         frame_source=FakeFrameSource(width=16, height=8),
         input_poller=SequenceInputPoller(
             [
@@ -46,8 +46,8 @@ def test_record_session_run_with_fake_dependencies_writes_raw_timeline(tmp_path)
     assert payload["step_count"] == 3
     assert payload["frame_count"] == 3
     assert payload["thumbnail_count"] == 0
-    assert payload["task_segments"][0]["user_instruction"] == "进图杀怪"
-    assert payload["task_segments"][0]["status"] == "achieved"
+    assert payload["task_segments"] == []
+    assert session["session"]["system_prompt"] == "你是地下城桌面操作助手。"
     assert session["session"]["recorder"]["frame_storage"]["format"] == "png"
     assert session["session"]["recorder"]["frame_storage"]["compression_level"] == 0
     assert session["session"]["recorder"]["thumbnail_enabled"] is False
@@ -128,14 +128,19 @@ def test_record_session_long_key_hold_writes_only_press_and_release_frames(tmp_p
     ]
 
 
-def test_record_session_resume_compares_normalized_task_text(tmp_path):
-    # session 元数据保存的是去空白任务；续录也必须用同一规范值比较，不能误报任务冲突。
+def test_record_session_resume_overwrites_session_system_prompt(tmp_path):
+    # 续录使用当前 GUI 值覆盖会话旧值，历史和新增 Step 训练时都读取同一字段。
     output_dir = tmp_path / "session"
-    with RecordingSessionWriter(output_dir, interval_ms=130, source="screen") as writer:
-        writer.start_task("进图杀怪")
+    with RecordingSessionWriter(
+        output_dir,
+        system_prompt="旧系统提示词",
+        interval_ms=130,
+        source="screen",
+    ):
+        pass
 
     payload = recorder.run_recording_session(
-        _args(output_dir, task="  进图杀怪  "),
+        _args(output_dir, system_prompt="  新系统提示词  "),
         frame_source=FakeFrameSource(width=16, height=8),
         input_poller=SequenceInputPoller(
             [GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0)]
@@ -143,40 +148,40 @@ def test_record_session_resume_compares_normalized_task_text(tmp_path):
         realtime=False,
     )
 
-    assert payload["task_segments"] == [
-        {
-            "task_id": "task_000001",
-            "start_step": 0,
-            "end_step": 1,
-            "user_instruction": "进图杀怪",
-            "status": "achieved",
-            "color": "",
-            "notes": "",
-        }
-    ]
-    recorder_payload = load_recording_session(output_dir)["session"]["recorder"]
+    session = load_recording_session(output_dir)
+    assert payload["task_segments"] == []
+    assert session["session"]["system_prompt"] == "新系统提示词"
+    recorder_payload = session["session"]["recorder"]
     assert recorder_payload["capture_mode"] == "input_events"
     assert recorder_payload["legacy_fixed_interval_ms"] == 130
     assert recorder_payload["input_event_mode_start_step"] == 0
 
 
-def test_record_session_requires_explicit_task_when_resuming_active_segment(tmp_path):
-    # 崩溃遗留 active task 时，空任务续录不能把新帧静默归入旧任务区间。
+def test_record_session_does_not_extend_or_finish_legacy_active_task(tmp_path):
+    # 旧会话可能遗留 active task；新版录制只覆盖 system prompt，不改变标注任务区间。
     output_dir = tmp_path / "session"
-    with RecordingSessionWriter(output_dir, interval_ms=130, source="screen") as writer:
+    with RecordingSessionWriter(
+        output_dir,
+        system_prompt="旧系统提示词",
+        interval_ms=130,
+        source="screen",
+    ) as writer:
         writer.start_task("进图杀怪")
 
-    with pytest.raises(ValueError, match="provide the same --task"):
-        recorder.run_recording_session(
-            _args(output_dir, task=""),
-            frame_source=FakeFrameSource(width=16, height=8),
-            input_poller=SequenceInputPoller(
-                [GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0)]
-            ),
-            realtime=False,
-        )
+    recorder.run_recording_session(
+        _args(output_dir, system_prompt="新系统提示词"),
+        frame_source=FakeFrameSource(width=16, height=8),
+        input_poller=SequenceInputPoller(
+            [GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0)]
+        ),
+        realtime=False,
+    )
 
-    assert tuple(iter_recording_steps(output_dir)) == ()
+    session = load_recording_session(output_dir)
+    assert session["session"]["system_prompt"] == "新系统提示词"
+    assert session["task_segments"][0]["status"] == "active"
+    assert session["task_segments"][0]["end_step"] is None
+    assert len(tuple(iter_recording_steps(output_dir))) == 1
 
 
 def test_record_session_viewport_aliases_define_normalized_coordinate_space(tmp_path):
@@ -664,7 +669,11 @@ def test_validate_args_rejects_unsafe_control_generation(tmp_path, generation):
             "coordinate reference width/height must be integers",
         ),
         ("capture_width", 16.5, "viewport coordinates and dimensions must be integers"),
-        ("task", None, "title, description, and task must be strings"),
+        (
+            "system_prompt",
+            None,
+            "title, description, and system-prompt must be strings",
+        ),
         ("overwrite", 1, "overwrite must be a boolean"),
     ),
 )
@@ -758,8 +767,7 @@ def _args(
     top=None,
     capture_width=None,
     capture_height=None,
-    task="",
-    task_status="achieved",
+    system_prompt="测试系统提示词",
     overwrite=False,
 ):
     return SimpleNamespace(
@@ -774,8 +782,7 @@ def _args(
         coordinate_reference_height=1500,
         title="",
         description="",
-        task=task,
-        task_status=task_status,
+        system_prompt=system_prompt,
         overwrite=overwrite,
         json_output=False,
     )

@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING, Any, Mapping
 
 from PIL import Image, ImageEnhance, ImageGrab, ImageTk
 
+from guipilot.capture import load_recording_session
+
 if TYPE_CHECKING:
     from .desktop_controller import GuiRecorderDesktopApp
 
@@ -37,7 +39,9 @@ from .recording_config import build_launch_config_from_values, build_record_sess
 class RecordingPageMixin:
     # ------------------------------- 宿主应用提供的桌面选区状态 -------------------------------
 
-    # desktop_viewport_rect 保存当前已提交的虚拟桌面物理像素矩形；None 表示尚未生成默认选区。
+    # desktop_viewport_rect 保存当前已提交的截图边界 (left, top, right, bottom)。
+    # 坐标属于 Windows 虚拟桌面物理像素空间并采用左闭右开区间，不是预览 Canvas 的局部坐标。
+    # None 表示尚未根据 Canvas 生成默认区域，也没有确认过桌面选区。
     desktop_viewport_rect: tuple[int, int, int, int] | None
 
     # desktop_monitor_rectangles 保存当前显示器在虚拟桌面坐标系中的物理像素边界。
@@ -60,6 +64,26 @@ class RecordingPageMixin:
 
     # record_desktop_photo 保存当前 Canvas 使用的 Tk 图片强引用。
     record_desktop_photo: ImageTk.PhotoImage | None
+
+    # ------------------------------- 宿主应用提供的录制进程状态 -------------------------------
+
+    # recording_process 是当前唯一录制子进程；None 表示没有活动录制。
+    recording_process: subprocess.Popen | None
+
+    # recording_worker_thread 等待录制子进程退出，再把结果投递回 Tk 主线程。
+    recording_worker_thread: threading.Thread | None
+
+    # recording_process_poll_after_id 只在 waiter 失效时保存 Tk 兜底轮询句柄。
+    recording_process_poll_after_id: str | None
+
+    # active_recording_output_dir 冻结当前子进程的输出目录，不受录制启动后表单修改影响。
+    active_recording_output_dir: Path | None
+
+    # active_control_file 是当前录制子进程读取 pause/resume/finish 命令的控制文件。
+    active_control_file: Path | None
+
+    # active_control_generation 隔离前后两次录制，防止旧控制命令作用于新进程。
+    active_control_generation: str | None
 
     def _build_record_tab(self: GuiRecorderDesktopApp) -> None:
         # ------------------------------- 页面双栏骨架 -------------------------------
@@ -219,19 +243,19 @@ class RecordingPageMixin:
             primary=False,
         )
 
-        # 覆盖按钮下方留出 16 像素，分隔后续任务字段。
+        # 覆盖按钮下方留出 16 像素，分隔系统提示词字段。
         self.overwrite_mode_button.pack(fill="x", pady=(0, 16))
 
         # 根据 output_mode 的初始值同步两个按钮的选中视觉状态。
         self._render_output_mode()
 
-        # ------------------------------- 任务文本 -------------------------------
+        # ------------------------------- 会话系统提示词 -------------------------------
 
-        # 任务标签标识当前会话要完成的自然语言目标。
-        self._record_label(rail_content, "任务")
+        # 系统提示词定义模型在整个会话中的身份、环境和长期目标，不能替代标注页任务分段。
+        self._record_label(rail_content, "系统提示词")
 
-        # 任务输入框与 task StringVar 双向绑定。
-        self._record_entry(rail_content, self.task).pack(fill="x")
+        # 续录时以当前输入覆盖同一 session 的旧值，因此一个会话始终只有一份系统提示词。
+        self._record_entry(rail_content, self.system_prompt).pack(fill="x")
 
         # ------------------------------- 右侧捕获区域面板 -------------------------------
 
@@ -400,6 +424,37 @@ class RecordingPageMixin:
         # 空字符串表示用户取消，不覆盖当前输入框内容。
         if selected:
             self.output_dir.set(selected)
+            self._prefill_existing_system_prompt(Path(selected))
+
+    def _prefill_existing_system_prompt(
+        self: GuiRecorderDesktopApp,
+        output_dir: Path,
+    ) -> None:
+        """输入框为空时读取续录会话已有的唯一 system prompt。"""
+
+        # 用户已经输入新值或选择覆盖模式时，不用目录中的旧值反向覆盖当前表单。
+        if (
+            self.system_prompt.get().strip()
+            or self.output_mode.get() != "continue"
+            or not (output_dir / "session.json").is_file()
+        ):
+            return
+
+        try:
+            # 通过正式 loader 读取并校验 session，避免从损坏 JSON 中提取部分字段。
+            session = load_recording_session(output_dir)
+        except (OSError, ValueError):
+            # 目录问题会在开始录制时完整报告；选择目录动作只负责尽力回填。
+            return
+
+        # 旧会话可能没有 system_prompt；这种情况下仍要求用户在录制页手工填写。
+        session_metadata = session.get("session")
+        if not isinstance(session_metadata, Mapping):
+            return
+
+        system_prompt = session_metadata.get("system_prompt")
+        if isinstance(system_prompt, str) and system_prompt.strip():
+            self.system_prompt.set(system_prompt.strip())
 
     def start_recording(self: GuiRecorderDesktopApp) -> None:
         """校验录制参数，隐藏主窗口并启动唯一录制子进程。"""
@@ -837,7 +892,7 @@ class RecordingPageMixin:
             messagebox.showerror(
                 "录制失败",
                 f"录制进程返回码：{return_code}\n\n"
-                "如会话目录已经产生数据，已提交帧仍保持完整。排除错误后可使用相同目录和任务继续录制。",
+                "如会话目录已经产生数据，已提交帧仍保持完整。排除错误后可使用相同目录继续录制。",
             )
 
     def _record_values(self: GuiRecorderDesktopApp) -> dict[str, Any]:
@@ -849,8 +904,8 @@ class RecordingPageMixin:
         return {
             # 输出目录保留用户输入文本，由配置构造器转换为 Path。
             "output_dir": self.output_dir.get(),
-            # task 是写入会话元数据的自然语言目标。
-            "task": self.task.get(),
+            # system_prompt 是会话级唯一系统提示词；续录时覆盖 session.json 中的旧值。
+            "system_prompt": self.system_prompt.get(),
             # overwrite 由互斥输出模式转换为布尔值。
             "overwrite": self.output_mode.get() == "overwrite",
         }
@@ -1446,7 +1501,7 @@ class RecordingPageMixin:
             outline="",
         )
 
-        # 局部引用固定本次重绘使用的选区，并让类型检查器完成 None 收窄。
+        # 局部引用固定本次重绘使用的已提交物理截图边界，并让类型检查器完成 None 收窄。
         desktop_viewport_rect = self.desktop_viewport_rect
 
         # 没有选区或可用尺寸过小时只显示背景，不绘制不可读的缩放内容。

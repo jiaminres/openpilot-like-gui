@@ -339,7 +339,10 @@ class GuiRecorderDesktopApp(
         self.current_page = "record"
 
         # ------------------------------- 录制区域选择状态 -------------------------------
-        # desktop_viewport_rect 使用虚拟桌面物理像素坐标，不再依赖主窗口或预览 Canvas 的位置。
+
+        # desktop_viewport_rect 保存当前已提交给录制器的截图边界，格式为 (left, top, right, bottom)。
+        # 四个值属于 Windows 虚拟桌面物理像素坐标而非 Canvas 坐标，左侧/上方副屏可产生负数。
+        # 边界采用左闭右开区间；None 表示尚未根据 Canvas 生成默认区域，也没有确认过桌面选区。
         self.desktop_viewport_rect: tuple[int, int, int, int] | None = None
 
         # desktop_selector 存在期间主窗口隐藏，透明顶层独占桌面取框交互。
@@ -375,13 +378,16 @@ class GuiRecorderDesktopApp(
         # session_dir 是标注页当前打开的会话目录，未指定时与录制输出目录一致。
         self.session_dir = tk.StringVar(value=str(args.session_dir or args.output_dir))
 
-        # task 是本次录制对应的用户任务文本，会写入 session 的任务区间。
-        self.task = tk.StringVar(value=args.task)
+        # system_prompt 是整个录制会话唯一的系统级模型定位；续录会覆盖目录中的旧值。
+        self.system_prompt = tk.StringVar(value=args.system_prompt)
 
         # output_mode 在续录现有目录和覆盖后从第 0 帧开始之间切换。
         self.output_mode = tk.StringVar(
             value="overwrite" if args.overwrite else "continue"
         )
+
+        # 未通过 CLI 预填时，续录已有目录会把会话当前 system prompt 显示到录制页供用户修改。
+        self._prefill_existing_system_prompt(Path(args.output_dir))
 
         # status 是三个工作页共用的底部状态栏文本。
         self.status = tk.StringVar(value="就绪")
@@ -1474,10 +1480,10 @@ class GuiRecorderDesktopApp(
         # ------------------------------- 停止录制进程 -------------------------------
 
         if self.recording_process is not None:
-            # 先让 record_session flush 异步 PNG/JSONL 队列并正常结束 active task。
+            # 先让 record_session flush 异步 PNG/JSONL 队列并正常结束录制。
             try:
                 if self.active_control_file is not None:
-                    # finish 命令要求 recorder 刷新 PNG/JSONL 队列并结束当前任务。
+                    # finish 命令要求 recorder 刷新 PNG/JSONL 队列并退出。
                     write_recorder_control_command(
                         self.active_control_file,
                         "finish",

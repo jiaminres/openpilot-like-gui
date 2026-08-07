@@ -530,7 +530,7 @@ def test_build_launch_config_from_values_uses_production_values(tmp_path):
         {
             "output_dir": str(tmp_path / "session"),
             "control_file": str(tmp_path / "session" / "recorder_control.json"),
-            "task": "  进图刷怪  ",
+            "system_prompt": "  你是地下城桌面操作助手。  ",
             "overwrite": True,
         }
     )
@@ -539,7 +539,7 @@ def test_build_launch_config_from_values_uses_production_values(tmp_path):
     assert not hasattr(config, "max_steps")
     assert not hasattr(config, "input_poll_ms")
     assert config.control_file == tmp_path / "session" / "recorder_control.json"
-    assert config.task == "进图刷怪"
+    assert config.system_prompt == "你是地下城桌面操作助手。"
     assert config.overwrite is True
 
 
@@ -554,6 +554,8 @@ def test_gui_parser_does_not_expose_internal_recorder_controls():
     ("updates", "message"),
     (
         ({"output_dir": ""}, "output directory"),
+        ({"system_prompt": None}, "system prompt must be a string"),
+        ({"system_prompt": "   "}, "system prompt cannot be empty"),
         ({"overwrite": "false"}, "overwrite must be a boolean"),
     ),
 )
@@ -563,7 +565,7 @@ def test_build_launch_config_rejects_invalid_values_before_starting_process(
     values = {
         "output_dir": str(tmp_path / "session"),
         "control_file": "",
-        "task": "",
+        "system_prompt": "你是桌面操作助手。",
         "overwrite": False,
     }
     values.update(updates)
@@ -575,8 +577,8 @@ def test_build_launch_config_rejects_invalid_values_before_starting_process(
 def test_build_record_session_argv_uses_only_production_recording_parameters(tmp_path):
     config = app.RecorderLaunchConfig(
         output_dir=tmp_path / "session",
+        system_prompt="你是桌面操作助手。",
         control_file=tmp_path / "session" / "recorder_control.json",
-        task="进图刷怪",
         overwrite=True,
     )
 
@@ -602,7 +604,8 @@ def test_build_record_session_argv_uses_only_production_recording_parameters(tmp
         RECORDING_CONTROL_POLL_INTERVAL_MS
     )
     assert _arg_value(argv, "--png-compression-level") == "0"
-    assert _arg_value(argv, "--task") == "进图刷怪"
+    assert _arg_value(argv, "--system-prompt") == "你是桌面操作助手。"
+    assert "--task" not in argv
     assert "--interval-ms" not in argv
     assert "--overwrite" in argv
     assert "--source" not in argv
@@ -611,7 +614,10 @@ def test_build_record_session_argv_uses_only_production_recording_parameters(tmp
 
 
 def test_build_record_session_argv_rejects_invalid_viewport(tmp_path):
-    config = app.RecorderLaunchConfig(output_dir=tmp_path / "session")
+    config = app.RecorderLaunchConfig(
+        output_dir=tmp_path / "session",
+        system_prompt="测试系统提示词",
+    )
 
     with pytest.raises(ValueError, match="width/height"):
         app.build_record_session_argv(
@@ -686,7 +692,10 @@ def test_snap_moved_desktop_rectangle_preserves_dimensions_and_stays_in_bounds()
 def test_build_record_session_argv_rejects_lossy_viewport_coercion(
     tmp_path, viewport, message
 ):
-    config = app.RecorderLaunchConfig(output_dir=tmp_path / "session")
+    config = app.RecorderLaunchConfig(
+        output_dir=tmp_path / "session",
+        system_prompt="测试系统提示词",
+    )
 
     with pytest.raises(ValueError, match=message):
         app.build_record_session_argv(config, viewport, python_executable="python")
@@ -696,12 +705,16 @@ def test_build_record_session_argv_rejects_lossy_viewport_coercion(
     ("updates", "message"),
     (
         ({"png_compression_level": False}, "png-compression-level must be an integer"),
-        ({"task": None}, "task must be a string"),
+        ({"system_prompt": None}, "system prompt cannot be empty"),
         ({"overwrite": 1}, "overwrite must be a boolean"),
     ),
 )
 def test_recorder_launch_config_rejects_lossy_type_coercion(tmp_path, updates, message):
-    config = app.RecorderLaunchConfig(output_dir=tmp_path / "session", **updates)
+    config_values = {"system_prompt": "测试系统提示词", **updates}
+    config = app.RecorderLaunchConfig(
+        output_dir=tmp_path / "session",
+        **config_values,
+    )
 
     with pytest.raises(ValueError, match=message):
         app.validate_recorder_launch_config(config)
@@ -1516,6 +1529,7 @@ def _write_session(tmp_path):
     frame = np.zeros((8, 16, 3), dtype=np.uint8)
     with RecordingSessionWriter(
         session_dir,
+        system_prompt="测试系统提示词",
         capture_width=16,
         capture_height=8,
         recording_viewport={"left": 10, "top": 20, "width": 16, "height": 8},

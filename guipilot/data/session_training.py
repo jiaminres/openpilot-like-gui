@@ -46,7 +46,6 @@ from guipilot.models.gui_tokens import (
 # 会话训练告警复用统一训练 logger，确保 CLI 中文格式和级别过滤同时生效。
 LOG = logging.getLogger("guipilot.training")
 
-DEFAULT_SYSTEM_PROMPT = "You are a GUI action model."
 # 历史上下文超长时，默认最多保留 max_context_tokens 的 30% 给近端历史。
 DEFAULT_HISTORY_CONTEXT_RATIO = 0.30
 
@@ -117,6 +116,8 @@ class SessionTrainingTurn:
     session_dir: Path
     # session_id 是可读 session 标识。
     session_id: str
+    # system_prompt 是来源会话唯一的系统级模型定位，续录覆盖后会统一作用于全部 Step。
+    system_prompt: str
     # source_step 是当前状态所在 step。
     source_step: int
     # target_step 是下一状态所在 step，action token 由 current->target 生成。
@@ -267,9 +268,6 @@ class SessionTrainingBuildConfig:
 
     # supervision_policy 控制 all 或 keyframes 两种样本生成策略。
     supervision_policy: str = SUPERVISION_POLICY_ALL
-
-    # system_prompt 是每个 session 流式上下文起点的 system role 文本。
-    system_prompt: str = DEFAULT_SYSTEM_PROMPT
 
     # history_frame_height 是历史帧解码后 resize 高度。
     history_frame_height: int = 768
@@ -1735,7 +1733,7 @@ def build_session_training_samples(
             # base_context_ids 从当前 session 的 system prompt 开始，后续只在压缩事件发生时更新。
             base_context_ids = fixed_session_base_ids(
                 text_tokenizer,
-                system_prompt=config.system_prompt,
+                system_prompt=turn.system_prompt,
                 completed_task_texts=(),
             )
 
@@ -1814,7 +1812,7 @@ def build_session_training_samples(
                 # 压缩事件会更新稳定 base：已完成任务折叠进 system，当前 task 仍作为 history entry 保留。
                 base_context_ids = fixed_session_base_ids(
                     text_tokenizer,
-                    system_prompt=config.system_prompt,
+                    system_prompt=turn.system_prompt,
                     completed_task_texts=tuple(completed_task_texts),
                 )
 
@@ -2437,6 +2435,29 @@ def resolve_task_text(session: Mapping[str, Any], step_index: int) -> str:
     return str(segment.get("user_instruction", "")).strip()
 
 
+def resolve_system_prompt(session: Mapping[str, Any]) -> str:
+    """读取录制页写入的会话级系统提示词，不提供训练默认值。"""
+
+    # session metadata 保存 session_id、录制配置和唯一 system_prompt。
+    session_metadata = session.get("session")
+
+    # 缺少规范 session object 时无法确定训练上下文来源。
+    if not isinstance(session_metadata, Mapping):
+        raise ValueError("recording session metadata must be an object")
+
+    # system_prompt 必须由录制页显式设置；旧会话需要先续录覆盖或补齐元数据。
+    system_prompt = session_metadata.get("system_prompt")
+
+    if not isinstance(system_prompt, str) or not system_prompt.strip():
+        raise ValueError(
+            "recording session is missing a non-empty session.system_prompt; "
+            "set it from the recorder page before training"
+        )
+
+    # 训练始终使用去除首尾空白后的会话唯一值。
+    return system_prompt.strip()
+
+
 def resolve_assistant_intent_text(session: Mapping[str, Any], step_index: int) -> str | None:
     # 单帧意图覆盖是唯一 assistant 意图来源。
     override = frame_intent_override_for_step(session, step_index)
@@ -2471,6 +2492,9 @@ def load_turns(
     for session_index, session_dir in enumerate(session_dirs):
         # session 保存任务段、单帧覆盖、训练有效性和 action space 配置。
         session = load_recording_session(session_dir)
+
+        # system_prompt 是该 session 全部历史和新增 Step 共用的 system role 文本。
+        system_prompt = resolve_system_prompt(session)
 
         # steps 是原始录制帧/输入状态序列。
         steps = tuple(iter_recording_steps(session_dir))
@@ -2546,6 +2570,7 @@ def load_turns(
                     session_index=session_index,
                     session_dir=session_dir,
                     session_id=session_id(session),
+                    system_prompt=system_prompt,
                     source_step=step_index,
                     target_step=target_step_index,
                     timestamp_ms=int(current["timestamp_ms"]),

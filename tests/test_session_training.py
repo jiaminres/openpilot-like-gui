@@ -50,6 +50,8 @@ from guipilot.data.session_training import (
   supervision_keyframe_for_transition,
 )
 
+TEST_SYSTEM_PROMPT = "你是测试桌面操作助手。"
+
 
 class DeterministicTextTokenizer:
   """测试专用 tokenizer，生产包不再提供隐式 fallback。"""
@@ -78,8 +80,8 @@ def _sample_history_frame_indices(sample):
 
 
 def test_session_training_reader_concatenates_sessions_and_masks_excluded_loss(tmp_path):
-  session_a = _write_session(tmp_path / "a", steps=3)
-  session_b = _write_session(tmp_path / "b", steps=2)
+  session_a = _write_session(tmp_path / "a", steps=3, system_prompt="会话 A 系统提示词")
+  session_b = _write_session(tmp_path / "b", steps=2, system_prompt="会话 B 系统提示词")
   payload = load_recording_session(session_a)
   payload["training_segments"] = [
     {
@@ -102,6 +104,13 @@ def test_session_training_reader_concatenates_sessions_and_masks_excluded_loss(t
   assert len(summary.session_boundaries) == 2
   assert summary.session_boundaries[0].transition_count == 2
   assert summary.session_boundaries[1].transition_count == 1
+
+  turns, _boundaries = load_turns((session_a, session_b))
+  assert [turn.system_prompt for turn in turns] == [
+    "会话 A 系统提示词",
+    "会话 A 系统提示词",
+    "会话 B 系统提示词",
+  ]
 
   cycler = build_session_training_cycler(
     [session_a, session_b],
@@ -136,6 +145,23 @@ def test_session_training_samples_require_explicit_tokenizer(tmp_path):
     assert "tokenizer" in str(exc)
   else:
     raise AssertionError("tokenizer must be required")
+
+
+def test_session_training_rejects_session_without_system_prompt(tmp_path):
+  session_dir = _write_session(tmp_path / "session", steps=3)
+  payload = load_recording_session(session_dir)
+  payload["session"].pop("system_prompt")
+  (session_dir / "session.json").write_text(
+    json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+    encoding="utf-8",
+  )
+
+  try:
+    load_turns((session_dir,))
+  except ValueError as exc:
+    assert "session.system_prompt" in str(exc)
+  else:
+    raise AssertionError("training must reject a session without system_prompt")
 
 
 def test_session_training_samples_keep_action_text_in_history_after_excluded_turn(tmp_path):
@@ -481,7 +507,10 @@ def test_session_training_history_ratio_does_not_apply_before_context_overflow(t
   late_sample = samples[-1]
 
   assert _subsequence(late_sample.context_ids, samples[0].target_ids)
-  assert _subsequence(late_sample.context_ids, _fake_raw_token_ids("You are a GUI action model."))
+  assert _subsequence(
+    late_sample.context_ids,
+    _fake_raw_token_ids(TEST_SYSTEM_PROMPT),
+  )
   assert late_sample.context_ids.count(GUI_TASK_BEGIN) == 1
   assert late_sample.continuous_prefix_token_count + late_sample.current_context_suffix_token_count == len(
     late_sample.context_ids
@@ -702,6 +731,7 @@ def test_session_training_preserves_long_event_driven_key_hold_duration(tmp_path
 
   with RecordingSessionWriter(
     session_dir,
+    system_prompt=TEST_SYSTEM_PROMPT,
     capture_mode=RECORDING_CAPTURE_MODE_INPUT_EVENTS,
     interval_ms=None,
     capture_width=16,
@@ -1118,10 +1148,16 @@ def _fake_raw_token_ids(text: str) -> tuple[int, ...]:
   return tuple(1000 + (ord(char) % 60_000) for char in text)
 
 
-def _write_session(path, *, steps: int):
+def _write_session(
+  path,
+  *,
+  steps: int,
+  system_prompt: str = TEST_SYSTEM_PROMPT,
+):
   frame = np.zeros((8, 16, 3), dtype=np.uint8)
   with RecordingSessionWriter(
     path,
+    system_prompt=system_prompt,
     capture_width=16,
     capture_height=8,
     recording_viewport={"left": 10, "top": 20, "width": 16, "height": 8},
@@ -1149,6 +1185,7 @@ def _write_buffer_session(path, *, steps: int, action_space: str = "absolute_poi
   frame = np.zeros((8, 16, 3), dtype=np.uint8)
   with RecordingSessionWriter(
     path,
+    system_prompt=TEST_SYSTEM_PROMPT,
     capture_width=16,
     capture_height=8,
     recording_viewport={"left": 10, "top": 20, "width": 16, "height": 8},
@@ -1192,6 +1229,7 @@ def _write_mouse_hold_session(path, *, move_cursor: bool):
   )
   with RecordingSessionWriter(
     path,
+    system_prompt=TEST_SYSTEM_PROMPT,
     capture_width=16,
     capture_height=8,
     recording_viewport={"left": 10, "top": 20, "width": 16, "height": 8},
@@ -1225,6 +1263,7 @@ def _write_hold_session(path):
   )
   with RecordingSessionWriter(
     path,
+    system_prompt=TEST_SYSTEM_PROMPT,
     capture_width=16,
     capture_height=8,
     recording_viewport={"left": 10, "top": 20, "width": 16, "height": 8},

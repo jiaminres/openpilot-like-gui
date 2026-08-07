@@ -135,6 +135,7 @@ def make_sample(
         session_index=0,
         session_dir=session_dir,
         session_id="session-0",
+        system_prompt="测试系统提示词",
         source_step=index,
         target_step=index + 1,
         timestamp_ms=index * 100,

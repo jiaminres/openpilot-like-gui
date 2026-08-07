@@ -131,6 +131,7 @@ class RecordingSessionWriter:
             session_id: str | None = None,
             title: str = "",
             description: str = "",
+            system_prompt: str | None = None,
             interval_ms: int | None = 50,
             capture_mode: str | None = None,
             source: str = "screen",
@@ -208,6 +209,20 @@ class RecordingSessionWriter:
                 raise ValueError(f"{field_name} must be a string")
         if not source.strip():
             raise ValueError("source cannot be empty")
+
+        # system_prompt=None 只保留给不进入训练的底层 Writer 调用；生产录制必须传入非空文本。
+        if system_prompt is not None and (
+                not isinstance(system_prompt, str)
+                or not system_prompt.strip()
+        ):
+            raise ValueError("system_prompt must be a non-empty string when provided")
+
+        # requested_system_prompt 去除首尾空白后作为会话唯一值写入或覆盖。
+        requested_system_prompt = (
+            None
+            if system_prompt is None
+            else system_prompt.strip()
+        )
 
         # app/keymap 是写入 session.json 的对象字段，falsey list 也不能被当成空对象接受。
         if app is not None and not isinstance(app, Mapping):
@@ -325,6 +340,12 @@ class RecordingSessionWriter:
                     "updated_at": created_at,
                     "title": title,
                     "description": description,
+                    # 生产录制显式提供 system_prompt；底层旧调用可暂时生成不参与训练的兼容会话。
+                    **(
+                        {"system_prompt": requested_system_prompt}
+                        if requested_system_prompt is not None
+                        else {}
+                    ),
                     "recorder": {
                         # capture_mode 明确说明帧由固定周期还是输入边缘产生。
                         "capture_mode": self.capture_mode,
@@ -422,6 +443,12 @@ class RecordingSessionWriter:
 
             # thumbnail_max_side 与既有画廊资源尺寸保持一致，避免同目录出现两种缩略图规格。
             self.thumbnail_max_side = int(existing_recorder["thumbnail_max_side"])
+
+        # ------------------------------- 提交会话级 System Prompt -------------------------------
+
+        # 续录时当前 GUI 值直接覆盖旧值；历史和新增 Step 训练时都读取同一个会话字段。
+        if requested_system_prompt is not None:
+            self._session_payload["session"]["system_prompt"] = requested_system_prompt
 
         # 时间轴摘要字段由 scan_steps 初始化，后续每次成功提交 step 时 O(1) 更新。
         self._first_step_payload: dict[str, Any] | None = None
@@ -2065,6 +2092,16 @@ def validate_session_payload(payload: Mapping[str, Any]) -> None:
     for field_name in ("title", "description"):
         if not isinstance(session_payload.get(field_name, ""), str):
             raise ValueError(f"recording session.{field_name} must be a string")
+
+    # system_prompt 是新版生产会话的唯一系统级模型定位；旧非训练会话允许暂时缺失。
+    system_prompt = session_payload.get("system_prompt")
+    if system_prompt is not None and (
+            not isinstance(system_prompt, str)
+            or not system_prompt.strip()
+    ):
+        raise ValueError(
+            "recording session.system_prompt must be a non-empty string when provided"
+        )
 
     # recorder/capture/keymap 是生产录制固定生成的对象；类型错误不能推迟到续录时才暴露。
     for field_name in ("recorder", "capture", "keymap"):

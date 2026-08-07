@@ -87,15 +87,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # description 保存可选的会话级补充说明。
     parser.add_argument("--description", default="")
 
-    # task 在录制开始时创建 active task segment，正常结束时使用 task-status 封口。
-    parser.add_argument("--task", default="")
-
-    # task-status 是本次进程正常结束时写入 active task segment 的终态。
-    parser.add_argument(
-        "--task-status",
-        choices=("achieved", "failed", "aborted", "invalid"),
-        default="achieved",
-    )
+    # system-prompt 是整个会话唯一的系统级模型定位，不允许生产录制器使用默认值。
+    parser.add_argument("--system-prompt", required=True)
 
     # overwrite 清除同目录旧录制；默认严格续录并校验原 viewport/capture mode。
     parser.add_argument("--overwrite", action="store_true")
@@ -167,8 +160,8 @@ def run_recording_session(
     if not configure_windows_dpi_awareness():
         raise RuntimeError("无法启用 Windows DPI 感知，录制区域与鼠标坐标可能错位")
 
-    # requested_task 是本次录制唯一规范任务文本；创建、续录比较和完成封口必须使用同一值。
-    requested_task = args.task.strip()
+    # requested_system_prompt 是本次录制提交的会话级提示词；续录时会覆盖旧值。
+    requested_system_prompt = args.system_prompt.strip()
 
     # region 是 Pillow 使用的物理像素捕获矩形；None 只供全屏/测试调用。
     region = _region_from_args(args)
@@ -227,6 +220,8 @@ def run_recording_session(
                 title=args.title,
                 # description 是会话级人工说明。
                 description=args.description,
+                # system_prompt 是整个会话唯一的系统级模型定位；续录时覆盖原值。
+                system_prompt=requested_system_prompt,
                 # 新录制只在输入边缘产生帧，不写入不存在的固定截图周期。
                 interval_ms=None,
                 # capture_mode 固定声明生产数据采用输入事件驱动。
@@ -253,36 +248,6 @@ def run_recording_session(
                 overwrite=args.overwrite,
             )
         )
-
-        # ------------------------------- 准备任务段与异步写线程 -------------------------------
-
-        # 进程异常退出后可能留下 active segment；续录必须显式提供并匹配原任务，不能把新帧静默接入旧任务。
-        active_segment = next(
-            (
-                segment
-                for segment in writer.session_payload["task_segments"]
-                if segment.get("status") == "active"
-            ),
-            None,
-        )
-
-        if active_segment is not None and not requested_task:
-            # 空 --task 无法证明调用方确实要恢复该任务，拒绝后可避免旧 active 区间无限向后延伸。
-            raise ValueError(
-                "existing session has an active task; provide the same --task to resume it: "
-                f"existing={active_segment.get('user_instruction')!r}"
-            )
-
-        if requested_task:
-            if active_segment is None:
-                # 当前 session 没有开放任务时，从下一条待写 step 建立新任务边界。
-                writer.start_task(requested_task)
-            elif str(active_segment.get("user_instruction", "")) != requested_task:
-                # 不同任务不能接到旧 active segment 后面，避免任务边界静默错位。
-                raise ValueError(
-                    "existing session has a different active task; finish it or start a new session: "
-                    f"existing={active_segment.get('user_instruction')!r} requested={requested_task!r}"
-                )
 
         # ------------------------------- 初始化首帧状态 -------------------------------
 
@@ -494,10 +459,6 @@ def run_recording_session(
                         f"async recording writer close also failed: {close_error!r}"
                     )
 
-        # 只有全部帧成功提交后才封口 active task；异常路径保留 active，便于严格续录恢复。
-        if requested_task:
-            writer.finish_task(status=args.task_status)
-
         # Writer 在首次续录扫描和每次提交时已维护完整时间轴摘要，无需结束后重读 JSONL。
         summary = writer.timeline_summary
 
@@ -519,7 +480,7 @@ def run_recording_session(
 
     # 返回值只保存小型元数据，不持有帧数组或后台线程。
     return {
-        # ok=True 表示截图、异步写盘、任务封口和所有资源关闭均已成功。
+        # ok=True 表示截图、异步写盘和所有资源关闭均已成功。
         "ok": True,
         # output_dir 是规范化前由调用方传入的会话根目录文本。
         "output_dir": str(args.output_dir),
@@ -534,7 +495,7 @@ def run_recording_session(
         "step_count": summary.step_count,
         "frame_count": frame_count,
         "thumbnail_count": thumbnail_count,
-        # task_segments 是完成本次任务封口后的会话级区间表。
+        # task_segments 只来自标注页的局部任务分段，录制页系统提示词不会创建区间。
         "task_segments": session["task_segments"],
         # first_step/last_step 是用于快速诊断时间轴边界的小型摘要。
         "first_step": summary.first_step,
@@ -1054,18 +1015,18 @@ def _validate_args(args: argparse.Namespace) -> None:
         if generation != control_generation:
             raise ValueError("control-generation cannot contain surrounding whitespace")
 
-    # ------------------------------- Session 文本与状态 -------------------------------
+    # ------------------------------- Session 文本与覆盖开关 -------------------------------
     # 这些字段直接写入 session.json，必须保持稳定 JSON 类型。
     if (
         not isinstance(args.title, str)
         or not isinstance(args.description, str)
-        or not isinstance(args.task, str)
+        or not isinstance(args.system_prompt, str)
     ):
-        raise ValueError("title, description, and task must be strings")
+        raise ValueError("title, description, and system-prompt must be strings")
 
-    # task_status 只允许 parser 声明的终态，直接调用 run_recording_session 时同样执行约束。
-    if args.task_status not in {"achieved", "failed", "aborted", "invalid"}:
-        raise ValueError("task-status is invalid")
+    # 生产录制不能隐式注入默认 system prompt；空白文本在创建任何产物前直接拒绝。
+    if not args.system_prompt.strip():
+        raise ValueError("system-prompt cannot be empty")
 
     # overwrite 必须是明确布尔配置，数字 0/1 不能被当成 API 布尔值。
     if not isinstance(args.overwrite, bool):

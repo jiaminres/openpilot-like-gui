@@ -377,15 +377,24 @@ def snap_moved_desktop_rectangle(
 
     # ------------------------------- 解析移动输入 -------------------------------
 
-    # rectangle 使用虚拟桌面物理像素的左闭右开坐标，整体移动不能改变其宽高。
-    left, top, right, bottom = (int(value) for value in rectangle)
+    # rectangle 使用虚拟桌面物理像素的左闭右开坐标。
+    left = int(rectangle[0])
+    top = int(rectangle[1])
+    right = int(rectangle[2])
+    bottom = int(rectangle[3])
 
     # threshold 小于 0 时按 0 处理，表示只允许与目标边缘完全重合。
     threshold = max(0, int(threshold))
 
-    # x_options/y_options 保存“需要平移的距离”和“对应吸附辅助线坐标”。
+    # ------------------------------- 初始化吸附候选 -------------------------------
+
+    # x_options 的每项是 (水平平移量, 目标垂直边坐标)。
     x_options: list[tuple[int, int]] = []
+
+    # y_options 的每项是 (垂直平移量, 目标水平边坐标)。
     y_options: list[tuple[int, int]] = []
+
+    # ------------------------------- 收集横纵吸附候选 -------------------------------
 
     # 逐个检查窗口、显示器和虚拟桌面矩形的四条边。
     for target_left, target_top, target_right, target_bottom in snap_rectangles:
@@ -402,7 +411,10 @@ def snap_moved_desktop_rectangle(
                 for target_edge in (target_left, target_right):
                     # delta 是保持宽度不变时整个选区需要水平移动的距离。
                     delta = target_edge - source_edge
+
+                    # 只保留阈值范围内的候选，避免选区从远处突然跳到目标边。
                     if abs(delta) <= threshold:
+                        # target_edge 同时用于绘制最终命中的垂直辅助线。
                         x_options.append((delta, target_edge))
 
         # 只有水平范围相交或相距不超过阈值时，目标上下边才可能形成有效纵向吸附。
@@ -412,30 +424,57 @@ def snap_moved_desktop_rectangle(
                 for target_edge in (target_top, target_bottom):
                     # delta 是保持高度不变时整个选区需要垂直移动的距离。
                     delta = target_edge - source_edge
+
+                    # 只保留阈值范围内的候选，避免选区从远处突然跳到目标边。
                     if abs(delta) <= threshold:
+                        # target_edge 同时用于绘制最终命中的水平辅助线。
                         y_options.append((delta, target_edge))
 
-    # 空 tuple 表示该方向没有发生吸附，绘制层不会显示对应辅助线。
+    # ------------------------------- 初始化辅助线结果 -------------------------------
+
+    # guide_x 为空表示没有横向吸附，绘制层不会显示垂直辅助线。
     guide_x: tuple[int, ...] = ()
+
+    # guide_y 为空表示没有纵向吸附，绘制层不会显示水平辅助线。
     guide_y: tuple[int, ...] = ()
+
+    # ------------------------------- 应用最优横向吸附 -------------------------------
 
     # 横向候选按绝对移动距离优先，距离相同时使用较小目标坐标保证结果稳定。
     if x_options:
-        delta_x, target_x = min(x_options, key=lambda item: (abs(item[0]), item[1]))
+        delta_x, target_x = min(
+            # x_options 包含所有通过距离和垂直范围检查的横向候选。
+            x_options,
+            # key 先比较绝对位移，再用目标坐标消除相同距离下的不确定顺序。
+            key=lambda item: (abs(item[0]), item[1]),
+        )
 
         # 左右边同时增加同一个 delta_x，选区宽度保持不变。
         left += delta_x
         right += delta_x
+
+        # 只发布最终命中的目标垂直边。
         guide_x = (target_x,)
+
+    # ------------------------------- 应用最优纵向吸附 -------------------------------
 
     # 纵向吸附与横向独立选择，因此一次拖动可以同时靠拢目标窗口的一个角。
     if y_options:
-        delta_y, target_y = min(y_options, key=lambda item: (abs(item[0]), item[1]))
+        delta_y, target_y = min(
+            # y_options 包含所有通过距离和水平范围检查的纵向候选。
+            y_options,
+            # key 先比较绝对位移，再用目标坐标消除相同距离下的不确定顺序。
+            key=lambda item: (abs(item[0]), item[1]),
+        )
 
         # 上下边同时增加同一个 delta_y，选区高度保持不变。
         top += delta_y
         bottom += delta_y
+
+        # 只发布最终命中的目标水平边。
         guide_y = (target_y,)
+
+    # ------------------------------- 收紧到虚拟桌面 -------------------------------
 
     # 吸附后再次限制到虚拟桌面，防止位于副屏边缘的目标使选区越出可截图范围。
     snapped = clamp_desktop_rectangle(
@@ -448,6 +487,8 @@ def snap_moved_desktop_rectangle(
         # 平移不能改变原选区高度。
         minimum_height=bottom - top,
     )
+
+    # ------------------------------- 返回吸附结果 -------------------------------
 
     # 同时返回最终矩形和横纵辅助线，透明取框层可在当前拖动期间直接绘制。
     return snapped, guide_x, guide_y

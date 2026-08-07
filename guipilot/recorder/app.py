@@ -273,8 +273,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=Path("outputs") / "dnf-session",
     )
 
-    # task 预填本次录制的自然语言任务。
-    parser.add_argument("--task", default="")
+    # system-prompt 只预填录制页；真正开始录制时必须为非空文本。
+    parser.add_argument("--system-prompt", default="")
 
     # overwrite 选择覆盖现有会话目录，否则默认续录。
     parser.add_argument("--overwrite", action="store_true")

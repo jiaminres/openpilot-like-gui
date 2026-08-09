@@ -29,7 +29,11 @@ from guipilot.capture import (
     recording_output_lock,
 )
 
-from .constants import RECORDING_CONTROL_POLL_INTERVAL_MS
+from .constants import (
+    MOUSE_DRAG_CAPTURE_MIN_INTERVAL_MS,
+    RECORDING_CONTROL_POLL_INTERVAL_MS,
+    RECORDING_WRITER_QUEUE_RECOVERY_TIMEOUT_SECONDS,
+)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -283,9 +287,12 @@ def run_recording_session(
         last_enqueued_timestamp_ms = writer.last_timestamp_ms
 
         # 所有同步初始化完成后才启动唯一 PNG/JSONL 消费线程；后续路径统一由 finally 关闭。
-        # 生产实时录制在四帧缓冲耗尽时中止，不能在输入采样后等待磁盘并把旧状态配给未来截图。
+        # 生产实时录制允许队列短暂恢复；持续拥塞才中止，不能无限等待并把旧状态配给未来截图。
         # 确定性测试没有真实时间轴，允许等待消费者以免线程调度影响测试结果。
-        async_writer = AsyncRecordingStepWriter(writer, fail_on_full=realtime)
+        async_writer = AsyncRecordingStepWriter(
+            writer,
+            fail_on_sustained_full=realtime,
+        )
         async_writer.start()
 
         loop_error: BaseException | None = None
@@ -577,7 +584,7 @@ class AsyncRecordingStepWriter:
         writer: RecordingSessionWriter,
         *,
         max_queue_size: int = 4,
-        fail_on_full: bool = False,
+        fail_on_sustained_full: bool = False,
     ) -> None:
         # ------------------------------- 校验队列配置 -------------------------------
 
@@ -589,9 +596,9 @@ class AsyncRecordingStepWriter:
         if max_queue_size <= 0:
             raise ValueError("max_queue_size must be positive")
 
-        # fail_on_full 必须是明确布尔值；生产实时录制用 True 保护截图/输入对齐。
-        if not isinstance(fail_on_full, bool):
-            raise ValueError("fail_on_full must be a boolean")
+        # fail_on_sustained_full 必须是明确布尔值；生产路径用 True 限制队列恢复等待时间。
+        if not isinstance(fail_on_sustained_full, bool):
+            raise ValueError("fail_on_sustained_full must be a boolean")
 
         # ------------------------------- 保存 Writer 与队列 -------------------------------
 
@@ -603,8 +610,8 @@ class AsyncRecordingStepWriter:
             maxsize=max_queue_size
         )
 
-        # True 时缓冲耗尽立即失败；False 只供无真实时间语义的确定性测试或独立 writer 使用。
-        self.fail_on_full = fail_on_full
+        # True 时持续满载超过恢复窗口便失败；False 只供没有真实时间语义的测试或独立 writer 使用。
+        self.fail_on_sustained_full = fail_on_sustained_full
 
         # ------------------------------- 创建唯一消费线程 -------------------------------
 
@@ -673,7 +680,7 @@ class AsyncRecordingStepWriter:
 
         # ------------------------------- 构造并提交写入 Payload -------------------------------
 
-        # 生产实时路径不允许在完成输入采样后等待空槽，否则下一张截图会与旧 input snapshot 错位。
+        # 生产实时路径只允许短暂等待空槽；持续落后会延迟未来截图并破坏输入时序。
         self._put_with_failure_checks(
             {
                 # frame 是由截图源返回、由队列独占到写盘完成的 RGB 数组。
@@ -685,7 +692,7 @@ class AsyncRecordingStepWriter:
                 # observation 使用副本，调用方后续修改不会影响后台写入。
                 "input_observation": dict(input_observation),
             },
-            wait_when_full=not self.fail_on_full,
+            wait_when_full=not self.fail_on_sustained_full,
         )
 
         # 入队后再次检查可并发发生的消费者异常。
@@ -837,16 +844,19 @@ class AsyncRecordingStepWriter:
             # ------------------------------- 尝试入队 -------------------------------
 
             try:
-                # 等待模式使用短超时以便检查消费者错误；实时模式使用非阻塞 put 保持采集边界完整。
+                # 两种模式都使用短超时，让瞬时调度或磁盘抖动有机会恢复，同时仍可检查消费者错误。
                 if wait_when_full:
                     self.queue.put(item, timeout=0.1)
                 else:
-                    self.queue.put_nowait(item)
+                    self.queue.put(
+                        item,
+                        timeout=RECORDING_WRITER_QUEUE_RECOVERY_TIMEOUT_SECONDS,
+                    )
 
                 # 入队成功后结束重试循环。
                 return
             except queue.Full:
-                # 实时模式禁止等待空槽。
+                # 实时模式只允许上面的有界恢复窗口，不能因持续写盘落后而无限延迟后续截图。
                 if not wait_when_full:
                     # 已经捕获的当前帧不提交，finally 会排空此前队列；session 保持连续并可用相同任务续录。
                     raise RuntimeError(
@@ -1354,7 +1364,21 @@ def _snapshot_requires_capture(
 
     # ------------------------------- 接受显式事件边缘 -------------------------------
 
-    # 生产 Raw Input 队列只为有效边缘设置 capture_reason，可直接确认该快照不是普通状态轮询。
+    # 拖拽移动事件可能远快于截图和无损写盘，只按内部上限保留中间轨迹；release 端点始终另行捕获。
+    if second.capture_reason == "mouse_drag":
+        # 两端必须保持同一个按钮，且坐标确实发生变化，才能构成有效拖拽中间态。
+        held_buttons = set(first.mouse_buttons_down) & set(second.mouse_buttons_down)
+        moved = first.cursor_x != second.cursor_x or first.cursor_y != second.cursor_y
+
+        # 与上一张已捕获帧至少间隔 50ms，避免连续移动耗尽异步 PNG 队列。
+        return (
+            bool(held_buttons)
+            and moved
+            and _snapshot_interval_ms(first, second)
+            >= MOUSE_DRAG_CAPTURE_MIN_INTERVAL_MS
+        )
+
+    # 生产 Raw Input 队列只为离散有效边缘设置其它 capture_reason，可直接确认需要截图。
     if second.capture_reason is not None:
         return True
 
@@ -1369,9 +1393,11 @@ def _snapshot_requires_capture(
     # 只有两端都保持至少一个相同鼠标按钮时，坐标变化才是拖拽中间态。
     held_buttons = set(first.mouse_buttons_down) & set(second.mouse_buttons_down)
 
-    # 普通悬停移动返回 False；按住同一按钮的移动返回 True。
-    return bool(held_buttons) and (
-        first.cursor_x != second.cursor_x or first.cursor_y != second.cursor_y
+    # 无显式事件类型的兼容 Poller 同样限制拖拽中间帧频率；普通悬停移动始终返回 False。
+    return (
+        bool(held_buttons)
+        and (first.cursor_x != second.cursor_x or first.cursor_y != second.cursor_y)
+        and _snapshot_interval_ms(first, second) >= MOUSE_DRAG_CAPTURE_MIN_INTERVAL_MS
     )
 
 

@@ -543,7 +543,18 @@ class RecordingPageMixin:
 
         try:
             # Popen 放在窗口隐藏之后，保证子进程能够捕获的第一帧已经是目标应用。
-            process = subprocess.Popen(argv)
+            process = subprocess.Popen(
+                argv,
+                # 录制模块只在完成时输出摘要，异常 traceback 也写入这条管道。
+                stdout=subprocess.PIPE,
+                # 合并 stderr，waiter 可以一次性排空输出且不会发生双管道阻塞。
+                stderr=subprocess.STDOUT,
+                # 子进程固定使用 UTF-8，保证中文异常能原样显示在 GUI 中。
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env={**os.environ, "PYTHONUTF8": "1"},
+            )
         except Exception as exc:
             # 子进程未创建成功时关闭控制窗并恢复主窗口，不留下不可操作的录制状态。
             self.close_control_window()
@@ -591,10 +602,15 @@ class RecordingPageMixin:
 
             # 后台线程只等待进程退出，不创建进程也不直接访问 Tk widget。
             try:
-                # wait 阻塞当前后台线程，直到录制器完成 flush 并退出。
-                return_code = process.wait()
+                # communicate 持续排空合并后的输出管道，并等待录制器完成 flush 后退出。
+                process_output = process.communicate()[0] or ""
+
+                # communicate 返回后 returncode 必须已经确定。
+                return_code = process.returncode
+                if return_code is None:
+                    raise RuntimeError("录制进程退出后没有返回码")
             except Exception as exc:
-                # wait 异常也必须回到 Tk 主线程收敛按钮和控制窗状态。
+                # 进程通信异常也必须回到 Tk 主线程收敛按钮和控制窗状态。
                 self._post_ui_callback(
                     lambda child=process, message=str(exc): self.recording_wait_failed(
                         child, message
@@ -604,14 +620,17 @@ class RecordingPageMixin:
 
             # ------------------------------- 发布正常退出结果 -------------------------------
 
-            # 正常退出同样通过线程安全回调队列返回 Tk 主线程。
-            self._post_ui_callback(
-                lambda child=process, code=return_code: self.recording_finished(
+            # publish_result 把本次进程及其输出封装为无参数 Tk 回调。
+            def publish_result() -> None:
+                self.recording_finished(
                     config.output_dir,
-                    code,
-                    process=child,
+                    return_code,
+                    process=process,
+                    process_output=process_output,
                 )
-            )
+
+            # 正常退出同样通过线程安全回调队列返回 Tk 主线程。
+            self._post_ui_callback(publish_result)
 
         # ------------------------------- 启动子进程等待线程 -------------------------------
 
@@ -831,6 +850,7 @@ class RecordingPageMixin:
         return_code: int,
         *,
         process: subprocess.Popen | None = None,
+        process_output: str = "",
     ) -> None:
         """在 Tk 主线程收敛一次录制退出后的进程、窗口和会话状态。"""
 
@@ -888,11 +908,24 @@ class RecordingPageMixin:
             # 状态栏保留退出码。
             self.status.set(f"录制异常退出：{return_code}")
 
+            # 子进程输出包含真正的 Python traceback；只保留末尾，避免异常风暴撑大对话框。
+            diagnostic_tail = process_output.strip()
+            if len(diagnostic_tail) > 4_000:
+                diagnostic_tail = "……仅显示错误输出末尾……\n" + diagnostic_tail[-4_000:]
+
+            # 没有诊断文本时仍明确说明当前只取得退出码。
+            diagnostic_text = (
+                f"\n\n错误详情：\n{diagnostic_tail}"
+                if diagnostic_tail
+                else "\n\n录制进程没有返回错误详情。"
+            )
+
             # 已原子提交的数据仍可继续使用，提示用户不要误删整个目录。
             messagebox.showerror(
                 "录制失败",
                 f"录制进程返回码：{return_code}\n\n"
-                "如会话目录已经产生数据，已提交帧仍保持完整。排除错误后可使用相同目录继续录制。",
+                "如会话目录已经产生数据，已提交帧仍保持完整。排除错误后可使用相同目录继续录制。"
+                f"{diagnostic_text}",
             )
 
     def _record_values(self: GuiRecorderDesktopApp) -> dict[str, Any]:

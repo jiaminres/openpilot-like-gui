@@ -4,6 +4,7 @@ import threading
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -15,6 +16,7 @@ from guipilot.capture import (
 )
 from guipilot.recorder import app
 from guipilot.recorder.constants import RECORDING_CONTROL_POLL_INTERVAL_MS
+from guipilot.recorder.recording_page import RecordingPageMixin
 
 
 def test_desktop_review_state_loads_session_stats(tmp_path):
@@ -752,6 +754,37 @@ def test_control_generation_is_written_to_filename_and_payload(tmp_path):
         "command": "finish",
         "generation": "generation_123",
     }
+
+
+def test_recording_failure_dialog_includes_subprocess_traceback(
+    tmp_path,
+    monkeypatch,
+):
+    # GUI 必须展示录制子进程的真实异常，不能只留下无法定位问题的退出码。
+    process = object()
+    controller = Mock()
+    controller.recording_process = process
+    errors: list[tuple[str, str]] = []
+
+    monkeypatch.setattr(
+        "guipilot.recorder.recording_page.messagebox.showerror",
+        lambda title, message: errors.append((title, message)),
+    )
+
+    RecordingPageMixin.recording_finished(
+        controller,
+        tmp_path,
+        1,
+        process=process,
+        process_output="Traceback (most recent call last):\nRuntimeError: output locked",
+    )
+
+    assert errors
+    assert errors[0][0] == "录制失败"
+    assert "录制进程返回码：1" in errors[0][1]
+    assert "RuntimeError: output locked" in errors[0][1]
+    controller.root.deiconify.assert_called_once_with()
+    controller.start_button.configure.assert_called_once_with(state="normal")
 
 
 def test_patch_recording_steps_rewrites_only_requested_step(tmp_path):

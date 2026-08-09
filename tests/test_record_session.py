@@ -1,4 +1,5 @@
 import json
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -534,6 +535,48 @@ def test_cursor_only_motion_without_held_button_does_not_require_capture():
     assert recorder._snapshot_requires_capture(baseline, moved) is False
 
 
+def test_mouse_drag_middle_frames_are_rate_limited_but_release_is_not():
+    # press 已经形成上一张严格对齐的事件帧。
+    pressed = GuiInputSnapshot(
+        timestamp_s=1.0,
+        cursor_x=10,
+        cursor_y=10,
+        mouse_buttons_down=("MOUSE_LEFT",),
+        capture_reason="mouse_press",
+    )
+
+    # 20ms 后的拖拽中间态过密，不应继续占用 PNG 写盘队列。
+    dense_drag = GuiInputSnapshot(
+        timestamp_s=1.02,
+        cursor_x=20,
+        cursor_y=20,
+        mouse_buttons_down=("MOUSE_LEFT",),
+        capture_reason="mouse_drag",
+    )
+
+    # 到达内部 50ms 上限后保留一张轨迹帧。
+    sampled_drag = GuiInputSnapshot(
+        timestamp_s=1.05,
+        cursor_x=40,
+        cursor_y=40,
+        mouse_buttons_down=("MOUSE_LEFT",),
+        capture_reason="mouse_drag",
+    )
+
+    # release 是离散边沿，即使紧跟上一帧也必须捕获。
+    released = GuiInputSnapshot(
+        timestamp_s=1.021,
+        cursor_x=21,
+        cursor_y=21,
+        mouse_buttons_down=(),
+        capture_reason="mouse_release",
+    )
+
+    assert recorder._snapshot_requires_capture(pressed, dense_drag) is False
+    assert recorder._snapshot_requires_capture(pressed, sampled_drag) is True
+    assert recorder._snapshot_requires_capture(pressed, released) is True
+
+
 def test_record_session_pause_until_resume_records_pause_segment(tmp_path):
     frame = np.zeros((8, 16, 3), dtype=np.uint8)
     session_dir = tmp_path / "session"
@@ -719,17 +762,25 @@ def test_async_recording_writer_rejects_non_integer_queue_capacity(
 
 def test_async_recording_writer_rejects_non_boolean_full_queue_policy(tmp_path):
     with RecordingSessionWriter(tmp_path / "session", overwrite=True) as writer:
-        with pytest.raises(ValueError, match="fail_on_full must be a boolean"):
-            recorder.AsyncRecordingStepWriter(writer, fail_on_full=1)
+        with pytest.raises(
+            ValueError,
+            match="fail_on_sustained_full must be a boolean",
+        ):
+            recorder.AsyncRecordingStepWriter(
+                writer,
+                fail_on_sustained_full=1,
+            )
 
 
-def test_async_recording_writer_can_fail_instead_of_waiting_on_full_queue(tmp_path):
-    # 不启动真实消费者，直接构造“线程存活且队列已满”的稳定状态，验证生产对齐保护分支。
+def test_async_recording_writer_fails_when_queue_stays_full_after_recovery_window(
+    tmp_path,
+):
+    # 不启动真实消费者，构造“线程存活且队列持续满载”的状态，验证生产对齐保护分支。
     with RecordingSessionWriter(tmp_path / "session", overwrite=True) as writer:
         async_writer = recorder.AsyncRecordingStepWriter(
             writer,
             max_queue_size=1,
-            fail_on_full=True,
+            fail_on_sustained_full=True,
         )
         async_writer.started = True
         async_writer.thread.is_alive = lambda: True
@@ -748,6 +799,82 @@ def test_async_recording_writer_can_fail_instead_of_waiting_on_full_queue(tmp_pa
         # 测试直接操纵内部状态，手工恢复后再离开 writer context。
         async_writer.started = False
         async_writer.closed = True
+
+
+def test_async_recording_writer_recovers_from_transient_full_queue(
+    tmp_path,
+    monkeypatch,
+):
+    # 第一帧写入被短暂挂起，用容量为 1 的队列稳定制造瞬时满载。
+    first_write_started = threading.Event()
+    release_first_write = threading.Event()
+
+    with RecordingSessionWriter(tmp_path / "session", overwrite=True) as writer:
+        original_write_step = writer.write_step
+
+        def delayed_first_write(*args, **kwargs):
+            if not first_write_started.is_set():
+                first_write_started.set()
+                if not release_first_write.wait(timeout=1.0):
+                    raise RuntimeError("test writer release timed out")
+            return original_write_step(*args, **kwargs)
+
+        monkeypatch.setattr(writer, "write_step", delayed_first_write)
+
+        async_writer = recorder.AsyncRecordingStepWriter(
+            writer,
+            max_queue_size=1,
+            fail_on_sustained_full=True,
+        )
+        async_writer.start()
+
+        frame = np.zeros((8, 16, 3), dtype=np.uint8)
+
+        # 第一帧由消费者取走后停在测试屏障中。
+        async_writer.write_step(
+            frame=frame,
+            input_snapshot=GuiInputSnapshot(
+                timestamp_s=0.0,
+                cursor_x=0,
+                cursor_y=0,
+            ),
+            timestamp_ms=0,
+            input_observation={"strategy": "instant_snapshot"},
+        )
+        assert first_write_started.wait(timeout=1.0)
+
+        # 第二帧占满唯一队列槽。
+        async_writer.write_step(
+            frame=frame,
+            input_snapshot=GuiInputSnapshot(
+                timestamp_s=0.001,
+                cursor_x=1,
+                cursor_y=1,
+            ),
+            timestamp_ms=1,
+            input_observation={"strategy": "instant_snapshot"},
+        )
+
+        # 20ms 后恢复消费者；第三帧应在生产恢复窗口内成功入队，而不是立即终止录制。
+        release_timer = threading.Timer(0.02, release_first_write.set)
+        release_timer.start()
+        try:
+            async_writer.write_step(
+                frame=frame,
+                input_snapshot=GuiInputSnapshot(
+                    timestamp_s=0.002,
+                    cursor_x=2,
+                    cursor_y=2,
+                ),
+                timestamp_ms=2,
+                input_observation={"strategy": "instant_snapshot"},
+            )
+        finally:
+            release_timer.join(timeout=1.0)
+
+        async_writer.close()
+
+    assert len(tuple(iter_recording_steps(tmp_path / "session"))) == 3
 
 
 def test_async_recording_writer_cannot_restart_after_close(tmp_path):

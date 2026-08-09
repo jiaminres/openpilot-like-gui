@@ -65,6 +65,12 @@ DEFAULT_TRAINING_PINNED_FROZEN_PARAMETER_GB = 60.0
 # 录制子进程在没有 Raw Input 事件时检查跨进程控制命令的内部等待周期。
 RECORDING_CONTROL_POLL_INTERVAL_MS = 5
 
+# 拖拽中间态最多按 20 FPS 截图；按下、释放和其它离散输入边沿不受该间隔限制。
+MOUSE_DRAG_CAPTURE_MIN_INTERVAL_MS = 50
+
+# 写盘队列瞬时满时允许消费者恢复的时间；持续拥塞仍会中止以保护图像与输入时序。
+RECORDING_WRITER_QUEUE_RECOVERY_TIMEOUT_SECONDS = 0.1
+
 # ------------------------------- 桌面预览时序 -------------------------------
 
 # 主窗口隐藏或透明取框层销毁后，让出数个桌面合成帧再继续窗口枚举或截图。

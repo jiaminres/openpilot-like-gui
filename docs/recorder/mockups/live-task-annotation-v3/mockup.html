@@ -1,0 +1,971 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>录制中任务段标注布局草稿</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+
+    :root {
+      --blue: #2f80ed;
+      --blue-soft: #eaf3ff;
+      --mint: #42c99a;
+      --mint-soft: #e9f8f2;
+      --orange: #f59e0b;
+      --orange-soft: #fff7e7;
+      --ink: #172033;
+      --muted: #657086;
+      --line: #d7e0ec;
+      --surface: rgba(255, 255, 255, 0.94);
+      --page: #edf3fa;
+      --panel-shadow: 0 10px 28px rgba(31, 56, 88, 0.12);
+    }
+
+    html,
+    body {
+      width: 100%;
+      height: 100%;
+      margin: 0;
+      overflow: hidden;
+      background: var(--page);
+      color: var(--ink);
+      font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif;
+      letter-spacing: 0;
+    }
+
+    button,
+    input {
+      font: inherit;
+    }
+
+    .app {
+      display: grid;
+      grid-template-rows: 58px minmax(0, 1fr) 82px;
+      width: 100vw;
+      height: 100vh;
+      background: #f5f8fc;
+    }
+
+    /* ------------------------------- 顶部录制命令栏 ------------------------------- */
+
+    .topbar {
+      z-index: 20;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 0 18px;
+      border-bottom: 1px solid #d5deea;
+      background: rgba(255, 255, 255, 0.98);
+      box-shadow: 0 2px 8px rgba(31, 56, 88, 0.06);
+    }
+
+    .recording-state {
+      display: flex;
+      align-items: center;
+      min-width: 176px;
+      color: #ef2b2d;
+      font-size: 18px;
+      font-weight: 700;
+    }
+
+    .recording-dot {
+      width: 14px;
+      height: 14px;
+      margin-right: 9px;
+      border: 3px solid #ffd9dc;
+      border-radius: 50%;
+      background: #ef2b2d;
+    }
+
+    .command {
+      height: 36px;
+      padding: 0 18px;
+      border: 1px solid #cfd9e6;
+      border-radius: 6px;
+      background: #fff;
+      color: #1f2937;
+      font-weight: 600;
+    }
+
+    .command.end {
+      background: #f8fafc;
+    }
+
+    .capture-state {
+      display: flex;
+      align-items: center;
+      margin-left: 6px;
+      color: #344054;
+      font-size: 14px;
+    }
+
+    .capture-state::before {
+      width: 10px;
+      height: 10px;
+      margin-right: 8px;
+      border-radius: 50%;
+      background: var(--mint);
+      content: "";
+    }
+
+    .top-spacer {
+      flex: 1;
+    }
+
+    .shortcut-label {
+      color: #475467;
+      font-size: 14px;
+    }
+
+    .keycap {
+      min-width: 42px;
+      padding: 5px 10px;
+      border: 1px solid #cfd9e6;
+      border-bottom-width: 2px;
+      border-radius: 5px;
+      background: #fff;
+      text-align: center;
+      font-weight: 700;
+    }
+
+    .settings {
+      padding: 7px 8px;
+      border: 0;
+      background: transparent;
+      color: #344054;
+    }
+
+    .window-actions {
+      color: #667085;
+      font-size: 18px;
+      word-spacing: 14px;
+    }
+
+    /* ------------------------------- 主工作区 ------------------------------- */
+
+    .workspace {
+      position: relative;
+      display: grid;
+      grid-template-columns: 248px minmax(0, 1fr) 268px;
+      min-height: 0;
+      gap: 1px;
+      background: #d8e1ed;
+    }
+
+    .quick-panel,
+    .history-panel {
+      z-index: 8;
+      min-width: 0;
+      overflow: hidden;
+      background: var(--surface);
+      backdrop-filter: blur(14px);
+    }
+
+    .quick-panel {
+      padding: 20px 16px;
+      border-right: 1px solid rgba(207, 217, 230, 0.95);
+    }
+
+    .panel-heading {
+      display: flex;
+      align-items: center;
+      min-height: 34px;
+      margin-bottom: 12px;
+    }
+
+    .panel-heading h2 {
+      margin: 0;
+      font-size: 17px;
+      font-weight: 700;
+    }
+
+    .panel-heading .hint {
+      margin-left: auto;
+      color: var(--muted);
+      font-size: 12px;
+    }
+
+    .edit-action {
+      margin-left: 10px;
+      border: 0;
+      background: transparent;
+      color: var(--blue);
+      font-size: 13px;
+    }
+
+    .quick-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .quick-row {
+      display: grid;
+      grid-template-columns: 24px minmax(0, 1fr) 24px 22px;
+      align-items: center;
+      min-height: 46px;
+      padding: 0 9px;
+      border: 1px solid #d8e1ed;
+      border-radius: 6px;
+      background: rgba(255, 255, 255, 0.9);
+      box-shadow: 0 2px 8px rgba(31, 56, 88, 0.04);
+      font-size: 14px;
+    }
+
+    .quick-row.active {
+      border-color: #9fc5f7;
+      background: #f2f7ff;
+      box-shadow: inset 3px 0 0 var(--blue);
+    }
+
+    .quick-number {
+      display: grid;
+      width: 20px;
+      height: 20px;
+      place-items: center;
+      border-radius: 3px;
+      background: var(--blue);
+      color: #fff;
+      font-size: 12px;
+      font-weight: 700;
+    }
+
+    .row-icon {
+      color: #667085;
+      text-align: center;
+    }
+
+    .drag-grip {
+      color: #98a2b3;
+      font-size: 15px;
+      letter-spacing: -2px;
+    }
+
+    .quick-help {
+      margin-top: 16px;
+      padding-top: 14px;
+      border-top: 1px solid #e3e9f1;
+      color: #667085;
+      font-size: 12px;
+      line-height: 1.7;
+    }
+
+    .quick-help strong {
+      color: var(--blue);
+    }
+
+    .inline-editor {
+      display: none;
+      margin-top: 14px;
+      padding: 12px;
+      border: 1px solid #b9d4f7;
+      border-radius: 6px;
+      background: #f6faff;
+    }
+
+    .inline-editor label {
+      display: block;
+      margin-bottom: 7px;
+      color: #475467;
+      font-size: 12px;
+    }
+
+    .inline-editor input {
+      width: 100%;
+      height: 34px;
+      padding: 0 9px;
+      border: 1px solid #b9c7da;
+      border-radius: 5px;
+      background: #fff;
+      color: var(--ink);
+    }
+
+    .capture {
+      position: relative;
+      min-width: 0;
+      overflow: hidden;
+      background: #111820;
+    }
+
+    .game-image {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      object-position: center;
+    }
+
+    .capture-outline {
+      position: absolute;
+      inset: 8px;
+      border: 1px solid rgba(126, 176, 239, 0.32);
+      pointer-events: none;
+    }
+
+    .capture-badge {
+      position: absolute;
+      top: 16px;
+      left: 18px;
+      padding: 7px 10px;
+      border: 1px solid rgba(255, 255, 255, 0.55);
+      border-radius: 5px;
+      background: rgba(247, 251, 255, 0.88);
+      color: #344054;
+      font-size: 12px;
+      box-shadow: 0 5px 16px rgba(0, 0, 0, 0.16);
+      backdrop-filter: blur(8px);
+    }
+
+    /* ------------------------------- F8 圆盘 ------------------------------- */
+
+    .radial-menu {
+      position: absolute;
+      z-index: 10;
+      top: 53%;
+      left: 53%;
+      width: 226px;
+      height: 226px;
+      transform: translate(-50%, -50%);
+      border: 2px solid rgba(47, 128, 237, 0.92);
+      border-radius: 50%;
+      background: rgba(250, 253, 255, 0.94);
+      box-shadow: 0 14px 36px rgba(7, 29, 56, 0.3);
+      backdrop-filter: blur(12px);
+    }
+
+    /* 当前选中项直接高亮整个顶部扇区，避免额外矩形按钮破坏圆盘轮廓。 */
+    .radial-menu::before {
+      position: absolute;
+      z-index: 1;
+      inset: 3px;
+      border-radius: 50%;
+      background: var(--blue);
+      clip-path: polygon(23% 0, 77% 0, 50% 50%);
+      content: "";
+    }
+
+    .radial-line {
+      position: absolute;
+      z-index: 2;
+      bottom: 50%;
+      left: calc(50% - 0.5px);
+      width: 1px;
+      height: 50%;
+      transform-origin: 50% 100%;
+      background: #c8d4e4;
+    }
+
+    .radial-line:nth-child(1) { transform: rotate(30deg); }
+    .radial-line:nth-child(2) { transform: rotate(90deg); }
+    .radial-line:nth-child(3) { transform: rotate(150deg); }
+    .radial-line:nth-child(4) { transform: rotate(210deg); }
+    .radial-line:nth-child(5) { transform: rotate(270deg); }
+    .radial-line:nth-child(6) { transform: rotate(330deg); }
+
+    .radial-choice {
+      position: absolute;
+      z-index: 3;
+      display: grid;
+      width: 62px;
+      min-height: 30px;
+      place-items: center;
+      padding: 2px;
+      border: 0;
+      background: transparent;
+      color: #253047;
+      font-size: 12px;
+      line-height: 1.25;
+      text-align: center;
+    }
+
+    .radial-choice.selected {
+      color: #fff;
+      font-weight: 700;
+    }
+
+    .choice-1 { top: 15px; left: 80px; }
+    .choice-2 { top: 52px; right: 14px; }
+    .choice-3 { right: 14px; bottom: 52px; }
+    .choice-4 { bottom: 14px; left: 80px; }
+    .choice-5 { bottom: 49px; left: 14px; }
+    .choice-6 { top: 49px; left: 14px; }
+
+    .radial-center {
+      position: absolute;
+      z-index: 5;
+      top: 50%;
+      left: 50%;
+      display: grid;
+      width: 78px;
+      height: 78px;
+      place-items: center;
+      transform: translate(-50%, -50%);
+      border: 2px solid #8bb9f3;
+      border-radius: 50%;
+      background: rgba(255, 255, 255, 0.98);
+      color: var(--blue);
+      font-size: 14px;
+      font-weight: 700;
+      text-align: center;
+    }
+
+    .cursor-anchor {
+      position: absolute;
+      right: -24px;
+      bottom: 35px;
+      color: white;
+      font-size: 28px;
+      text-shadow: 0 2px 5px rgba(0, 0, 0, 0.7);
+    }
+
+    /* ------------------------------- 右侧任务段历史 ------------------------------- */
+
+    .history-panel {
+      padding: 18px 13px;
+      border-left: 1px solid rgba(207, 217, 230, 0.95);
+    }
+
+    .history-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .history-item {
+      position: relative;
+      display: grid;
+      grid-template-columns: 46px minmax(0, 1fr) 22px;
+      gap: 9px;
+      align-items: center;
+      min-height: 74px;
+      padding: 9px 8px 9px 12px;
+      border: 1px solid #dbe3ee;
+      border-radius: 6px;
+      background: rgba(255, 255, 255, 0.88);
+    }
+
+    .history-item::before {
+      position: absolute;
+      top: 10px;
+      bottom: 10px;
+      left: 4px;
+      width: 3px;
+      border-radius: 2px;
+      background: var(--mint);
+      content: "";
+    }
+
+    .history-item.current {
+      border-color: #8dbaf2;
+      background: #f3f8ff;
+    }
+
+    .history-item.current::before {
+      background: var(--blue);
+    }
+
+    .history-item.unnamed {
+      border-color: #f4c064;
+      background: var(--orange-soft);
+    }
+
+    .history-item.unnamed::before {
+      background: var(--orange);
+    }
+
+    .thumb {
+      width: 46px;
+      height: 44px;
+      border: 1px solid #cbd5e1;
+      border-radius: 4px;
+      background: url("game-capture-reference.png") center / cover;
+    }
+
+    .history-copy {
+      min-width: 0;
+    }
+
+    .history-title {
+      display: block;
+      overflow: hidden;
+      color: #273247;
+      font-size: 14px;
+      font-weight: 700;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .history-time {
+      display: block;
+      margin-top: 5px;
+      color: #667085;
+      font-size: 12px;
+    }
+
+    .history-item.unnamed .history-title {
+      color: #d97706;
+    }
+
+    .history-edit {
+      color: #667085;
+      text-align: center;
+    }
+
+    .current-editor {
+      margin-top: 10px;
+      padding: 10px;
+      border: 1px solid #aac9f2;
+      border-radius: 6px;
+      background: rgba(242, 247, 255, 0.92);
+    }
+
+    .current-editor label {
+      display: block;
+      margin-bottom: 7px;
+      color: #526078;
+      font-size: 12px;
+    }
+
+    .current-editor input {
+      width: 100%;
+      height: 34px;
+      padding: 0 9px;
+      border: 1px solid #b7c7dc;
+      border-radius: 5px;
+      background: #fff;
+    }
+
+    .editor-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 7px;
+      margin-top: 8px;
+    }
+
+    .small-button {
+      height: 30px;
+      padding: 0 11px;
+      border: 1px solid #cbd5e1;
+      border-radius: 5px;
+      background: #fff;
+      color: #475467;
+      font-size: 12px;
+    }
+
+    .small-button.primary {
+      border-color: var(--blue);
+      background: var(--blue);
+      color: #fff;
+    }
+
+    /* ------------------------------- 浏览器式细时间轴 ------------------------------- */
+
+    .timeline {
+      z-index: 15;
+      display: grid;
+      grid-template-columns: 118px minmax(0, 1fr);
+      min-height: 0;
+      border-top: 1px solid #d5deea;
+      background: rgba(255, 255, 255, 0.98);
+      box-shadow: 0 -3px 12px rgba(31, 56, 88, 0.06);
+    }
+
+    .time-summary {
+      padding: 12px 14px;
+      border-right: 1px solid #e0e6ef;
+    }
+
+    .current-clock {
+      color: var(--blue);
+      font-size: 17px;
+      font-weight: 700;
+    }
+
+    .total-time {
+      margin-top: 4px;
+      color: #667085;
+      font-size: 11px;
+    }
+
+    .timeline-body {
+      position: relative;
+      padding: 7px 16px 8px;
+    }
+
+    .ruler {
+      display: flex;
+      justify-content: space-between;
+      color: #7a8496;
+      font-size: 9px;
+    }
+
+    .browser-track {
+      position: relative;
+      height: 16px;
+      margin-top: 4px;
+      border: 1px solid #dce4ee;
+      border-radius: 4px;
+      background: #f4f7fa;
+    }
+
+    .boundary-flag {
+      position: absolute;
+      top: 2px;
+      width: 7px;
+      height: 9px;
+      border-radius: 1px 1px 2px 2px;
+      background: var(--orange);
+    }
+
+    .boundary-flag::after {
+      position: absolute;
+      top: 7px;
+      left: 1px;
+      width: 1px;
+      height: 6px;
+      background: #e28a00;
+      content: "";
+    }
+
+    .flag-1 { left: 6%; }
+    .flag-2 { left: 22%; }
+    .flag-3 { left: 43%; }
+    .flag-4 { left: 63%; }
+    .flag-5 { left: 79%; }
+
+    .current-cursor {
+      position: absolute;
+      z-index: 4;
+      top: -18px;
+      bottom: -40px;
+      left: 49%;
+      width: 1px;
+      background: var(--blue);
+    }
+
+    .current-cursor::before {
+      position: absolute;
+      top: -1px;
+      left: 50%;
+      padding: 2px 6px;
+      transform: translate(-50%, -100%);
+      border-radius: 3px;
+      background: var(--blue);
+      color: #fff;
+      content: "06:31";
+      font-size: 9px;
+    }
+
+    .segment-lane {
+      position: relative;
+      height: 25px;
+      margin-top: 6px;
+      color: #687386;
+      font-size: 10px;
+    }
+
+    .segment-line {
+      position: absolute;
+      top: 1px;
+      height: 5px;
+      border-radius: 2px;
+      background: var(--mint);
+    }
+
+    .segment-line.pending {
+      background: var(--orange);
+    }
+
+    .segment-label {
+      position: absolute;
+      top: 10px;
+      white-space: nowrap;
+    }
+
+    .segment-a { left: 2%; width: 15%; }
+    .segment-b { left: 20%; width: 17%; }
+    .segment-c { left: 41%; width: 22%; }
+    .segment-d { left: 66%; width: 14%; }
+
+    .label-a { left: 2%; }
+    .label-b { left: 20%; }
+    .label-c { left: 41%; color: #c46b00; }
+    .label-d { left: 66%; }
+
+    /* ------------------------------- 方案二：浮层侧栏 ------------------------------- */
+
+    body.variant-2 .workspace {
+      display: block;
+      padding: 0;
+      background: #111820;
+    }
+
+    body.variant-2 .capture {
+      position: absolute;
+      inset: 0;
+    }
+
+    body.variant-2 .quick-panel,
+    body.variant-2 .history-panel {
+      position: absolute;
+      top: 14px;
+      bottom: 14px;
+      border: 1px solid rgba(218, 228, 239, 0.9);
+      border-radius: 7px;
+      box-shadow: var(--panel-shadow);
+    }
+
+    body.variant-2 .quick-panel {
+      left: 14px;
+      width: 232px;
+    }
+
+    body.variant-2 .history-panel {
+      right: 14px;
+      width: 250px;
+    }
+
+    body.variant-2 .capture-badge {
+      left: 260px;
+    }
+
+    body.variant-2 .radial-menu {
+      top: 58%;
+      left: 48%;
+    }
+
+    /* ------------------------------- 方案三：左栏内联编辑 ------------------------------- */
+
+    body.variant-3 .workspace {
+      grid-template-columns: 284px minmax(0, 1fr) 232px;
+    }
+
+    body.variant-3 .inline-editor {
+      display: block;
+    }
+
+    body.variant-3 .quick-help {
+      display: none;
+    }
+
+    body.variant-3 .history-item {
+      grid-template-columns: 38px minmax(0, 1fr) 18px;
+      min-height: 64px;
+      padding-right: 5px;
+    }
+
+    body.variant-3 .thumb {
+      width: 38px;
+      height: 36px;
+    }
+
+    body.variant-3 .current-editor {
+      display: none;
+    }
+
+    body.variant-3 .radial-menu {
+      top: 56%;
+      left: 46%;
+      width: 216px;
+      height: 216px;
+    }
+
+    body.variant-3 .choice-1,
+    body.variant-3 .choice-4 {
+      left: 77px;
+    }
+
+    /* ------------------------------- 方案四：历史优先窄左栏 ------------------------------- */
+
+    body.variant-4 .workspace {
+      grid-template-columns: 222px minmax(0, 1fr) 302px;
+    }
+
+    body.variant-4 .quick-panel {
+      padding-right: 12px;
+      padding-left: 12px;
+    }
+
+    body.variant-4 .quick-row {
+      grid-template-columns: 22px minmax(0, 1fr) 20px;
+      min-height: 42px;
+      font-size: 13px;
+    }
+
+    body.variant-4 .quick-row .drag-grip {
+      display: none;
+    }
+
+    body.variant-4 .history-list {
+      gap: 6px;
+    }
+
+    body.variant-4 .history-item {
+      min-height: 66px;
+    }
+
+    body.variant-4 .radial-menu {
+      top: 54%;
+      left: 57%;
+      width: 218px;
+      height: 218px;
+    }
+
+    body.variant-4 .choice-1,
+    body.variant-4 .choice-4 {
+      left: 78px;
+    }
+
+    body.variant-4 .quick-help {
+      padding: 12px 10px;
+      border: 1px solid #cfe0f5;
+      border-radius: 6px;
+      background: #f4f9ff;
+    }
+  </style>
+</head>
+<body class="variant-1">
+  <main class="app">
+    <header class="topbar">
+      <div class="recording-state"><span class="recording-dot"></span>录制中&nbsp; 06:31</div>
+      <button class="command">Ⅱ&nbsp; 暂停</button>
+      <button class="command">▣&nbsp; 保存</button>
+      <button class="command end">■&nbsp; 结束录制</button>
+      <div class="capture-state">捕获中&nbsp; 1920×1080 · 60 fps</div>
+      <div class="top-spacer"></div>
+      <span class="shortcut-label">标注快捷键</span>
+      <span class="keycap">F8</span>
+      <button class="settings">⚙&nbsp; 设置</button>
+      <span class="window-actions">− □ ×</span>
+    </header>
+
+    <section class="workspace">
+      <aside class="quick-panel">
+        <div class="panel-heading">
+          <h2>快捷意图</h2>
+          <span class="hint">F8</span>
+          <button class="edit-action">编辑&nbsp; ✎</button>
+        </div>
+
+        <div class="quick-list">
+          <div class="quick-row active">
+            <span class="quick-number">1</span><span>进图刷怪</span><span class="row-icon">✎</span><span class="drag-grip">⠿</span>
+          </div>
+          <div class="quick-row">
+            <span class="quick-number">2</span><span>接取主线</span><span class="row-icon">✎</span><span class="drag-grip">⠿</span>
+          </div>
+          <div class="quick-row">
+            <span class="quick-number">3</span><span>城镇补给</span><span class="row-icon">✎</span><span class="drag-grip">⠿</span>
+          </div>
+          <div class="quick-row">
+            <span class="quick-number">4</span><span>整理背包</span><span class="row-icon">✎</span><span class="drag-grip">⠿</span>
+          </div>
+        </div>
+
+        <div class="inline-editor">
+          <label>编辑快捷意图 1</label>
+          <input value="进图刷怪">
+          <div class="editor-actions">
+            <button class="small-button">取消</button>
+            <button class="small-button primary">保存</button>
+          </div>
+        </div>
+
+        <div class="quick-help">
+          按 <strong>F8</strong> 呼出圆盘，点击或用上下键选择，回车确认。<br>
+          也可即时输入意图、结束当前段或新建未命名段。
+        </div>
+      </aside>
+
+      <div class="capture">
+        <img class="game-image" src="game-capture-reference.png" alt="录制画面">
+        <div class="capture-outline"></div>
+        <div class="capture-badge">录制区域 · 1920 × 1080</div>
+
+        <div class="radial-menu" aria-label="快捷意图圆盘">
+          <span class="radial-line"></span><span class="radial-line"></span><span class="radial-line"></span>
+          <span class="radial-line"></span><span class="radial-line"></span><span class="radial-line"></span>
+          <span class="radial-choice choice-1 selected">进图刷怪</span>
+          <span class="radial-choice choice-2">接取主线</span>
+          <span class="radial-choice choice-3">城镇补给</span>
+          <span class="radial-choice choice-4">整理背包</span>
+          <span class="radial-choice choice-5">新建<br>未命名段</span>
+          <span class="radial-choice choice-6">结束<br>当前段</span>
+          <span class="radial-center">确认<br>Enter</span>
+          <span class="cursor-anchor">➤</span>
+        </div>
+      </div>
+
+      <aside class="history-panel">
+        <div class="panel-heading">
+          <h2>任务段历史</h2>
+          <button class="edit-action">管理</button>
+        </div>
+
+        <div class="history-list">
+          <div class="history-item current">
+            <span class="thumb"></span>
+            <span class="history-copy"><span class="history-title">清理怪物</span><span class="history-time">02:02 - 进行中</span></span>
+            <span class="history-edit">✎<br><span class="drag-grip">⠿</span></span>
+          </div>
+          <div class="history-item">
+            <span class="thumb"></span>
+            <span class="history-copy"><span class="history-title">城镇补给</span><span class="history-time">01:10 - 02:02</span></span>
+            <span class="history-edit">✎<br><span class="drag-grip">⠿</span></span>
+          </div>
+          <div class="history-item">
+            <span class="thumb"></span>
+            <span class="history-copy"><span class="history-title">进入副本</span><span class="history-time">00:00 - 00:42</span></span>
+            <span class="history-edit">✎<br><span class="drag-grip">⠿</span></span>
+          </div>
+          <div class="history-item unnamed">
+            <span class="thumb"></span>
+            <span class="history-copy"><span class="history-title">未填写意图</span><span class="history-time">00:42 - 01:10</span></span>
+            <span class="history-edit">✎<br><span class="drag-grip">⠿</span></span>
+          </div>
+        </div>
+
+        <div class="current-editor">
+          <label>当前段意图</label>
+          <input value="清理怪物">
+          <div class="editor-actions">
+            <button class="small-button">稍后填写</button>
+            <button class="small-button primary">保存</button>
+          </div>
+        </div>
+      </aside>
+    </section>
+
+    <footer class="timeline">
+      <div class="time-summary">
+        <div class="current-clock">06:31.123</div>
+        <div class="total-time">总时长 12:48</div>
+      </div>
+      <div class="timeline-body">
+        <div class="ruler"><span>00:00</span><span>01:00</span><span>02:00</span><span>03:00</span><span>04:00</span><span>05:00</span><span>06:00</span><span>07:00</span><span>08:00</span><span>09:00</span><span>10:00</span><span>11:00</span><span>12:48</span></div>
+        <div class="browser-track">
+          <span class="boundary-flag flag-1"></span><span class="boundary-flag flag-2"></span><span class="boundary-flag flag-3"></span><span class="boundary-flag flag-4"></span><span class="boundary-flag flag-5"></span>
+          <span class="current-cursor"></span>
+        </div>
+        <div class="segment-lane">
+          <span class="segment-line segment-a"></span><span class="segment-line segment-b"></span><span class="segment-line pending segment-c"></span><span class="segment-line segment-d"></span>
+          <span class="segment-label label-a">进入副本&nbsp; 00:00 - 00:42</span>
+          <span class="segment-label label-b">城镇补给&nbsp; 01:10 - 02:02</span>
+          <span class="segment-label label-c">未填写意图&nbsp; 02:02 - 进行中</span>
+          <span class="segment-label label-d">整理背包&nbsp; 08:14 - 08:42</span>
+        </div>
+      </div>
+    </footer>
+  </main>
+
+  <script>
+    const requestedVariant = new URLSearchParams(window.location.search).get("v") || "1";
+    const variant = ["1", "2", "3", "4"].includes(requestedVariant) ? requestedVariant : "1";
+    document.body.className = `variant-${variant}`;
+  </script>
+</body>
+</html>

@@ -274,35 +274,21 @@ def set_target_cursor_for_step(
 
     # ------------------------------- 复制 Cursor 子对象 -------------------------------
 
-    # input_state/cursor 使用拷贝更新，避免 cursor 子对象被多个临时引用共享时原地串改。
-    input_state = steps[target_index].setdefault("input_state", {})
-    cursor = dict(input_state.get("cursor") or {})
+    # v2 Step 已在加载时完成协议校验；编辑器直接读取必需的 input_state/cursor。
+    input_state = steps[target_index]["input_state"]
+    cursor = dict(input_state["cursor"])
 
     # ------------------------------- 解析参考坐标空间 -------------------------------
 
-    # 参考空间缺失或损坏时使用项目默认 1500，并保证裁剪上界至少为 1。
-    reference_width = int(cursor.get("reference_width", 1500))
-    reference_height = int(cursor.get("reference_height", 1500))
-
-    # 非正参考宽度收紧为 1。
-    reference_width = max(1, reference_width)
-
-    # 非正参考高度收紧为 1。
-    reference_height = max(1, reference_height)
+    # reference_width/reference_height 是当前 Cursor 协议中的必需正整数。
+    reference_width = int(cursor["reference_width"])
+    reference_height = int(cursor["reference_height"])
 
     # ------------------------------- 写入裁剪后的坐标 -------------------------------
 
     # 人工拖动发生在当前帧图像内部，因此编辑值裁剪到合法绝对坐标范围。
     cursor["x"] = max(0, min(int(round(cursor_x)), reference_width))
     cursor["y"] = max(0, min(int(round(cursor_y)), reference_height))
-
-    # ------------------------------- 补齐旧会话协议字段 -------------------------------
-
-    # 老数据缺少描述字段时补齐当前生产协议，已有明确字段则原样保留。
-    cursor.setdefault("reference_width", reference_width)
-    cursor.setdefault("reference_height", reference_height)
-    cursor.setdefault("coordinate", "recording_viewport_normalized")
-    cursor.setdefault("mode", "absolute_pointer")
 
     # 把新 cursor 对象写回目标 input_state。
     input_state["cursor"] = cursor
@@ -338,12 +324,12 @@ def toggle_target_input_down(
 
     # 与坐标编辑相同，保持态变更写入下一 snapshot，而不是当前 observation。
     target_index = target_step_index_for_step(steps, index)
-    input_state = steps[target_index].setdefault("input_state", {})
+    input_state = steps[target_index]["input_state"]
 
     # ------------------------------- 切换集合成员 -------------------------------
 
     # set 去重并完成 toggle；enabled 表示操作后的最终状态。
-    current = {str(item) for item in input_state.get(field, ())}
+    current = {str(item) for item in input_state[field]}
 
     # 已存在值表示本次操作释放该输入。
     if value in current:

@@ -52,8 +52,8 @@ from .recording_config import (
     RecorderLaunchConfig,
     build_launch_config_from_values,
     build_record_session_argv,
+    validate_capture_region,
     validate_recorder_launch_config,
-    validate_recording_viewport,
 )
 from .review_data import (
     DesktopReviewState,
@@ -176,8 +176,8 @@ __all__ = (
     "RecorderLaunchConfig",
     "build_launch_config_from_values",
     "build_record_session_argv",
+    "validate_capture_region",
     "validate_recorder_launch_config",
-    "validate_recording_viewport",
     # ------------------------------- 审核步骤与元数据 -------------------------------
     "DesktopReviewState",
     "ReviewSessionLoadCancelled",
@@ -278,6 +278,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     # overwrite 选择覆盖现有会话目录，否则默认续录。
     parser.add_argument("--overwrite", action="store_true")
+
+    # show-in-screenshots 仅用于界面排查：让录制控制浮层出现在系统截图和第三方截图工具中。
+    parser.add_argument(
+        "--show-in-screenshots",
+        action="store_true",
+        help=(
+            "debug only: show live controls in screenshots; controls overlapping "
+            "the capture region may also enter recorded frames"
+        ),
+    )
 
     # start-tab 显式指定首次显示录制、标注或训练页。
     parser.add_argument(

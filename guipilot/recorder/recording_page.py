@@ -8,7 +8,7 @@ import sys
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox
 from typing import TYPE_CHECKING, Any, Mapping
 
 from PIL import Image, ImageEnhance, ImageGrab, ImageTk
@@ -28,12 +28,35 @@ from .desktop_geometry import (
     flush_windows_desktop_composition,
     virtual_screen_bounds,
     visible_window_snap_rectangles,
-    windows_exclude_window_from_capture,
     windows_process_is_admin,
 )
 from .desktop_selector import DesktopRegionSelector
+from .live_annotation import LiveRecordingOverlay
 from .processes import terminate_process_tree, write_recorder_control_command
-from .recording_config import build_launch_config_from_values, build_record_session_argv
+from .recording_config import (
+    RECORDER_OUTPUT_MODE_CONTINUE,
+    RECORDER_OUTPUT_MODE_OVERWRITE,
+    build_launch_config_from_values,
+    build_record_session_argv,
+    normalize_recorder_output_mode,
+)
+
+
+def recording_output_contains_session_artifacts(output_dir: Path) -> bool:
+    """判断目标目录是否包含会被覆盖模式删除的录制产物。"""
+
+    # ------------------------------- 检查提交日志 -------------------------------
+
+    # session.json 或 steps.jsonl 任一存在，都表示目录已经承载过录制事务。
+    if (output_dir / "session.json").is_file() or (
+        output_dir / "steps.jsonl"
+    ).is_file():
+        return True
+
+    # ------------------------------- 检查帧目录 -------------------------------
+
+    # 崩溃可能留下没有主元数据的帧；覆盖确认同样必须覆盖这种破坏性清理。
+    return next((output_dir / "frames").glob("frame_*.png"), None) is not None
 
 
 class RecordingPageMixin:
@@ -84,6 +107,12 @@ class RecordingPageMixin:
 
     # active_control_generation 隔离前后两次录制，防止旧控制命令作用于新进程。
     active_control_generation: str | None
+
+    # live_recording_overlay 统一管理录制期间的多窗口任务标注界面和全局快捷键。
+    live_recording_overlay: LiveRecordingOverlay | None
+
+    # show_in_screenshots 控制录制浮层是否允许出现在系统和第三方截图工具中。
+    show_in_screenshots: bool
 
     def _build_record_tab(self: GuiRecorderDesktopApp) -> None:
         # ------------------------------- 页面双栏骨架 -------------------------------
@@ -368,8 +397,11 @@ class RecordingPageMixin:
 
         # ------------------------------- 提交模式状态 -------------------------------
 
-        # 先更新唯一 StringVar，再统一刷新两个互斥模式按钮。
-        self.output_mode.set(value)
+        # 先验证唯一枚举值，内部状态损坏时不能静默退化成续录。
+        output_mode = normalize_recorder_output_mode(value)
+
+        # 更新唯一 StringVar，再统一刷新两个互斥模式按钮。
+        self.output_mode.set(output_mode)
 
         # 根据新状态同步按钮配色。
         self._render_output_mode()
@@ -385,13 +417,16 @@ class RecordingPageMixin:
 
         # ------------------------------- 同步两个互斥按钮 -------------------------------
 
+        # current_mode 是本轮渲染使用的稳定状态快照。
+        current_mode = normalize_recorder_output_mode(self.output_mode.get())
+
         # value 是业务模式值，button 是对应的自定义圆角按钮。
         for value, button in (
-            ("continue", self.continue_mode_button),
-            ("overwrite", self.overwrite_mode_button),
+            (RECORDER_OUTPUT_MODE_CONTINUE, self.continue_mode_button),
+            (RECORDER_OUTPUT_MODE_OVERWRITE, self.overwrite_mode_button),
         ):
             # active 模式使用实心蓝底，另一模式保持白底描边。
-            active = self.output_mode.get() == value
+            active = current_mode == value
 
             # 一次配置完整更新当前按钮的背景、文字和轮廓颜色。
             button.configure(
@@ -407,6 +442,16 @@ class RecordingPageMixin:
                 highlightbackground="#2176D2" if active else "#CBD5E1",
                 # highlightcolor 同步键盘聚焦时的轮廓色。
                 highlightcolor="#2176D2" if active else "#CBD5E1",
+            )
+
+        # 主命令同步写出即将执行的事务语义，避免用户只凭按钮颜色猜测是否会删除旧会话。
+        if hasattr(self, "start_button"):
+            self.start_button.configure(
+                text=(
+                    "覆盖并开始录制"
+                    if current_mode == RECORDER_OUTPUT_MODE_OVERWRITE
+                    else "开始录制"
+                )
             )
 
     def choose_output_dir(self: GuiRecorderDesktopApp) -> None:
@@ -430,15 +475,19 @@ class RecordingPageMixin:
         self: GuiRecorderDesktopApp,
         output_dir: Path,
     ) -> None:
-        """输入框为空时读取续录会话已有的唯一 system prompt。"""
+        """输入框为空时读取续录会话已有的唯一 System Prompt。"""
 
-        # 用户已经输入新值或选择覆盖模式时，不用目录中的旧值反向覆盖当前表单。
+        # ------------------------------- 确认存在可续录会话 -------------------------------
+
+        # 已有显式输入、覆盖模式和新目录都不应读取旧 Prompt。
         if (
             self.system_prompt.get().strip()
-            or self.output_mode.get() != "continue"
+            or self.output_mode.get() != RECORDER_OUTPUT_MODE_CONTINUE
             or not (output_dir / "session.json").is_file()
         ):
             return
+
+        # ------------------------------- 读取规范会话元数据 -------------------------------
 
         try:
             # 通过正式 loader 读取并校验 session，避免从损坏 JSON 中提取部分字段。
@@ -447,14 +496,10 @@ class RecordingPageMixin:
             # 目录问题会在开始录制时完整报告；选择目录动作只负责尽力回填。
             return
 
-        # 旧会话可能没有 system_prompt；这种情况下仍要求用户在录制页手工填写。
-        session_metadata = session.get("session")
-        if not isinstance(session_metadata, Mapping):
-            return
+        # ------------------------------- 恢复会话级 System Prompt -------------------------------
 
-        system_prompt = session_metadata.get("system_prompt")
-        if isinstance(system_prompt, str) and system_prompt.strip():
-            self.system_prompt.set(system_prompt.strip())
+        # v2 loader 已保证 System Prompt 是非空字符串，可以直接回填续录表单。
+        self.system_prompt.set(session["session"]["system_prompt"].strip())
 
     def start_recording(self: GuiRecorderDesktopApp) -> None:
         """校验录制参数，隐藏主窗口并启动唯一录制子进程。"""
@@ -495,6 +540,27 @@ class RecordingPageMixin:
             messagebox.showerror("配置错误", str(exc))
             return
 
+        # ------------------------------- 确认破坏性覆盖 -------------------------------
+
+        # 覆盖选择只对已经存在录制产物的目录弹出确认；空目录不会增加无意义步骤。
+        replacing_existing_session = (
+            config.output_mode == RECORDER_OUTPUT_MODE_OVERWRITE
+            and recording_output_contains_session_artifacts(config.output_dir)
+        )
+
+        if replacing_existing_session:
+            # 明确展示本次启动会删除的事务文件，防止上一次遗留的覆盖选择误伤当前会话。
+            confirmed = messagebox.askyesno(
+                "确认覆盖录制",
+                "当前目录已经包含录制数据。继续后将删除原 session.json、"
+                "steps.jsonl 和录制帧，并从第 0 步重新开始。\n\n确认覆盖吗？",
+            )
+
+            # 取消只终止本次启动；目录和当前模式选择都保持不变，便于用户重新核对。
+            if not confirmed:
+                self.status.set("已取消覆盖，原录制数据未修改")
+                return
+
         # ------------------------------- 检查受保护输入采集权限 -------------------------------
 
         # Windows 非管理员进程可能无法读取管理员游戏窗口的全局键鼠事件。
@@ -520,6 +586,9 @@ class RecordingPageMixin:
                 config.control_file,
                 control_generation=config.control_generation,
                 viewport=viewport,
+                session_dir=config.output_dir,
+                annotation_hotkey=config.annotation_hotkey,
+                replacing_existing_session=replacing_existing_session,
             )
 
             # withdraw 后刷新 Tk 几何状态，确保捕获区域已经露出其下方的目标应用。
@@ -889,6 +958,9 @@ class RecordingPageMixin:
         # 允许下一次录制。
         self.start_button.configure(state="normal")
 
+        # 覆盖是一次性破坏性选择；本轮结束后恢复安全的续录默认值，避免下一次直接误删。
+        self._set_output_mode(RECORDER_OUTPUT_MODE_CONTINUE)
+
         # ------------------------------- 处理成功退出 -------------------------------
 
         # 退出码 0 表示录制器已经正常 flush 并提交会话数据。
@@ -939,8 +1011,12 @@ class RecordingPageMixin:
             "output_dir": self.output_dir.get(),
             # system_prompt 是会话级唯一系统提示词；续录时覆盖 session.json 中的旧值。
             "system_prompt": self.system_prompt.get(),
-            # overwrite 由互斥输出模式转换为布尔值。
-            "overwrite": self.output_mode.get() == "overwrite",
+            # annotation_hotkey 是录制期间呼出任务圆盘的全局功能键。
+            "annotation_hotkey": self.recording_annotation_hotkey.get(),
+            # controller_process_id 让 Raw Input 忽略工作台浮层上的编辑、滚轮和拖动操作。
+            "controller_process_id": os.getpid(),
+            # output_mode 保留用户最后一次明确选择，不再压缩成容易被缺省值混淆的 bool。
+            "output_mode": normalize_recorder_output_mode(self.output_mode.get()),
         }
 
     def show_control_window(
@@ -949,233 +1025,72 @@ class RecordingPageMixin:
         *,
         control_generation: str,
         viewport: Mapping[str, int],
+        session_dir: Path,
+        annotation_hotkey: str,
+        replacing_existing_session: bool,
     ) -> None:
-        """创建录制期间可置顶显示的暂停、继续和完成控制窗。"""
+        """创建录制期顶部控制条、快捷意图、任务历史、细时间轴和标注圆盘。"""
 
         # ------------------------------- 检查控制文件 -------------------------------
 
-        # 没有控制文件时无法发送暂停、继续和完成命令，因此不创建无效控制窗。
+        # 实时标注的任务修改必须由录制子进程串行提交；没有控制文件时不能创建只读假界面。
         if control_file is None:
             return
 
-        # ------------------------------- 创建轻量录制控制窗 -------------------------------
+        # ------------------------------- 构造实时标注覆盖层 -------------------------------
 
-        # Toplevel 与主工作台共用同一 Tk 解释器，但拥有独立系统窗口。
-        window = tk.Toplevel(self.root)
-
-        # 设置系统标题栏文本。
-        window.title("录制控制")
-
-        # ------------------------------- 计算控制窗位置 -------------------------------
-
-        # 优先放在捕获区域左/右侧；无法完全避开时仍依赖 Windows capture affinity 排除。
-        control_width = 330
-        control_height = 116
-
-        # control_x/control_y 使用虚拟桌面物理像素坐标。
-        control_x, control_y = self._control_window_position(
-            viewport,
-            width=control_width,
-            height=control_height,
-        )
-
-        # geometry 同时固定控制窗尺寸和位置。
-        window.geometry(f"{control_width}x{control_height}{control_x:+d}{control_y:+d}")
-
-        # 控制窗始终位于目标应用上方，录制期间无需切回工作台。
-        window.attributes("-topmost", True)
-
-        # 点击系统关闭按钮等价于发送 finish，不能直接销毁唯一控制入口。
-        window.protocol(
-            "WM_DELETE_WINDOW",
-            lambda: self._send_recorder_control_command(
-                control_file, control_generation, "finish"
-            ),
-        )
-
-        # ------------------------------- 创建状态文本 -------------------------------
-
-        # control_status_label 显示当前运行、暂停、保存或控制失败状态。
-        self.control_status_label = ttk.Label(
-            window,
-            text="录制进行中",
-            padding=(10, 8),
-        )
-
-        # 状态文本贴控制窗左侧显示。
-        self.control_status_label.pack(anchor="w")
-
-        # ------------------------------- 创建命令按钮行 -------------------------------
-
-        # row 横向承载三个等宽命令按钮。
-        row = ttk.Frame(window, padding=(8, 4))
-
-        # 按钮行占满控制窗宽度。
-        row.pack(fill="x")
-
-        # 暂停按钮发送当前 generation 的 pause 命令。
-        self.control_pause_button = ttk.Button(
-            # row 是三个录制控制命令共用的横向父容器。
-            row,
-            # text 是用户可见的暂停命令。
-            text="暂停",
-            command=lambda: self._send_recorder_control_command(
-                # control_file 是录制子进程轮询的原子命令队列基名。
+        overlay = LiveRecordingOverlay(
+            # root 是工作台唯一 Tk 解释器，主窗口隐藏后 Toplevel 仍保持运行。
+            self.root,
+            # session_dir 由 reader 增量读取 session.json、steps.jsonl 和任务起始帧。
+            session_dir=session_dir,
+            # viewport 决定四块常驻面板优先放在捕获区域外侧的位置。
+            viewport=viewport,
+            # annotation_hotkey 是本轮已校验的 F1-F12 全局功能键。
+            annotation_hotkey=annotation_hotkey,
+            # 覆盖模式下 Reader 必须等待新 session_id，不能先缓存目录中的旧任务历史。
+            replacing_existing_session=replacing_existing_session,
+            # send_command 只发布原子控制文件，不允许覆盖层直接修改录制元数据。
+            send_command=lambda command, data=None: self._send_recorder_control_command(
                 control_file,
-                # control_generation 防止旧控制窗命令进入新录制进程。
                 control_generation,
-                # pause 要求子进程提交当前队列后进入暂停状态。
-                "pause",
+                command,
+                data=data,
             ),
-            # Compact.TButton 与窄控制窗尺寸匹配。
-            style="Compact.TButton",
+            # Win32 热键线程通过统一 UI 回调队列回到 Tk 主线程。
+            post_ui_callback=self._post_ui_callback,
+            # 设置窗口修改热键后同步录制页状态，下一轮启动继续沿用。
+            on_hotkey_changed=self.recording_annotation_hotkey.set,
+            # 调试开关不显示主工作台，但覆盖录制区域的浮层可能同时进入训练截图。
+            show_in_screenshots=self.show_in_screenshots,
         )
 
-        # 三个按钮等权分配横向空间。
-        self.control_pause_button.pack(side="left", expand=True, fill="x", padx=3)
+        try:
+            # start 完成全部 Toplevel 创建、热键注册和实时 JSONL 增量刷新。
+            overlay.start()
+        except BaseException:
+            # 半初始化失败时先回收已经创建的窗口和热键线程，再把原始异常交给启动流程。
+            overlay.close()
+            raise
 
-        # 继续按钮发送 resume 命令，初始运行状态下保持禁用。
-        self.control_resume_button = ttk.Button(
-            # row 是三个录制控制命令共用的横向父容器。
-            row,
-            # text 是用户可见的恢复录制命令。
-            text="继续",
-            command=lambda: self._send_recorder_control_command(
-                # control_file 是录制子进程轮询的原子命令队列基名。
-                control_file,
-                # control_generation 绑定创建该按钮时的录制任务。
-                control_generation,
-                # resume 要求暂停中的子进程重新采样输入。
-                "resume",
-            ),
-            # Compact.TButton 与窄控制窗尺寸匹配。
-            style="Compact.TButton",
-            # 录制刚启动时尚未暂停，因此继续按钮不可点击。
-            state="disabled",
-        )
+        # ------------------------------- 发布兼容生命周期引用 -------------------------------
 
-        # 继续按钮与其它按钮使用相同布局。
-        self.control_resume_button.pack(side="left", expand=True, fill="x", padx=3)
-
-        # 完成按钮发送 finish，录制器收到后 flush 数据并退出。
-        self.control_finish_button = ttk.Button(
-            # row 是三个录制控制命令共用的横向父容器。
-            row,
-            # text 明确该命令会先保存再关闭录制。
-            text="保存并关闭",
-            command=lambda: self._send_recorder_control_command(
-                # control_file 是录制子进程轮询的原子命令队列基名。
-                control_file,
-                # control_generation 防止旧窗口结束后续新录制任务。
-                control_generation,
-                # finish 要求子进程提交全部帧并正常退出。
-                "finish",
-            ),
-            # Compact.TButton 与窄控制窗尺寸匹配。
-            style="Compact.TButton",
-        )
-
-        # 完成按钮占据最后一个等权位置。
-        self.control_finish_button.pack(side="left", expand=True, fill="x", padx=3)
-
-        # ------------------------------- 发布控制窗引用 -------------------------------
-
-        # 所有子控件完成构造后再发布窗口引用，关闭流程不会观察到半初始化状态。
-        self.control_window = window
-
-        # ------------------------------- 排除录制捕获 -------------------------------
-
-        # WDA_EXCLUDEFROMCAPTURE 可避免控制窗污染全屏或超宽捕获区域。
-        if not windows_exclude_window_from_capture(window):
-            # 排除能力无法确认时提醒用户把控制窗移到捕获区域外。
-            self.status.set("录制中：系统未确认排除控制窗，请确保控制窗位于捕获区域外")
-
-    def _control_window_position(
-        self: GuiRecorderDesktopApp,
-        viewport: Mapping[str, int],
-        *,
-        width: int,
-        height: int,
-    ) -> tuple[int, int]:
-        """选择一个尽量不遮挡捕获区域的控制窗左上角坐标。"""
-
-        # ------------------------------- 读取虚拟桌面边界 -------------------------------
-
-        # Windows 优先使用系统虚拟屏幕坐标；Tk vroot 在部分多显示器缩放配置下只返回主屏。
-        screen_left, screen_top, screen_right, screen_bottom = virtual_screen_bounds(
-            self.root
-        )
-
-        # ------------------------------- 计算捕获区域边界 -------------------------------
-
-        # viewport 使用左闭右开屏幕坐标。
-        capture_left = int(viewport["left"])
-        capture_top = int(viewport["top"])
-
-        # 捕获区域右边界由 left + width 得到。
-        capture_right = capture_left + int(viewport["width"])
-
-        # 捕获区域下边界由 top + height 得到。
-        capture_bottom = capture_top + int(viewport["height"])
-
-        # 控制窗与捕获区域或屏幕边缘至少保留 12 像素间距。
-        gap = 12
-
-        # ------------------------------- 构造候选位置 -------------------------------
-
-        # 候选顺序优先靠近捕获区域，随后尝试虚拟桌面四角。
-        candidates = (
-            # 捕获区域左侧。
-            (capture_left - width - gap, capture_top),
-            # 捕获区域右侧。
-            (capture_right + gap, capture_top),
-            # 捕获区域上方。
-            (capture_left, capture_top - height - gap),
-            # 捕获区域下方。
-            (capture_left, capture_bottom + gap),
-            # 虚拟桌面左上角。
-            (screen_left + gap, screen_top + gap),
-            # 虚拟桌面右上角。
-            (screen_right - width - gap, screen_top + gap),
-        )
-
-        # ------------------------------- 选择首个合法候选 -------------------------------
-
-        # x/y 是当前候选控制窗左上角。
-        for x, y in candidates:
-            # 控制窗必须完整落在虚拟桌面内。
-            if (
-                x < screen_left
-                or y < screen_top
-                or x + width > screen_right
-                or y + height > screen_bottom
-            ):
-                continue
-
-            # 只有与捕获区域不相交的候选才无需依赖系统排除属性。
-            overlaps = not (
-                x + width <= capture_left
-                or x >= capture_right
-                or y + height <= capture_top
-                or y >= capture_bottom
-            )
-
-            # 首个不重叠候选直接返回。
-            if not overlaps:
-                return int(x), int(y)
-
-        # ------------------------------- 回退桌面左上角 -------------------------------
-
-        # 捕获覆盖整个虚拟桌面时没有区域外位置，回退左上角并依赖 WDA_EXCLUDEFROMCAPTURE。
-        return screen_left + gap, screen_top + gap
+        self.live_recording_overlay = overlay
+        self.control_window = overlay.top_window
+        self.control_pause_button = overlay.pause_button
+        self.control_resume_button = overlay.resume_button
+        self.control_finish_button = overlay.finish_button
+        self.control_status_label = overlay.status_label
 
     def _send_recorder_control_command(
         self: GuiRecorderDesktopApp,
         control_file: Path,
         control_generation: str,
         command: str,
-    ) -> None:
-        """原子写入一条录制控制命令，并同步控制窗的本地状态。"""
+        *,
+        data: Mapping[str, object] | None = None,
+    ) -> bool:
+        """原子写入控制命令、同步可见状态，并返回是否成功发布。"""
 
         # ------------------------------- 原子发布控制命令 -------------------------------
 
@@ -1186,6 +1101,7 @@ class RecordingPageMixin:
                 control_file,
                 command,
                 control_generation=control_generation,
+                data=data,
             )
         except Exception as exc:
             # 磁盘或权限错误时保持当前按钮状态，允许用户修复后重试，不能假装命令已经送达。
@@ -1194,47 +1110,66 @@ class RecordingPageMixin:
             # 控制窗存在时同步显示失败状态。
             if self.control_status_label is not None:
                 self.control_status_label.configure(text="控制命令发送失败，请重试")
-            return
+            return False
 
         # ------------------------------- 同步控制窗状态 -------------------------------
 
+        overlay = self.live_recording_overlay
+
         # pause 成功入队后禁止重复暂停，并允许继续。
         if command == "pause":
-            self.control_status_label.configure(text="录制已暂停")
-            self.control_pause_button.configure(state="disabled")
-            self.control_resume_button.configure(state="normal")
+            if overlay is not None:
+                overlay.set_paused(True)
 
         # resume 成功入队后恢复运行状态，并允许再次暂停。
         elif command == "resume":
-            self.control_status_label.configure(text="录制进行中")
-            self.control_pause_button.configure(state="normal")
-            self.control_resume_button.configure(state="disabled")
+            if overlay is not None:
+                overlay.set_paused(False)
 
-        # 其它生产命令当前只有 finish。
-        else:
+        # finish 入队后禁止再追加生命周期动作，等待录制进程 flush 并关闭。
+        elif command == "finish":
+            if overlay is not None:
+                overlay.set_finishing()
+
+        # 任务命令由覆盖层自己的状态文本反馈；不能误把它当 finish 禁用全部按钮。
+        elif overlay is not None:
+            overlay.set_status("实时任务标注命令已发送")
+
+        # 没有覆盖层的降级路径只处理生命周期按钮。
+        if overlay is None and command == "finish":
             # finish 入队后禁止再追加控制动作，等待录制进程 flush 并关闭。
-            self.control_status_label.configure(text="正在保存录制…")
-            self.control_pause_button.configure(state="disabled")
-            self.control_resume_button.configure(state="disabled")
-            self.control_finish_button.configure(state="disabled")
+            if self.control_status_label is not None:
+                self.control_status_label.configure(text="正在保存录制…")
+            for button in (
+                self.control_pause_button,
+                self.control_resume_button,
+                self.control_finish_button,
+            ):
+                if button is not None:
+                    button.configure(state="disabled")
+
+        # True 只表示完整命令文件已经原子发布；实际应用结果继续由子进程退出状态负责。
+        return True
 
     def close_control_window(self: GuiRecorderDesktopApp) -> None:
         """幂等销毁录制控制窗并清空全部子控件引用。"""
 
         # ------------------------------- 检查控制窗引用 -------------------------------
 
-        # 控制窗不存在时保持幂等，录制启动失败和正常退出可共用此入口。
-        if self.control_window is None:
-            return
+        # 实时覆盖层负责多个 Toplevel 和热键线程，必须先走其统一 close。
+        if self.live_recording_overlay is not None:
+            self.live_recording_overlay.close()
+            self.live_recording_overlay = None
 
         # ------------------------------- 销毁 Tk 资源 -------------------------------
 
-        try:
-            # destroy 同时回收控制窗内部按钮和 Label 的 Tcl 资源。
-            self.control_window.destroy()
-        except Exception:
-            # 根窗口正在销毁时 Toplevel 可能已由 Tk 先行释放。
-            pass
+        if self.control_window is not None:
+            try:
+                # 降级或半初始化路径可能只有旧式单窗口引用，仍需幂等回收。
+                self.control_window.destroy()
+            except Exception:
+                # 根窗口正在销毁时 Toplevel 可能已由 Tk 先行释放。
+                pass
 
         # ------------------------------- 清空 Python 引用 -------------------------------
 

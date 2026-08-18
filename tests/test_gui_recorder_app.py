@@ -533,7 +533,7 @@ def test_build_launch_config_from_values_uses_production_values(tmp_path):
             "output_dir": str(tmp_path / "session"),
             "control_file": str(tmp_path / "session" / "recorder_control.json"),
             "system_prompt": "  你是地下城桌面操作助手。  ",
-            "overwrite": True,
+            "output_mode": "overwrite",
         }
     )
 
@@ -542,7 +542,45 @@ def test_build_launch_config_from_values_uses_production_values(tmp_path):
     assert not hasattr(config, "input_poll_ms")
     assert config.control_file == tmp_path / "session" / "recorder_control.json"
     assert config.system_prompt == "你是地下城桌面操作助手。"
-    assert config.overwrite is True
+    assert config.output_mode == "overwrite"
+
+
+def test_recording_output_mode_uses_last_explicit_selection():
+    # 交替点击必须始终以最后一次选择作为唯一状态，并同步破坏性主命令文本。
+    class Variable:
+        def __init__(self, value):
+            self.value = value
+
+        def get(self):
+            return self.value
+
+        def set(self, value):
+            self.value = value
+
+    controller = Mock()
+    controller.output_mode = Variable("continue")
+    controller.continue_mode_button = Mock()
+    controller.overwrite_mode_button = Mock()
+    controller.start_button = Mock()
+    controller._render_output_mode = lambda: RecordingPageMixin._render_output_mode(
+        controller
+    )
+
+    RecordingPageMixin._set_output_mode(controller, "overwrite")
+    assert controller.output_mode.get() == "overwrite"
+    controller.start_button.configure.assert_called_with(text="覆盖并开始录制")
+
+    RecordingPageMixin._set_output_mode(controller, "continue")
+    assert controller.output_mode.get() == "continue"
+    controller.start_button.configure.assert_called_with(text="开始录制")
+
+
+def test_recording_output_mode_rejects_unknown_internal_state():
+    # 非法值不能静默退化为续录，否则 UI 外观和启动参数会产生两个事实源。
+    controller = Mock()
+
+    with pytest.raises(ValueError, match="output mode"):
+        RecordingPageMixin._set_output_mode(controller, "append")
 
 
 def test_gui_parser_does_not_expose_internal_recorder_controls():
@@ -558,7 +596,7 @@ def test_gui_parser_does_not_expose_internal_recorder_controls():
         ({"output_dir": ""}, "output directory"),
         ({"system_prompt": None}, "system prompt must be a string"),
         ({"system_prompt": "   "}, "system prompt cannot be empty"),
-        ({"overwrite": "false"}, "overwrite must be a boolean"),
+        ({"output_mode": "append"}, "output mode must be continue or overwrite"),
     ),
 )
 def test_build_launch_config_rejects_invalid_values_before_starting_process(
@@ -568,7 +606,7 @@ def test_build_launch_config_rejects_invalid_values_before_starting_process(
         "output_dir": str(tmp_path / "session"),
         "control_file": "",
         "system_prompt": "你是桌面操作助手。",
-        "overwrite": False,
+        "output_mode": "continue",
     }
     values.update(updates)
 
@@ -581,7 +619,7 @@ def test_build_record_session_argv_uses_only_production_recording_parameters(tmp
         output_dir=tmp_path / "session",
         system_prompt="你是桌面操作助手。",
         control_file=tmp_path / "session" / "recorder_control.json",
-        overwrite=True,
+        output_mode="overwrite",
     )
 
     argv = app.build_record_session_argv(
@@ -614,8 +652,20 @@ def test_build_record_session_argv_uses_only_production_recording_parameters(tmp
     assert "--input" not in argv
     assert "--thumbnail" not in argv
 
+    # 同一构造器在 continue 模式下必须确定性省略破坏性 Flag。
+    continue_argv = app.build_record_session_argv(
+        app.RecorderLaunchConfig(
+            output_dir=tmp_path / "session",
+            system_prompt="你是桌面操作助手。",
+            output_mode="continue",
+        ),
+        {"left": 11, "top": 22, "width": 333, "height": 222},
+        python_executable="python",
+    )
+    assert "--overwrite" not in continue_argv
 
-def test_build_record_session_argv_rejects_invalid_viewport(tmp_path):
+
+def test_build_record_session_argv_rejects_invalid_capture_region(tmp_path):
     config = app.RecorderLaunchConfig(
         output_dir=tmp_path / "session",
         system_prompt="测试系统提示词",
@@ -684,15 +734,15 @@ def test_snap_moved_desktop_rectangle_preserves_dimensions_and_stays_in_bounds()
 
 
 @pytest.mark.parametrize(
-    ("viewport", "message"),
+    ("capture_region", "message"),
     (
         ({"left": 0.5, "top": 0, "width": 100, "height": 100}, "must be integers"),
         ({"left": False, "top": 0, "width": 100, "height": 100}, "must be integers"),
         ({"left": 0, "top": 0, "width": "100", "height": 100}, "must be integers"),
     ),
 )
-def test_build_record_session_argv_rejects_lossy_viewport_coercion(
-    tmp_path, viewport, message
+def test_build_record_session_argv_rejects_lossy_capture_region_coercion(
+    tmp_path, capture_region, message
 ):
     config = app.RecorderLaunchConfig(
         output_dir=tmp_path / "session",
@@ -700,7 +750,11 @@ def test_build_record_session_argv_rejects_lossy_viewport_coercion(
     )
 
     with pytest.raises(ValueError, match=message):
-        app.build_record_session_argv(config, viewport, python_executable="python")
+        app.build_record_session_argv(
+            config,
+            capture_region,
+            python_executable="python",
+        )
 
 
 @pytest.mark.parametrize(
@@ -708,7 +762,7 @@ def test_build_record_session_argv_rejects_lossy_viewport_coercion(
     (
         ({"png_compression_level": False}, "png-compression-level must be an integer"),
         ({"system_prompt": None}, "system prompt cannot be empty"),
-        ({"overwrite": 1}, "overwrite must be a boolean"),
+        ({"output_mode": "append"}, "output mode must be continue or overwrite"),
     ),
 )
 def test_recorder_launch_config_rejects_lossy_type_coercion(tmp_path, updates, message):
@@ -752,6 +806,31 @@ def test_control_generation_is_written_to_filename_and_payload(tmp_path):
     assert ".generation_123." in command_file.name
     assert json.loads(command_file.read_text(encoding="utf-8")) == {
         "command": "finish",
+        "generation": "generation_123",
+    }
+
+
+def test_task_control_command_preserves_structured_data(tmp_path):
+    # 实时圆盘必须把中文意图和任务颜色与命令名放在同一个原子 JSON 对象中。
+    control_file = tmp_path / "session" / "recorder_control.json"
+
+    app.write_recorder_control_command(
+        control_file,
+        "task_switch",
+        control_generation="generation_123",
+        data={
+            "user_instruction": "进图刷怪",
+            "color": "#2F80ED",
+            "notes": "",
+        },
+    )
+
+    command_file = next(control_file.parent.glob(f"{control_file.name}.*.command"))
+    assert json.loads(command_file.read_text(encoding="utf-8")) == {
+        "command": "task_switch",
+        "user_instruction": "进图刷怪",
+        "color": "#2F80ED",
+        "notes": "",
         "generation": "generation_123",
     }
 
@@ -1375,6 +1454,14 @@ def test_gui_training_startup_args_include_production_initial_values(tmp_path):
     assert args.training_profile_steps == 2
 
 
+def test_gui_recorder_screenshot_visibility_flag_is_opt_in():
+    # 生产默认继续排除录制浮层；显式参数只为界面排查开启截图可见性。
+    parser = app.build_arg_parser()
+
+    assert parser.parse_args([]).show_in_screenshots is False
+    assert parser.parse_args(["--show-in-screenshots"]).show_in_screenshots is True
+
+
 def test_terminate_process_tree_uses_taskkill_on_windows(monkeypatch):
     calls = []
 
@@ -1565,7 +1652,7 @@ def _write_session(tmp_path):
         system_prompt="测试系统提示词",
         capture_width=16,
         capture_height=8,
-        recording_viewport={"left": 10, "top": 20, "width": 16, "height": 8},
+        capture_region={"left": 10, "top": 20, "width": 16, "height": 8},
         overwrite=True,
     ) as writer:
         writer.write_step(
@@ -1579,8 +1666,8 @@ def _write_session(tmp_path):
                 timestamp_s=0.13,
                 cursor_x=18,
                 cursor_y=24,
-                keys_down=("gui_key_000",),
-                mouse_buttons_down=("left",),
+                keys_down=("KEY_A",),
+                mouse_buttons_down=("MOUSE_LEFT",),
             ),
             timestamp_ms=130,
         )

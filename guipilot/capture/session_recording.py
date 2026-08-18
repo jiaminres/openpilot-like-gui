@@ -16,17 +16,10 @@ from guipilot.capture.input_state import GuiInputSnapshot
 
 # RECORDING_SESSION_SCHEMA/VERSION 固定录制 session.json 的格式标识。
 RECORDING_SESSION_SCHEMA = "guipilot.recording_session"
-RECORDING_SESSION_VERSION = 1
+RECORDING_SESSION_VERSION = 2
 
-# fixed_interval 只用于读取旧录制；新生产录制使用输入边缘驱动，不再按固定周期生成帧。
-RECORDING_CAPTURE_MODE_FIXED_INTERVAL = "fixed_interval"
+# 当前录制协议只允许键鼠输入边缘驱动截图。
 RECORDING_CAPTURE_MODE_INPUT_EVENTS = "input_events"
-RECORDING_CAPTURE_MODES = frozenset(
-    {
-        RECORDING_CAPTURE_MODE_FIXED_INTERVAL,
-        RECORDING_CAPTURE_MODE_INPUT_EVENTS,
-    }
-)
 
 # 默认文件/目录名，训练和客户端都按这些名字读取录制产物。
 DEFAULT_STEPS_NAME = "steps.jsonl"
@@ -43,17 +36,13 @@ TASK_STATUSES = frozenset({"active", "achieved", "failed", "aborted", "invalid"}
 # 意图文本来源用于区分人工、自动、模型或导入标注。
 INTENT_SOURCES = frozenset({"human", "auto", "model", "imported"})
 
-# 录制鼠标坐标统一写入 1500x1500 参考坐标系，避免和原始窗口大小强绑定。
-RECORDING_CURSOR_COORDINATE = "recording_viewport_normalized"
+# 录制鼠标坐标统一写入捕获区域的 1500x1500 参考坐标系，避免和原始窗口大小强绑定。
+RECORDING_CURSOR_COORDINATE = "capture_region_normalized"
 DEFAULT_COORDINATE_REFERENCE_WIDTH = 1500
 DEFAULT_COORDINATE_REFERENCE_HEIGHT = 1500
 
 # 滚轮增量归属于“上一帧到当前帧”区间；训练读取 target snapshot 时据此生成当前 transition。
 WHEEL_DELTA_INTERVAL = "previous_step_to_current_step"
-
-# v1 早期录制器实际也把事件写在 target snapshot，却把 interval 文本误标成了相反方向。
-LEGACY_WHEEL_DELTA_INTERVAL = "current_step_to_next_step"
-
 
 @dataclass(frozen=True, slots=True)
 class RecordingFrameRef:
@@ -124,6 +113,8 @@ class RecordingTimelineSummary:
 
 
 class RecordingSessionWriter:
+    """管理一个录制会话的元数据、帧文件和追加式 Step 时间轴。"""
+
     def __init__(
             self,
             output_dir: str | Path,
@@ -131,14 +122,11 @@ class RecordingSessionWriter:
             session_id: str | None = None,
             title: str = "",
             description: str = "",
-            system_prompt: str | None = None,
-            interval_ms: int | None = 50,
-            capture_mode: str | None = None,
+            system_prompt: str,
             source: str = "screen",
             capture_width: int | None = None,
             capture_height: int | None = None,
             capture_region: Mapping[str, int] | None = None,
-            recording_viewport: Mapping[str, Any] | None = None,
             coordinate_reference_width: int = DEFAULT_COORDINATE_REFERENCE_WIDTH,
             coordinate_reference_height: int = DEFAULT_COORDINATE_REFERENCE_HEIGHT,
             app: Mapping[str, Any] | None = None,
@@ -150,30 +138,9 @@ class RecordingSessionWriter:
             time_fn: Callable[[], float] | None = None,
             wall_time_fn: Callable[[], datetime] | None = None,
     ) -> None:
-        # ------------------------------- 校验基础录制配置 -------------------------------
-        # 未显式指定模式的旧调用仍按 fixed_interval 解释，保持现有 writer API 和旧测试兼容。
-        resolved_capture_mode = (
-            RECORDING_CAPTURE_MODE_FIXED_INTERVAL
-            if capture_mode is None
-            else capture_mode
-        )
-        if not isinstance(resolved_capture_mode, str) or resolved_capture_mode not in RECORDING_CAPTURE_MODES:
-            raise ValueError(
-                "capture_mode must be fixed_interval or input_events"
-            )
+        # ------------------------------- 校验图像输出参数 -------------------------------
 
-        # 固定周期模式必须保存正整数 interval；事件模式则禁止携带容易误导消费者的周期值。
-        if resolved_capture_mode == RECORDING_CAPTURE_MODE_FIXED_INTERVAL:
-            if (
-                    isinstance(interval_ms, bool)
-                    or not isinstance(interval_ms, Integral)
-                    or interval_ms <= 0
-            ):
-                raise ValueError("interval_ms must be a positive integer")
-        elif interval_ms is not None:
-            raise ValueError("interval_ms must be None when capture_mode is input_events")
-
-        # 缩略图最大边长同样必须是真实正整数。
+        # thumbnail_max_side 控制可选逐帧缩略图的最长边，必须是真实正整数。
         if (
                 isinstance(thumbnail_max_side, bool)
                 or not isinstance(thumbnail_max_side, Integral)
@@ -189,14 +156,23 @@ class RecordingSessionWriter:
         ):
             raise ValueError("png_compression_level must be an integer in [0, 9]")
 
-        # 两个开关必须是真实布尔值；字符串 "false" 不能通过 bool(...) 变成 True。
+        # ------------------------------- 校验录制模式开关 -------------------------------
+
+        # thumbnail_enabled 决定写原始帧时是否同步生成一份逐帧缩略图。
         if not isinstance(thumbnail_enabled, bool):
             raise ValueError("thumbnail_enabled must be a boolean")
+
+        # overwrite 决定是否在初始化期间清空已有会话产物，必须保持真实 JSON boolean 语义。
         if not isinstance(overwrite, bool):
             raise ValueError("overwrite must be a boolean")
 
+        # ------------------------------- 校验会话身份与文本 -------------------------------
+
         # 可选 session_id 若显式提供，必须是非空字符串；空值不能悄悄触发自动 ID。
-        if session_id is not None and (not isinstance(session_id, str) or not session_id.strip()):
+        if session_id is not None and (
+                not isinstance(session_id, str)
+                or not session_id.strip()
+        ):
             raise ValueError("session_id must be a non-empty string when provided")
 
         # session 文本字段保持原始 JSON string 类型，禁止不可逆字符串化复杂对象。
@@ -207,22 +183,19 @@ class RecordingSessionWriter:
         ):
             if not isinstance(field_value, str):
                 raise ValueError(f"{field_name} must be a string")
+
+        # source 会进入 session.capture.source，空字符串无法说明帧的真实来源。
         if not source.strip():
             raise ValueError("source cannot be empty")
 
-        # system_prompt=None 只保留给不进入训练的底层 Writer 调用；生产录制必须传入非空文本。
-        if system_prompt is not None and (
-                not isinstance(system_prompt, str)
-                or not system_prompt.strip()
-        ):
-            raise ValueError("system_prompt must be a non-empty string when provided")
+        # system_prompt 是当前会话唯一的系统级模型定位，当前协议不允许缺失或为空。
+        if not isinstance(system_prompt, str) or not system_prompt.strip():
+            raise ValueError("system_prompt must be a non-empty string")
 
         # requested_system_prompt 去除首尾空白后作为会话唯一值写入或覆盖。
-        requested_system_prompt = (
-            None
-            if system_prompt is None
-            else system_prompt.strip()
-        )
+        requested_system_prompt = system_prompt.strip()
+
+        # ------------------------------- 校验结构化元数据 -------------------------------
 
         # app/keymap 是写入 session.json 的对象字段，falsey list 也不能被当成空对象接受。
         if app is not None and not isinstance(app, Mapping):
@@ -230,15 +203,23 @@ class RecordingSessionWriter:
         if keymap is not None and not isinstance(keymap, Mapping):
             raise ValueError("keymap must be an object when provided")
 
+        # ------------------------------- 校验可注入时钟 -------------------------------
+
         # 时钟注入只允许 callable，避免初始化完成后首次计时时才以模糊 TypeError 失败。
         if time_fn is not None and not callable(time_fn):
             raise ValueError("time_fn must be callable when provided")
         if wall_time_fn is not None and not callable(wall_time_fn):
             raise ValueError("wall_time_fn must be callable when provided")
 
+        # ------------------------------- 校验捕获几何尺寸 -------------------------------
+
         # capture_width/height 必须成对出现并保持正整数；capture_region 存在时也不能把非法值写入元数据。
         if (capture_width is None) != (capture_height is None):
-            raise ValueError("capture_width and capture_height must both be provided or both be None")
+            raise ValueError(
+                "capture_width and capture_height must both be provided or both be None"
+            )
+
+        # 宽高描述本轮录制帧的像素尺寸；续录后的历史帧仍由各自 Step 保存实际宽高。
         if capture_width is not None and (
                 isinstance(capture_width, bool)
                 or not isinstance(capture_width, Integral)
@@ -249,28 +230,21 @@ class RecordingSessionWriter:
         ):
             raise ValueError("capture_width and capture_height must be positive integers")
 
-        # 解析 session 根目录和固定文件路径。
+        # ------------------------------- 固定会话文件布局 -------------------------------
+
+        # output_dir 是 session.json、steps.jsonl、frames/ 和 thumbnails/ 的共同根目录。
         self.output_dir = Path(output_dir)
+
+        # 四个路径在 Writer 生命周期内保持不变，续录和覆盖都操作同一组位置。
         self.session_path = self.output_dir / DEFAULT_SESSION_NAME
         self.steps_path = self.output_dir / DEFAULT_STEPS_NAME
         self.frames_dir = self.output_dir / DEFAULT_FRAME_DIR
         self.thumbnails_dir = self.output_dir / DEFAULT_THUMBNAIL_DIR
-        self.capture_mode = resolved_capture_mode
-        self.interval_ms = (
-            int(interval_ms)
-            if resolved_capture_mode == RECORDING_CAPTURE_MODE_FIXED_INTERVAL
-            else None
-        )
 
-        # capture_region 是实际屏幕捕获区域。
+        # ------------------------------- 规范化捕获与坐标协议 -------------------------------
+
+        # capture_region 同时定义实际屏幕捕获区域和鼠标坐标归一化区域。
         requested_capture_region = normalize_capture_region(capture_region)
-
-        # recording_viewport 是用于归一化鼠标坐标的逻辑视口。
-        requested_recording_viewport = normalize_recording_viewport(
-            recording_viewport if recording_viewport is not None else requested_capture_region,
-            fallback_width=capture_width,
-            fallback_height=capture_height,
-        )
 
         # coordinate_space 记录鼠标坐标参考系，默认 1500x1500。
         requested_coordinate_space = normalize_coordinate_space(
@@ -279,25 +253,38 @@ class RecordingSessionWriter:
                 "reference_height": coordinate_reference_height,
             }
         )
+
+        # capture_region 是后续每个 input snapshot 转换鼠标坐标时使用的唯一物理矩形。
         self.capture_region = requested_capture_region
-        self.recording_viewport = requested_recording_viewport
+
+        # coordinate_space 固定归一化坐标的名称、参考宽高、原点和单位。
         self.coordinate_space = requested_coordinate_space
+
+        # app 保存窗口、进程和焦点等可选上下文；构造副本避免调用方后续原位修改。
         self.app = dict(app or {})
 
-        # 缩略图和 PNG 压缩配置。
+        # ------------------------------- 保存帧输出策略 -------------------------------
+
+        # 三个字段共同决定 write_frame 是否额外缩放，以及 PNG 编码采用的压缩级别。
         self.thumbnail_enabled = thumbnail_enabled
         self.thumbnail_max_side = int(thumbnail_max_side)
         self.png_compression_level = int(png_compression_level)
 
-        # time_fn 用于相对时间戳，wall_time_fn 用于 session 元数据时间。
+        # ------------------------------- 初始化时钟与生命周期 -------------------------------
+
+        # time_fn 提供不受系统时钟调整影响的单调时间，用于 Step 相对时间戳。
         self._time_fn = time_fn or time.perf_counter
+
+        # wall_time_fn 提供带时区的真实时间，用于 created_at、updated_at 和暂停记录。
         self._wall_time_fn = wall_time_fn or now_local
 
-        # 生命周期与暂停状态。
+        # _closed 保证 close 幂等；暂停字段只在 pause/resume 区间内持有起点。
         self._closed = False
         self._pause_started_wall_time: datetime | None = None
         self._pause_started_perf: float | None = None
         self._paused_effective_ms = 0
+
+        # ------------------------------- 创建目录并处理覆盖模式 -------------------------------
 
         # 确保 session、frames、thumbnails 目录存在。
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -307,6 +294,8 @@ class RecordingSessionWriter:
         # overwrite=True 时先删除旧 session 元数据、steps、帧和缩略图缓存。
         if overwrite:
             self.clear_existing_artifacts()
+
+        # ------------------------------- 校验目录事务完整性 -------------------------------
 
         # 没有 session.json 却存在旧 JSONL/帧时，不能把孤立产物静默解释成一个新 session。
         if not self.session_path.exists() and (
@@ -319,16 +308,22 @@ class RecordingSessionWriter:
                 "restore session.json or use overwrite=True"
             )
 
-        # 如果已有 session.json，则以 append/resume 模式打开。
-        existing_session = load_json_file(self.session_path) if self.session_path.exists() else None
+        # ------------------------------- 读取已有会话元数据 -------------------------------
 
-        # 旧 fixed_interval 会话首次由新录制器续录时，在完成时间轴扫描后迁移元数据。
-        migrate_fixed_interval_to_input_events = False
-        legacy_fixed_interval_ms: int | None = None
+        # session.json 存在表示续录；不存在表示需要构造一份全新的会话协议。
+        existing_session = (
+            load_json_file(self.session_path)
+            if self.session_path.exists()
+            else None
+        )
 
         if existing_session is None:
+            # ------------------------------- 构造新会话身份与时间 -------------------------------
+
             # 新 session 使用规范本地时区时间作为 created_at/updated_at。
             created_at = next_session_metadata_updated_at(None, now=self._wall_time_fn())
+
+            # ------------------------------- 构造新 session.json 内存对象 -------------------------------
 
             # _session_payload 是 session.json 的完整内存副本。
             self._session_payload = {
@@ -340,21 +335,13 @@ class RecordingSessionWriter:
                     "updated_at": created_at,
                     "title": title,
                     "description": description,
-                    # 生产录制显式提供 system_prompt；底层旧调用可暂时生成不参与训练的兼容会话。
-                    **(
-                        {"system_prompt": requested_system_prompt}
-                        if requested_system_prompt is not None
-                        else {}
-                    ),
+                    # system_prompt 由录制页显式提供，并作为整个会话唯一的系统级提示词。
+                    "system_prompt": requested_system_prompt,
+                    # recorder 固定帧触发策略、原图编码协议和可选缩略图协议。
                     "recorder": {
-                        # capture_mode 明确说明帧由固定周期还是输入边缘产生。
-                        "capture_mode": self.capture_mode,
-                        # 只有旧 fixed_interval 模式存在默认周期；事件模式的 dt 完全来自相邻事件时间戳。
-                        **(
-                            {"interval_ms": self.interval_ms}
-                            if self.interval_ms is not None
-                            else {}
-                        ),
+                        # 新会话固定由键鼠输入边缘触发截图，不再支持固定周期生产模式。
+                        "capture_mode": RECORDING_CAPTURE_MODE_INPUT_EVENTS,
+                        # frame_storage 描述 frames/ 下所有原始帧共享的无损编码格式。
                         "frame_storage": {
                             "format": "png",
                             "mode": "lossless",
@@ -364,73 +351,70 @@ class RecordingSessionWriter:
                         "thumbnail_enabled": self.thumbnail_enabled,
                         "thumbnail_max_side": self.thumbnail_max_side,
                     },
+                    # capture 保存原始帧尺寸、唯一物理捕获矩形和鼠标归一化参考系。
                     "capture": {
                         "source": source,
                         "width": capture_width,
                         "height": capture_height,
                         "region": self.capture_region,
-                        "recording_viewport": self.recording_viewport,
                         "coordinate_space": self.coordinate_space,
                     },
+                    # app 是可选运行环境快照；keymap 固定录制键码到规范动作键名的映射。
                     "app": dict(self.app),
                     "keymap": dict(keymap or default_recording_keymap()),
                 },
+                # task_segments 是人工任务标注区间，不再由生产录制器自动创建或封口。
                 "task_segments": [],
+                # training_segments 保存训练包含/排除区间，默认没有人工覆盖。
                 "training_segments": [],
+                # frame_training_overrides 保存逐帧训练有效性覆盖，键为 Step 下标文本。
                 "frame_training_overrides": {},
+                # pause_segments 只记录显式暂停区间，不把暂停时长计入 Step 时间轴。
                 "pause_segments": [],
+                # steps_path 使用相对路径，允许整个会话目录移动后继续读取。
                 "steps_path": DEFAULT_STEPS_NAME,
             }
         else:
-            # 旧 session 必须符合当前 schema/version。
+            # ------------------------------- 载入并校验已有会话 -------------------------------
+
+            # 已有 session 必须完整符合当前 schema/version。
             validate_session_payload(existing_session)
+
+            # load_json_file 已返回独立 dict；续录期间只修改当前会话的可变元数据。
             self._session_payload = existing_session
 
-            # ------------------------------- 校验续录配置 -------------------------------
-            # append 模式不能让新截图区域与旧坐标参考系混用，否则鼠标坐标会被静默写错。
+            # ------------------------------- 读取已有坐标协议 -------------------------------
+
+            # capture_payload 保存最近一次录制区域，以及整个会话共用的归一化参考系。
             capture_payload = self._session_payload["session"].get("capture", {})
-            existing_capture_region = normalize_capture_region(capture_payload.get("region"))
-            existing_recording_viewport = normalize_recording_viewport(
-                capture_payload.get("recording_viewport") or existing_capture_region,
-                fallback_width=capture_payload.get("width"),
-                fallback_height=capture_payload.get("height"),
+            existing_coordinate_space = normalize_coordinate_space(
+                capture_payload.get("coordinate_space")
             )
-            existing_coordinate_space = normalize_coordinate_space(capture_payload.get("coordinate_space"))
 
-            # 允许用户在原有周期录制后继续采用事件模式；迁移边界会精确写入现有 step_count。
-            existing_recorder_payload = self._session_payload["session"]["recorder"]
-            existing_capture_mode = str(
-                existing_recorder_payload.get(
-                    "capture_mode",
-                    RECORDING_CAPTURE_MODE_FIXED_INTERVAL,
+            # ------------------------------- 校验续录不变量 -------------------------------
+
+            # 所有 Step 已经写入归一化坐标；只有参考宽高变化会改变历史动作的解释方式。
+            if requested_coordinate_space != existing_coordinate_space:
+                raise ValueError(
+                    "coordinate reference does not match existing session; "
+                    "start a new session or use --overwrite"
                 )
-            )
-            migrate_fixed_interval_to_input_events = (
-                existing_capture_mode == RECORDING_CAPTURE_MODE_FIXED_INTERVAL
-                and self.capture_mode == RECORDING_CAPTURE_MODE_INPUT_EVENTS
-            )
-            if migrate_fixed_interval_to_input_events:
-                legacy_fixed_interval_ms = int(existing_recorder_payload["interval_ms"])
 
-            # 所有影响时间轴或坐标解释的字段必须与原 session 完全一致。
-            validate_append_recording_configuration(
-                self._session_payload,
-                capture_mode=self.capture_mode,
-                interval_ms=self.interval_ms,
-                capture_region=requested_capture_region,
-                recording_viewport=requested_recording_viewport,
-                coordinate_space=requested_coordinate_space,
-                existing_capture_region=existing_capture_region,
-                existing_recording_viewport=existing_recording_viewport,
-                existing_coordinate_space=existing_coordinate_space,
-            )
+            # ------------------------------- 发布本轮捕获区域 -------------------------------
 
-            # 校验通过后继续沿用 session.json 中已经持久化的规范对象。
-            self.capture_region = existing_capture_region
-            self.recording_viewport = existing_recording_viewport
+            # 窗口位置和大小允许在续录时变化；每条 Step 都独立保存其真实帧宽高。
+            self.capture_region = requested_capture_region
+
+            # session.capture 表示最近一次录制配置，不用于解释已经归一化的历史鼠标坐标。
+            capture_payload["width"] = capture_width
+            capture_payload["height"] = capture_height
+            capture_payload["region"] = requested_capture_region
+
+            # 坐标参考系仍沿用会话首次创建时固定的 1500 × 1500 协议。
             self.coordinate_space = existing_coordinate_space
 
             # ------------------------------- 恢复既有帧输出配置 -------------------------------
+
             # 同一 session 的帧编码和缩略图协议必须稳定；续录构造参数不能让后半段静默采用另一套配置。
             existing_recorder = self._session_payload["session"]["recorder"]
             existing_frame_storage = existing_recorder["frame_storage"]
@@ -444,41 +428,46 @@ class RecordingSessionWriter:
             # thumbnail_max_side 与既有画廊资源尺寸保持一致，避免同目录出现两种缩略图规格。
             self.thumbnail_max_side = int(existing_recorder["thumbnail_max_side"])
 
-        # ------------------------------- 提交会话级 System Prompt -------------------------------
+        # ------------------------------- 应用会话级可变元数据 -------------------------------
 
         # 续录时当前 GUI 值直接覆盖旧值；历史和新增 Step 训练时都读取同一个会话字段。
-        if requested_system_prompt is not None:
-            self._session_payload["session"]["system_prompt"] = requested_system_prompt
+        self._session_payload["session"]["system_prompt"] = requested_system_prompt
 
-        # 时间轴摘要字段由 scan_steps 初始化，后续每次成功提交 step 时 O(1) 更新。
+        # ------------------------------- 初始化时间轴摘要状态 -------------------------------
+
+        # 首尾 Step payload 只各保留一份，供结束摘要和续录检查使用。
         self._first_step_payload: dict[str, Any] | None = None
         self._last_step_payload: dict[str, Any] | None = None
+
+        # dt 聚合字段由 scan_steps 初始化，后续每次成功提交 Step 时以 O(1) 更新。
         self._dt_count = 0
         self._dt_sum_ms = 0
         self._dt_min_ms: int | None = None
         self._dt_max_ms: int | None = None
 
+        # ------------------------------- 扫描并恢复已有时间轴 -------------------------------
+
         # 扫描已有 steps，确认 JSONL 尾部和帧文件一致，并取得有效 step_count。
         self._valid_step_count, self._last_timestamp_ms = self.scan_steps()
 
-        # ------------------------------- 迁移旧固定周期录制元数据 -------------------------------
-        if migrate_fixed_interval_to_input_events:
-            recorder_payload = self._session_payload["session"]["recorder"]
-
-            # capture_mode 描述后续生产录制策略；旧周期及切换位置保留为独立审计字段。
-            recorder_payload["capture_mode"] = RECORDING_CAPTURE_MODE_INPUT_EVENTS
-            recorder_payload["legacy_fixed_interval_ms"] = legacy_fixed_interval_ms
-            recorder_payload["input_event_mode_start_step"] = self._valid_step_count
-            recorder_payload.pop("interval_ms", None)
+        # ------------------------------- 清理未提交帧产物 -------------------------------
 
         # 崩溃可能留下尚未提交到 JSONL 的尾部 PNG 或临时文件；续录前统一清理。
         self.cleanup_uncommitted_frame_artifacts(self._valid_step_count)
 
+        # ------------------------------- 恢复单调时间原点 -------------------------------
+
         # 通过 last_timestamp_ms 反推 start_perf，使 append 后新 timestamp 连续。
         now_perf = self._time_fn()
-        self._start_perf = now_perf - (self._last_timestamp_ms / 1000.0 if self._last_timestamp_ms is not None else 0.0)
+        elapsed_session_seconds = (
+            self._last_timestamp_ms / 1000.0
+            if self._last_timestamp_ms is not None
+            else 0.0
+        )
+        self._start_perf = now_perf - elapsed_session_seconds
 
         # ------------------------------- 打开提交日志并刷新 session -------------------------------
+
         # steps.jsonl 以 append 模式打开，write_step 每次写一行。
         self._steps_handle = self.steps_path.open("a", encoding="utf-8")
 
@@ -486,6 +475,7 @@ class RecordingSessionWriter:
             # 初始化或刷新 session.json；失败时不能遗留打开的 JSONL 句柄。
             self.write_session()
         except BaseException:
+            # session.json 提交失败时关闭刚打开的 JSONL，避免半初始化 Writer 泄漏句柄。
             self._steps_handle.close()
             raise
 
@@ -600,7 +590,6 @@ class RecordingSessionWriter:
                 frame_width=int(frame_width),
                 frame_height=int(frame_height),
                 capture_region=self.capture_region,
-                recording_viewport=self.recording_viewport,
                 coordinate_reference_width=self.coordinate_space["reference_width"],
                 coordinate_reference_height=self.coordinate_space["reference_height"],
                 app=self.app,
@@ -676,9 +665,9 @@ class RecordingSessionWriter:
         # task segment 用于记录用户任务范围。
         self.ensure_open()
 
-        # 任务文本必须是非空字符串；颜色和备注也保持 JSON string 类型。
-        if not isinstance(user_instruction, str) or not user_instruction.strip():
-            raise ValueError("user_instruction must be a non-empty string")
+        # 空任务文本表示已经建立边界、但意图留待后续补充；字段本身仍必须是字符串。
+        if not isinstance(user_instruction, str):
+            raise ValueError("user_instruction must be a string")
         if not isinstance(color, str) or not isinstance(notes, str):
             raise ValueError("task color and notes must be strings")
 
@@ -708,6 +697,253 @@ class RecordingSessionWriter:
             self._session_payload["task_segments"].pop()
             raise
         return dict(segment)
+
+    def switch_task(
+            self,
+            user_instruction: str,
+            *,
+            color: str = "",
+            notes: str = "",
+    ) -> dict[str, Any]:
+        """在当前已提交 Step 边界结束旧任务，并立即开始新的命名或未命名任务段。"""
+
+        # ------------------------------- 校验切段参数 -------------------------------
+
+        self.ensure_open()
+        if not isinstance(user_instruction, str):
+            raise ValueError("user_instruction must be a string")
+        if not isinstance(color, str) or not isinstance(notes, str):
+            raise ValueError("task color and notes must be strings")
+
+        # ------------------------------- 构造原子切段结果 -------------------------------
+
+        segments = self._session_payload["task_segments"]
+        previous_segments = json.loads(json.dumps(segments, ensure_ascii=False))
+        boundary_step = self._valid_step_count
+        current = active_task(segments)
+
+        # 同一 Step 边界连续选择时直接替换尚未覆盖任何帧的活动段，避免产生零长度历史项。
+        if current is not None and int(current["start_step"]) == boundary_step:
+            current["user_instruction"] = user_instruction.strip()
+            current["color"] = color
+            current["notes"] = notes
+            new_segment = current
+        else:
+            # 已有活动段在当前提交边界封口；没有活动段时直接开始新段。
+            if current is not None:
+                current["end_step"] = boundary_step
+                current["status"] = "achieved"
+
+            new_segment = {
+                "task_id": next_id("task", segments, "task_id"),
+                "start_step": boundary_step,
+                "end_step": None,
+                "user_instruction": user_instruction.strip(),
+                "status": "active",
+                "color": color,
+                "notes": notes,
+            }
+            segments.append(new_segment)
+
+        # ------------------------------- 提交或回滚 Session -------------------------------
+
+        try:
+            self.write_session()
+        except BaseException:
+            segments[:] = previous_segments
+            raise
+
+        return dict(new_segment)
+
+    def finish_active_task(self, *, status: str = "achieved") -> dict[str, Any] | None:
+        """结束当前活动任务；不存在活动段时保持幂等并返回 None。"""
+
+        # ------------------------------- 校验结束状态 -------------------------------
+
+        self.ensure_open()
+        if not isinstance(status, str) or status not in TASK_STATUSES - {"active"}:
+            raise ValueError(
+                f"task finish status must be one of {sorted(TASK_STATUSES - {'active'})}"
+            )
+
+        # ------------------------------- 更新活动任务 -------------------------------
+
+        segments = self._session_payload["task_segments"]
+        current = active_task(segments)
+        if current is None:
+            return None
+
+        previous_segments = json.loads(json.dumps(segments, ensure_ascii=False))
+        boundary_step = self._valid_step_count
+
+        # 没有覆盖任何 Step 的活动段没有训练语义，结束时直接移除。
+        if int(current["start_step"]) == boundary_step:
+            segments.remove(current)
+            completed = None
+        else:
+            current["end_step"] = boundary_step
+            current["status"] = status
+            completed = current
+
+        # ------------------------------- 提交或回滚 Session -------------------------------
+
+        try:
+            self.write_session()
+        except BaseException:
+            segments[:] = previous_segments
+            raise
+
+        return None if completed is None else dict(completed)
+
+    def rename_task(self, task_id: str, user_instruction: str) -> dict[str, Any]:
+        """修改已有任务段的意图文本，不改变其时间边界。"""
+
+        # ------------------------------- 定位任务段 -------------------------------
+
+        self.ensure_open()
+        if not isinstance(task_id, str) or not task_id.strip():
+            raise ValueError("task_id must be a non-empty string")
+        if not isinstance(user_instruction, str):
+            raise ValueError("user_instruction must be a string")
+
+        segments = self._session_payload["task_segments"]
+        task = next(
+            (segment for segment in segments if segment.get("task_id") == task_id),
+            None,
+        )
+        if task is None:
+            raise ValueError(f"unknown task_id: {task_id}")
+
+        # ------------------------------- 提交文本修改 -------------------------------
+
+        previous_instruction = task["user_instruction"]
+        task["user_instruction"] = user_instruction.strip()
+        try:
+            self.write_session()
+        except BaseException:
+            task["user_instruction"] = previous_instruction
+            raise
+
+        return dict(task)
+
+    def move_task_boundary(
+            self,
+            boundary_step: int,
+            *,
+            left_task_id: str | None = None,
+            right_task_id: str | None = None,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """移动相邻任务的共享边界，或调整单个任务靠近空白区的一侧边界。"""
+
+        # ------------------------------- 校验边界请求 -------------------------------
+
+        self.ensure_open()
+        if isinstance(boundary_step, bool) or not isinstance(boundary_step, int):
+            raise ValueError("boundary_step must be an integer")
+        if not 0 <= boundary_step <= self._valid_step_count:
+            raise ValueError("boundary_step must be within the committed timeline")
+        if left_task_id is None and right_task_id is None:
+            raise ValueError("at least one task id is required")
+
+        segments = self._session_payload["task_segments"]
+        index_by_id = {
+            str(segment["task_id"]): index
+            for index, segment in enumerate(segments)
+        }
+
+        left_index = None if left_task_id is None else index_by_id.get(left_task_id)
+        right_index = None if right_task_id is None else index_by_id.get(right_task_id)
+        if left_task_id is not None and left_index is None:
+            raise ValueError(f"unknown left task_id: {left_task_id}")
+        if right_task_id is not None and right_index is None:
+            raise ValueError(f"unknown right task_id: {right_task_id}")
+        if left_index is not None and right_index is not None and right_index != left_index + 1:
+            raise ValueError("shared task boundary requires adjacent tasks")
+
+        left = None if left_index is None else segments[left_index]
+        right = None if right_index is None else segments[right_index]
+        previous_segments = json.loads(json.dumps(segments, ensure_ascii=False))
+
+        # ------------------------------- 校验并移动左侧结束边界 -------------------------------
+
+        if left is not None:
+            if left.get("status") == "active":
+                raise ValueError("an active task has no movable end boundary")
+            if boundary_step < int(left["start_step"]):
+                raise ValueError("boundary cannot move before the left task start")
+            if right is None and left_index + 1 < len(segments):
+                next_start = int(segments[left_index + 1]["start_step"])
+                if boundary_step > next_start:
+                    raise ValueError("left task boundary would overlap the next task")
+            left["end_step"] = boundary_step
+
+        # ------------------------------- 校验并移动右侧开始边界 -------------------------------
+
+        if right is not None:
+            right_end = (
+                self._valid_step_count
+                if right.get("end_step") is None
+                else int(right["end_step"])
+            )
+            if boundary_step > right_end:
+                raise ValueError("boundary cannot move after the right task end")
+            if left is None and right_index > 0:
+                previous_end = segments[right_index - 1].get("end_step")
+                if previous_end is None or boundary_step < int(previous_end):
+                    raise ValueError("right task boundary would overlap the previous task")
+            right["start_step"] = boundary_step
+
+        # ------------------------------- 提交或回滚 Session -------------------------------
+
+        try:
+            self.write_session()
+        except BaseException:
+            segments[:] = previous_segments
+            raise
+
+        return (
+            None if left is None else dict(left),
+            None if right is None else dict(right),
+        )
+
+    def set_intent_text_presets(self, values: Sequence[str]) -> tuple[str, ...]:
+        """替换当前会话的常用意图文本，并稳定去重。"""
+
+        # ------------------------------- 规范常用意图 -------------------------------
+
+        self.ensure_open()
+        if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
+            raise ValueError("intent text presets must be a sequence of strings")
+
+        presets: list[str] = []
+        seen: set[str] = set()
+        for value in values:
+            if not isinstance(value, str):
+                raise ValueError("intent text presets must contain only strings")
+            clean = value.strip()
+            if not clean or clean in seen:
+                continue
+            seen.add(clean)
+            presets.append(clean)
+
+        # ------------------------------- 提交 Annotation 配置 -------------------------------
+
+        previous_annotation = json.loads(
+            json.dumps(self._session_payload.get("annotation", {}), ensure_ascii=False)
+        )
+        annotation = dict(previous_annotation)
+        annotation["intent_text_presets"] = presets
+        self._session_payload["annotation"] = annotation
+        try:
+            self.write_session()
+        except BaseException:
+            if previous_annotation:
+                self._session_payload["annotation"] = previous_annotation
+            else:
+                self._session_payload.pop("annotation", None)
+            raise
+
+        return tuple(presets)
 
     def finish_task(self, *, status: str = "achieved", notes: str | None = None) -> dict[str, Any]:
         # 结束 active task，并记录状态。
@@ -1102,12 +1338,10 @@ class RecordingSessionWriter:
                 if path.is_file():
                     path.unlink()
 
-        # 删除 GUI 画廊缩略图缓存目录；gallery 是当前统一目录，gallery_* 兼容清理旧版本缓存。
-        if self.thumbnails_dir.exists():
-            gallery_paths = (self.thumbnails_dir / "gallery", *self.thumbnails_dir.glob("gallery_*"))
-            for path in gallery_paths:
-                if path.is_dir():
-                    shutil.rmtree(path)
+        # 删除当前审核页统一使用的画廊缩略图缓存目录。
+        gallery_path = self.thumbnails_dir / "gallery"
+        if gallery_path.is_dir():
+            shutil.rmtree(gallery_path)
 
     def ensure_open(self) -> None:
         # 防止 close 后继续写入。
@@ -1145,11 +1379,11 @@ def iter_recording_steps(
 
     with steps_path.open("r", encoding="utf-8") as handle:
         for line_number, raw_line in enumerate(handle, start=1):
-            # 空行跳过，兼容人工编辑时留下的空白。
+            # 当前 JSONL 协议每一行都必须对应一个完整 Step。
             line = raw_line.strip()
 
             if not line:
-                continue
+                raise ValueError(f"{steps_path}:{line_number}: blank JSONL step")
 
             try:
                 payload = json.loads(line)
@@ -1170,7 +1404,7 @@ def iter_recording_steps(
                 source=f"{steps_path}:{line_number}",
             )
 
-            # 对外只暴露 canonical input_state；早期 v1 的错误 wheel interval 标签在内存中同步修正。
+            # 对外只暴露经过当前协议规范化的 canonical input_state。
             payload["input_state"] = normalize_recording_input_state(payload["input_state"])
             expected_step_index += 1
             yield payload
@@ -1279,7 +1513,6 @@ def input_state_from_snapshot(
         frame_width: int,
         frame_height: int,
         capture_region: Mapping[str, int] | None = None,
-        recording_viewport: Mapping[str, Any] | None = None,
         coordinate_reference_width: int = DEFAULT_COORDINATE_REFERENCE_WIDTH,
         coordinate_reference_height: int = DEFAULT_COORDINATE_REFERENCE_HEIGHT,
         app: Mapping[str, Any] | None = None,
@@ -1289,12 +1522,8 @@ def input_state_from_snapshot(
     if app is not None and not isinstance(app, Mapping):
         raise ValueError("app must be an object when provided")
 
-    # region 是用于坐标归一化的 recording_viewport；没有显式 viewport 时使用 capture_region。
-    region = normalize_recording_viewport(
-        recording_viewport if recording_viewport is not None else capture_region,
-        fallback_width=frame_width,
-        fallback_height=frame_height,
-    )
+    # capture_region 同时是截图来源和坐标归一化区域；None 时按整张 frame 的局部坐标处理。
+    region = normalize_capture_region(capture_region)
 
     # coordinate_space 固定鼠标坐标参考宽高。
     coordinate_space = normalize_coordinate_space(
@@ -1304,12 +1533,12 @@ def input_state_from_snapshot(
         }
     )
 
-    # 根据 snapshot 的屏幕坐标转换到 recording_viewport_normalized 坐标。
+    # 根据 snapshot 的屏幕坐标和捕获区域转换到稳定的 1500x1500 参考坐标。
     cursor = cursor_from_snapshot(
         snapshot,
         frame_width=frame_width,
         frame_height=frame_height,
-        recording_viewport=region,
+        capture_region=region,
         reference_width=coordinate_space["reference_width"],
         reference_height=coordinate_space["reference_height"],
     )
@@ -1452,10 +1681,8 @@ def normalize_wheel_delta(value: Any) -> dict[str, Any]:
     if unit != "detent":
         raise ValueError("wheel_delta.unit must be detent")
 
-    # 早期 v1 仅标签写反，事件归属实现始终是 previous->current；读取时安全升级为正式文本。
-    if interval == LEGACY_WHEEL_DELTA_INTERVAL:
-        interval = WHEEL_DELTA_INTERVAL
-    elif interval != WHEEL_DELTA_INTERVAL:
+    # 当前协议只接受与 Snapshot 落盘方向一致的 previous->current 文本。
+    if interval != WHEEL_DELTA_INTERVAL:
         raise ValueError("wheel_delta.interval must be previous_step_to_current_step")
     return {"dx": int(dx), "dy": int(dy), "unit": unit, "interval": interval}
 
@@ -1504,19 +1731,19 @@ def normalize_input_observation(value: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(value, Mapping):
         raise ValueError("input_observation must be an object")
 
-    # strategy 描述输入观察如何得到，例如首次变化、超时或恢复快照。
+    # strategy 描述当前帧来自会话起点、真实输入边缘、任务边界或暂停恢复边界。
     strategy = value.get("strategy", "")
     if not isinstance(strategy, str):
         raise ValueError("input_observation.strategy must be a string")
     if strategy not in {
         "initial_snapshot",
         "input_event",
-        "first_change_after_frame",
-        "timeout_after_frame",
-        "instant_snapshot",
+        "task_boundary",
         "resume_snapshot",
     }:
-        raise ValueError("input_observation.strategy is unsupported")
+        raise ValueError(
+            f"input_observation.strategy is unsupported: {strategy!r}"
+        )
 
     # timestamp_ms/latency_ms/source_step/poll_interval_ms 都是可选非负整数。
     timestamp_ms = value.get("timestamp_ms", None)
@@ -1541,7 +1768,7 @@ def normalize_input_observation(value: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(changed, bool):
         raise ValueError("input_observation.changed must be a boolean")
 
-    # event_type 记录触发截图的输入边缘类型；旧录制和非事件快照可以省略。
+    # event_type 记录触发截图的输入边缘类型；起始和恢复快照可以省略。
     event_type = value.get("event_type", None)
     if event_type is not None and (
             not isinstance(event_type, str)
@@ -1644,66 +1871,10 @@ def canonical_key_name(value: Any) -> str:
     if not isinstance(value, str) or not value:
         raise ValueError("key names must be non-empty strings")
 
-    # 已经是 KEY_* 时仍需确认它出现在录制/执行共享键表中。
-    if value.startswith("KEY_"):
-        if value not in _CANONICAL_WINDOWS_KEY_NAMES:
-            raise ValueError(f"unsupported key name: {value}")
-        return value
-
-    # 兼容旧版 gui_key_###，转换为 canonical KEY_*。
-    if value.startswith("gui_key_"):
-        return legacy_gui_key_to_canonical(value)
-    raise ValueError(f"unsupported key name: {value}")
-
-
-def legacy_gui_key_to_canonical(value: str) -> str:
-    try:
-        # gui_key_### 后缀必须是整数。
-        index = int(value.removeprefix("gui_key_"))
-    except ValueError as exc:
-        raise ValueError(f"unsupported GUI key name: {value}") from exc
-
-    # 0..25 -> A..Z。
-    if 0 <= index <= 25:
-        return f"KEY_{chr(ord('A') + index)}"
-
-    # 26..35 -> 0..9。
-    if 26 <= index <= 35:
-        return f"KEY_{index - 26}"
-
-    # 36..47 -> F1..F12。
-    if 36 <= index <= 47:
-        return f"KEY_F{index - 35}"
-
-    # 常用命名键。
-    named = {
-        48: "KEY_CTRL",
-        49: "KEY_ALT",
-        50: "KEY_SHIFT",
-        51: "KEY_ENTER",
-        52: "KEY_ESC",
-        53: "KEY_TAB",
-        54: "KEY_SPACE",
-        55: "KEY_BACKSPACE",
-        56: "KEY_UP",
-        57: "KEY_DOWN",
-        58: "KEY_LEFT",
-        59: "KEY_RIGHT",
-        60: "KEY_DELETE",
-        61: "KEY_INSERT",
-        62: "KEY_HOME",
-        63: "KEY_END",
-        64: "KEY_PAGE_UP",
-        65: "KEY_PAGE_DOWN",
-        66: "KEY_CAPSLOCK",
-    }
-    if index in named:
-        return named[index]
-
-    # 67..76 -> 小键盘数字。
-    if 67 <= index <= 76:
-        return f"KEY_NUMPAD_{index - 67}"
-    raise ValueError(f"GUI key id out of canonical recording range: {index}")
+    # 当前录制协议只接受 Raw Input 直接产生的 KEY_* 名称。
+    if value not in _CANONICAL_WINDOWS_KEY_NAMES:
+        raise ValueError(f"unsupported key name: {value}")
+    return value
 
 
 def canonical_mouse_button(value: Any) -> str:
@@ -1711,23 +1882,10 @@ def canonical_mouse_button(value: Any) -> str:
     if not isinstance(value, str) or not value:
         raise ValueError("mouse button names must be non-empty strings")
 
-    # 已经是 MOUSE_* 时检查是否在支持列表内。
-    if value.startswith("MOUSE_"):
-        if value not in _MOUSE_ORDER:
-            raise ValueError(f"unsupported mouse button: {value}")
-        return value
-
-    # 兼容短名称 left/right/middle/x1/x2。
-    mapping = {
-        "left": "MOUSE_LEFT",
-        "right": "MOUSE_RIGHT",
-        "middle": "MOUSE_MIDDLE",
-        "x1": "MOUSE_X1",
-        "x2": "MOUSE_X2",
-    }
-    if value not in mapping:
+    # 当前录制协议只接受 Raw Input 直接产生的 MOUSE_* 名称。
+    if value not in _MOUSE_ORDER:
         raise ValueError(f"unsupported mouse button: {value}")
-    return mapping[value]
+    return value
 
 
 # _MOUSE_ORDER 决定 canonical mouse button 的排序。
@@ -1744,23 +1902,23 @@ def cursor_from_snapshot(
         *,
         frame_width: int,
         frame_height: int,
-        recording_viewport: Mapping[str, Any] | None,
+        capture_region: Mapping[str, int] | None,
         reference_width: int,
         reference_height: int,
 ) -> dict[str, Any]:
-    # 没有 recording_viewport 时，默认整张 frame 为坐标区域。
-    if recording_viewport is None:
+    # 没有物理捕获矩形时，默认整张 frame 使用从 (0, 0) 开始的局部坐标。
+    if capture_region is None:
         left = 0
         top = 0
         region_width = frame_width
         region_height = frame_height
     else:
-        left = int(recording_viewport["left"])
-        top = int(recording_viewport["top"])
-        region_width = int(recording_viewport["width"])
-        region_height = int(recording_viewport["height"])
+        left = int(capture_region["left"])
+        top = int(capture_region["top"])
+        region_width = int(capture_region["width"])
+        region_height = int(capture_region["height"])
 
-    # 把屏幕绝对坐标转换为 recording_viewport 局部坐标；区域外位置有意保留为负数或超范围值。
+    # 把屏幕绝对坐标转换为捕获区域局部坐标；区域外位置有意保留为负数或超范围值。
     local_x = int(snapshot.cursor_x) - left
     local_y = int(snapshot.cursor_y) - top
 
@@ -1883,42 +2041,6 @@ def normalize_capture_region(value: Mapping[str, int] | None) -> dict[str, int] 
     return region
 
 
-def normalize_recording_viewport(
-        value: Mapping[str, Any] | None,
-        *,
-        fallback_width: int | None = None,
-        fallback_height: int | None = None,
-) -> dict[str, Any] | None:
-    # 没有 viewport 且没有 fallback 尺寸时，返回 None。
-    if value is None:
-        if fallback_width is None or fallback_height is None:
-            return None
-        # 有 fallback 尺寸时，以整张帧作为 viewport。
-        value = {"left": 0, "top": 0, "width": fallback_width, "height": fallback_height}
-
-    # viewport 复用 capture region 的基本校验。
-    region = normalize_capture_region(value)
-    if region is None:
-        return None
-
-    # 坐标原点当前只支持左上角，字段必须为字符串。
-    origin = value.get("origin", "top_left")
-    if not isinstance(origin, str):
-        raise ValueError("recording viewport origin must be a string")
-    if origin != "top_left":
-        raise ValueError("recording viewport origin must be top_left")
-
-    # resizable 必须是真实布尔值，字符串 "false" 不能变成 True。
-    resizable = value.get("resizable", True)
-    if not isinstance(resizable, bool):
-        raise ValueError("recording viewport resizable must be a boolean")
-    return {
-        **region,
-        "resizable": resizable,
-        "origin": origin,
-    }
-
-
 def normalize_coordinate_space(value: Mapping[str, Any] | None) -> dict[str, Any]:
     # coordinate_space 缺省时使用默认 1500x1500。
     if value is None:
@@ -1940,7 +2062,7 @@ def normalize_coordinate_space(value: Mapping[str, Any] | None) -> dict[str, Any
     ):
         raise ValueError("coordinate reference width/height must be positive integers")
 
-    # 坐标系名称必须是当前训练约定的 recording_viewport_normalized，且字段本身必须为字符串。
+    # 坐标系名称必须是当前训练约定的 capture_region_normalized，且字段本身必须为字符串。
     name = value.get("name", RECORDING_CURSOR_COORDINATE)
     if not isinstance(name, str):
         raise ValueError("coordinate_space.name must be a string")
@@ -1967,65 +2089,6 @@ def normalize_coordinate_space(value: Mapping[str, Any] | None) -> dict[str, Any
         "origin": origin,
         "unit": unit,
     }
-
-
-def validate_append_recording_configuration(
-        session_payload: Mapping[str, Any],
-        *,
-        capture_mode: str,
-        interval_ms: int | None,
-        capture_region: Mapping[str, Any] | None,
-        recording_viewport: Mapping[str, Any] | None,
-        coordinate_space: Mapping[str, Any],
-        existing_capture_region: Mapping[str, Any] | None,
-        existing_recording_viewport: Mapping[str, Any] | None,
-        existing_coordinate_space: Mapping[str, Any],
-) -> None:
-    """拒绝会改变已有时间轴或鼠标坐标解释方式的续录配置。"""
-
-    # 缺少 capture_mode 的 v1 旧会话按 fixed_interval 解释。
-    recorder_payload = session_payload["session"].get("recorder", {})
-    existing_capture_mode = str(
-        recorder_payload.get(
-            "capture_mode",
-            RECORDING_CAPTURE_MODE_FIXED_INTERVAL,
-        )
-    )
-
-    migrating_to_input_events = (
-        existing_capture_mode == RECORDING_CAPTURE_MODE_FIXED_INTERVAL
-        and capture_mode == RECORDING_CAPTURE_MODE_INPUT_EVENTS
-    )
-    if existing_capture_mode != capture_mode and not migrating_to_input_events:
-        # 只允许 fixed_interval -> input_events 的单向升级，不能把事件会话重新降级成周期采样。
-        raise ValueError(
-            "recording capture mode does not match existing session: "
-            f"requested={capture_mode} existing={existing_capture_mode}"
-        )
-
-    if (
-            capture_mode == RECORDING_CAPTURE_MODE_FIXED_INTERVAL
-            and not migrating_to_input_events
-    ):
-        # 固定周期会话继续要求采样间隔完全一致。
-        existing_interval_ms = int(recorder_payload["interval_ms"])
-        if existing_interval_ms != int(interval_ms):
-            raise ValueError(
-                "recording interval does not match existing session: "
-                f"requested={interval_ms} existing={existing_interval_ms}"
-            )
-
-    if capture_region != existing_capture_region:
-        # 实际截图区域变化时，frame 像素和旧 session.capture.region 不再一致。
-        raise ValueError("capture region does not match existing session; start a new session or use --overwrite")
-
-    if recording_viewport != existing_recording_viewport:
-        # recording_viewport 直接参与屏幕坐标到 1500x1500 坐标的归一化，禁止静默变化。
-        raise ValueError("recording viewport does not match existing session; start a new session or use --overwrite")
-
-    if coordinate_space != existing_coordinate_space:
-        # 参考宽高变化会让相同 x/y 数值表示不同物理位置。
-        raise ValueError("coordinate reference does not match existing session; start a new session or use --overwrite")
 
 
 def step_to_dict(step: RecordingStep) -> dict[str, Any]:
@@ -2055,6 +2118,27 @@ def load_json_file(path: Path) -> dict[str, Any]:
 
 
 def validate_session_payload(payload: Mapping[str, Any]) -> None:
+    # v2 顶层字段固定；未知字段属于其它协议版本，当前读取器不做兼容解释。
+    top_level_fields = {
+        "schema",
+        "version",
+        "session",
+        "task_segments",
+        "training_segments",
+        "frame_training_overrides",
+        "frame_intent_overrides",
+        "pause_segments",
+        "annotation",
+        "training",
+        "steps_path",
+    }
+    unexpected_session_fields = set(payload).difference(top_level_fields)
+    if unexpected_session_fields:
+        raise ValueError(
+            "recording session contains unsupported fields: "
+            f"{sorted(unexpected_session_fields)}"
+        )
+
     # schema 必须匹配当前录制格式。
     if payload.get("schema") != RECORDING_SESSION_SCHEMA:
         raise ValueError("recording session schema mismatch")
@@ -2088,19 +2172,19 @@ def validate_session_payload(payload: Mapping[str, Any]) -> None:
         except ValueError as exc:
             raise ValueError(f"recording session.{field_name} must be an ISO datetime string") from exc
 
-    # title/description 是可为空的审计文本，但复杂 JSON 值不能在 UI 中被隐式字符串化。
+    # title/description 是可为空的必需审计文本，但复杂 JSON 值不能在 UI 中被隐式字符串化。
     for field_name in ("title", "description"):
-        if not isinstance(session_payload.get(field_name, ""), str):
+        if not isinstance(session_payload.get(field_name), str):
             raise ValueError(f"recording session.{field_name} must be a string")
 
-    # system_prompt 是新版生产会话的唯一系统级模型定位；旧非训练会话允许暂时缺失。
+    # system_prompt 是当前会话唯一的系统级模型定位，必须由录制页显式提供。
     system_prompt = session_payload.get("system_prompt")
-    if system_prompt is not None and (
+    if (
             not isinstance(system_prompt, str)
             or not system_prompt.strip()
     ):
         raise ValueError(
-            "recording session.system_prompt must be a non-empty string when provided"
+            "recording session.system_prompt must be a non-empty string"
         )
 
     # recorder/capture/keymap 是生产录制固定生成的对象；类型错误不能推迟到续录时才暴露。
@@ -2108,37 +2192,32 @@ def validate_session_payload(payload: Mapping[str, Any]) -> None:
         if not isinstance(session_payload.get(field_name), Mapping):
             raise ValueError(f"recording session.{field_name} must be an object")
 
-    # app 缺省时允许空 object；存在时必须保持具名字段结构。
-    if not isinstance(session_payload.get("app", {}), Mapping):
+    # app 是当前协议的必需对象；没有环境信息时由录制器写入空 object。
+    if not isinstance(session_payload.get("app"), Mapping):
         raise ValueError("recording session.app must be an object")
 
     # ------------------------------- Recorder 与捕获配置 -------------------------------
     recorder_payload = session_payload["recorder"]
 
-    # 旧 v1 会话没有 capture_mode，默认按 fixed_interval 解释。
-    capture_mode = recorder_payload.get(
-        "capture_mode",
-        RECORDING_CAPTURE_MODE_FIXED_INTERVAL,
-    )
-    if not isinstance(capture_mode, str) or capture_mode not in RECORDING_CAPTURE_MODES:
+    # 当前协议只允许键鼠输入边缘驱动截图，不再接受固定周期模式。
+    capture_mode = recorder_payload.get("capture_mode")
+    if capture_mode != RECORDING_CAPTURE_MODE_INPUT_EVENTS:
         raise ValueError(
-            "recording session.recorder.capture_mode must be fixed_interval or input_events"
+            "recording session.recorder.capture_mode must be input_events"
         )
 
-    # fixed_interval 必须有正周期；input_events 的时间只由 step.timestamp_ms 表达，不允许伪造默认周期。
-    interval_ms = recorder_payload.get("interval_ms")
-    if capture_mode == RECORDING_CAPTURE_MODE_FIXED_INTERVAL:
-        if (
-                isinstance(interval_ms, bool)
-                or not isinstance(interval_ms, int)
-                or interval_ms <= 0
-        ):
-            raise ValueError(
-                "recording session.recorder.interval_ms must be a positive integer"
-            )
-    elif interval_ms is not None:
+    # recorder 字段集合由 v2 固定；新增字段需要提升版本，不能被当前读取端静默忽略。
+    recorder_fields = {
+        "capture_mode",
+        "frame_storage",
+        "thumbnail_enabled",
+        "thumbnail_max_side",
+    }
+    unexpected_recorder_fields = set(recorder_payload).difference(recorder_fields)
+    if unexpected_recorder_fields:
         raise ValueError(
-            "recording session.recorder.interval_ms must be absent for input_events"
+            "recording session.recorder contains unsupported fields: "
+            f"{sorted(unexpected_recorder_fields)}"
         )
 
     # frame_storage 固定描述无损 PNG；格式漂移会使帧路径和解码器无法保持同一协议。
@@ -2176,7 +2255,7 @@ def validate_session_payload(payload: Mapping[str, Any]) -> None:
     if not isinstance(capture_source, str) or not capture_source.strip():
         raise ValueError("recording session.capture.source must be a non-empty string")
 
-    # width/height 对全屏旧会话可同时为 null；存在时必须成对给出正整数。
+    # width/height 对整桌面捕获可同时为 null；存在时必须成对给出正整数。
     capture_width = capture_payload.get("width")
     capture_height = capture_payload.get("height")
     if (capture_width is None) != (capture_height is None):
@@ -2191,14 +2270,21 @@ def validate_session_payload(payload: Mapping[str, Any]) -> None:
     ):
         raise ValueError("recording capture width/height must be positive integers")
 
-    # 复用规范化器检查多屏负坐标、正尺寸、viewport 布尔字段和坐标参考系。
+    # capture 字段集合由 v2 固定，region 保存最近一轮截图和坐标归一化使用的物理矩形。
+    capture_fields = {"source", "width", "height", "region", "coordinate_space"}
+    unexpected_capture_fields = set(capture_payload).difference(capture_fields)
+    if unexpected_capture_fields:
+        raise ValueError(
+            "recording session.capture contains unsupported fields: "
+            f"{sorted(unexpected_capture_fields)}"
+        )
     normalize_capture_region(capture_payload.get("region"))
-    normalize_recording_viewport(
-        capture_payload.get("recording_viewport"),
-        fallback_width=capture_width,
-        fallback_height=capture_height,
-    )
-    normalize_coordinate_space(capture_payload.get("coordinate_space"))
+
+    # coordinate_space 是当前协议的必需对象，不能依赖规范化器补齐缺失字段。
+    coordinate_space = capture_payload.get("coordinate_space")
+    if not isinstance(coordinate_space, Mapping):
+        raise ValueError("recording session.capture.coordinate_space must be an object")
+    normalize_coordinate_space(coordinate_space)
 
     # ------------------------------- 区间与暂停列表 -------------------------------
     # task/pause 是录制时间轴的正式组成部分，缺失时不能推断真实任务或暂停生命周期。
@@ -2209,8 +2295,8 @@ def validate_session_payload(payload: Mapping[str, Any]) -> None:
         if any(not isinstance(item, Mapping) for item in field_value):
             raise ValueError(f"recording {field_name} entries must be objects")
 
-    # v1 早期会话尚未写入 training_segments；该可选标注缺失时语义等同于没有训练区间覆盖。
-    training_segments = payload.get("training_segments", [])
+    # training_segments 是当前协议的必需列表；没有人工覆盖时必须显式写入空数组。
+    training_segments = payload.get("training_segments")
     if not isinstance(training_segments, list):
         raise ValueError("recording training_segments must be a list")
     if any(not isinstance(item, Mapping) for item in training_segments):
@@ -2271,13 +2357,17 @@ def validate_session_payload(payload: Mapping[str, Any]) -> None:
     # ------------------------------- 训练区间和暂停区间 -------------------------------
     training_segment_ids: set[str] = set()
     for segment in training_segments:
-        # v1 早期会话没有 training_segment_id；它只服务标注 UI，不参与训练优先级或区间语义。
+        # training_segment_id 是标注编辑使用的稳定键，当前协议要求非空且唯一。
         segment_id = segment.get("training_segment_id")
-        if segment_id is not None:
-            # 新版客户端写入 ID 时仍要求非空且唯一，防止后续编辑命中错误区间。
-            if not isinstance(segment_id, str) or not segment_id.strip() or segment_id in training_segment_ids:
-                raise ValueError("recording training_segment_id must be a unique non-empty string when provided")
-            training_segment_ids.add(segment_id)
+        if (
+                not isinstance(segment_id, str)
+                or not segment_id.strip()
+                or segment_id in training_segment_ids
+        ):
+            raise ValueError(
+                "recording training_segment_id must be a unique non-empty string"
+            )
+        training_segment_ids.add(segment_id)
 
         start_step = segment.get("start_step")
         end_step = segment.get("end_step")
@@ -2320,9 +2410,13 @@ def validate_session_payload(payload: Mapping[str, Any]) -> None:
                 raise ValueError(f"recording pause {field_name} must be an ISO datetime string") from exc
 
     # ------------------------------- 单帧覆盖表 -------------------------------
-    # 覆盖表以 step_index 字符串为 key；允许字段缺省以兼容尚未标注的早期 session。
+    # frame_training_overrides 是必需对象；frame_intent_overrides 在首次意图覆盖前可以缺省。
     for field_name in ("frame_training_overrides", "frame_intent_overrides"):
-        field_value = payload.get(field_name, {})
+        field_value = (
+            payload.get(field_name)
+            if field_name == "frame_training_overrides"
+            else payload.get(field_name, {})
+        )
         if not isinstance(field_value, Mapping):
             raise ValueError(f"recording {field_name} must be an object")
         for raw_step_index, override in field_value.items():

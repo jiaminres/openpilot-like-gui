@@ -1,5 +1,6 @@
 import json
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -10,7 +11,7 @@ from guipilot.capture import (
   RECORDING_CAPTURE_MODE_INPUT_EVENTS,
   RECORDING_CURSOR_COORDINATE,
   GuiInputSnapshot,
-  RecordingSessionWriter,
+  RecordingSessionWriter as CurrentRecordingSessionWriter,
   input_state_from_snapshot,
   iter_recording_steps,
   load_recording_session,
@@ -20,10 +21,27 @@ from guipilot.capture import (
 import guipilot.capture.session_recording as session_recording_module
 
 
+# 每个当前协议测试会话都必须显式包含系统提示词；partial 只减少夹具中的重复参数。
+RecordingSessionWriter = partial(
+  CurrentRecordingSessionWriter,
+  system_prompt="测试系统提示词",
+)
+
+
+def test_recording_session_writer_requires_system_prompt(tmp_path):
+  with pytest.raises(TypeError, match="system_prompt"):
+    CurrentRecordingSessionWriter(tmp_path / "missing")
+
+  with pytest.raises(ValueError, match="system_prompt must be a non-empty string"):
+    CurrentRecordingSessionWriter(
+      tmp_path / "empty",
+      system_prompt="   ",
+    )
+
+
 @pytest.mark.parametrize(
   ("kwargs", "message"),
   (
-    ({"interval_ms": 1.5}, "interval_ms must be a positive integer"),
     ({"thumbnail_max_side": True}, "thumbnail_max_side must be a positive integer"),
     ({"png_compression_level": 1.5}, "png_compression_level must be an integer"),
     ({"thumbnail_enabled": "false"}, "thumbnail_enabled must be a boolean"),
@@ -63,8 +81,6 @@ def test_recording_session_writer_saves_input_event_capture_mode_without_interva
 
   with RecordingSessionWriter(
     output_dir,
-    capture_mode=RECORDING_CAPTURE_MODE_INPUT_EVENTS,
-    interval_ms=None,
     overwrite=True,
   ):
     pass
@@ -113,7 +129,6 @@ def test_recording_session_writer_saves_png_steps_and_annotations(tmp_path):
 
   with RecordingSessionWriter(
     output_dir,
-    interval_ms=50,
     capture_width=16,
     capture_height=8,
     capture_region={"left": 10, "top": 20, "width": 16, "height": 8},
@@ -132,8 +147,8 @@ def test_recording_session_writer_saves_png_steps_and_annotations(tmp_path):
         timestamp_s=0.05,
         cursor_x=14,
         cursor_y=21,
-        keys_down=("gui_key_000", "gui_key_054"),
-        mouse_buttons_down=("left",),
+        keys_down=("KEY_A", "KEY_SPACE"),
+        mouse_buttons_down=("MOUSE_LEFT",),
       ),
       assistant_intent={"text": "杀怪", "source": "human"},
       timestamp_ms=50,
@@ -144,16 +159,15 @@ def test_recording_session_writer_saves_png_steps_and_annotations(tmp_path):
   steps = tuple(iter_recording_steps(output_dir))
 
   assert session["schema"] == "guipilot.recording_session"
-  assert session["version"] == 1
+  assert session["version"] == 2
   assert session["steps_path"] == "steps.jsonl"
-  assert session["session"]["capture"]["recording_viewport"] == {
+  assert session["session"]["capture"]["region"] == {
     "left": 10,
     "top": 20,
     "width": 16,
     "height": 8,
-    "resizable": True,
-    "origin": "top_left",
   }
+  assert "recording_viewport" not in session["session"]["capture"]
   assert session["session"]["capture"]["coordinate_space"] == {
     "name": RECORDING_CURSOR_COORDINATE,
     "reference_width": 1500,
@@ -195,8 +209,133 @@ def test_recording_session_writer_saves_png_steps_and_annotations(tmp_path):
     assert image.size == (16, 8)
 
 
-def test_load_recording_session_accepts_v1_without_optional_training_segments(tmp_path):
-  # v1 早期录制文件没有 training_segments；缺失表示没有区间覆盖，不能阻断审核或续录。
+def test_recording_session_writer_updates_live_task_segments_atomically(tmp_path):
+  # 未命名任务、即时切段、改名、边界修正和预设都写入同一份规范 session 元数据。
+  output_dir = tmp_path / "session"
+  frame = np.zeros((8, 16, 3), dtype=np.uint8)
+
+  with RecordingSessionWriter(output_dir, overwrite=True) as writer:
+    first_task = writer.switch_task("")
+    writer.write_step(
+      frame,
+      input_snapshot=GuiInputSnapshot(
+        timestamp_s=0.0,
+        cursor_x=0,
+        cursor_y=0,
+      ),
+      timestamp_ms=0,
+    )
+
+    second_task = writer.switch_task("接取主线", color="#27AE60")
+    writer.write_step(
+      frame,
+      input_snapshot=GuiInputSnapshot(
+        timestamp_s=0.1,
+        cursor_x=0,
+        cursor_y=0,
+      ),
+      timestamp_ms=100,
+    )
+    writer.write_step(
+      frame,
+      input_snapshot=GuiInputSnapshot(
+        timestamp_s=0.2,
+        cursor_x=0,
+        cursor_y=0,
+      ),
+      timestamp_ms=200,
+    )
+
+    writer.rename_task(first_task["task_id"], "进入副本")
+    writer.move_task_boundary(
+      2,
+      left_task_id=first_task["task_id"],
+      right_task_id=second_task["task_id"],
+    )
+    assert writer.set_intent_text_presets(
+      ["进入副本", "接取主线", "进入副本", ""]
+    ) == ("进入副本", "接取主线")
+    writer.finish_active_task()
+
+  session = load_recording_session(output_dir)
+  assert session["task_segments"] == [
+    {
+      "task_id": first_task["task_id"],
+      "start_step": 0,
+      "end_step": 2,
+      "user_instruction": "进入副本",
+      "status": "achieved",
+      "color": "",
+      "notes": "",
+    },
+    {
+      "task_id": second_task["task_id"],
+      "start_step": 2,
+      "end_step": 3,
+      "user_instruction": "接取主线",
+      "status": "achieved",
+      "color": "#27AE60",
+      "notes": "",
+    },
+  ]
+  assert session["annotation"]["intent_text_presets"] == [
+    "进入副本",
+    "接取主线",
+  ]
+
+
+def test_recording_session_writer_accepts_live_task_boundary_observation(tmp_path):
+  output_dir = tmp_path / "session"
+  frame = np.zeros((8, 16, 3), dtype=np.uint8)
+
+  with RecordingSessionWriter(output_dir, overwrite=True) as writer:
+    writer.write_step(
+      frame,
+      input_snapshot=GuiInputSnapshot(
+        timestamp_s=0.0,
+        cursor_x=0,
+        cursor_y=0,
+      ),
+      timestamp_ms=0,
+      input_observation={
+        "strategy": "task_boundary",
+        "source_step": 0,
+        "timestamp_ms": 0,
+        "latency_ms": 0,
+        "changed": False,
+        "event_type": "task_switch",
+      },
+    )
+
+  step = next(iter_recording_steps(output_dir))
+
+  assert step["input_observation"] == {
+    "strategy": "task_boundary",
+    "changed": False,
+    "timestamp_ms": 0,
+    "latency_ms": 0,
+    "source_step": 0,
+    "event_type": "task_switch",
+  }
+
+
+def test_load_recording_session_rejects_v1_files(tmp_path):
+  # 当前读取端只接受 v2，旧版本必须在入口失败，不能触发隐式迁移。
+  output_dir = tmp_path / "session"
+  with RecordingSessionWriter(output_dir, overwrite=True):
+    pass
+
+  session_path = output_dir / "session.json"
+  payload = json.loads(session_path.read_text(encoding="utf-8"))
+  payload["version"] = 1
+  session_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+  with pytest.raises(ValueError, match="version mismatch"):
+    load_recording_session(output_dir)
+
+
+def test_load_recording_session_rejects_missing_training_segments(tmp_path):
+  # v2 要求显式空数组，缺失字段不再解释成默认值。
   output_dir = tmp_path / "session"
   with RecordingSessionWriter(output_dir, overwrite=True):
     pass
@@ -206,9 +345,8 @@ def test_load_recording_session_accepts_v1_without_optional_training_segments(tm
   del payload["training_segments"]
   session_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
 
-  loaded = load_recording_session(output_dir)
-
-  assert "training_segments" not in loaded
+  with pytest.raises(ValueError, match="training_segments must be a list"):
+    load_recording_session(output_dir)
 
 
 def test_recording_session_writer_reopens_and_appends_after_scan(tmp_path):
@@ -298,11 +436,8 @@ def test_recording_session_writer_append_reuses_persisted_frame_output_config(tm
 def test_recording_session_writer_overwrite_clears_gallery_thumbnail_caches(tmp_path):
   output_dir = tmp_path / "session"
   current_gallery_cache = output_dir / "thumbnails" / "gallery"
-  gallery_cache = output_dir / "thumbnails" / "gallery_10000ms"
   current_gallery_cache.mkdir(parents=True)
   (current_gallery_cache / "frame_000000.png").write_bytes(b"current-cache")
-  gallery_cache.mkdir(parents=True)
-  (gallery_cache / "frame_000000.png").write_bytes(b"old-cache")
 
   # 旧时间轴的未提交标注和 patch 临时文件不能跨 overwrite 污染新会话。
   pending_edits = output_dir / session_recording_module.PENDING_STEP_EDITS_RECOVERY_NAME
@@ -321,7 +456,6 @@ def test_recording_session_writer_overwrite_clears_gallery_thumbnail_caches(tmp_
     )
 
   assert not current_gallery_cache.exists()
-  assert not gallery_cache.exists()
   assert not pending_edits.exists()
   assert not pending_edits_temp.exists()
   assert not patch_temp.exists()
@@ -768,23 +902,102 @@ def test_recording_session_writer_removes_uncommitted_tail_frames_before_append(
   assert orphan_frame.exists()
 
 
-def test_recording_session_writer_rejects_viewport_change_during_append(tmp_path):
+def test_recording_session_writer_allows_capture_region_change_during_append(tmp_path):
   output_dir = tmp_path / "session"
+  first_frame = np.zeros((8, 16, 3), dtype=np.uint8)
+  second_frame = np.zeros((10, 20, 3), dtype=np.uint8)
 
   with RecordingSessionWriter(
     output_dir,
-    interval_ms=130,
-    capture_region={"left": 10, "top": 20, "width": 800, "height": 600},
+    capture_width=16,
+    capture_height=8,
+    capture_region={"left": 10, "top": 20, "width": 16, "height": 8},
+    overwrite=True,
+  ) as writer:
+    writer.write_step(
+      first_frame,
+      input_snapshot=GuiInputSnapshot(timestamp_s=0.0, cursor_x=18, cursor_y=24),
+      timestamp_ms=0,
+    )
+
+  with RecordingSessionWriter(
+    output_dir,
+    capture_width=20,
+    capture_height=10,
+    capture_region={"left": 100, "top": 200, "width": 20, "height": 10},
+  ) as writer:
+    writer.write_step(
+      second_frame,
+      input_snapshot=GuiInputSnapshot(timestamp_s=0.1, cursor_x=110, cursor_y=205),
+      timestamp_ms=100,
+    )
+
+  session = load_recording_session(output_dir)
+  steps = tuple(iter_recording_steps(output_dir))
+
+  # 会话级 capture 保存最近一轮区域；历史帧宽高仍由每条 Step 自己描述。
+  assert session["session"]["capture"]["region"] == {
+    "left": 100,
+    "top": 200,
+    "width": 20,
+    "height": 10,
+  }
+  assert session["session"]["capture"]["width"] == 20
+  assert session["session"]["capture"]["height"] == 10
+  assert (steps[0]["frame"]["width"], steps[0]["frame"]["height"]) == (16, 8)
+  assert (steps[1]["frame"]["width"], steps[1]["frame"]["height"]) == (20, 10)
+
+  # 两轮窗口位置和尺寸不同，但窗口中心都归一化成同一个 1500 × 1500 坐标。
+  assert steps[0]["input_state"]["cursor"]["x"] == 750
+  assert steps[0]["input_state"]["cursor"]["y"] == 750
+  assert steps[1]["input_state"]["cursor"]["x"] == 750
+  assert steps[1]["input_state"]["cursor"]["y"] == 750
+
+
+def test_recording_session_rejects_obsolete_recording_viewport(tmp_path):
+  output_dir = tmp_path / "session"
+  capture_region = {"left": 10, "top": 20, "width": 800, "height": 600}
+
+  with RecordingSessionWriter(
+    output_dir,
+    capture_region=capture_region,
     overwrite=True,
   ):
     pass
 
-  with pytest.raises(ValueError, match="capture region does not match"):
-    RecordingSessionWriter(
-      output_dir,
-      interval_ms=130,
-      capture_region={"left": 20, "top": 20, "width": 800, "height": 600},
-    )
+  # 即使矩形内容与 region 相同，v2 也不接收已经删除的重复字段。
+  session_path = output_dir / "session.json"
+  payload = json.loads(session_path.read_text(encoding="utf-8"))
+  payload["session"]["capture"]["recording_viewport"] = {
+    **capture_region,
+    "origin": "top_left",
+    "resizable": True,
+  }
+  session_path.write_text(
+    json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+    encoding="utf-8",
+  )
+
+  with pytest.raises(ValueError, match="capture contains unsupported fields"):
+    load_recording_session(output_dir)
+
+
+def test_recording_session_rejects_unknown_top_level_fields(tmp_path):
+  output_dir = tmp_path / "session"
+
+  with RecordingSessionWriter(output_dir, overwrite=True):
+    pass
+
+  session_path = output_dir / "session.json"
+  payload = json.loads(session_path.read_text(encoding="utf-8"))
+  payload["intent_segments"] = []
+  session_path.write_text(
+    json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+    encoding="utf-8",
+  )
+
+  with pytest.raises(ValueError, match="session contains unsupported fields"):
+    load_recording_session(output_dir)
 
 
 def test_recording_session_pause_records_pause_segment(tmp_path):
@@ -953,17 +1166,13 @@ def test_normalize_wheel_delta_uses_previous_to_current_interval():
     "interval": "previous_step_to_current_step",
   }
 
-  # v1 早期仅把 interval 标签写反，实际事件仍存放在 target snapshot；读取时升级为正式方向。
-  assert normalize_wheel_delta({
-    "dx": 0,
-    "dy": 1,
-    "interval": "current_step_to_next_step",
-  }) == {
-    "dx": 0,
-    "dy": 1,
-    "unit": "detent",
-    "interval": "previous_step_to_current_step",
-  }
+  # 已删除的反向标签不再重写成当前值。
+  with pytest.raises(ValueError, match="previous_step_to_current_step"):
+    normalize_wheel_delta({
+      "dx": 0,
+      "dy": 1,
+      "interval": "current_step_to_next_step",
+    })
 
 
 @pytest.mark.parametrize(
@@ -992,7 +1201,43 @@ def test_normalize_input_observation_rejects_string_boolean_changed():
   # bool("false") 为 True，因此 changed 必须在落盘前保持真实 JSON boolean。
   with pytest.raises(ValueError, match="changed must be a boolean"):
     session_recording_module.normalize_input_observation(
-      {"strategy": "instant_snapshot", "changed": "false"}
+      {"strategy": "input_event", "changed": "false"}
+    )
+
+
+@pytest.mark.parametrize(
+  ("field_name", "obsolete_value", "message"),
+  (
+    ("keys_down", ["gui_key_000"], "unsupported key name"),
+    ("mouse_buttons_down", ["left"], "unsupported mouse button"),
+  ),
+)
+def test_normalize_recording_input_state_rejects_obsolete_input_names(
+  field_name,
+  obsolete_value,
+  message,
+):
+  input_state = {
+    "keys_down": [],
+    "mouse_buttons_down": [],
+    "cursor": {
+      "mode": "absolute_pointer",
+      "x": 0,
+      "y": 0,
+      "coordinate": RECORDING_CURSOR_COORDINATE,
+    },
+  }
+  input_state[field_name] = obsolete_value
+
+  with pytest.raises(ValueError, match=message):
+    normalize_recording_input_state(input_state)
+
+
+@pytest.mark.parametrize("strategy", ("first_change_after_frame", "timeout_after_frame"))
+def test_normalize_input_observation_rejects_fixed_interval_strategies(strategy):
+  with pytest.raises(ValueError, match="strategy is unsupported"):
+    session_recording_module.normalize_input_observation(
+      {"strategy": strategy, "changed": False}
     )
 
 
@@ -1005,20 +1250,12 @@ def test_normalize_capture_region_rejects_non_integer_dimensions(width):
     )
 
 
-def test_normalize_recording_viewport_rejects_string_boolean_resizable():
-  # 视口可缩放标记必须保持 JSON boolean，字符串 "false" 不能被解释为真。
-  with pytest.raises(ValueError, match="resizable must be a boolean"):
-    session_recording_module.normalize_recording_viewport(
-      {"left": 0, "top": 0, "width": 16, "height": 8, "resizable": "false"}
-    )
-
-
-def test_input_state_from_snapshot_uses_normalized_recording_viewport_coordinates():
+def test_input_state_from_snapshot_uses_normalized_capture_region_coordinates():
   state = input_state_from_snapshot(
     GuiInputSnapshot(timestamp_s=0.0, cursor_x=18, cursor_y=24),
     frame_width=16,
     frame_height=8,
-    recording_viewport={"left": 10, "top": 20, "width": 16, "height": 8},
+    capture_region={"left": 10, "top": 20, "width": 16, "height": 8},
   )
 
   assert state["cursor"] == {
@@ -1038,7 +1275,7 @@ def test_input_state_from_snapshot_uses_normalized_recording_viewport_coordinate
     (34, 36, 2250, 3000),
   ),
 )
-def test_input_state_from_snapshot_preserves_cursor_outside_recording_viewport(
+def test_input_state_from_snapshot_preserves_cursor_outside_capture_region(
   cursor_x,
   cursor_y,
   expected_x,
@@ -1049,7 +1286,7 @@ def test_input_state_from_snapshot_preserves_cursor_outside_recording_viewport(
     GuiInputSnapshot(timestamp_s=0.0, cursor_x=cursor_x, cursor_y=cursor_y),
     frame_width=16,
     frame_height=8,
-    recording_viewport={"left": 10, "top": 20, "width": 16, "height": 8},
+    capture_region={"left": 10, "top": 20, "width": 16, "height": 8},
   )
 
   assert state["cursor"]["x"] == expected_x

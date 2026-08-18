@@ -16,6 +16,8 @@ from tkinter import messagebox, ttk
 if TYPE_CHECKING:
     from PIL import Image, ImageTk
 
+    from .live_annotation import LiveRecordingOverlay
+
 from guipilot.capture import configure_windows_dpi_awareness
 
 from .constants import (
@@ -25,6 +27,7 @@ from .constants import (
 from .desktop_geometry import desktop_monitor_rectangles
 from .desktop_selector import DesktopRegionSelector
 from .desktop_widgets import DesktopUiMixin
+from .live_annotation_state import load_live_annotation_preferences
 from .processes import terminate_process_tree, write_recorder_control_command
 from .recording_page import RecordingPageMixin
 from .review_steps import (
@@ -72,6 +75,10 @@ class GuiRecorderDesktopApp(
         # configure 设置根窗口底色，显示在页面容器之间以及尚未被子控件覆盖的区域。
         self.root.configure(background="#F4F7FB")
 
+        # show_in_screenshots=True 时不为录制控制浮层设置 Windows 截图排除，便于界面问题反馈。
+        # 主工作台在录制期间仍会隐藏，防止其进入真实训练截图。
+        self.show_in_screenshots = bool(args.show_in_screenshots)
+
         # _closing 在 WM_DELETE_WINDOW 开始后阻止后台线程继续向 Tk 投递回调。
         self._closing = False
 
@@ -111,6 +118,9 @@ class GuiRecorderDesktopApp(
         self.active_control_generation: str | None = None
 
         self.control_window = None
+
+        # live_recording_overlay 统一持有顶部命令条、右侧任务历史、底部时间轴和全局圆盘热键。
+        self.live_recording_overlay: LiveRecordingOverlay | None = None
 
         # control_*_button 只在轻量录制控制窗存在时赋值，用于阻止与当前状态矛盾的重复命令。
         self.control_pause_button = None
@@ -381,12 +391,18 @@ class GuiRecorderDesktopApp(
         # system_prompt 是整个录制会话唯一的系统级模型定位；续录会覆盖目录中的旧值。
         self.system_prompt = tk.StringVar(value=args.system_prompt)
 
+        # annotation_hotkey 从用户级偏好恢复；会话启动后可在录制浮层设置中继续修改。
+        annotation_preferences = load_live_annotation_preferences()
+        self.recording_annotation_hotkey = tk.StringVar(
+            value=annotation_preferences.hotkey
+        )
+
         # output_mode 在续录现有目录和覆盖后从第 0 帧开始之间切换。
         self.output_mode = tk.StringVar(
             value="overwrite" if args.overwrite else "continue"
         )
 
-        # 未通过 CLI 预填时，续录已有目录会把会话当前 system prompt 显示到录制页供用户修改。
+        # 未通过 CLI 预填时，续录已有目录会把会话当前 System Prompt 显示到录制页供用户修改。
         self._prefill_existing_system_prompt(Path(args.output_dir))
 
         # status 是三个工作页共用的底部状态栏文本。

@@ -2,6 +2,7 @@ import json
 import threading
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -15,10 +16,33 @@ from guipilot.capture import (
 from guipilot.recorder import record_session as recorder
 
 
+def test_task_end_without_active_segment_does_not_request_boundary_frame():
+    flush_calls = []
+    writer = SimpleNamespace(
+        finish_active_task=lambda *, status: None,
+    )
+    async_writer = SimpleNamespace(
+        flush=lambda: flush_calls.append(True),
+    )
+
+    capture_boundary = recorder.apply_live_task_control_command(
+        recorder.RecorderControlCommand(
+            "task_end",
+            {"status": "achieved"},
+        ),
+        writer=writer,
+        async_writer=async_writer,
+        args=SimpleNamespace(),
+    )
+
+    assert flush_calls == [True]
+    assert capture_boundary is False
+
+
 def test_record_session_run_with_fake_dependencies_writes_raw_timeline(tmp_path):
     output_dir = tmp_path / "session"
 
-    payload = recorder.run_recording_session(
+    payload = run_test_recording_session(
         _args(output_dir, system_prompt="你是地下城桌面操作助手。", overwrite=True),
         frame_source=FakeFrameSource(width=16, height=8),
         input_poller=SequenceInputPoller(
@@ -31,11 +55,10 @@ def test_record_session_run_with_fake_dependencies_writes_raw_timeline(tmp_path)
                     timestamp_s=0.10,
                     cursor_x=18,
                     cursor_y=28,
-                    mouse_buttons_down=("left",),
+                    mouse_buttons_down=("MOUSE_LEFT",),
                 ),
             ]
         ),
-        realtime=False,
     )
 
     session = load_recording_session(output_dir)
@@ -63,8 +86,7 @@ def test_record_session_run_with_fake_dependencies_writes_raw_timeline(tmp_path)
     assert steps[1]["input_observation"]["source_step"] == 0
     assert steps[1]["input_observation"]["latency_ms"] == 50
     assert (
-        steps[0]["input_state"]["cursor"]["coordinate"]
-        == "recording_viewport_normalized"
+        steps[0]["input_state"]["cursor"]["coordinate"] == "capture_region_normalized"
     )
     assert steps[0]["input_state"]["cursor"]["reference_width"] == 1500
     assert steps[0]["input_state"]["cursor"]["reference_height"] == 1500
@@ -75,16 +97,20 @@ def test_record_session_run_with_fake_dependencies_writes_raw_timeline(tmp_path)
 def test_record_session_uses_actual_input_event_timestamps(tmp_path):
     output_dir = tmp_path / "session"
 
-    payload = recorder.run_recording_session(
+    payload = run_test_recording_session(
         _args(output_dir, overwrite=True),
         frame_source=FakeFrameSource(width=16, height=8),
         input_poller=SequenceInputPoller(
             [
                 GuiInputSnapshot(timestamp_s=0.00, cursor_x=0, cursor_y=0),
-                GuiInputSnapshot(timestamp_s=0.13, cursor_x=1, cursor_y=1),
+                GuiInputSnapshot(
+                    timestamp_s=0.13,
+                    cursor_x=1,
+                    cursor_y=1,
+                    keys_down=("KEY_A",),
+                ),
             ]
         ),
-        realtime=False,
     )
 
     steps = tuple(iter_recording_steps(output_dir))
@@ -95,7 +121,7 @@ def test_record_session_uses_actual_input_event_timestamps(tmp_path):
 def test_record_session_long_key_hold_writes_only_press_and_release_frames(tmp_path):
     output_dir = tmp_path / "session"
 
-    recorder.run_recording_session(
+    run_test_recording_session(
         _args(output_dir, overwrite=True),
         frame_source=FakeFrameSource(width=16, height=8),
         input_poller=SequenceInputPoller(
@@ -116,7 +142,6 @@ def test_record_session_long_key_hold_writes_only_press_and_release_frames(tmp_p
                 ),
             ]
         ),
-        realtime=False,
     )
 
     steps = tuple(iter_recording_steps(output_dir))
@@ -129,24 +154,69 @@ def test_record_session_long_key_hold_writes_only_press_and_release_frames(tmp_p
     ]
 
 
+def test_record_session_does_not_write_annotation_hotkey_edges(tmp_path):
+    # F8 按下和释放会驱动实时标注圆盘，但过滤后没有目标应用输入变化，不能生成训练帧。
+    output_dir = tmp_path / "session"
+
+    run_test_recording_session(
+        _args(output_dir, overwrite=True),
+        frame_source=FakeFrameSource(width=16, height=8),
+        input_poller=SequenceInputPoller(
+            [
+                GuiInputSnapshot(
+                    timestamp_s=0.0,
+                    cursor_x=0,
+                    cursor_y=0,
+                ),
+                GuiInputSnapshot(
+                    timestamp_s=0.1,
+                    cursor_x=0,
+                    cursor_y=0,
+                    keys_down=("KEY_F8",),
+                    capture_reason="key_press",
+                ),
+                GuiInputSnapshot(
+                    timestamp_s=0.2,
+                    cursor_x=0,
+                    cursor_y=0,
+                    capture_reason="key_release",
+                ),
+                GuiInputSnapshot(
+                    timestamp_s=0.3,
+                    cursor_x=0,
+                    cursor_y=0,
+                    keys_down=("KEY_A",),
+                    capture_reason="key_press",
+                ),
+            ]
+        ),
+    )
+
+    steps = tuple(iter_recording_steps(output_dir))
+    assert len(steps) == 2
+    assert [step["timestamp_ms"] for step in steps] == [0, 300]
+    assert [step["input_state"]["keys_down"] for step in steps] == [
+        [],
+        ["KEY_A"],
+    ]
+
+
 def test_record_session_resume_overwrites_session_system_prompt(tmp_path):
     # 续录使用当前 GUI 值覆盖会话旧值，历史和新增 Step 训练时都读取同一字段。
     output_dir = tmp_path / "session"
     with RecordingSessionWriter(
         output_dir,
         system_prompt="旧系统提示词",
-        interval_ms=130,
         source="screen",
     ):
         pass
 
-    payload = recorder.run_recording_session(
+    payload = run_test_recording_session(
         _args(output_dir, system_prompt="  新系统提示词  "),
         frame_source=FakeFrameSource(width=16, height=8),
         input_poller=SequenceInputPoller(
             [GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0)]
         ),
-        realtime=False,
     )
 
     session = load_recording_session(output_dir)
@@ -154,41 +224,38 @@ def test_record_session_resume_overwrites_session_system_prompt(tmp_path):
     assert session["session"]["system_prompt"] == "新系统提示词"
     recorder_payload = session["session"]["recorder"]
     assert recorder_payload["capture_mode"] == "input_events"
-    assert recorder_payload["legacy_fixed_interval_ms"] == 130
-    assert recorder_payload["input_event_mode_start_step"] == 0
+    assert "interval_ms" not in recorder_payload
 
 
-def test_record_session_does_not_extend_or_finish_legacy_active_task(tmp_path):
-    # 旧会话可能遗留 active task；新版录制只覆盖 system prompt，不改变标注任务区间。
+def test_record_session_normal_finish_closes_existing_active_task(tmp_path):
+    # 正常保存必须把仍活动的任务封闭到最终已提交 Step，形成可训练左闭右开区间。
     output_dir = tmp_path / "session"
     with RecordingSessionWriter(
         output_dir,
         system_prompt="旧系统提示词",
-        interval_ms=130,
         source="screen",
     ) as writer:
         writer.start_task("进图杀怪")
 
-    recorder.run_recording_session(
+    run_test_recording_session(
         _args(output_dir, system_prompt="新系统提示词"),
         frame_source=FakeFrameSource(width=16, height=8),
         input_poller=SequenceInputPoller(
             [GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0)]
         ),
-        realtime=False,
     )
 
     session = load_recording_session(output_dir)
     assert session["session"]["system_prompt"] == "新系统提示词"
-    assert session["task_segments"][0]["status"] == "active"
-    assert session["task_segments"][0]["end_step"] is None
+    assert session["task_segments"][0]["status"] == "achieved"
+    assert session["task_segments"][0]["end_step"] == 1
     assert len(tuple(iter_recording_steps(output_dir))) == 1
 
 
-def test_record_session_viewport_aliases_define_normalized_coordinate_space(tmp_path):
+def test_record_session_capture_region_defines_normalized_coordinate_space(tmp_path):
     output_dir = tmp_path / "session"
 
-    payload = recorder.run_recording_session(
+    payload = run_test_recording_session(
         _args(
             output_dir,
             left=10,
@@ -201,26 +268,24 @@ def test_record_session_viewport_aliases_define_normalized_coordinate_space(tmp_
         input_poller=SequenceInputPoller(
             [GuiInputSnapshot(timestamp_s=0.0, cursor_x=10, cursor_y=20)]
         ),
-        realtime=False,
     )
 
     session = load_recording_session(output_dir)
     steps = tuple(iter_recording_steps(output_dir))
     assert payload["ok"] is True
-    assert session["session"]["capture"]["recording_viewport"] == {
+    assert session["session"]["capture"]["region"] == {
         "left": 10,
         "top": 20,
         "width": 16,
         "height": 8,
-        "origin": "top_left",
-        "resizable": True,
     }
+    assert "recording_viewport" not in session["session"]["capture"]
     assert session["session"]["capture"]["coordinate_space"]["reference_width"] == 1500
     assert steps[0]["input_state"]["cursor"] == {
         "mode": "absolute_pointer",
         "x": 0,
         "y": 0,
-        "coordinate": "recording_viewport_normalized",
+        "coordinate": "capture_region_normalized",
         "reference_width": 1500,
         "reference_height": 1500,
     }
@@ -229,27 +294,35 @@ def test_record_session_viewport_aliases_define_normalized_coordinate_space(tmp_
 def test_record_session_append_continues_timestamp_without_process_gap(tmp_path):
     output_dir = tmp_path / "session"
 
-    recorder.run_recording_session(
+    run_test_recording_session(
         _args(output_dir, overwrite=True),
         frame_source=FakeFrameSource(width=16, height=8),
         input_poller=SequenceInputPoller(
             [
                 GuiInputSnapshot(timestamp_s=0.00, cursor_x=0, cursor_y=0),
-                GuiInputSnapshot(timestamp_s=0.13, cursor_x=1, cursor_y=1),
+                GuiInputSnapshot(
+                    timestamp_s=0.13,
+                    cursor_x=1,
+                    cursor_y=1,
+                    keys_down=("KEY_A",),
+                ),
             ]
         ),
-        realtime=False,
     )
-    recorder.run_recording_session(
+    run_test_recording_session(
         _args(output_dir, overwrite=False),
         frame_source=FakeFrameSource(width=16, height=8),
         input_poller=SequenceInputPoller(
             [
                 GuiInputSnapshot(timestamp_s=0.00, cursor_x=3, cursor_y=3),
-                GuiInputSnapshot(timestamp_s=0.13, cursor_x=4, cursor_y=4),
+                GuiInputSnapshot(
+                    timestamp_s=0.13,
+                    cursor_x=4,
+                    cursor_y=4,
+                    keys_down=("KEY_B",),
+                ),
             ]
         ),
-        realtime=False,
     )
 
     steps = tuple(iter_recording_steps(output_dir))
@@ -266,31 +339,29 @@ def test_next_recording_timestamp_ms_resolves_millisecond_rounding_collisions():
     assert recorder.next_recording_timestamp_ms(25, previous_timestamp_ms=10) == 25
 
 
-def test_record_session_closes_internally_created_input_poller(tmp_path, monkeypatch):
+def test_record_session_closes_internally_created_input_poller(tmp_path):
     output_dir = tmp_path / "session"
-    poller = ClosableSequenceInputPoller(
+    poller = SequenceInputPoller(
         [
             GuiInputSnapshot(timestamp_s=0.00, cursor_x=0, cursor_y=0),
         ]
     )
-    monkeypatch.setattr(recorder, "_default_input_poller", lambda: poller)
-
-    recorder.run_recording_session(
+    run_test_recording_session(
         _args(output_dir, overwrite=True),
         frame_source=FakeFrameSource(width=16, height=8),
-        realtime=False,
+        input_poller=poller,
     )
 
     assert poller.closed is True
 
 
-def test_owned_input_poller_close_error_does_not_replace_recording_error():
+def test_input_poller_close_error_does_not_replace_recording_error():
     class FailingClosePoller:
         def close(self):
             raise OSError("close failed")
 
     with pytest.raises(ValueError, match="recording failed") as caught:
-        with recorder.owned_input_poller_lifetime(FailingClosePoller(), owned=True):
+        with recorder.input_poller_lifetime(FailingClosePoller()):
             raise ValueError("recording failed")
 
     assert any(
@@ -357,13 +428,12 @@ def test_record_session_preserves_loop_error_when_async_writer_close_also_fails(
     monkeypatch.setattr(recorder, "AsyncRecordingStepWriter", FailingAsyncWriter)
 
     with pytest.raises(ValueError, match="截图失败") as exc_info:
-        recorder.run_recording_session(
+        run_test_recording_session(
             _args(tmp_path / "session", overwrite=True),
             frame_source=FailingFrameSource(),
             input_poller=SequenceInputPoller(
                 [GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0)]
             ),
-            realtime=False,
         )
 
     assert any(
@@ -483,7 +553,7 @@ def test_record_session_preserves_and_consumes_only_current_control_generation(
         '{"command":"pause","generation":"current"}', encoding="utf-8"
     )
 
-    recorder._clear_control_file(control_file, preserve_generation="current")
+    recorder.clear_control_file(control_file, preserve_generation="current")
 
     assert not stale_path.exists()
     assert current_path.exists()
@@ -503,7 +573,10 @@ def test_sample_next_input_state_ignores_cursor_only_change_until_non_cursor_inp
         [
             GuiInputSnapshot(timestamp_s=0.001, cursor_x=10, cursor_y=0),
             GuiInputSnapshot(
-                timestamp_s=0.002, cursor_x=20, cursor_y=0, mouse_buttons_down=("left",)
+                timestamp_s=0.002,
+                cursor_x=20,
+                cursor_y=0,
+                mouse_buttons_down=("MOUSE_LEFT",),
             ),
         ]
     )
@@ -519,7 +592,7 @@ def test_sample_next_input_state_ignores_cursor_only_change_until_non_cursor_inp
 
     assert control_action is None
     assert snapshot.cursor_x == 20
-    assert snapshot.mouse_buttons_down == ("left",)
+    assert snapshot.mouse_buttons_down == ("MOUSE_LEFT",)
     assert observation["strategy"] == "input_event"
     assert observation["changed"] is True
 
@@ -587,7 +660,11 @@ def test_record_session_pause_until_resume_records_pause_segment(tmp_path):
     )
     args = SimpleNamespace(input_poll_ms=1, control_file=control_file)
 
-    with RecordingSessionWriter(session_dir, overwrite=True) as writer:
+    with RecordingSessionWriter(
+        session_dir,
+        system_prompt="测试系统提示词",
+        overwrite=True,
+    ) as writer:
         writer.write_step(
             frame,
             input_snapshot=GuiInputSnapshot(timestamp_s=0, cursor_x=0, cursor_y=0),
@@ -631,15 +708,14 @@ def test_recording_loop_enqueues_current_frame_before_waiting_for_next_event(
     monkeypatch.setattr(
         recorder.AsyncRecordingStepWriter, "write_step", record_write_step
     )
-    monkeypatch.setattr(recorder, "_sample_or_poll_next_input_state", request_finish)
+    monkeypatch.setattr(recorder, "_sample_next_input_state", request_finish)
 
-    recorder.run_recording_session(
+    run_test_recording_session(
         _args(output_dir, overwrite=True),
         frame_source=FakeFrameSource(width=16, height=8),
         input_poller=SequenceInputPoller(
             [GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0)]
         ),
-        realtime=False,
     )
 
     assert operation_order == ["write", "wait"]
@@ -739,13 +815,12 @@ def test_record_session_refuses_unconfirmed_dpi_coordinate_mode(tmp_path, monkey
     monkeypatch.setattr(recorder, "configure_windows_dpi_awareness", lambda: False)
 
     with pytest.raises(RuntimeError, match="DPI"):
-        recorder.run_recording_session(
+        run_test_recording_session(
             _args(tmp_path / "session"),
             frame_source=FakeFrameSource(width=16, height=8),
             input_poller=SequenceInputPoller(
                 [GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0)]
             ),
-            realtime=False,
         )
 
     assert not (tmp_path / "session").exists()
@@ -755,32 +830,27 @@ def test_record_session_refuses_unconfirmed_dpi_coordinate_mode(tmp_path, monkey
 def test_async_recording_writer_rejects_non_integer_queue_capacity(
     tmp_path, queue_size
 ):
-    with RecordingSessionWriter(tmp_path / "session", overwrite=True) as writer:
+    with RecordingSessionWriter(
+        tmp_path / "session",
+        system_prompt="测试系统提示词",
+        overwrite=True,
+    ) as writer:
         with pytest.raises(ValueError, match="must be an integer"):
             recorder.AsyncRecordingStepWriter(writer, max_queue_size=queue_size)
-
-
-def test_async_recording_writer_rejects_non_boolean_full_queue_policy(tmp_path):
-    with RecordingSessionWriter(tmp_path / "session", overwrite=True) as writer:
-        with pytest.raises(
-            ValueError,
-            match="fail_on_sustained_full must be a boolean",
-        ):
-            recorder.AsyncRecordingStepWriter(
-                writer,
-                fail_on_sustained_full=1,
-            )
 
 
 def test_async_recording_writer_fails_when_queue_stays_full_after_recovery_window(
     tmp_path,
 ):
     # 不启动真实消费者，构造“线程存活且队列持续满载”的状态，验证生产对齐保护分支。
-    with RecordingSessionWriter(tmp_path / "session", overwrite=True) as writer:
+    with RecordingSessionWriter(
+        tmp_path / "session",
+        system_prompt="测试系统提示词",
+        overwrite=True,
+    ) as writer:
         async_writer = recorder.AsyncRecordingStepWriter(
             writer,
             max_queue_size=1,
-            fail_on_sustained_full=True,
         )
         async_writer.started = True
         async_writer.thread.is_alive = lambda: True
@@ -793,7 +863,7 @@ def test_async_recording_writer_fails_when_queue_stays_full_after_recovery_windo
                     timestamp_s=0.0, cursor_x=0, cursor_y=0
                 ),
                 timestamp_ms=0,
-                input_observation={"strategy": "test"},
+                input_observation={"strategy": "input_event", "changed": True},
             )
 
         # 测试直接操纵内部状态，手工恢复后再离开 writer context。
@@ -809,7 +879,11 @@ def test_async_recording_writer_recovers_from_transient_full_queue(
     first_write_started = threading.Event()
     release_first_write = threading.Event()
 
-    with RecordingSessionWriter(tmp_path / "session", overwrite=True) as writer:
+    with RecordingSessionWriter(
+        tmp_path / "session",
+        system_prompt="测试系统提示词",
+        overwrite=True,
+    ) as writer:
         original_write_step = writer.write_step
 
         def delayed_first_write(*args, **kwargs):
@@ -824,7 +898,6 @@ def test_async_recording_writer_recovers_from_transient_full_queue(
         async_writer = recorder.AsyncRecordingStepWriter(
             writer,
             max_queue_size=1,
-            fail_on_sustained_full=True,
         )
         async_writer.start()
 
@@ -839,7 +912,7 @@ def test_async_recording_writer_recovers_from_transient_full_queue(
                 cursor_y=0,
             ),
             timestamp_ms=0,
-            input_observation={"strategy": "instant_snapshot"},
+            input_observation={"strategy": "input_event", "changed": True},
         )
         assert first_write_started.wait(timeout=1.0)
 
@@ -852,7 +925,7 @@ def test_async_recording_writer_recovers_from_transient_full_queue(
                 cursor_y=1,
             ),
             timestamp_ms=1,
-            input_observation={"strategy": "instant_snapshot"},
+            input_observation={"strategy": "input_event", "changed": True},
         )
 
         # 20ms 后恢复消费者；第三帧应在生产恢复窗口内成功入队，而不是立即终止录制。
@@ -867,7 +940,7 @@ def test_async_recording_writer_recovers_from_transient_full_queue(
                     cursor_y=2,
                 ),
                 timestamp_ms=2,
-                input_observation={"strategy": "instant_snapshot"},
+                input_observation={"strategy": "input_event", "changed": True},
             )
         finally:
             release_timer.join(timeout=1.0)
@@ -878,12 +951,63 @@ def test_async_recording_writer_recovers_from_transient_full_queue(
 
 
 def test_async_recording_writer_cannot_restart_after_close(tmp_path):
-    with RecordingSessionWriter(tmp_path / "session", overwrite=True) as writer:
+    with RecordingSessionWriter(
+        tmp_path / "session",
+        system_prompt="测试系统提示词",
+        overwrite=True,
+    ) as writer:
         async_writer = recorder.AsyncRecordingStepWriter(writer)
         async_writer.close()
 
         with pytest.raises(RuntimeError, match="is closed"):
             async_writer.start()
+
+
+def run_test_recording_session(
+    args,
+    *,
+    frame_source,
+    input_poller,
+):
+    # 有限测试事件耗尽后模拟 GUI 发送 finish，生产循环本身不包含测试终止分支。
+    consume_control_command = recorder._consume_control_file_command
+
+    def consume_control_or_finish(
+        control_file,
+        *,
+        allowed,
+        control_generation=None,
+    ):
+        command = consume_control_command(
+            control_file,
+            allowed=allowed,
+            control_generation=control_generation,
+        )
+        if command is not None:
+            return command
+        if input_poller.exhausted and "finish" in allowed:
+            return "finish"
+        return None
+
+    # 只替换生产依赖的构造结果；run_recording_session 仍执行唯一生产代码路径。
+    with (
+        patch.object(
+            recorder,
+            "PillowScreenSource",
+            return_value=frame_source,
+        ),
+        patch.object(
+            recorder,
+            "_default_input_poller",
+            return_value=input_poller,
+        ),
+        patch.object(
+            recorder,
+            "_consume_control_file_command",
+            side_effect=consume_control_or_finish,
+        ),
+    ):
+        return recorder.run_recording_session(args)
 
 
 def _args(
@@ -919,10 +1043,12 @@ class FakeFrameSource:
     def __init__(self, *, width: int, height: int):
         self.width = width
         self.height = height
+        self.step_index = 0
 
-    def frame(self, step_index=0):
+    def frame(self):
         frame = np.zeros((self.height, self.width, 3), dtype=np.uint8)
-        frame[:, :, 0] = step_index
+        frame[:, :, 0] = self.step_index
+        self.step_index += 1
         return frame
 
 
@@ -930,12 +1056,22 @@ class SequenceInputPoller:
     def __init__(self, snapshots):
         self.snapshots = list(snapshots)
         self.index = 0
+        self.current_snapshot = None
+        self.closed = False
+
+    @property
+    def exhausted(self):
+        return self.index >= len(self.snapshots)
+
+    def wait_for_event(self, _timeout_s):
+        return not self.exhausted
 
     def snapshot(self, *, timestamp_s=None):
         if self.index >= len(self.snapshots):
             raise StopIteration
         snapshot = self.snapshots[self.index]
         self.index += 1
+        self.current_snapshot = snapshot
         if timestamp_s is None:
             return snapshot
         return GuiInputSnapshot(
@@ -949,11 +1085,12 @@ class SequenceInputPoller:
             capture_reason=snapshot.capture_reason,
         )
 
-
-class ClosableSequenceInputPoller(SequenceInputPoller):
-    def __init__(self, snapshots):
-        super().__init__(snapshots)
-        self.closed = False
+    def discard_pending_events(self):
+        if not self.exhausted:
+            return self.snapshot()
+        if self.current_snapshot is None:
+            raise StopIteration
+        return self.current_snapshot
 
     def close(self):
         self.closed = True

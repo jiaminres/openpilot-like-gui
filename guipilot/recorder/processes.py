@@ -7,9 +7,12 @@ import subprocess
 import sys
 import time
 import uuid
+from collections.abc import Mapping
 from pathlib import Path
-
-from .constants import PROCESS_TERMINATION_TIMEOUT_SECONDS
+from .constants import (
+    PROCESS_TERMINATION_TIMEOUT_SECONDS,
+    RECORDER_CONTROL_COMMANDS,
+)
 
 
 def terminate_process_tree(process: subprocess.Popen) -> None:
@@ -55,6 +58,7 @@ def write_recorder_control_command(
     command: str,
     *,
     control_generation: str | None = None,
+    data: Mapping[str, object] | None = None,
 ) -> None:
     """向录制进程的原子命令队列追加一条控制命令。"""
 
@@ -72,8 +76,16 @@ def write_recorder_control_command(
     value = str(command).strip().lower()
 
     # 未知命令不能写入队列，否则录制进程只能静默跳过。
-    if value not in {"pause", "resume", "finish"}:
-        raise ValueError("recorder control command must be pause, resume, or finish")
+    if value not in RECORDER_CONTROL_COMMANDS:
+        raise ValueError(
+            "recorder control command must be one of "
+            f"{sorted(RECORDER_CONTROL_COMMANDS)}"
+        )
+
+    # data 保存任务文本、任务 ID 或边界 Step；保留键不能由调用方覆盖。
+    command_data = {} if data is None else dict(data)
+    if any(key in command_data for key in ("command", "generation")):
+        raise ValueError("recorder control data cannot contain command or generation")
 
     # ------------------------------- 校验录制代次 -------------------------------
 
@@ -104,7 +116,7 @@ def write_recorder_control_command(
 
     try:
         # 临时文件完整写入后再原子发布，录制进程不会读取半条 JSON 命令。
-        payload = {"command": value}
+        payload = {"command": value, **command_data}
 
         # 旧协议不传 generation；新协议把代次同时写入 payload 供消费者复核。
         if control_generation is not None:

@@ -297,14 +297,6 @@ def test_export_includes_training_validity_loss_mask(tmp_path):
 def test_iter_records_uses_only_frame_intent_overrides(tmp_path):
   session_dir = _write_four_step_session(tmp_path)
   session = load_recording_session(session_dir)
-  session["intent_segments"] = [
-    {
-      "intent_id": "intent_000001",
-      "start_step": 0,
-      "end_step": 3,
-      "text": "刷怪",
-    }
-  ]
   session["frame_intent_overrides"] = {
     "1": {"mode": "text", "text": "拾取金币"},
     "2": {"mode": "empty"},
@@ -330,9 +322,10 @@ def _write_session(tmp_path):
   frame = np.zeros((8, 16, 3), dtype=np.uint8)
   with RecordingSessionWriter(
     session_dir,
+    system_prompt="测试系统提示词",
     capture_width=16,
     capture_height=8,
-    recording_viewport={"left": 10, "top": 20, "width": 16, "height": 8},
+    capture_region={"left": 10, "top": 20, "width": 16, "height": 8},
     overwrite=True,
   ) as writer:
     writer.start_task("进图刷怪")
@@ -343,8 +336,8 @@ def _write_session(tmp_path):
         timestamp_s=0.13,
         cursor_x=18,
         cursor_y=24,
-        keys_down=("gui_key_000",),
-        mouse_buttons_down=("left",),
+        keys_down=("KEY_A",),
+        mouse_buttons_down=("MOUSE_LEFT",),
       ),
       timestamp_ms=130,
     )
@@ -362,9 +355,10 @@ def _write_four_step_session(tmp_path):
   frame = np.zeros((8, 16, 3), dtype=np.uint8)
   with RecordingSessionWriter(
     session_dir,
+    system_prompt="测试系统提示词",
     capture_width=16,
     capture_height=8,
-    recording_viewport={"left": 10, "top": 20, "width": 16, "height": 8},
+    capture_region={"left": 10, "top": 20, "width": 16, "height": 8},
     overwrite=True,
   ) as writer:
     writer.write_step(frame, input_snapshot=GuiInputSnapshot(timestamp_s=0.0, cursor_x=10, cursor_y=20), timestamp_ms=0)

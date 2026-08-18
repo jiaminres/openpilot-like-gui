@@ -103,8 +103,7 @@ class PillowScreenSource:
         # grabber 允许测试注入假的 ImageGrab 函数。
         self._grabber = grabber or _pillow_grab
 
-    def frame(self, _step_index: int = 0) -> np.ndarray:
-        # _step_index 保持录制循环统一调用签名；真实桌面截图不依赖离线步号。
+    def frame(self) -> np.ndarray:
         # ------------------------------- 抓取并规范化屏幕帧 -------------------------------
         # captured_image 是 ImageGrab 返回的原始 Pillow 对象，必须在本次调用结束前关闭。
         captured_image = self._grabber(self.region.bbox if self.region is not None else None)

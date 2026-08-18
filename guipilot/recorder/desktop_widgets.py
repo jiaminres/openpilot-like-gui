@@ -84,6 +84,71 @@ def canvas_drawable_size(canvas: tk.Canvas) -> tuple[int, int]:
     )
 
 
+def antialiased_rounded_rectangle_photo(
+    canvas: tk.Canvas,
+    *,
+    width: int,
+    height: int,
+    radius: int,
+    fill: str,
+    outline: str = "",
+    background: str | None = None,
+    outline_width: int = 1,
+) -> ImageTk.PhotoImage:
+    """以四倍分辨率绘制圆角矩形，再缩小成 Tk 可显示的抗锯齿位图。"""
+
+    # ------------------------------- 规范目标尺寸与配色 -------------------------------
+
+    # 最小尺寸保证 Pillow 能创建有效图像；圆角半径不能超过目标短边的一半。
+    target_width = max(1, int(width))
+    target_height = max(1, int(height))
+    target_radius = max(
+        1,
+        min(
+            int(radius),
+            target_width // 2,
+            target_height // 2,
+        ),
+    )
+
+    # background 默认继承 Canvas 底色，圆角外部像素与所在页面无缝衔接。
+    resolved_background = (
+        str(background) if background is not None else str(canvas.cget("background"))
+    )
+
+    # ------------------------------- 四倍超采样绘制 -------------------------------
+
+    # scale=4 在控件尺寸与抗锯齿质量之间保持稳定平衡，避免 Tk 原生圆弧的阶梯边缘。
+    scale = 4
+    image = Image.new(
+        "RGB",
+        (target_width * scale, target_height * scale),
+        resolved_background,
+    )
+    drawing = ImageDraw.Draw(image)
+    drawing.rounded_rectangle(
+        (
+            scale,
+            scale,
+            max(scale, (target_width - 1) * scale),
+            max(scale, (target_height - 1) * scale),
+        ),
+        radius=target_radius * scale,
+        fill=str(fill),
+        outline=str(outline) if outline else None,
+        width=max(1, int(outline_width)) * scale,
+    )
+
+    # ------------------------------- 缩小并发布 PhotoImage -------------------------------
+
+    # LANCZOS 把高分辨率边缘平均到目标像素，得到平滑稳定的圆角轮廓。
+    resized = image.resize(
+        (target_width, target_height),
+        Image.Resampling.LANCZOS,
+    )
+    return ImageTk.PhotoImage(resized, master=canvas)
+
+
 class AutoHideScrollbar(tk.Scrollbar):
     """仅在对应视图没有完整显示内容时占用布局宽度。"""
 
@@ -326,6 +391,9 @@ class RoundedButton(tk.Canvas):
         # _pressed 同时覆盖鼠标按压和键盘空格按压状态。
         self._pressed = False
 
+        # _shape_photo 持有当前抗锯齿圆角背景，防止 Tk 提前回收正在显示的 PhotoImage。
+        self._shape_photo: ImageTk.PhotoImage | None = None
+
         # ------------------------------- 创建 Canvas 控件 -------------------------------
 
         # Canvas 背景跟随父容器，按钮圆角之外不会出现异色矩形。
@@ -530,25 +598,21 @@ class RoundedButton(tk.Canvas):
 
         # ------------------------------- 绘制按钮背景与标题 -------------------------------
 
-        # 圆角背景占满 Canvas 内部绘制区域并保留 1 像素边界。
-        draw_round_rect(
-            # self 是按钮自身的 Canvas。
+        # 按钮背景先在四倍分辨率绘制再缩小，圆角和一像素轮廓不会出现 Canvas 阶梯边缘。
+        self._shape_photo = antialiased_rounded_rectangle_photo(
             self,
-            # x1=1 为焦点边框预留左侧像素。
-            1,
-            # y1=1 为焦点边框预留顶部像素。
-            1,
-            # x2=width-1 为右侧保留一个像素。
-            width - 1,
-            # y2=height-1 为底部保留一个像素。
-            height - 1,
-            # radius=8 是按钮统一圆角半径。
-            8,
-            # fill 根据 normal、hover、pressed、disabled 状态选择。
+            width=width,
+            height=height,
+            radius=8,
             fill=self._current_fill(),
-            # outline 是当前状态下的按钮边框色。
             outline=outline,
-            # tags 便于调试或后续统一操作按钮图元。
+            background=str(self.cget("background")),
+        )
+        self.create_image(
+            0,
+            0,
+            image=self._shape_photo,
+            anchor="nw",
             tags="button",
         )
 

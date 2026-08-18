@@ -62,6 +62,32 @@ DEFAULT_TRAINING_PINNED_FROZEN_PARAMETER_GB = 60.0
 
 # ------------------------------- 录制控制协议 -------------------------------
 
+# RECORDER_ANNOTATION_HOTKEYS 是实时任务标注允许占用的全局功能键。
+RECORDER_ANNOTATION_HOTKEYS = tuple(f"F{index}" for index in range(1, 13))
+
+# DEFAULT_RECORDER_ANNOTATION_HOTKEY 是新安装首次启动时使用的标注圆盘快捷键。
+DEFAULT_RECORDER_ANNOTATION_HOTKEY = "F8"
+
+# RECORDER_LIFECYCLE_CONTROL_COMMANDS 控制录制进程运行、暂停和正常结束。
+RECORDER_LIFECYCLE_CONTROL_COMMANDS = frozenset({"pause", "resume", "finish"})
+
+# RECORDER_TASK_CONTROL_COMMANDS 在已提交 Step 边界维护实时任务段和常用意图。
+RECORDER_TASK_CONTROL_COMMANDS = frozenset(
+    {
+        "task_switch",
+        "task_end",
+        "task_rename",
+        "task_move_boundary",
+        "set_intent_presets",
+        "set_annotation_hotkey",
+    }
+)
+
+# RECORDER_CONTROL_COMMANDS 是跨进程原子命令队列允许的完整命令集合。
+RECORDER_CONTROL_COMMANDS = (
+    RECORDER_LIFECYCLE_CONTROL_COMMANDS | RECORDER_TASK_CONTROL_COMMANDS
+)
+
 # 录制子进程在没有 Raw Input 事件时检查跨进程控制命令的内部等待周期。
 RECORDING_CONTROL_POLL_INTERVAL_MS = 5
 

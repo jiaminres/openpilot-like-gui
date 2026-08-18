@@ -5,7 +5,6 @@ import numpy as np
 
 import guipilot.data.session_training as session_training_mod
 from guipilot.capture import (
-  RECORDING_CAPTURE_MODE_INPUT_EVENTS,
   GuiInputSnapshot,
   RecordingSessionWriter,
   load_recording_session,
@@ -167,7 +166,14 @@ def test_session_training_rejects_session_without_system_prompt(tmp_path):
 def test_session_training_samples_keep_action_text_in_history_after_excluded_turn(tmp_path):
   session_dir = _write_session(tmp_path / "session", steps=4)
   payload = load_recording_session(session_dir)
-  payload["training_segments"] = [{"start_step": 0, "end_step": 1, "mode": "exclude"}]
+  payload["training_segments"] = [
+    {
+      "training_segment_id": "trainseg_000001",
+      "start_step": 0,
+      "end_step": 1,
+      "mode": "exclude",
+    }
+  ]
   (session_dir / "session.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
   samples = build_session_training_samples(
@@ -264,23 +270,6 @@ def test_supervision_keyframe_marks_only_moving_mouse_hold_as_drag():
 
   assert stationary_keyframe is False
   assert stationary_reason == "buffer"
-
-
-def test_session_training_keyframe_policy_ignores_legacy_intent_segments(tmp_path):
-  session_dir = _write_hold_session(tmp_path / "session")
-  payload = load_recording_session(session_dir)
-  payload["intent_segments"] = [{"start_step": 0, "end_step": 5, "text": "hold right"}]
-  (session_dir / "session.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-  keyframe_samples = build_session_training_samples(
-    [session_dir],
-    tokenizer=DeterministicTextTokenizer(),
-    config=SessionTrainingBuildConfig(max_context_tokens=4096, supervision_policy="keyframes"),
-  )
-
-  assert [sample.turn.source_step for sample in keyframe_samples] == [0, 3]
-  assert keyframe_samples[0].turn.supervision_reason == "key_press+task_boundary"
-  assert keyframe_samples[1].turn.supervision_reason == "key_release"
 
 
 def test_session_training_cycler_reports_last_batch_metrics(tmp_path):
@@ -732,8 +721,6 @@ def test_session_training_preserves_long_event_driven_key_hold_duration(tmp_path
   with RecordingSessionWriter(
     session_dir,
     system_prompt=TEST_SYSTEM_PROMPT,
-    capture_mode=RECORDING_CAPTURE_MODE_INPUT_EVENTS,
-    interval_ms=None,
     capture_width=16,
     capture_height=8,
     overwrite=True,
@@ -1160,7 +1147,7 @@ def _write_session(
     system_prompt=system_prompt,
     capture_width=16,
     capture_height=8,
-    recording_viewport={"left": 10, "top": 20, "width": 16, "height": 8},
+    capture_region={"left": 10, "top": 20, "width": 16, "height": 8},
     overwrite=True,
   ) as writer:
     writer.start_task("完成主线任务")
@@ -1171,8 +1158,8 @@ def _write_session(
           timestamp_s=index * 0.13,
           cursor_x=10 + index,
           cursor_y=20 + index,
-          keys_down=("gui_key_000",) if index % 2 else (),
-          mouse_buttons_down=("left",) if index % 2 else (),
+          keys_down=("KEY_A",) if index % 2 else (),
+          mouse_buttons_down=("MOUSE_LEFT",) if index % 2 else (),
         ),
         timestamp_ms=index * 130,
       )
@@ -1188,7 +1175,7 @@ def _write_buffer_session(path, *, steps: int, action_space: str = "absolute_poi
     system_prompt=TEST_SYSTEM_PROMPT,
     capture_width=16,
     capture_height=8,
-    recording_viewport={"left": 10, "top": 20, "width": 16, "height": 8},
+    capture_region={"left": 10, "top": 20, "width": 16, "height": 8},
     overwrite=True,
   ) as writer:
     writer.start_task("buffer test")
@@ -1217,13 +1204,13 @@ def _write_mouse_hold_session(path, *, move_cursor: bool):
   frame = np.zeros((8, 16, 3), dtype=np.uint8)
   mouse_button_sequences = (
     (),
-    ("left",),
-    ("left",),
-    ("left",),
-    ("left",),
-    ("left",),
-    ("left",),
-    ("left",),
+    ("MOUSE_LEFT",),
+    ("MOUSE_LEFT",),
+    ("MOUSE_LEFT",),
+    ("MOUSE_LEFT",),
+    ("MOUSE_LEFT",),
+    ("MOUSE_LEFT",),
+    ("MOUSE_LEFT",),
     (),
     (),
   )
@@ -1232,7 +1219,7 @@ def _write_mouse_hold_session(path, *, move_cursor: bool):
     system_prompt=TEST_SYSTEM_PROMPT,
     capture_width=16,
     capture_height=8,
-    recording_viewport={"left": 10, "top": 20, "width": 16, "height": 8},
+    capture_region={"left": 10, "top": 20, "width": 16, "height": 8},
     overwrite=True,
   ) as writer:
     writer.start_task("mouse hold test")
@@ -1266,7 +1253,7 @@ def _write_hold_session(path):
     system_prompt=TEST_SYSTEM_PROMPT,
     capture_width=16,
     capture_height=8,
-    recording_viewport={"left": 10, "top": 20, "width": 16, "height": 8},
+    capture_region={"left": 10, "top": 20, "width": 16, "height": 8},
     overwrite=True,
   ) as writer:
     writer.start_task("hold test")

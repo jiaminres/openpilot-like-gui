@@ -9,7 +9,9 @@ from typing import Any
 from guipilot.actions import GuiActionTokenController
 from guipilot.controls.safety import SafetyLimits
 from guipilot.executor import build_keyboard_mouse_executor
+from guipilot.executor import ControlPlanScheduler
 from guipilot.models.gui_tokens import gui_token_id
+from guipilot.actions.native_cli import add_native_target_arguments, build_native_execution_context
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -20,17 +22,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
   parser.add_argument("--nonstrict", action="store_true")
   parser.add_argument("--max-mouse-delta", type=int, default=80)
   parser.add_argument("--max-scroll", type=int, default=8)
-  parser.add_argument("--min-duration-ms", type=int, default=10)
-  parser.add_argument("--max-duration-ms", type=int, default=250)
+  parser.add_argument("--min-duration-ms", type=int, default=8)
+  parser.add_argument("--max-duration-ms", type=int, default=3000)
   parser.add_argument("--executor", choices=("dry-run", "native"), default="dry-run")
   parser.add_argument("--allow-real-input", action="store_true")
   parser.add_argument("--real-input-arming-phrase", default="")
   parser.add_argument("--json", action="store_true", dest="json_output")
+  add_native_target_arguments(parser)
   return parser
 
 
 def main(argv: list[str] | None = None) -> int:
   args = build_arg_parser().parse_args(argv)
+  if args.nonstrict and args.executor == "native":
+    raise ValueError("--nonstrict cannot be combined with native execution")
+  scheduler = ControlPlanScheduler()
+  observation_started_at = scheduler.now()
   token_ids = _collect_token_ids(args)
   if not token_ids:
     raise ValueError("Provide at least one --token-id, --token-offset, or --token-file token")
@@ -47,15 +54,26 @@ def main(argv: list[str] | None = None) -> int:
     token_ids,
     strict=not args.nonstrict,
   )
+  viewport, window_guard = build_native_execution_context(args)
   executor = build_keyboard_mouse_executor(
     args.executor,
     allow_real_input=args.allow_real_input,
     arming_phrase=args.real_input_arming_phrase,
     safety_limits=controller.limits,
+    viewport=viewport,
+    window_guard=window_guard,
   )
-  for control in plan.controls:
-    executor.execute(control)
-  events = executor.drain()
+  events: list[str] = []
+  try:
+    execution = scheduler.execute_plan(
+      executor,
+      plan.controls,
+      observation_started_at=observation_started_at,
+    )
+    events.extend(execution.events)
+  finally:
+    executor.close()
+    events.extend(executor.drain())
 
   if args.json_output:
     print(
@@ -68,6 +86,8 @@ def main(argv: list[str] | None = None) -> int:
           "executor": args.executor,
           "controls": [_control_to_dict(control) for control in plan.controls],
           "events": events,
+          "inference_elapsed_ms": execution.inference_elapsed_ms,
+          "scheduled_wait_ms": execution.waited_ms,
         },
         indent=2,
         ensure_ascii=False,

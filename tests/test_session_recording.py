@@ -8,17 +8,205 @@ import pytest
 from PIL import Image
 
 from guipilot.capture import (
-  RECORDING_CAPTURE_MODE_INPUT_EVENTS,
+  RECORDING_CAPTURE_MODE_CONTINUOUS_FRAMES,
   RECORDING_CURSOR_COORDINATE,
   GuiInputSnapshot,
   RecordingSessionWriter as CurrentRecordingSessionWriter,
   input_state_from_snapshot,
   iter_recording_steps,
+  iter_recording_input_events,
   load_recording_session,
   normalize_recording_input_state,
   normalize_wheel_delta,
 )
 import guipilot.capture.session_recording as session_recording_module
+
+
+def test_continuous_v3_records_raw_edges_independently_from_observation_frames(tmp_path):
+  output_dir = tmp_path / "continuous"
+  frame = np.zeros((8, 16, 3), dtype=np.uint8)
+  with CurrentRecordingSessionWriter(
+    output_dir,
+    system_prompt="测试系统提示词",
+    overwrite=True,
+    continuous_capture={
+      "frames_per_second": 60.0,
+      "main_frame_window_ms": 30,
+      "long_interval_threshold_ms": 1000,
+      "late_observation_margin_ms": 30,
+      "callback_lateness_ms": 100,
+      "ring_seconds": 2.0,
+      "calibration_status": "requires_hardware_validation",
+    },
+    capture_width=16,
+    capture_height=8,
+  ) as writer:
+    writer.write_input_event(
+      timestamp_ms=10,
+      timestamp_us=10_000,
+      event_type="key_press",
+      input_snapshot=GuiInputSnapshot(
+        timestamp_s=0.010,
+        cursor_x=0,
+        cursor_y=0,
+        keys_down=("KEY_A",),
+      ),
+    )
+    writer.write_input_event(
+      timestamp_ms=10,
+      timestamp_us=10_500,
+      event_type="key_release",
+      input_snapshot=GuiInputSnapshot(
+        timestamp_s=0.0105,
+        cursor_x=0,
+        cursor_y=0,
+      ),
+    )
+    writer.write_step(
+      frame,
+      timestamp_ms=20,
+      input_snapshot=GuiInputSnapshot(
+        timestamp_s=0.020,
+        cursor_x=3,
+        cursor_y=4,
+      ),
+      input_observation={
+        "strategy": "event_primary",
+        "frame_role": "event_primary",
+        "frame_id": 7,
+        "event_index": 1,
+        "event_timestamp_ms": 10,
+        "capture_started_ms": 18,
+        "capture_ended_ms": 20,
+        "input_sample_timestamp_ms": 20,
+        "alignment_delay_ms": 10,
+        "changed": True,
+      },
+    )
+
+  session = load_recording_session(output_dir)
+  assert "version" not in session
+  assert session["events_path"] == "events.jsonl"
+  assert session["session"]["recorder"]["capture_mode"] == (
+    "continuous_frames_with_input_events"
+  )
+  assert session["session"]["recorder"]["continuous_capture"][
+    "max_buffer_bytes"
+  ] == 512 * 1024 * 1024
+  events = tuple(iter_recording_input_events(output_dir))
+  assert [event["event_index"] for event in events] == [0, 1]
+  assert [event["timestamp_ms"] for event in events] == [10, 10]
+  assert [event["timestamp_us"] for event in events] == [10_000, 10_500]
+  assert events[0]["input_state"]["keys_down"] == ["KEY_A"]
+  assert events[1]["input_state"]["keys_down"] == []
+  steps = tuple(iter_recording_steps(output_dir))
+  assert len(steps) == 1
+  assert steps[0]["input_observation"]["frame_id"] == 7
+  assert "dt_ms" not in steps[0]
+  assert steps[0]["dt_from_previous_observation_ms"] == 0
+
+
+def test_empty_session_exposes_an_empty_independent_event_stream(tmp_path):
+  with CurrentRecordingSessionWriter(
+    tmp_path / "legacy",
+    system_prompt="测试系统提示词",
+    overwrite=True,
+  ):
+    pass
+  assert tuple(iter_recording_input_events(tmp_path / "legacy")) == ()
+
+
+def test_message_time_source_is_per_new_event_and_old_rows_are_not_relabelled(tmp_path):
+  folder = tmp_path / "clock-change"
+  args = dict(system_prompt="clock test", capture_width=16, capture_height=8)
+  with CurrentRecordingSessionWriter(folder, **args) as writer:
+    writer.write_input_event(timestamp_ms=10, event_type="key_press",
+                             input_snapshot=GuiInputSnapshot(.01, 0, 0, keys_down=("KEY_A",)))
+  before = (folder / "events.jsonl").read_bytes()
+  with CurrentRecordingSessionWriter(folder, **args) as writer:
+    writer.write_input_event(timestamp_ms=20, event_type="key_release",
+                             input_snapshot=GuiInputSnapshot(.02, 0, 0, timestamp_source="windows_msg_time"))
+  old, new = iter_recording_input_events(folder)
+  assert (folder / "events.jsonl").read_bytes().startswith(before)
+  assert "timestamp_source" not in old
+  assert new["timestamp_source"] == "windows_msg_time"
+  assert set(new) == {*old, "timestamp_source"}
+
+
+def test_writer_refuses_to_mutate_unmigrated_versioned_session(tmp_path):
+  session_dir = tmp_path / "legacy-immutable"
+  with CurrentRecordingSessionWriter(
+    session_dir,
+    system_prompt="测试系统提示词",
+    overwrite=True,
+  ):
+    pass
+  session_path = session_dir / "session.json"
+  payload = json.loads(session_path.read_text(encoding="utf-8"))
+  payload["version"] = 1
+  session_path.write_text(json.dumps(payload), encoding="utf-8")
+  original_session = session_path.read_bytes()
+  with pytest.raises(ValueError, match="unsupported fields"):
+    CurrentRecordingSessionWriter(
+      session_dir,
+      system_prompt="测试系统提示词",
+        continuous_capture={
+        "frames_per_second": 60.0,
+        "main_frame_window_ms": 30,
+        "long_interval_threshold_ms": 1000,
+        "late_observation_margin_ms": 30,
+        "callback_lateness_ms": 100,
+        "ring_seconds": 2.0,
+      },
+    )
+  assert (session_dir / "session.json").read_bytes() == original_session
+  assert (session_dir / "events.jsonl").read_bytes() == b""
+
+
+def test_continuous_event_log_recovers_partial_tail_before_append(tmp_path):
+  session_dir = tmp_path / "event-tail"
+  continuous_config = {
+    "frames_per_second": 60.0,
+    "main_frame_window_ms": 30,
+    "long_interval_threshold_ms": 1000,
+    "late_observation_margin_ms": 30,
+    "callback_lateness_ms": 100,
+    "ring_seconds": 2.0,
+  }
+  with CurrentRecordingSessionWriter(
+    session_dir,
+    system_prompt="测试系统提示词",
+    overwrite=True,
+    continuous_capture=continuous_config,
+    capture_width=16,
+    capture_height=8,
+  ) as writer:
+    writer.write_input_event(
+      timestamp_ms=10,
+      timestamp_us=10_000,
+      event_type="key_press",
+      input_snapshot=GuiInputSnapshot(0.01, 0, 0, keys_down=("KEY_A",)),
+    )
+  events_path = session_dir / "events.jsonl"
+  with events_path.open("ab") as handle:
+    handle.write(b'{"event_index":')
+
+  with CurrentRecordingSessionWriter(
+    session_dir,
+    system_prompt="测试系统提示词",
+    continuous_capture=continuous_config,
+    capture_width=16,
+    capture_height=8,
+  ) as writer:
+    assert writer.event_count == 1
+    writer.write_input_event(
+      timestamp_ms=11,
+      timestamp_us=11_000,
+      event_type="key_release",
+      input_snapshot=GuiInputSnapshot(0.011, 0, 0),
+    )
+  events = tuple(iter_recording_input_events(session_dir))
+  assert [event["event_index"] for event in events] == [0, 1]
 
 
 # 每个当前协议测试会话都必须显式包含系统提示词；partial 只减少夹具中的重复参数。
@@ -86,7 +274,7 @@ def test_recording_session_writer_saves_input_event_capture_mode_without_interva
     pass
 
   recorder_payload = load_recording_session(output_dir)["session"]["recorder"]
-  assert recorder_payload["capture_mode"] == RECORDING_CAPTURE_MODE_INPUT_EVENTS
+  assert recorder_payload["capture_mode"] == RECORDING_CAPTURE_MODE_CONTINUOUS_FRAMES
   assert "interval_ms" not in recorder_payload
 
 
@@ -159,7 +347,7 @@ def test_recording_session_writer_saves_png_steps_and_annotations(tmp_path):
   steps = tuple(iter_recording_steps(output_dir))
 
   assert session["schema"] == "guipilot.recording_session"
-  assert session["version"] == 2
+  assert "version" not in session
   assert session["steps_path"] == "steps.jsonl"
   assert session["session"]["capture"]["region"] == {
     "left": 10,
@@ -187,8 +375,8 @@ def test_recording_session_writer_saves_png_steps_and_annotations(tmp_path):
     }
   ]
   assert len(steps) == 2
-  assert steps[0]["dt_ms"] == 0
-  assert steps[1]["dt_ms"] == 50
+  assert steps[0]["dt_from_previous_observation_ms"] == 0
+  assert steps[1]["dt_from_previous_observation_ms"] == 50
   assert steps[0]["frame"]["path"] == "frames/frame_000000.png"
   assert steps[1]["assistant_intent"]["text"] == "杀怪"
   assert steps[1]["input_state"]["keys_down"] == ["KEY_A", "KEY_SPACE"]
@@ -330,7 +518,7 @@ def test_load_recording_session_rejects_v1_files(tmp_path):
   payload["version"] = 1
   session_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
 
-  with pytest.raises(ValueError, match="version mismatch"):
+  with pytest.raises(ValueError, match="unsupported fields"):
     load_recording_session(output_dir)
 
 
@@ -954,6 +1142,153 @@ def test_recording_session_writer_allows_capture_region_change_during_append(tmp
   assert steps[1]["input_state"]["cursor"]["y"] == 750
 
 
+def test_sealed_ranges_exclude_interrupted_or_unsealed_rows_and_preserve_clocks(tmp_path, monkeypatch):
+  folder = tmp_path / "ranges"
+  frame = np.zeros((8, 16, 3), dtype=np.uint8)
+  state = GuiInputSnapshot(0., 8, 4)
+  with RecordingSessionWriter(folder, overwrite=True) as writer:
+    writer.write_step(frame, timestamp_ms=1, input_snapshot=state)
+    # No explicit stop: a legacy or aborted recording.
+  assert "recording_segments" not in load_recording_session(folder)["session"]["recorder"]
+  with RecordingSessionWriter(folder) as writer:
+    writer.write_step(frame, timestamp_ms=10, input_snapshot=state)
+    writer.write_input_event(timestamp_ms=15, timestamp_us=15_012, event_type="key_press", input_snapshot=state)
+    with pytest.raises(ValueError, match="before its last input"):
+      writer.finish_recording_segment(end_us=15_011)
+    with monkeypatch.context() as context:
+      def fail():
+        raise OSError("disk unavailable")
+      context.setattr(writer, "write_session", fail)
+      with pytest.raises(OSError, match="disk unavailable"):
+        writer.finish_recording_segment(end_us=15_012)
+    assert writer.last_recording_end_us is None
+    assert "recording_segments" not in load_recording_session(folder)["session"]["recorder"]
+    writer.finish_recording_segment(end_us=15_012)
+    writer.finish_recording_segment(end_us=30_000)  # No additional rows.
+    assert writer.last_recording_end_us == 15_012
+    writer.write_step(frame, timestamp_ms=20, input_snapshot=state)
+    writer.finish_recording_segment(end_us=22_998)
+  session = load_recording_session(folder)
+  segments = session["session"]["recorder"]["recording_segments"]
+  assert segments == [
+    dict(start_step=1, end_step=2, start_event=0, end_event=1, end_us=15_012),
+    dict(start_step=2, end_step=3, start_event=1, end_event=1, end_us=22_998),
+  ]
+  original = segments[1]
+  for changes in (dict(start_step=1), dict(start_event=0), dict(end_us=14_999), dict(end_step=2),
+                  dict(end_step=True), dict(end_us=None), dict(end_event=1.0)):
+    segments[1] = dict(original, **changes)
+    with pytest.raises(ValueError, match="recording_segments"):
+      session_recording_module.validate_session_payload(session)
+
+
+def test_resume_keeps_old_rows_and_records_only_actual_capture_changes(tmp_path):
+  folder = tmp_path / "resume"
+  snapshot = GuiInputSnapshot(timestamp_s=0., cursor_x=8, cursor_y=4)
+  frame = np.zeros((8, 16, 3), dtype=np.uint8)
+  old_region = dict(left=0, top=0, width=16, height=8)
+  new_region = dict(old_region, left=-8)
+  old = dict(observation_timing="pre_event", frames_per_second=60)
+  new = dict(old, frames_per_second=120, callback_lateness_ms=200,
+             ring_seconds=1.0, max_buffer_bytes=128 * 1024 * 1024)
+  with CurrentRecordingSessionWriter(folder, system_prompt="甲", capture_region=old_region,
+                                     continuous_capture=old) as writer:
+    writer.write_step(frame, timestamp_ms=1, input_snapshot=snapshot,
+                      input_observation=dict(strategy="event_primary", event_timestamp_us=30_000,
+                                             capture_ended_us=1_000, input_sample_timestamp_us=1_001,
+                                             pre_event_frame_age_us=29_000))
+    writer.write_input_event(timestamp_ms=30, event_type="key_press", input_snapshot=snapshot)
+
+  # Model a real, already-committed historical recording with retired flags.
+  session = load_recording_session(folder)
+  session["session"]["recorder"]["continuous_capture"].update(
+    main_frame_window_ms=10, long_interval_threshold_ms=1000, late_observation_margin_ms=30)
+  (folder / "session.json").write_text(json.dumps(session), encoding="utf-8")
+  step, = iter_recording_steps(folder)
+  step["input_observation"].update(pre_event_target_window_us=10_000, pre_event_window_met=False)
+  (folder / "steps.jsonl").write_text(json.dumps(step)+"\n", encoding="utf-8")
+  original = {name: (folder / name).read_bytes() for name in ("steps.jsonl", "events.jsonl")}
+  args = dict(system_prompt="乙", capture_region=new_region, continuous_capture=new)
+  for start in (40, 80):
+    with CurrentRecordingSessionWriter(folder, **args) as writer:
+      writer.write_step(frame, timestamp_ms=start, input_snapshot=snapshot)
+      writer.write_input_event(timestamp_ms=start+5, event_type="key_release", input_snapshot=snapshot)
+  for name, data in original.items():
+    assert (folder / name).read_bytes().startswith(data)
+  session = load_recording_session(folder)["session"]
+  recorder = session["recorder"]
+  assert session["system_prompt"] == "乙"
+  assert session["capture"]["region"] == new_region
+  assert recorder["continuous_capture"] == session_recording_module.normalize_continuous_capture_config(new)
+  segments = recorder["capture_segments"]
+  assert [(s["start_step"], s["start_event"]) for s in segments] == [(0, 0), (1, 1)]
+  assert [s["region"] for s in segments] == [old_region, new_region]
+  assert [s["continuous_capture"]["frames_per_second"] for s in segments] == [60, 120]
+  assert "main_frame_window_ms" not in segments[0]["continuous_capture"]
+  assert list(iter_recording_steps(folder))[0] == step
+  clean = session_recording_module.normalize_input_observation(step["input_observation"])
+  assert clean["pre_event_frame_age_us"] == 29_000
+  assert {"pre_event_target_window_us", "pre_event_window_met"}.isdisjoint(clean)
+  with pytest.raises(ValueError, match="pre-event"):
+    session_recording_module.normalize_input_observation(dict(clean, pre_event_frame_age_us=8_000))
+  with pytest.raises(ValueError, match="pre-event"):
+    session_recording_module.normalize_input_observation(dict(clean, input_sample_timestamp_us=30_000))
+
+
+@pytest.mark.parametrize("event_first", [False, True])
+def test_resume_config_and_prompt_publish_with_first_successful_row(tmp_path, monkeypatch, event_first):
+  folder = tmp_path / "resume"
+  original = dict(observation_timing="pre_event", frames_per_second=60)
+  changed = dict(system_prompt="新提示", continuous_capture=dict(original, frames_per_second=120))
+  snapshot = GuiInputSnapshot(timestamp_s=0., cursor_x=5, cursor_y=2)
+  frame = np.zeros((8, 16, 3), dtype=np.uint8)
+  with CurrentRecordingSessionWriter(folder, system_prompt="旧提示", continuous_capture=original) as writer:
+    writer.write_step(frame, timestamp_ms=1, input_snapshot=snapshot)
+  baseline = {name: (folder / name).read_bytes() for name in ("session.json", "steps.jsonl", "events.jsonl")}
+  with CurrentRecordingSessionWriter(folder, **changed):
+    pass  # e.g. capture startup aborts before a frame arrives
+  with CurrentRecordingSessionWriter(folder, **changed) as writer:
+    def fail():
+      raise OSError("session commit error")
+
+    def write():
+      if event_first:
+        writer.write_input_event(timestamp_ms=10, input_snapshot=snapshot, event_type="mouse_press")
+      else:
+        writer.write_step(frame, timestamp_ms=10, input_snapshot=snapshot)
+
+    with monkeypatch.context() as context:
+      context.setattr(writer, "write_session", fail)
+      with pytest.raises(session_recording_module.RecordingStepCommitError, match="session commit error"):
+        write()
+    for name, data in baseline.items():
+      assert (folder / name).read_bytes() == data
+    assert writer.session_payload["session"]["system_prompt"] == "旧提示"
+    assert not (folder / "frames/frame_000001.png").exists()
+    write()
+    session = load_recording_session(folder)["session"]
+    assert session["system_prompt"] == "新提示"
+    assert session["recorder"]["continuous_capture"]["frames_per_second"] == 120
+    assert len(session["recorder"]["capture_segments"]) == 2
+
+
+def test_metadata_only_edits_do_not_install_new_capture_settings_or_prompt(tmp_path):
+  folder = tmp_path / "edit"
+  with CurrentRecordingSessionWriter(folder, system_prompt="原提示", continuous_capture={"frames_per_second": 60}):
+    pass
+  before = (folder / "session.json").read_bytes()
+  with pytest.raises(ValueError, match="observation_timing"):
+    CurrentRecordingSessionWriter(folder, system_prompt="新提示", continuous_capture={"observation_timing": "pre_event"})
+  assert (folder / "session.json").read_bytes() == before
+  with CurrentRecordingSessionWriter(folder, system_prompt="新提示", continuous_capture={"frames_per_second": 120}) as writer:
+    writer.start_task("仅修改标注")
+  data = load_recording_session(folder)
+  assert data["task_segments"][0]["user_instruction"] == "仅修改标注"
+  assert data["session"]["system_prompt"] == "原提示"
+  assert data["session"]["recorder"]["continuous_capture"]["frames_per_second"] == 60
+  assert "capture_segments" not in data["session"]["recorder"]
+
+
 def test_recording_session_rejects_obsolete_recording_viewport(tmp_path):
   output_dir = tmp_path / "session"
   capture_region = {"left": 10, "top": 20, "width": 800, "height": 600}
@@ -1057,6 +1392,56 @@ def test_recording_session_pause_rejects_partial_explicit_boundary(tmp_path):
   with RecordingSessionWriter(tmp_path / "session", overwrite=True) as writer:
     with pytest.raises(ValueError, match="must be provided together"):
       writer.pause(started_perf=1.0)
+
+
+@pytest.mark.parametrize("after_pause", ["close", "resume_no_frame", "resume_record"])
+def test_sealed_pause_drops_no_extra_rows_and_never_bridges_input_states(tmp_path, after_pause):
+  """Use a fake clock and synthetic pixels; no sampler or live input is involved."""
+  from guipilot.window_samples import build_window_samples
+
+  clock = [0.]
+  frame = np.zeros((8, 16, 3), dtype=np.uint8)
+  root = tmp_path / "focus"
+  with CurrentRecordingSessionWriter(root, system_prompt="test", capture_width=16, capture_height=8,
+                                     time_fn=lambda: clock[0]) as writer:
+    writer.write_step(frame, input_snapshot=GuiInputSnapshot(0., 0, 0))
+    writer.write_input_event(timestamp_ms=400, event_type="key_press",
+                             input_snapshot=GuiInputSnapshot(.4, 0, 0, keys_down=("KEY_A",)))
+    clock[0] = .600125
+    writer.finish_recording_segment(end_us=600125)
+    writer.pause()
+    clock[0] += 90
+    with pytest.raises(RuntimeError, match="paused"):
+      writer.write_input_event(timestamp_ms=90000, event_type="key_release",
+                               input_snapshot=GuiInputSnapshot(90., 0, 0),
+                               prediction_frame=frame, prediction_capture_us=89000000)
+    assert writer.event_count == 1 and not tuple((root / "predictions").glob("*.png"))
+    if after_pause != "close":
+      assert writer.resume()["duration_ms"] == 90000
+      writer.finish_recording_segment(end_us=600125)  # No new rows, no extra span.
+    if after_pause == "resume_record":
+      clock[0] += .010
+      writer.write_step(frame, input_snapshot=GuiInputSnapshot(clock[0], 0, 0),
+                        input_observation={"strategy": "resume_snapshot", "capture_ended_us": 610125})
+      writer.write_input_event(timestamp_ms=750, event_type="key_press",
+                               input_snapshot=GuiInputSnapshot(90.75, 0, 0, keys_down=("KEY_B",)))
+      writer.finish_recording_segment(end_us=950000)
+
+  session = load_recording_session(root)
+  assert len(session["pause_segments"]) == 1
+  assert session["pause_segments"][0]["resume_step"] == 1
+  assert session["pause_segments"][0]["duration_ms"] == 90000
+  segments = session["session"]["recorder"]["recording_segments"]
+  assert segments[0] == dict(start_step=0, end_step=1, start_event=0, end_event=1, end_us=600125)
+  rows = build_window_samples(session, root)
+  assert len(rows) == len(segments) == (2 if after_pause == "resume_record" else 1)
+  assert rows[0].target_end_us == 600125 and rows[0].final_state["keys_down"] == ["KEY_A"]
+  if after_pause == "resume_record":
+    assert tuple(iter_recording_steps(root))[1]["timestamp_ms"] == 610
+    assert segments[1] == dict(start_step=1, end_step=2, start_event=1, end_event=2, end_us=950000)
+    assert rows[1].history_break and rows[1].source_step == 1 and rows[1].duration_ms == 200
+    assert rows[1].initial_state["keys_down"] == []
+    assert [(event.kind, event.value) for event in rows[1].target_changes] == [("key_down", "B")]
 
 
 def test_normalize_recording_input_state_rejects_non_absolute_cursor():

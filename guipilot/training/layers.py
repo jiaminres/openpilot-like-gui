@@ -5,11 +5,28 @@ import re
 
 from torch import nn
 
+from guipilot.models.qwen_lora import iter_lora_parameter_bindings
+from guipilot.model_training_mode import (
+    ACTION_ONLY, HISTORY_ONLY, JOINT, normalize_training_mode, train_action_model_enabled,
+)
+
 # LAYER_PARAM_RE 用于从 Qwen decoder layer 参数名里提取 layer index。
 LAYER_PARAM_RE = re.compile(r"(?:^|\.)model\.language_model\.layers\.(\d+)\.")
 
 # LoRA 参数固定以 lora_a/lora_b 结尾。
-LORA_PARAMETER_SUFFIXES = (".lora_a", ".lora_b")
+LORA_PARAMETER_SUFFIXES = (
+    ".lora_a",
+    ".lora_b",
+    "_lora_a",
+    "_lora_b",
+)
+
+_RECIPE_DIRECT_TRAINABLE_PREFIXES = (
+    "memory_encoder.",
+    "memory_bridge.",
+    "qwen.model.visual.",
+    "qwen.model.language_model.norm.",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,8 +77,21 @@ def is_lora_parameter_name(name: str) -> bool:
     return name.endswith(LORA_PARAMETER_SUFFIXES)
 
 
-def set_trainability_for_lora_resident_training(model: nn.Module) -> TrainabilitySummary:
+def set_trainability_for_lora_resident_training(model: nn.Module, *, training_mode: str | None = None) -> TrainabilitySummary:
     """生产训练策略：冻结 Qwen base layer，只训练 LoRA 和非主干常驻参数。"""
+
+    # New recipe-driven models publish a structural manifest after attaching
+    # all adapters and partitioning the input embedding.  Legacy qkv-only test
+    # and artifact paths keep the former "all non-backbone" policy until they
+    # are explicitly migrated.
+    recipe_driven = getattr(model, "lora_manifest", None) is not None
+    visual = getattr(getattr(getattr(model, "qwen", None), "model", None), "visual", None)
+    freeze_vision = getattr(visual, "uses_visual_lora", False)
+    mode = normalize_training_mode(training_mode if training_mode is not None else
+        getattr(getattr(model, "config", None), "training_mode", JOINT))
+    lora_binding_names = {
+        binding.name for binding in iter_lora_parameter_bindings(model)
+    }
 
     # ------------------------------- 初始化参数统计 -------------------------------
     # total_params 累计完整模型全部 Parameter 的元素数。
@@ -103,22 +133,46 @@ def set_trainability_for_lora_resident_training(model: nn.Module) -> Trainabilit
         # layer_index 从 qwen.model.language_model.layers.<index> 路径提取 decoder layer 下标。
         layer_index = parameter_layer_index(name)
 
-        # is_lora 通过参数名末尾的 lora_a/lora_b 判断 LoRA tensor。
-        is_lora = is_lora_parameter_name(name)
+        # The binding manifest is authoritative for raw 3D expert Parameters;
+        # suffix matching remains for legacy checkpoints.
+        is_lora = name in lora_binding_names or is_lora_parameter_name(name)
+
+        if recipe_driven or mode != JOINT:
+            train_parameter = (
+                is_lora
+                or name.endswith(".embed_tokens.trainable_rows")
+                or name == "qwen.lm_head.trainable_rows"
+                or name.startswith(_RECIPE_DIRECT_TRAINABLE_PREFIXES)
+            )
+            if freeze_vision and name.startswith("qwen.model.visual."):
+                train_parameter = is_lora
+            is_history = name.startswith(("memory_encoder.", "memory_bridge."))
+            if mode == HISTORY_ONLY:
+                train_parameter = is_history
+            elif mode == ACTION_ONLY:
+                train_parameter = train_parameter and not is_history
+            parameter.requires_grad_(train_parameter)
+            if not train_parameter:
+                parameter.grad = None
 
         # 没有 decoder layer 下标的参数统一归入非主干常驻模块。
         if layer_index is None:
-            # 非主干模块直接训练，并常驻 GPU。
-            parameter.requires_grad = True
+            # Legacy models train every non-backbone parameter.  Recipe models
+            # instead keep old embedding rows and lm_head base weights frozen.
+            if not recipe_driven and mode == JOINT:
+                parameter.requires_grad = True
 
             # 当前参数计入非主干参数总量。
             non_backbone_params += count
 
-            # 非主干参数在当前策略下全部可训练。
-            trainable_non_backbone_params += count
+            if parameter.requires_grad:
+                trainable_non_backbone_params += count
+                trainable_params += count
 
-            # 同步累计全模型可训练参数量。
-            trainable_params += count
+            if is_lora:
+                lora_params += count
+                if parameter.requires_grad:
+                    trainable_lora_params += count
 
             # 当前参数已经完成分类，不再进入主干分支。
             continue
@@ -129,7 +183,11 @@ def set_trainability_for_lora_resident_training(model: nn.Module) -> Trainabilit
         # 主干路径中只有 LoRA 参数允许训练。
         if is_lora:
             # LoRA adapter 位于 Qwen layer 路径下，但它是唯一可训练的主干侧 tensor。
-            parameter.requires_grad = True
+            parameter.requires_grad = train_action_model_enabled(mode)
+            if not parameter.requires_grad:
+                parameter.grad = None
+                lora_params += count
+                continue
 
             # 记录当前 LoRA 所属层；set 自动消除同层多个 LoRA tensor 的重复下标。
             trainable_layers.add(int(layer_index))

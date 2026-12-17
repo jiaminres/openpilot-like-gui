@@ -7,6 +7,8 @@ from guipilot.executor.windows import (
   WindowsKeyboardMouseExecutor,
   WindowsKeyboardMouseExecutorConfig,
 )
+from guipilot.executor.plan import ExecutionViewport
+from guipilot.executor.window_guard import WindowGuard
 
 
 def build_keyboard_mouse_executor(
@@ -15,6 +17,8 @@ def build_keyboard_mouse_executor(
   allow_real_input: bool = False,
   arming_phrase: str = "",
   safety_limits: SafetyLimits | None = None,
+  viewport: ExecutionViewport | None = None,
+  window_guard: WindowGuard | None = None,
 ):
   # dry-run 执行器只记录事件，不发送真实键鼠输入。
   if executor == "dry-run":
@@ -27,6 +31,8 @@ def build_keyboard_mouse_executor(
         allow_real_input=allow_real_input,
         arming_phrase=arming_phrase,
         limits=safety_limits or SafetyLimits(),
+        viewport=viewport,
+        window_guard=window_guard,
       )
     )
 

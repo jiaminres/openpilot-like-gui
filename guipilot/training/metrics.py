@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import statistics
 import time
@@ -24,11 +25,19 @@ class TrainingMetricsRecord:
     # metrics 保存扩展指标，例如 step_seconds、profile stage 和显存峰值。
     metrics: dict[str, Any]
 
+    def __post_init__(self) -> None:
+        # The loop constructs the record before checkpoint callbacks. Rejecting
+        # here prevents a non-finite step from being published as a good save.
+        if not math.isfinite(float(self.loss)):
+            raise ValueError("训练损失不是有限数值，停止提交该训练步")
+
     def to_json_dict(self) -> dict[str, Any]:
         # step 必须从 1 开始，避免 GUI 和 resume 逻辑把 0 当成未训练状态。
         if self.step <= 0:
             # 非正步号会破坏训练进度排序，因此在写入前立即失败。
             raise ValueError("step must be positive")
+        if not math.isfinite(float(self.loss)):
+            raise ValueError("训练损失不是有限数值，停止写入误导性指标")
         # 构造稳定 schema 的 JSON 对象，确保历史指标文件可以被版本化读取。
         return {
             "schema": TRAINING_METRICS_JSONL_SCHEMA,

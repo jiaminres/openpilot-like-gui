@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import time
@@ -11,10 +12,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from tkinter import messagebox, ttk
 
-from PIL import Image, ImageDraw, ImageTk
+from PIL import Image, ImageTk
+
+from guipilot.capture.session_recording import TASK_PRESET_COUNT, normalize_task_presets
+from .intent_wheel import RadialAction, draw_wheel, pick, place, wheel_size
 
 from .constants import RECORDER_ANNOTATION_HOTKEYS, TASK_COLORS
+from .theme import ACCENT, ACCENT_HOVER, BORDER, INK, MUTED, SUBTLE, SURFACE, TEXT, TINT
+from .aurora import set_panel_heading
+
+
 from .desktop_geometry import (
+    desktop_monitor_rectangles,
     virtual_screen_bounds,
     windows_exclude_window_from_capture,
 )
@@ -25,7 +34,6 @@ from .desktop_widgets import (
 )
 from .live_annotation_hotkey import (
     WindowsGlobalHotkey,
-    radial_sector_index,
     windows_activate_window,
     windows_cursor_position,
     windows_foreground_window,
@@ -45,15 +53,26 @@ from .live_annotation_state import (
 )
 from .recording_config import normalize_recorder_annotation_hotkey
 
+# The recording strip stays visible above both bright apps and dark games.
+_NIGHT = "#171D44"
+_ICE = "#DCF8FD"
+_LAGOON = "#057D86"
+_MINT = "#DDF7F2"
+_VIOLET = "#624AB5"
+_PRESET_INK = ("#087D82", "#6348B8", "#366AAE", "#A84F4B")
+_PRESET_WASH = ("#ECFBF7", "#F4EFFE", "#EDF4FF", "#FFF2EE")
+
 
 # 覆盖层轮询只读取新增 JSONL 和变化后的 session.json，不执行图像目录扫描。
 LIVE_ANNOTATION_REFRESH_INTERVAL_MS = 180
+
+_FOCUS_STATES = ("waiting", "recording", "auto_paused", "manual_paused", "closed")
 
 # 右侧历史卡片纵向拖动时，每 18 个屏幕像素对应一秒时间位移。
 HISTORY_BOUNDARY_DRAG_PIXELS_PER_SECOND = 18.0
 
 # 录制覆盖层采用与设计稿一致的四个常用意图槽。
-LIVE_INTENT_PRESET_COUNT = 4
+LIVE_INTENT_PRESET_COUNT = TASK_PRESET_COUNT
 
 # 四块常驻窗口直接贴合捕获区域和相邻面板，不能露出桌面背景缝隙。
 OVERLAY_PANEL_GAP = 0
@@ -79,21 +98,6 @@ class LiveOverlayLayout:
     radial_bounds: tuple[int, int, int, int]
 
 
-@dataclass(frozen=True, slots=True)
-class RadialAction:
-    """圆盘一个扇区的显示文本和确认行为。"""
-
-    # label 是扇区内显示的短文本。
-    label: str
-
-    # action 标识切换预设、即时输入、结束当前段或开始未命名段。
-    action: str
-
-    # user_instruction 只在预设任务动作中非空。
-    user_instruction: str = ""
-
-    # enabled=False 的扇区仍保留稳定位置，但释放时不会发送命令。
-    enabled: bool = True
 
 
 class RoundedPanel(tk.Canvas):
@@ -257,10 +261,12 @@ class QuickIntentRow(tk.Canvas):
 
         width = max(1, int(self.winfo_width()))
         height = max(1, int(self.winfo_height()))
+        ink = _PRESET_INK[self.preset_index % len(_PRESET_INK)]
+        wash = _PRESET_WASH[self.preset_index % len(_PRESET_WASH)]
         row_fill = (
-            "#EDF5FF" if self.active else "#F7FAFE" if self.hovered else "#FFFFFF"
+            wash if self.active or self.hovered else SURFACE
         )
-        row_border = "#4D97EC" if self.active else "#C9D8EA"
+        row_border = ink if self.active else "#CFDAED"
 
         # ------------------------------- 绘制圆角卡片 -------------------------------
 
@@ -283,7 +289,7 @@ class QuickIntentRow(tk.Canvas):
 
         # 活动行左侧增加品牌蓝强调条，保留完整圆角轮廓。
         if self.active:
-            self.create_line(3, 9, 3, height - 9, fill="#2878D4", width=3)
+            self.create_line(3, 9, 3, height - 9, fill=ink, width=3)
 
         # ------------------------------- 绘制编号和文本 -------------------------------
 
@@ -291,8 +297,8 @@ class QuickIntentRow(tk.Canvas):
             self,
             width=22,
             height=22,
-            radius=4,
-            fill="#2878D4",
+            radius=7,
+            fill=ink,
             background=row_fill,
         )
         self.create_image(
@@ -305,14 +311,14 @@ class QuickIntentRow(tk.Canvas):
             21,
             23,
             text=str(self.preset_index + 1),
-            fill="#FFFFFF",
+            fill=SURFACE,
             font=("Microsoft YaHei UI", 9, "bold"),
         )
         self.create_text(
             40,
             23,
-            text=self.text or f"设置快捷意图 {self.preset_index + 1}",
-            fill="#1E293B" if self.text else "#8A98AB",
+            text=self.text or f"设置快捷任务 {self.preset_index + 1}",
+            fill=INK if self.text else MUTED,
             font=("Microsoft YaHei UI", 10),
             anchor="w",
             width=max(20, width - 102),
@@ -327,7 +333,7 @@ class QuickIntentRow(tk.Canvas):
             27,
             pencil_x + 5,
             17,
-            fill="#64748B",
+            fill=MUTED,
             width=2,
         )
         self.create_line(
@@ -335,7 +341,7 @@ class QuickIntentRow(tk.Canvas):
             29,
             pencil_x - 3,
             28,
-            fill="#64748B",
+            fill=MUTED,
             width=2,
         )
 
@@ -438,8 +444,8 @@ class HistoryCardActions(tk.Canvas):
         """绘制无字符字体依赖的铅笔和六点排序柄。"""
 
         self.delete("all")
-        self.create_line(8, 18, 18, 8, fill="#64748B", width=2)
-        self.create_line(6, 20, 10, 19, fill="#64748B", width=2)
+        self.create_line(8, 18, 18, 8, fill=MUTED, width=2)
+        self.create_line(6, 20, 10, 19, fill=MUTED, width=2)
         for offset_x in (-3, 3):
             for offset_y in (-5, 0, 5):
                 self.create_oval(
@@ -480,91 +486,6 @@ class HistoryCardActions(tk.Canvas):
         self.on_drag_finish(event)
 
 
-def build_antialiased_radial_photo(
-    canvas: tk.Canvas,
-    *,
-    actions: tuple[RadialAction, ...],
-    selected_index: int | None,
-    diameter: int,
-    outer_radius: int,
-    inner_radius: int,
-) -> ImageTk.PhotoImage:
-    """以四倍分辨率绘制任意数量的圆盘扇区，再缩小成抗锯齿位图。"""
-
-    # ------------------------------- 创建透明超采样画布 -------------------------------
-
-    # RGBA 透明底让圆盘外侧保持空白；Tk 窗口色键只负责剩余 Canvas 背景。
-    scale = 4
-    image = Image.new(
-        "RGBA",
-        (int(diameter) * scale, int(diameter) * scale),
-        (0, 0, 0, 0),
-    )
-    drawing = ImageDraw.Draw(image)
-    center = int(diameter) // 2
-    outer_box = (
-        (center - outer_radius) * scale,
-        (center - outer_radius) * scale,
-        (center + outer_radius) * scale,
-        (center + outer_radius) * scale,
-    )
-    sector_width = 360.0 / max(1, len(actions))
-
-    # ------------------------------- 绘制扇区与外轮廓 -------------------------------
-
-    for index, action in enumerate(actions):
-        # 扇区 0 以正上方为中心，后续扇区按顺时针排列。
-        start_angle = -90.0 - sector_width / 2.0 + index * sector_width
-        end_angle = start_angle + sector_width
-        selected = index == selected_index and action.enabled
-        fill = "#2F80ED" if selected else "#F8FBFF" if action.enabled else "#E9EDF2"
-        outline = "#2F80ED" if selected else "#C8D7E8"
-        drawing.pieslice(
-            outer_box,
-            start=start_angle,
-            end=end_angle,
-            fill=fill,
-            outline=outline,
-            width=(2 if selected else 1) * scale,
-        )
-
-    # 外圈使用连续品牌蓝轮廓，覆盖相邻扇区边界的端点误差。
-    drawing.ellipse(
-        outer_box,
-        outline="#2F80ED",
-        width=2 * scale,
-    )
-
-    # ------------------------------- 绘制中央确认区 -------------------------------
-
-    inner_box = (
-        (center - inner_radius) * scale,
-        (center - inner_radius) * scale,
-        (center + inner_radius) * scale,
-        (center + inner_radius) * scale,
-    )
-    drawing.ellipse(
-        inner_box,
-        fill="#FFFFFF",
-        outline="#69A7F0",
-        width=2 * scale,
-    )
-
-    # ------------------------------- 缩小并发布 PhotoImage -------------------------------
-
-    resized = image.resize(
-        (int(diameter), int(diameter)),
-        Image.Resampling.LANCZOS,
-    )
-
-    # Windows transparentcolor 只支持色键透明；半透明边缘会先与深色色键混合并形成黑边。
-    # 超采样已经确定了平滑圆周覆盖范围，这里把最终 Alpha 收敛为两级，保留轮廓并消除暗色光晕。
-    binary_alpha = resized.getchannel("A").point(
-        lambda coverage: 255 if coverage >= 96 else 0
-    )
-    resized.putalpha(binary_alpha)
-
-    return ImageTk.PhotoImage(resized, master=canvas)
 
 
 def calculate_live_overlay_layout(
@@ -741,6 +662,10 @@ class LiveRecordingOverlay:
         post_ui_callback: Callable[[Callable[[], None]], None],
         on_hotkey_changed: Callable[[str], None],
         show_in_screenshots: bool = False,
+        control_file: Path | None = None,
+        control_generation: str | None = None,
+        record_target: tuple[int, int] | None = None,
+        target_name: str = "",
     ) -> None:
         # ------------------------------- 保存宿主与协议回调 -------------------------------
 
@@ -749,6 +674,18 @@ class LiveRecordingOverlay:
 
         # session_dir 同时提供实时 session.json、steps.jsonl 和任务起始帧。
         self.session_dir = Path(session_dir)
+        self._record_target = record_target
+        self._target_name = target_name
+        self._focus_path = (Path(str(control_file) + ".focus.json")
+                            if record_target and control_file and control_generation else None)
+        self._fixed_region = control_file is not None and not record_target
+        self._focus_generation = control_generation
+        self._focus_state = "waiting" if self._focus_path else "recording"
+        self._focus_reason = ""
+        self._pending_manual: bool | None = None
+        self._auto_resumed_until = 0.0
+        self._has_recorded = False
+        self._annotation_available = None
 
         # send_command 只写原子控制文件；覆盖层不直接修改录制中的元数据。
         self.send_command = send_command
@@ -819,7 +756,11 @@ class LiveRecordingOverlay:
         self.visible_clock_anchor_perf = time.perf_counter()
 
         # paused=True 时可见时钟固定在 visible_clock_base_ms，恢复后再从新 anchor 继续增长。
-        self.paused = False
+        self.paused = self._focus_state == "waiting"
+        self.finishing = False
+        # 圆盘仅扣除标注耗时，不是会切断录制段的手动暂停。
+        self._wheel_started_ns: int | None = None
+        self._wheel_clock_error = ""
 
         # ------------------------------- 初始化窗口与控件引用 -------------------------------
 
@@ -843,6 +784,8 @@ class LiveRecordingOverlay:
 
         # status_label 显示捕获状态、暂停状态或最近一次命令错误。
         self.status_label: tk.Label | None = None
+        self._stage_text: tk.Label | None = None
+        self._stage_dot: tk.Label | None = None
 
         # elapsed_label 显示独立可见时钟计算出的当前录制时长。
         self.elapsed_label: tk.Label | None = None
@@ -931,7 +874,7 @@ class LiveRecordingOverlay:
         # radial_restore_foreground_window 冻结本次打开前的目标 HWND，关闭圆盘后原样激活。
         self.radial_restore_foreground_window: int | None = None
 
-        # radial_restore_cursor_position 冻结本次打开前的物理光标坐标，确认或取消后原样恢复。
+        # 打开瞬间只保存一次；切换任务、重复 F8、编辑均不能改写 Esc 恢复点。
         self.radial_restore_cursor_position: tuple[int, int] | None = None
 
         # ------------------------------- 初始化意图编辑与渲染缓存 -------------------------------
@@ -1020,7 +963,10 @@ class LiveRecordingOverlay:
 
         # ------------------------------- 注册全局标注热键 -------------------------------
 
-        self._replace_global_hotkey(self.annotation_hotkey)
+        if self._focus_path is None:
+            self._replace_global_hotkey(self.annotation_hotkey)
+        else:
+            self._sync_capture_controls()
 
         # ------------------------------- 启动实时刷新 -------------------------------
 
@@ -1051,13 +997,7 @@ class LiveRecordingOverlay:
 
         # ------------------------------- 注销全局热键 -------------------------------
 
-        if self.global_hotkey is not None:
-            try:
-                self.global_hotkey.close()
-            except Exception:
-                # 工作台关闭流程仍会回收进程；热键线程错误不能阻止 Tk 资源释放。
-                pass
-            self.global_hotkey = None
+        self._release_hotkey()
 
         # ------------------------------- 销毁全部 Toplevel -------------------------------
 
@@ -1089,6 +1029,10 @@ class LiveRecordingOverlay:
     def _send_lifecycle_command(self, command: str) -> None:
         """发布一个不携带业务数据的录制生命周期命令。"""
 
+        if self.closed or self.finishing:
+            return
+        if command == "resume" and self._focus_state != "manual_paused":
+            return
         # RoundedButton 的 command 协议返回 None；控制文件是否写入由 send_command 自行报告状态。
         self.send_command(str(command), None)
 
@@ -1098,7 +1042,7 @@ class LiveRecordingOverlay:
         # ------------------------------- 创建并定位窗口 -------------------------------
 
         # window 是无标题、置顶的顶部浮层；生产模式下会尝试从录制截图中排除。
-        window = self._create_overlay_window(background="#FFFFFF")
+        window = self._create_overlay_window(background=_NIGHT)
 
         # top_x/top_y 使用虚拟桌面物理像素坐标，width/height 来自启动时固定计算的 Overlay 布局。
         top_x, top_y, top_width, top_height = self._top_bar_geometry()
@@ -1111,7 +1055,7 @@ class LiveRecordingOverlay:
             # window 是工具条 Frame 的直接父窗口。
             window,
             # 白色背景与左右侧栏保持同一明亮视觉体系。
-            background="#FFFFFF",
+            background=_NIGHT,
             # 横向内边距防止首尾控件紧贴浮层边缘。
             padx=14,
             # 纵向内边距让 34px 按钮在固定工具条高度中居中。
@@ -1130,9 +1074,9 @@ class LiveRecordingOverlay:
             # 使用实心字符避免额外图片资源和缩放失真。
             text="●",
             # 红色前景表示当前正在录制。
-            foreground="#E53935",
+            foreground="#FF929B",
             # 背景与工具条一致，避免原生 Label 出现色块。
-            background="#FFFFFF",
+            background=_NIGHT,
             # 较大粗体保证圆点在高 DPI 显示器上仍清晰。
             font=("Microsoft YaHei UI", 15, "bold"),
         )
@@ -1147,15 +1091,17 @@ class LiveRecordingOverlay:
             # 固定文本只表示运行中的录制生命周期。
             text="录制中",
             # 使用略深红色提高白底文字对比度。
-            foreground="#D92727",
+            foreground="#FF929B",
             # 背景继承工具条视觉颜色。
-            background="#FFFFFF",
+            background=_NIGHT,
             # 11 号粗体与按钮文字形成清晰层级。
             font=("Microsoft YaHei UI", 11, "bold"),
         )
 
         # 左侧留 3px 与圆点分隔，右侧留 8px 接续计时。
         recording_state_label.pack(side="left", padx=(3, 8))
+        self._stage_dot = recording_dot_label
+        self._stage_text = recording_state_label
 
         # elapsed_label 后续由实时刷新循环更新，显示不会因没有输入 Step 而停止。
         self.elapsed_label = tk.Label(
@@ -1163,12 +1109,12 @@ class LiveRecordingOverlay:
             toolbar,
             # 首次刷新前使用零时长占位，避免工具条宽度变化。
             text="00:00",
-            # 时长沿用录制状态红色。
-            foreground="#D92727",
+            # 时长沿用录制状态深色。
+            foreground=SURFACE,
             # 白色背景消除原生控件边界。
-            background="#FFFFFF",
+            background=_NIGHT,
             # 字体与状态文字一致；固定 width 会稳定按钮的起始位置。
-            font=("Microsoft YaHei UI", 11, "bold"),
+            font=("Consolas", 12, "bold"),
             # width=8 同时容纳 MM:SS 与长录制使用的 HH:MM:SS。
             width=8,
             # 文本左对齐，位数变化时不会在状态组中左右跳动。
@@ -1220,6 +1166,9 @@ class LiveRecordingOverlay:
 
         # 结束按钮与前两个命令保持一致间距。
         self.finish_button.pack(side="left", padx=4)
+        self.finish_button.configure(background="#7BE4D1", activebackground="#A7F2E5",
+                                     foreground=_NIGHT, activeforeground=_NIGHT,
+                                     highlightbackground="#7BE4D1")
 
         # ------------------------------- 捕获状态 -------------------------------
 
@@ -1230,15 +1179,12 @@ class LiveRecordingOverlay:
             # 初始文本使用实际物理像素捕获尺寸。
             text=f"捕获中  {self.capture_width}x{self.capture_height}",
             # 深灰文字弱于红色录制状态，但保持足够对比度。
-            foreground="#263238",
+            foreground=_ICE,
             # 背景与工具条统一。
-            background="#FFFFFF",
+            background=_NIGHT,
             # 10 号常规字重用于次级状态信息。
             font=("Microsoft YaHei UI", 10),
         )
-
-        # 左侧 18px 将状态与结束按钮分组，右侧保留最低呼吸空间。
-        self.status_label.pack(side="left", padx=(18, 8))
 
         # ------------------------------- 快捷标注入口 -------------------------------
 
@@ -1254,6 +1200,7 @@ class LiveRecordingOverlay:
 
         # side="right" 固定设置按钮靠右，左侧留 4px 与标注入口分隔。
         settings_button.pack(side="right", padx=(4, 0))
+        self._settings_button = settings_button
 
         # hotkey_button 既显示当前功能键，也允许鼠标直接打开任务标注圆盘。
         self.hotkey_button = self._toolbar_button(
@@ -1267,6 +1214,9 @@ class LiveRecordingOverlay:
 
         # 从右侧 pack 时，该按钮会自然排列在设置按钮左边。
         self.hotkey_button.pack(side="right", padx=4)
+        # Let the status text yield space before any controls are clipped.
+        self.status_label.pack(side="left", fill="x", expand=True, padx=(14, 8))
+        self.status_label.configure(anchor="w")
 
         # 所有控件创建和布局成功后再发布窗口引用，避免外部观察到半初始化工具条。
         self.top_window = window
@@ -1276,13 +1226,13 @@ class LiveRecordingOverlay:
 
         # ------------------------------- 创建并定位左侧栏 -------------------------------
 
-        window = self._create_overlay_window(background="#FFFFFF")
+        window = self._create_overlay_window(background=SURFACE)
         panel_x, panel_y, panel_width, panel_height = self._quick_panel_geometry()
         window.geometry(f"{panel_width}x{panel_height}{panel_x:+d}{panel_y:+d}")
 
         panel = tk.Frame(
             window,
-            background="#FFFFFF",
+            background=SURFACE,
             padx=16,
             pady=16,
         )
@@ -1290,16 +1240,10 @@ class LiveRecordingOverlay:
 
         # ------------------------------- 构造标题与快捷键提示 -------------------------------
 
-        header = tk.Frame(panel, background="#FFFFFF")
+        header = tk.Frame(panel, background=SURFACE)
         header.pack(fill="x", pady=(0, 12))
 
-        tk.Label(
-            header,
-            text="快捷意图",
-            foreground="#111827",
-            background="#FFFFFF",
-            font=("Microsoft YaHei UI", 12, "bold"),
-        ).pack(side="left")
+        set_panel_heading(header, "快捷任务", "review", size=11).pack(side="left")
 
         self._link_button(
             header,
@@ -1310,15 +1254,15 @@ class LiveRecordingOverlay:
         self.quick_hotkey_label = tk.Label(
             header,
             text=self.annotation_hotkey,
-            foreground="#64748B",
-            background="#FFFFFF",
+            foreground=_VIOLET, padx=6, pady=2,
+            background="#F0EAFD",
             font=("Microsoft YaHei UI", 9),
         )
         self.quick_hotkey_label.pack(side="right")
 
         # ------------------------------- 构造四个快捷意图槽 -------------------------------
 
-        rows = tk.Frame(panel, background="#FFFFFF")
+        rows = tk.Frame(panel, background=SURFACE)
         rows.pack(fill="x")
 
         for index in range(LIVE_INTENT_PRESET_COUNT):
@@ -1341,8 +1285,8 @@ class LiveRecordingOverlay:
         editor = RoundedPanel(
             panel,
             height=122,
-            fill="#F4F8FF",
-            border="#A9C9F2",
+            fill=_MINT,
+            border="#9BDED3",
             radius=8,
             padding=11,
         )
@@ -1352,9 +1296,9 @@ class LiveRecordingOverlay:
 
         editor_title = tk.Label(
             editor_content,
-            text="编辑快捷意图",
-            foreground="#526078",
-            background="#F4F8FF",
+            text="编辑快捷任务",
+            foreground=TEXT,
+            background=_MINT,
             font=("Microsoft YaHei UI", 9),
             anchor="w",
         )
@@ -1363,12 +1307,12 @@ class LiveRecordingOverlay:
         editor_entry = tk.Entry(
             editor_content,
             font=("Microsoft YaHei UI", 10),
-            relief="solid",
-            borderwidth=1,
+            relief="flat", highlightthickness=1, highlightbackground="#A5D8D3", highlightcolor=_LAGOON,
+            borderwidth=0,
         )
         editor_entry.pack(fill="x", pady=(7, 8), ipady=4)
 
-        editor_actions = tk.Frame(editor_content, background="#F4F8FF")
+        editor_actions = tk.Frame(editor_content, background=_MINT)
         editor_actions.pack(fill="x")
 
         self._compact_button(
@@ -1404,22 +1348,16 @@ class LiveRecordingOverlay:
 
         # ------------------------------- 创建并定位窗口 -------------------------------
 
-        window = self._create_overlay_window(background="#F8FAFD")
+        window = self._create_overlay_window(background=SUBTLE)
         history_x, history_y, history_width, history_height = (
             self._history_panel_geometry()
         )
         window.geometry(f"{history_width}x{history_height}{history_x:+d}{history_y:+d}")
 
         # header 固定在列表上方，不随任务数量滚动。
-        header = tk.Frame(window, background="#F8FAFD", padx=14, pady=12)
+        header = tk.Frame(window, background=SUBTLE, padx=14, pady=12)
         header.pack(fill="x")
-        tk.Label(
-            header,
-            text="任务段历史",
-            foreground="#111827",
-            background="#F8FAFD",
-            font=("Microsoft YaHei UI", 12, "bold"),
-        ).pack(side="left")
+        set_panel_heading(header, "任务段历史", "layers", size=11).pack(side="left")
 
         self._link_button(
             header,
@@ -1429,12 +1367,12 @@ class LiveRecordingOverlay:
 
         # ------------------------------- 创建可滚动卡片容器 -------------------------------
 
-        shell = tk.Frame(window, background="#F8FAFD")
+        shell = tk.Frame(window, background=SUBTLE)
         shell.pack(fill="both", expand=True, padx=(10, 4), pady=(0, 10))
 
         canvas = tk.Canvas(
             shell,
-            background="#F8FAFD",
+            background=SUBTLE,
             highlightthickness=0,
             borderwidth=0,
         )
@@ -1452,7 +1390,7 @@ class LiveRecordingOverlay:
         canvas.configure(yscrollcommand=update_scrollbar)
         canvas.pack(side="left", fill="both", expand=True)
 
-        content = tk.Frame(canvas, background="#F8FAFD")
+        content = tk.Frame(canvas, background=SUBTLE)
         content_window_id = canvas.create_window(
             (0, 0),
             window=content,
@@ -1493,7 +1431,7 @@ class LiveRecordingOverlay:
 
         # ------------------------------- 创建并定位窗口 -------------------------------
 
-        window = self._create_overlay_window(background="#FFFFFF")
+        window = self._create_overlay_window(background=SURFACE)
         timeline_x, timeline_y, timeline_width, timeline_height = (
             self._timeline_panel_geometry()
         )
@@ -1505,8 +1443,8 @@ class LiveRecordingOverlay:
 
         summary = tk.Frame(
             window,
-            background="#FFFFFF",
-            width=118,
+            background=_NIGHT,
+            width=128,
             padx=14,
             pady=10,
         )
@@ -1516,9 +1454,9 @@ class LiveRecordingOverlay:
         self.timeline_clock_label = tk.Label(
             summary,
             text="00:00.000",
-            foreground="#2878D4",
-            background="#FFFFFF",
-            font=("Microsoft YaHei UI", 11, "bold"),
+            foreground="#89EBDB",
+            background=_NIGHT,
+            font=("Consolas", 11, "bold"),
             anchor="w",
         )
         self.timeline_clock_label.pack(fill="x")
@@ -1526,8 +1464,8 @@ class LiveRecordingOverlay:
         self.timeline_total_label = tk.Label(
             summary,
             text="总时长 00:00",
-            foreground="#6B7280",
-            background="#FFFFFF",
+            foreground=_ICE,
+            background=_NIGHT,
             font=("Microsoft YaHei UI", 8),
             anchor="w",
         )
@@ -1543,7 +1481,7 @@ class LiveRecordingOverlay:
 
         canvas = tk.Canvas(
             window,
-            background="#FFFFFF",
+            background=SURFACE,
             highlightthickness=0,
             borderwidth=0,
             height=max(1, timeline_height),
@@ -1560,6 +1498,11 @@ class LiveRecordingOverlay:
             ),
         )
 
+        # Bind once for the life of the overlay. Every redraw replaces the
+        # markers; rebinding per item would retain fresh Tcl commands each tick.
+        canvas.tag_bind("task_boundary", "<ButtonPress-1>", self._press_timeline_marker)
+        canvas.bind("<B1-Motion>", self._drag_timeline_boundary)
+        canvas.bind("<ButtonRelease-1>", self._finish_timeline_boundary_drag)
         self.timeline_canvas = canvas
         self.timeline_window = window
 
@@ -1569,6 +1512,10 @@ class LiveRecordingOverlay:
         """创建无标题置顶工具窗，并按启动参数决定是否从屏幕捕获中排除。"""
 
         window = tk.Toplevel(self.root)
+        self._configure_overlay_window(window, background=background)
+        return window
+
+    def _configure_overlay_window(self, window: tk.Toplevel, *, background: str) -> None:
         window.overrideredirect(True)
         window.configure(background=background)
         window.attributes("-topmost", True)
@@ -1579,8 +1526,6 @@ class LiveRecordingOverlay:
             window
         ):
             self.windows_capture_excluded = False
-
-        return window
 
     def _top_bar_geometry(self) -> tuple[int, int, int, int]:
         """返回启动时一次性计算的顶部工具条矩形。"""
@@ -1621,11 +1566,11 @@ class LiveRecordingOverlay:
         )
         button.configure(
             state=state,
-            background="#FFFFFF",
-            activebackground="#EDF5FF",
-            foreground="#111827",
-            activeforeground="#1D4ED8",
-            highlightbackground="#C8D7EA",
+            background="#323A68",
+            activebackground="#475287",
+            foreground=SURFACE,
+            activeforeground=_ICE,
+            highlightbackground="#515D95",
             width=max(76, len(text) * 14 + 30),
             height=34,
         )
@@ -1648,11 +1593,11 @@ class LiveRecordingOverlay:
             primary=primary,
         )
         button.configure(
-            background="#2878D4" if primary else "#FFFFFF",
-            activebackground="#1F69BE" if primary else "#EEF4FF",
-            foreground="#FFFFFF" if primary else "#475569",
-            activeforeground="#FFFFFF" if primary else "#334155",
-            highlightbackground="#2878D4" if primary else "#C8D7EA",
+            background=ACCENT if primary else SURFACE,
+            activebackground=ACCENT_HOVER if primary else TINT,
+            foreground=SURFACE if primary else TEXT,
+            activeforeground=SURFACE if primary else TEXT,
+            highlightbackground=ACCENT if primary else BORDER,
             width=max(60, len(text) * 13 + 24),
             height=30,
         )
@@ -1677,9 +1622,9 @@ class LiveRecordingOverlay:
         )
         button.configure(
             background=parent_background,
-            activebackground="#EDF5FF",
-            foreground="#2563EB",
-            activeforeground="#1D4ED8",
+            activebackground=TINT,
+            foreground=ACCENT,
+            activeforeground=ACCENT_HOVER,
             highlightbackground=parent_background,
             width=max(50, len(text) * 13 + 18),
             height=26,
@@ -1723,10 +1668,8 @@ class LiveRecordingOverlay:
     def _edit_first_quick_preset(self) -> None:
         """从第一个空槽开始编辑；四槽均有值时默认编辑第一项。"""
 
-        presets = self._current_intent_presets()
-        edit_index = min(len(presets), LIVE_INTENT_PRESET_COUNT - 1)
-        if len(presets) >= LIVE_INTENT_PRESET_COUNT:
-            edit_index = 0
+        values = normalize_task_presets(self._current_intent_presets())
+        edit_index = next((i for i, item in enumerate(values) if not item), 0)
         self._start_quick_preset_edit(edit_index)
 
     def _start_quick_preset_edit(self, preset_index: int) -> None:
@@ -1745,7 +1688,7 @@ class LiveRecordingOverlay:
         presets = self._current_intent_presets()
         value = presets[index] if index < len(presets) else ""
         self.quick_edit_index = index
-        title.configure(text=f"编辑快捷意图 {index + 1}")
+        title.configure(text=f"编辑快捷任务 {index + 1}")
         entry.delete(0, "end")
         entry.insert(0, value)
 
@@ -1763,7 +1706,7 @@ class LiveRecordingOverlay:
             self.quick_editor_frame.pack_forget()
 
     def _save_quick_preset_edit(self) -> None:
-        """保存一个快捷槽；清空文本等同删除该项并向前收紧列表。"""
+        """清空只影响当前槽位，不改变其余数字快捷键。"""
 
         index = self.quick_edit_index
         entry = self.quick_editor_entry
@@ -1776,7 +1719,7 @@ class LiveRecordingOverlay:
         if not self._publish_intent_presets(values):
             return
         self._cancel_quick_preset_edit()
-        self.set_status("快捷意图修改已发送")
+        self.set_status("快捷任务修改已发送")
 
     def _activate_quick_preset(self, preset_index: int) -> None:
         """点击有内容的快捷槽时切换任务，点击空槽时直接进入编辑。"""
@@ -1796,18 +1739,19 @@ class LiveRecordingOverlay:
         """记录快捷意图拖动源；空槽不会进入排序状态。"""
 
         index = int(preset_index)
-        if not 0 <= index < len(self._current_intent_presets()):
+        values = self._current_intent_presets()
+        if not 0 <= index < len(values) or not values[index]:
             self.quick_drag_index = None
             return
         self.quick_drag_index = index
-        self.set_status("拖到其它快捷意图位置后释放可调整顺序")
+        self.set_status("拖到另一个槽位后松开，即可交换位置")
 
     def _finish_quick_preset_drag(self, event: tk.Event) -> None:
         """按释放位置重排快捷意图，并通过录制子进程原子保存。"""
 
         source_index = self.quick_drag_index
         self.quick_drag_index = None
-        values = list(self._current_intent_presets())
+        values = list(normalize_task_presets(self._current_intent_presets()))
         if source_index is None or not 0 <= source_index < len(values):
             return
 
@@ -1824,28 +1768,22 @@ class LiveRecordingOverlay:
         )
         target_index = min(target_index, len(values) - 1)
         if target_index == source_index:
-            self.set_status("快捷意图顺序未改变")
+            self.set_status("快捷任务顺序未改变")
             return
 
-        moved = values.pop(source_index)
-        values.insert(target_index, moved)
+        values[source_index], values[target_index] = values[target_index], values[source_index]
         if not self._publish_intent_presets(values):
             return
-        self.set_status("快捷意图顺序修改已发送")
+        self.set_status("快捷任务顺序修改已发送")
 
     def _publish_intent_presets(self, values: list[str]) -> bool:
         """规范并发布最多四个去重快捷意图，成功后才进行乐观显示。"""
 
-        normalized: list[str] = []
-        seen: set[str] = set()
-        for raw_value in values:
-            value = str(raw_value).strip()
-            if not value or value in seen:
-                continue
-            seen.add(value)
-            normalized.append(value)
-            if len(normalized) >= LIVE_INTENT_PRESET_COUNT:
-                break
+        cleaned = [v.strip() for v in values]
+        normalized = normalize_task_presets(cleaned)
+        if any(v and normalized[i] != v for i, v in enumerate(cleaned)):
+            self.set_status("该任务已在其他快捷槽中")
+            return False
 
         if not self.send_command(
             "set_intent_presets",
@@ -1858,6 +1796,74 @@ class LiveRecordingOverlay:
         return True
 
     # ------------------------------- 实时数据刷新 -------------------------------
+
+    def _refresh_focus(self) -> None:
+        """Read one atomic worker snapshot on the existing overlay refresh timer."""
+        path = getattr(self, "_focus_path", None)
+        if path is None or self.closed or self.finishing:
+            return
+        try:
+            with path.open("rb") as stream:
+                data = json.loads(stream.read(4096))
+        except (OSError, ValueError):
+            return  # worker starting, atomically replacing or cleaning up the file
+        if not isinstance(data, dict) or data.get("generation") != self._focus_generation:
+            return
+        state = data.get("state")
+        if state not in _FOCUS_STATES:
+            return
+        if state == "closed":
+            self._focus_state = state
+            self.set_finishing()
+            if self.radial_window is not None:
+                self.radial_restore_foreground_window = None
+                self.radial_restore_cursor_position = None
+                self._close_radial()
+            return
+        if self.radial_window is not None:
+            # Its modal HWND is not a switch to another game. Wheel clock
+            # boundaries remain authoritative until Esc releases the grab.
+            return
+        if self._pending_manual is not None:
+            if (state == "manual_paused") != self._pending_manual:
+                return  # an earlier worker report must not undo a queued pause/resume
+            self._pending_manual = None
+        target = data.get("target")
+        if isinstance(target, str) and target.strip():
+            self._target_name = target.strip()
+        reason = data.get("reason")
+        self._focus_reason = reason if isinstance(reason, str) else ""
+        if state != self._focus_state:
+            if state == "recording":
+                self._has_recorded = True
+                self._auto_resumed_until = (time.monotonic() + 2.0
+                                            if self._focus_state == "auto_paused" else 0.0)
+            elif state == "auto_paused":
+                self._has_recorded = True
+            self._focus_state = state
+            self._sync_capture_controls()
+        elif state == "manual_paused":
+            self._sync_focus_hotkey()
+
+    def _focus_caption(self) -> str:
+        target = (self._target_name or "目标窗口")[:16]
+        if self._focus_state == "waiting":
+            if self._pending_manual is False:
+                return "恢复中 · 等待目标窗口"
+            return f"请切回 {target}"
+        if self._focus_state == "auto_paused":
+            why = {"background": "已切出", "minimized": "已最小化"}.get(self._focus_reason, "目标不可见")
+            return f"{why} · 切回自动恢复"
+        if self._focus_state == "manual_paused":
+            return "点击「继续」后再切回窗口" if self._record_target else "点击「继续」恢复录制"
+        if self._focus_state == "closed":
+            return "目标已关闭 · 正在保存…" if self._has_recorded else "目标已关闭 · 结束等待"
+        if self._fixed_region:
+            return "固定区域 · 不会自动暂停"
+        if self._record_target:
+            prefix = "已自动恢复" if time.monotonic() < self._auto_resumed_until else "捕获中"
+            return f"{prefix} · {target}"
+        return f"捕获中  {self.capture_width}x{self.capture_height}"
 
     def _refresh(self) -> None:
         """增量读取录制数据并刷新当前可见的历史和时间轴。"""
@@ -1873,6 +1879,7 @@ class LiveRecordingOverlay:
         # ------------------------------- 读取一致快照 -------------------------------
 
         try:
+            self._refresh_focus()
             snapshot = self.reader.refresh()
             if snapshot is not None:
                 # snapshot 只在完整 JSONL 行和完整 session.json 上构造。
@@ -1884,6 +1891,7 @@ class LiveRecordingOverlay:
 
                 # 左侧栏同时反映常用意图和当前活动任务高亮。
                 self._render_quick_panel()
+                self._sync_radial_actions()
 
                 # 任务段元数据或 Step 数变化时重新构造右侧卡片。
                 self._render_history(snapshot)
@@ -1897,14 +1905,23 @@ class LiveRecordingOverlay:
                 self.elapsed_label.configure(text=format_live_duration(live_end_ms))
 
             # 成功刷新后恢复普通状态；捕获排除失败提示保持更高优先级。
-            if not self.show_in_screenshots and not self.windows_capture_excluded:
+            if self.finishing:
+                self.set_status(self._finishing_caption())
+            elif self._wheel_clock_error:
+                self.set_status(self._wheel_clock_error)
+            elif self._wheel_started_ns is not None:
+                if time.monotonic() >= getattr(self, "_wheel_notice_until", 0):
+                    self.set_status("计时已冻结 · Esc 返回游戏")
+            elif self._focus_state in ("waiting", "auto_paused", "manual_paused"):
+                self.set_status(self._focus_caption())
+            elif not self.show_in_screenshots and not self.windows_capture_excluded:
                 self.set_status("窗口排除未确认，请勿让标注面板遮挡录制区域")
             elif self.hotkey_registration_error:
                 self.set_status(self.hotkey_registration_error)
-            elif self.paused:
-                self.set_status("录制已暂停，可继续编辑任务段")
+            elif time.monotonic() < getattr(self, "_wheel_notice_until", 0):
+                pass
             else:
-                self.set_status(f"捕获中  {self.capture_width}x{self.capture_height}")
+                self.set_status(self._focus_caption())
         except Exception as exc:
             # 实时面板读取失败不能直接销毁正在录制的数据进程，顶部保留可诊断错误。
             self.set_status(f"实时标注刷新失败：{exc}")
@@ -1924,9 +1941,12 @@ class LiveRecordingOverlay:
 
         # perf_counter 不受系统时间校准影响；显式参数便于同一次状态切换只采样一个时刻。
         sampled_perf = time.perf_counter() if now_perf is None else float(now_perf)
+        if getattr(self, "_wheel_started_ns", None) is not None:
+            # 和录制子进程使用同一边界；不依赖重绘、轮询或 IPC 处理延迟。
+            sampled_perf = self._wheel_started_ns / 1_000_000_000
 
         # 暂停期间不叠加墙钟时间，显示值保持在用户点击暂停时看到的位置。
-        if self.paused:
+        if self.paused or getattr(self, "finishing", False):
             visible_end_ms = int(self.visible_clock_base_ms)
 
         # 运行期间从最近一次启动或恢复的 anchor 向前推进，即使没有键鼠事件也继续计时。
@@ -1956,10 +1976,19 @@ class LiveRecordingOverlay:
     def set_paused(self, paused: bool) -> None:
         """同步生命周期按钮和实时计时冻结状态。"""
 
+        if getattr(self, "finishing", False):
+            return
+        if getattr(self, "_focus_path", None):
+            self._pending_manual = paused
+            self._focus_state = "manual_paused" if paused else "waiting"
+        else:
+            self._focus_state = "manual_paused" if paused else "recording"
+        self._sync_capture_controls()
+
+    def _sync_capture_controls(self) -> None:
         # ------------------------------- 切换可见时钟状态 -------------------------------
 
-        # next_paused 由已经成功发布的 pause/resume 命令驱动。
-        next_paused = bool(paused)
+        next_paused = self._focus_state != "recording"
 
         # 状态真正变化时，先按旧状态结算当前显示值，再以同一时刻建立新 anchor。
         if next_paused != self.paused:
@@ -1972,21 +2001,87 @@ class LiveRecordingOverlay:
 
         # ------------------------------- 同步生命周期按钮 -------------------------------
 
+        manual = self._focus_state == "manual_paused"
         if self.pause_button is not None:
-            self.pause_button.configure(state="disabled" if self.paused else "normal")
+            self.pause_button.configure(state="disabled" if manual else "normal",
+                                        text="手动暂停" if next_paused and not manual else "暂停")
 
         if self.resume_button is not None:
-            self.resume_button.configure(state="normal" if self.paused else "disabled")
+            self.resume_button.configure(state="normal" if manual else "disabled")
+        if getattr(self, "_focus_path", None):
+            self._sync_focus_hotkey()
+        self._paint_clock_stage()
+
+    def _target_in_front(self) -> bool:
+        hwnd, pid = self._record_target
+        foreground = windows_foreground_window()
+        return (windows_window_process_id(hwnd) == pid
+                and (foreground == hwnd or windows_window_process_id(foreground) == os.getpid()))
+
+    def _sync_focus_hotkey(self) -> None:
+        # Hand F8 back to other applications while the target is away.
+        active = (self._focus_state == "recording" or
+                  (self._focus_state == "manual_paused" and self._has_recorded and self._target_in_front()))
+        if self._annotation_available == active:
+            return
+        self._annotation_available = active
+        for button in (self.hotkey_button, getattr(self, "_settings_button", None)):
+            if button is not None:
+                button.configure(state="normal" if active else "disabled")
+        if not active:
+            self._release_hotkey()
+        elif active and self.global_hotkey is None:
+            self._replace_global_hotkey(self.annotation_hotkey)
+
+    def _release_hotkey(self):
+        hotkey = getattr(self, "global_hotkey", None)
+        if hotkey is None:
+            return
+        self.global_hotkey = None
+        try:
+            hotkey.close()
+        except Exception as exc:
+            self.hotkey_registration_error = f"释放快捷键失败：{exc}"
+
+    def _paint_clock_stage(self) -> None:
+        if getattr(self, "_focus_state", "") == "waiting":
+            self._paint_recording_stage("等待中", "#BCC9FF")
+        elif getattr(self, "_focus_state", "") == "auto_paused":
+            self._paint_recording_stage("自动暂停", "#FFD48A")
+        elif self.paused:
+            self._paint_recording_stage("手动暂停", "#FFD48A")
+        elif getattr(self, "_wheel_started_ns", None) is not None:
+            self._paint_recording_stage("标注中", "#8DEEDA")
+        else:
+            self._paint_recording_stage("录制中", "#FF929B")
+
+    def _paint_recording_stage(self, text: str, color: str) -> None:
+        if getattr(self, "_stage_text", None) is not None:
+            self._stage_text.configure(text=text, foreground=color)
+        if getattr(self, "_stage_dot", None) is not None:
+            self._stage_dot.configure(foreground=color)
+
+    def _finishing_caption(self) -> str:
+        return self._focus_caption() if getattr(self, "_focus_state", "") == "closed" else "正在保存录制…"
 
     def set_finishing(self) -> None:
         """在 finish 命令发布后冻结全部生命周期按钮。"""
 
         # 子进程仍需排空 PNG/JSONL，窗口保留到 waiter 确认进程退出。
-        self.set_status("正在保存录制…")
+        # Stop counting time spent flushing. A final committed frame may still
+        # advance the display through _live_end_ms's persisted lower bound.
+        self.visible_clock_base_ms = self._live_end_ms()
+        self.finishing = True
+        self._release_hotkey()
+        self.set_status(self._finishing_caption())
+        waiting = getattr(self, "_focus_path", None) and not self._has_recorded
+        self._paint_recording_stage("结束中" if waiting else "保存中", "#8DEEDA")
         for button in (
             self.pause_button,
             self.resume_button,
             self.finish_button,
+            getattr(self, "hotkey_button", None),
+            getattr(self, "_settings_button", None),
         ):
             if button is not None:
                 button.configure(state="disabled")
@@ -2041,8 +2136,8 @@ class LiveRecordingOverlay:
             tk.Label(
                 content,
                 text=f"按 {self.annotation_hotkey} 开始第一个任务段",
-                foreground="#6B7280",
-                background="#F8FAFD",
+                foreground=MUTED,
+                background=SUBTLE,
                 font=("Microsoft YaHei UI", 10),
                 justify="center",
                 pady=28,
@@ -2091,9 +2186,9 @@ class LiveRecordingOverlay:
         # ------------------------------- 构造圆角卡片外观 -------------------------------
 
         # 活动段使用淡蓝底，未命名段使用淡橙底，其余历史段保持白色。
-        card_fill = "#F2F7FF" if is_active else "#FFF9EF" if is_unlabeled else "#FFFFFF"
+        card_fill = _MINT if is_active else "#FFF3EB" if is_unlabeled else SURFACE
         card_border = (
-            "#78AEEE" if is_active else "#F4B654" if is_unlabeled else "#D5DFEB"
+            "#81D9CB" if is_active else "#F1BB8A" if is_unlabeled else BORDER
         )
         card = RoundedPanel(
             parent,
@@ -2120,7 +2215,7 @@ class LiveRecordingOverlay:
             width=44,
             height=38,
             background="#E9EEF5",
-            foreground="#64748B",
+            foreground=MUTED,
             compound="center",
         )
         thumbnail_label.pack(side="left", padx=(7, 8))
@@ -2154,7 +2249,7 @@ class LiveRecordingOverlay:
         else:
             title = segment.user_instruction.strip() or "未填写意图"
             title_color = (
-                "#D97706" if is_unlabeled else "#1D4ED8" if is_active else "#111827"
+                "#A9551B" if is_unlabeled else _LAGOON if is_active else INK
             )
             title_label = tk.Label(
                 body,
@@ -2178,7 +2273,7 @@ class LiveRecordingOverlay:
         tk.Label(
             body,
             text=duration_text,
-            foreground="#6B7280",
+            foreground=MUTED,
             background=card_fill,
             font=("Microsoft YaHei UI", 9),
             anchor="w",
@@ -2413,8 +2508,8 @@ class LiveRecordingOverlay:
             track_y_top,
             track_right,
             track_y_bottom,
-            fill="#F1F5F9",
-            outline="#D8E0EA",
+            fill="#E9ECFB",
+            outline="#D7DEEF",
         )
 
         # ------------------------------- 绘制真实任务段 -------------------------------
@@ -2442,7 +2537,7 @@ class LiveRecordingOverlay:
             end_x = max(start_x + 2, self._timeline_x(end_ms))
             segment_width = end_x - start_x
             color = self._segment_color(segment, segment_index)
-            fill = "#F59E0B" if not segment.user_instruction.strip() else color
+            fill = "#E57B56" if not segment.user_instruction.strip() else color
 
             # 任务段以独立细色条呈现在主轨道下方，避免重新堆成播放控件式粗进度条。
             canvas.create_rectangle(
@@ -2475,9 +2570,9 @@ class LiveRecordingOverlay:
                     start_x + 3,
                     67,
                     text=timeline_label,
-                    fill="#D97706"
+                    fill="#A9551B"
                     if not segment.user_instruction.strip()
-                    else "#526078",
+                    else TEXT,
                     font=("Microsoft YaHei UI", 8),
                     anchor="nw",
                 )
@@ -2506,7 +2601,7 @@ class LiveRecordingOverlay:
                 track_y_top + 2,
                 boundary_x,
                 track_y_bottom + 6,
-                fill="#E58A00",
+                fill="#C2613F",
                 width=1,
                 tags=(tag, "task_boundary"),
             )
@@ -2515,24 +2610,9 @@ class LiveRecordingOverlay:
                 track_y_top + 2,
                 boundary_x + 4,
                 track_y_top + 10,
-                fill="#F59E0B",
-                outline="#F59E0B",
+                fill="#E57B56",
+                outline="#E57B56",
                 tags=(tag, "task_boundary"),
-            )
-
-            # 每个 tag 绑定其左右任务 ID，拖动期间不会依赖易变化的 Canvas current item。
-            canvas.tag_bind(
-                tag,
-                "<ButtonPress-1>",
-                lambda event, left_id=left_task_id, right_id=right_task_id: (
-                    self._start_timeline_boundary_drag(event, left_id, right_id)
-                ),
-            )
-            canvas.tag_bind(tag, "<B1-Motion>", self._drag_timeline_boundary)
-            canvas.tag_bind(
-                tag,
-                "<ButtonRelease-1>",
-                self._finish_timeline_boundary_drag,
             )
 
         # ------------------------------- 绘制当前录制末端 -------------------------------
@@ -2543,7 +2623,7 @@ class LiveRecordingOverlay:
             20,
             live_x,
             79,
-            fill="#2878D4",
+            fill=_VIOLET,
             width=1,
         )
 
@@ -2553,7 +2633,7 @@ class LiveRecordingOverlay:
             live_x - 2 if live_label_at_right_edge else live_x,
             17,
             text=format_live_duration(live_end_ms),
-            fill="#2878D4",
+            fill=_VIOLET,
             font=("Microsoft YaHei UI", 8, "bold"),
             anchor="se" if live_label_at_right_edge else "s",
         )
@@ -2611,7 +2691,7 @@ class LiveRecordingOverlay:
                 x,
                 17,
                 text=format_live_duration(timestamp_ms),
-                fill="#64748B",
+                fill=MUTED,
                 font=("Microsoft YaHei UI", 8),
                 anchor=text_anchor,
             )
@@ -2671,6 +2751,14 @@ class LiveRecordingOverlay:
 
         return tuple(output)
 
+    def _press_timeline_marker(self, event: tk.Event) -> None:
+        # Resolve only on press; later redraws must not retarget an active drag.
+        for tag in event.widget.gettags("current"):
+            ids = self.timeline_boundary_payloads.get(tag)
+            if ids is not None:
+                self._start_timeline_boundary_drag(event, *ids)
+                break
+
     def _start_timeline_boundary_drag(
         self,
         event: tk.Event,
@@ -2714,7 +2802,7 @@ class LiveRecordingOverlay:
             10,
             guide_x,
             86,
-            fill="#0F172A",
+            fill=INK,
             width=2,
             dash=(4, 3),
         )
@@ -2842,46 +2930,15 @@ class LiveRecordingOverlay:
     # ------------------------------- 快捷标注圆盘 -------------------------------
 
     def _radial_action_items(self) -> tuple[RadialAction, ...]:
-        """按稳定顺序组合四个常用意图、即时输入、未命名和结束动作。"""
-
-        # ------------------------------- 读取固定四个常用意图 -------------------------------
-
-        presets = self._current_intent_presets()
-        has_active_task = bool(
-            self.snapshot is not None
-            and any(
-                segment.end_step is None or segment.status == "active"
-                for segment in self.snapshot.task_segments
-            )
-        )
-
-        def preset(index: int) -> RadialAction:
-            # 未配置的预设仍保留扇区，避免其它动作随会话内容改变位置。
-            if index >= len(presets):
-                return RadialAction(
-                    label=f"常用意图 {index + 1}",
-                    action="preset",
-                    enabled=False,
-                )
-            return RadialAction(
-                label=presets[index],
-                action="preset",
-                user_instruction=presets[index],
-            )
-
-        # 扇区 0 从正上方开始顺时针；后续三个业务动作保持固定位置，避免肌肉记忆失效。
+        presets = normalize_task_presets(self._current_intent_presets())
+        active = next((s for s in reversed(self.snapshot.task_segments)
+                       if s.end_step is None or s.status == "active"), None) if self.snapshot else None
         return (
-            preset(0),
-            preset(1),
-            preset(2),
-            preset(3),
-            RadialAction(label="立即\n编写意图", action="custom"),
-            RadialAction(label="新建\n未命名段", action="unlabeled"),
-            RadialAction(
-                label="结束\n当前段",
-                action="end",
-                enabled=has_active_task,
-            ),
+            *(RadialAction(text, "preset", text, active=bool(active and active.user_instruction.strip() == text))
+              if text else RadialAction("添加任务", "empty") for text in presets),
+            RadialAction("手写任务", "custom"),
+            RadialAction("未命名段", "unlabeled"),
+            RadialAction("结束本段", "end", enabled=active is not None),
         )
 
     def _remember_external_foreground_window(self) -> int | None:
@@ -2889,6 +2946,10 @@ class LiveRecordingOverlay:
 
         # ------------------------------- 查询当前前台窗口 -------------------------------
 
+        if getattr(self, "_record_target", None):
+            hwnd, pid = self._record_target
+            self.last_external_foreground_window = hwnd if windows_window_process_id(hwnd) == pid else None
+            return self.last_external_foreground_window
         foreground_window = windows_foreground_window()
         foreground_process_id = windows_window_process_id(foreground_window)
 
@@ -2902,221 +2963,257 @@ class LiveRecordingOverlay:
 
         return self.last_external_foreground_window
 
-    def _open_radial(self) -> None:
-        """由鼠标按钮或全局热键统一打开并聚焦模态标注圆盘。"""
+    @classmethod
+    def preview(cls, root, *, empty=False):
+        """The production wheel with a disposable in-memory task list, no recorder."""
+        width, height = root.winfo_screenwidth(), root.winfo_screenheight()
+        slots = () if empty else ("进入副本", "清理沿途怪物，拾取掉落的材料", "城镇补给", "整理背包")
+        def snapshot(text):
+            active = () if text is None else (LiveTaskSegment("demo", 0, None, text, "active", TASK_COLORS[0]),)
+            return LiveRecordingSnapshot((), (), active, slots, "")
+        def simulate(command, data):
+            if command == "task_switch":
+                value = data["user_instruction"]
+                demo.snapshot = snapshot(value)
+                demo._preview_text = f"试用中 · 当前任务：{value[:18] or '未命名段'}"
+            elif command == "task_end":
+                demo.snapshot = snapshot(None)
+                demo._preview_text = "已结束演示任务 · 不会停止录制"
+            elif command == "set_intent_presets":
+                demo._preview_text = "演示槽位已更新 · 关闭后不保存"
+            return True
+        demo = cls(root, session_dir=Path.cwd(),
+                   viewport=dict(left=0, top=0, width=width, height=height),
+                   annotation_hotkey="F8", replacing_existing_session=False,
+                   send_command=simulate, post_ui_callback=lambda callback: root.after_idle(callback),
+                   on_hotkey_changed=lambda _: None, show_in_screenshots=True)
+        demo.snapshot = snapshot(None if empty else slots[0])
+        demo._open_radial(preview=True)
+        return demo
 
-        # ------------------------------- 处理关闭状态与重复打开 -------------------------------
-
-        if self.closed:
+    def _open_radial(self, *, preview=False) -> None:
+        """Open once. F8 repeats refocus the same wheel; only Esc ends interaction."""
+        if self.closed or self.finishing:
             return
-
         if self.radial_window is not None:
-            # 再次按热键只把既有标注窗口搬到前台，不创建第二套圆盘状态。
             self.radial_window.lift()
-            self.radial_window.focus_force()
-            windows_activate_window(int(self.radial_window.winfo_id()))
+            (self.radial_intent_entry or self.radial_window).focus_force()
             return
+        if not preview and getattr(self, "_record_target", None):
+            # A hotkey can already be in the UI queue when focus changes.
+            self._refresh_focus()
+            if self.finishing or not self._annotation_available or not self._target_in_front():
+                return
 
-        # ------------------------------- 冻结外部交互状态 -------------------------------
-
-        try:
-            cursor_x, cursor_y = windows_cursor_position()
-        except OSError as exc:
-            self.set_status(f"无法读取标注圆盘位置：{exc}")
-            return
-
-        # 当前前台若已是顶部工具条，则使用刷新循环此前记住的游戏或目标应用 HWND。
-        self.radial_restore_foreground_window = (
-            self._remember_external_foreground_window()
-        )
-
-        # 无论使用鼠标还是热键，关闭标注窗口后都回到打开瞬间的同一物理光标位置。
-        self.radial_restore_cursor_position = (int(cursor_x), int(cursor_y))
-
-        # ------------------------------- 计算窗口位置 -------------------------------
-
-        diameter = 236
-        radial_left, radial_top, radial_width, radial_height = self.layout.radial_bounds
-        radius = diameter // 2
-
-        # 捕获区边缘空间不足时把圆盘整体内收，保证全部扇区都能接收点击。
-        center_x = (
-            radial_left + radial_width // 2
-            if radial_width < diameter
-            else max(
-                radial_left + radius,
-                min(int(cursor_x), radial_left + radial_width - radius),
-            )
-        )
-        center_y = (
-            radial_top + radial_height // 2
-            if radial_height < diameter
-            else max(
-                radial_top + radius,
-                min(int(cursor_y), radial_top + radial_height - radius),
-            )
-        )
-        window_x = center_x - radius
-        window_y = center_y - radius
-
-        # ------------------------------- 创建透明圆盘窗口 -------------------------------
-
-        transparent_color = "#010203"
-        window = self._create_overlay_window(background=transparent_color)
-        window.geometry(f"{diameter}x{diameter}{window_x:+d}{window_y:+d}")
-        try:
-            # Windows 把指定色键像素变透明，只保留扇区和中央确认区。
-            window.attributes("-transparentcolor", transparent_color)
-        except tk.TclError:
-            # 其它 Tk 后端不支持色键时保留方形透明底，不影响功能。
-            window.attributes("-alpha", 0.97)
-
-        canvas = tk.Canvas(
-            window,
-            width=diameter,
-            height=diameter,
-            background=transparent_color,
-            highlightthickness=0,
-            borderwidth=0,
-            cursor="crosshair",
-        )
-        canvas.pack(fill="both", expand=True)
-
-        # 圆盘中心使用窗口实际中心；靠近屏幕边缘时窗口整体内收，防止动作被裁掉。
-        center_canvas = (diameter // 2, diameter // 2)
-        center_screen = (
-            window_x + center_canvas[0],
-            window_y + center_canvas[1],
-        )
+        self._radial_preview = preview
+        screen = virtual_screen_bounds(self.root)
+        bounds = self.layout.radial_bounds
+        if preview:
+            point = (self.capture_left + self.capture_width//2, self.capture_top + self.capture_height//2)
+            if self.root.winfo_viewable():
+                point = (self.root.winfo_rootx() + self.root.winfo_width()//2,
+                         self.root.winfo_rooty() + self.root.winfo_height()//2)
+            self.radial_restore_foreground_window = None
+            self.radial_restore_cursor_position = None
+            window = tk.Toplevel(self.root)
+            window.title("GuiPilot · Wheel")
+            if self.root.winfo_viewable():
+                window.transient(self.root)
+            window.resizable(False, False)
+            window.configure(bg=_NIGHT)
+            self.radial_key = _NIGHT
+        else:
+            try:
+                point = windows_cursor_position()
+            except OSError as exc:
+                self.set_status(f"无法读取标注圆盘位置：{exc}")
+                return
+            self.radial_restore_foreground_window = self._remember_external_foreground_window()
+            self.radial_restore_cursor_position = point
+            self.radial_key = "#010203"
+            # Creating the HWND for SetWindowDisplayAffinity calls
+            # update_idletasks(). Never map it until wheel_open is enqueued.
+            window = tk.Toplevel(self.root)
+            window.withdraw()
         self.radial_window = window
-        self.radial_canvas = canvas
+        try:
+            window.bind("<KeyPress-Escape>", self._begin_wheel_exit)
+            window.bind("<KeyRelease-Escape>", lambda _: self._cancel_wheel())
+            if not preview and not self.paused and not self._set_wheel_clock(True):
+                self._close_radial()
+                return
+            if not preview:
+                self._configure_overlay_window(window, background=self.radial_key)
+            self._mount_radial(window, preview, point, bounds, screen)
+        except Exception:
+            # 任何绘图或激活失败都不能留下没有退出入口的冻结状态。
+            self._close_radial()
+            raise
+
+    def _mount_radial(self, window, preview, point, bounds, screen):
+        if not preview:
+            try:
+                window.attributes("-transparentcolor", self.radial_key)
+            except tk.TclError:
+                window.attributes("-alpha", .98)
+
+        window.protocol("WM_DELETE_WINDOW", self._close_radial if preview else lambda: None)
         self.radial_actions = self._radial_action_items()
-        self.radial_selected_index = None
-        self.radial_center_canvas = center_canvas
-        self.radial_center_screen = center_screen
-        self.radial_intent_entry = None
-        self.radial_intent_error_label = None
-
-        # ------------------------------- 绑定鼠标与键盘确认 -------------------------------
-
-        canvas.bind("<Motion>", self._on_radial_mouse_motion)
-        canvas.bind("<ButtonRelease-1>", self._on_radial_mouse_release)
-        window.bind("<Escape>", lambda _event: self._close_radial())
-        window.bind(
-            "<Up>",
-            lambda _event: self._move_radial_selection(-1),
-        )
-        window.bind(
-            "<Down>",
-            lambda _event: self._move_radial_selection(1),
-        )
-        window.bind(
-            "<Return>",
-            lambda _event: self._confirm_radial_selection(),
-        )
-        window.bind(
-            "<KP_Enter>",
-            lambda _event: self._confirm_radial_selection(),
-        )
-
-        self._draw_radial()
-
-        # ------------------------------- 发布模态前台状态 -------------------------------
-
-        # grab_set 把当前 Tk 进程内的点击限制到圆盘；其它应用由前台焦点切换自然停止接收按键。
-        window.grab_set()
+        if preview:
+            anchor = point
+        else:
+            # A toolbar can sit on the adjacent display. Anchor to the
+            # closest point inside the selected area, not the toolbar.
+            x, y, width, height = bounds
+            anchor = (max(x, min(x+width-1, point[0])), max(y, min(y+height-1, point[1])))
+        self._wheel_screen = next(
+            (rect for rect in desktop_monitor_rectangles(self.root)
+             if rect[0] <= anchor[0] < rect[2] and rect[1] <= anchor[1] < rect[3]), screen)
+        self._wheel_anchor = point
+        self._wheel_size = wheel_size(bounds, self._wheel_screen, float(window.tk.call("tk", "scaling")))
+        self._show_wheel()
+        window.bind("<Button-3>", self._secondary_wheel)
+        window.bind("<KeyPress>", self._wheel_key_down)
+        window.bind("<KeyRelease>", self._wheel_key_up)
+        if not preview:
+            window.deiconify()
         window.update_idletasks()
         window.lift()
+        window.grab_set()
+        if not preview:
+            windows_activate_window(int(window.winfo_id()))
         window.focus_force()
 
-        # Tk focus_force 后再显式激活 HWND，保证全局热键入口和鼠标入口具有完全相同的前台语义。
-        windows_activate_window(int(window.winfo_id()))
+    def _show_wheel(self):
+        window = self.radial_window
+        for child in window.winfo_children():
+            child.destroy()
+        self.radial_intent_entry = self.radial_intent_error_label = None
+        self.radial_selected_index = self._wheel_key = None
+        self._wheel_keyboard_selection = False
+        self._wheel_exiting = False
+        self._pressed_sector = -1
+        self.radial_actions = self._radial_action_items()
+        n = self._wheel_size
+        self._position_wheel(n+48 if self._radial_preview else n, n+132 if self._radial_preview else n)
+        window.configure(bg=self.radial_key)
+        if self._radial_preview:
+            tk.Label(window, text="任务圆盘  ·  试用", fg=SURFACE, bg=_NIGHT,
+                     font=("Microsoft YaHei UI", -18, "bold")).pack(pady=(14, 1))
+            self._preview_hint = tk.Label(window, text=getattr(self, "_preview_text", "演示数据，不会开始录制或写入会话"),
+                                          fg="#A7B3DB", bg=_NIGHT, font=("Microsoft YaHei UI", -13))
+            self._preview_hint.pack(pady=(0, 8))
+        canvas = tk.Canvas(window, width=n, height=n, background=self.radial_key,
+                           highlightthickness=0, borderwidth=0, cursor="hand2")
+        self.radial_canvas = canvas
+        canvas.pack()
+        if self._radial_preview:
+            tk.Label(window, text="数字 1–4 快选    ·    右键编辑    ·    Esc 退出",
+                     fg="#CAD6FA", bg=_NIGHT, font=("Microsoft YaHei UI", -14)).pack(pady=9)
+        canvas.bind("<Motion>", self._on_radial_mouse_motion)
+        canvas.bind("<ButtonPress-1>", self._on_radial_mouse_press)
+        canvas.bind("<ButtonRelease-1>", self._on_radial_mouse_release)
+        canvas.bind("<Leave>", self._on_radial_leave)
+        self._draw_radial()
+        window.update_idletasks()
+        self.radial_center_screen = (canvas.winfo_rootx() + n//2, canvas.winfo_rooty() + n//2)
+        canvas.focus_set()
 
-    def _draw_radial(self) -> None:
-        """按当前 hover 状态重绘抗锯齿圆盘背景和扇区文本。"""
+    def _position_wheel(self, width, height):
+        bounds = self.layout.radial_bounds
+        if self._radial_preview:
+            left, top, right, bottom = self._wheel_screen
+            bounds = (left, top, right-left, bottom-top)
+        x, y = place(bounds, self._wheel_screen, self._wheel_anchor, width, height)
+        # Tk interprets -X as distance from the right edge. "+-X" is absolute.
+        self.radial_window.geometry(f"{width}x{height}+{x}+{y}")
 
-        canvas = self.radial_canvas
-        if canvas is None:
+    def _draw_radial(self):
+        if self.radial_canvas is not None:
+            self.radial_background_photo = draw_wheel(
+                self.radial_canvas, self.radial_actions, self.radial_selected_index, self._wheel_size)
+
+    def _sync_radial_actions(self):
+        """Refresh only changed state, never replace an open editor or reset focus."""
+        if self.radial_canvas is None:
             return
-
-        canvas.delete("all")
-        center_x, center_y = self.radial_center_canvas
-        outer_radius = 112
-        inner_radius = 40
-        sector_width = 360.0 / len(self.radial_actions)
-
-        # ------------------------------- 绘制抗锯齿圆盘背景 -------------------------------
-
-        # 所有扇区、外圈和中央圆都由 Pillow 四倍超采样，避免 Tk create_arc 的锯齿边缘。
-        self.radial_background_photo = build_antialiased_radial_photo(
-            canvas,
-            actions=self.radial_actions,
-            selected_index=self.radial_selected_index,
-            diameter=236,
-            outer_radius=outer_radius,
-            inner_radius=inner_radius,
-        )
-        canvas.create_image(
-            0,
-            0,
-            image=self.radial_background_photo,
-            anchor="nw",
-        )
-
-        # ------------------------------- 绘制动作标签 -------------------------------
-
-        for index, action in enumerate(self.radial_actions):
-            selected = index == self.radial_selected_index
-
-            # 标签位于扇区中线，长意图限制为两行宽度以避免覆盖邻区。
-            label_angle = math.radians(index * sector_width - 90.0)
-            label_radius = 78
-            label_x = center_x + math.cos(label_angle) * label_radius
-            label_y = center_y + math.sin(label_angle) * label_radius
-            canvas.create_text(
-                label_x,
-                label_y,
-                text=action.label,
-                width=68,
-                justify="center",
-                fill="#FFFFFF"
-                if selected and action.enabled
-                else "#6B7280"
-                if not action.enabled
-                else "#111827",
-                font=(
-                    "Microsoft YaHei UI",
-                    9,
-                    "bold" if selected else "normal",
-                ),
-            )
-
-        # ------------------------------- 绘制中央确认提示 -------------------------------
-
-        # 中央同时提示鼠标和键盘确认方式；圆盘不会再因 F8 松开而自动消失。
-        canvas.create_text(
-            center_x,
-            center_y,
-            text="确认\nEnter",
-            fill="#2878D4",
-            font=("Microsoft YaHei UI", 9, "bold"),
-            justify="center",
-        )
-
-    def _update_radial_selection(self, screen_x: int, screen_y: int) -> None:
-        """根据屏幕光标位置更新当前扇区。"""
-
-        selected_index = radial_sector_index(
-            int(screen_x),
-            int(screen_y),
-            center_x=self.radial_center_screen[0],
-            center_y=self.radial_center_screen[1],
-            sector_count=len(self.radial_actions),
-            dead_zone_radius=40,
-        )
-        if selected_index != self.radial_selected_index:
-            self.radial_selected_index = selected_index
+        actions = self._radial_action_items()
+        if actions != self.radial_actions:
+            self.radial_actions = actions
             self._draw_radial()
+        if self._radial_preview and hasattr(self, "_preview_text"):
+            self._preview_hint.configure(text=self._preview_text)
+
+    def _highlight(self, index):
+        if index != self.radial_selected_index:
+            self.radial_selected_index = index
+            self._draw_radial()
+
+    def _pick_wheel(self, event):
+        return pick(event.x, event.y, self._wheel_size, len(self.radial_actions))
+
+    def _on_radial_mouse_motion(self, event):
+        if self._wheel_key is None and not self._wheel_exiting:
+            self._wheel_keyboard_selection = False
+            index = self._pick_wheel(event)
+            self._highlight(None if index == -1 else index)
+
+    def _on_radial_leave(self, _event):
+        if not self._wheel_keyboard_selection:
+            self._highlight(None)
+
+    def _on_radial_mouse_press(self, event):
+        self._pressed_sector = self._pick_wheel(event)
+        self._wheel_key = None
+        self._on_radial_mouse_motion(event)
+
+    def _on_radial_mouse_release(self, event):
+        # Ignore a release inherited from the game or a drag across sectors.
+        pressed, self._pressed_sector = self._pressed_sector, -1
+        hit = self._pick_wheel(event)
+        if pressed != hit or hit == -1:
+            return
+        self._highlight(hit)
+        self._confirm_radial_selection()
+
+    def _secondary_wheel(self, event):
+        if event.widget is self.radial_canvas and not self._wheel_exiting:
+            hit = self._pick_wheel(event)
+            if hit is not None and 0 <= hit < 4:
+                self._show_radial_intent_editor(hit)
+            return "break"
+
+    def _begin_wheel_exit(self, _event):
+        self._wheel_exiting = True
+        self._wheel_key = None
+        self._pressed_sector = -1
+        return "break"
+
+    def _cancel_wheel(self):
+        self._close_radial()
+        return "break"
+
+    def _wheel_key_down(self, event):
+        if self.radial_canvas is None or self._wheel_key is not None or self._wheel_exiting:
+            return
+        key = event.keysym
+        if key in ("Left", "Up", "Right", "Down"):
+            return self._move_radial_selection(-1 if key in ("Left", "Up") else 1)
+        digit = key.removeprefix("KP_")
+        # On Win32 Tk bit 0x08 is set even for a plain number with Num Lock.
+        if digit in ("1", "2", "3", "4") and not event.state & 0x20005:
+            self._wheel_keyboard_selection = True
+            self._highlight(int(digit) - 1)
+        elif key not in ("Return", "KP_Enter") or self.radial_selected_index is None:
+            return
+        self._wheel_key = key
+        return "break"
+
+    def _wheel_key_up(self, event):
+        if self.radial_canvas is not None and event.keysym == self._wheel_key:
+            self._wheel_key = None
+            self._confirm_radial_selection()
+            return "break"
 
     def _move_radial_selection(self, direction: int) -> str:
         """用上下方向键循环选择可用扇区，并返回 Tk 的事件中止标记。"""
@@ -3137,32 +3234,21 @@ class LiveRecordingOverlay:
             selected_position = enabled_indices.index(self.radial_selected_index)
 
         step = 1 if int(direction) > 0 else -1
+        self._wheel_keyboard_selection = True
         self.radial_selected_index = enabled_indices[
             (selected_position + step) % len(enabled_indices)
         ]
         self._draw_radial()
         return "break"
 
-    def _on_radial_mouse_motion(self, event: tk.Event) -> None:
-        """鼠标入口根据屏幕坐标高亮当前扇区。"""
-
-        self._update_radial_selection(int(event.x_root), int(event.y_root))
-
-    def _on_radial_mouse_release(self, event: tk.Event) -> None:
-        """按钮入口在左键释放时执行当前扇区。"""
-
-        self._update_radial_selection(int(event.x_root), int(event.y_root))
-        self._confirm_radial_selection()
 
     def _confirm_radial_selection(self) -> None:
-        """关闭圆盘并执行当前已启用动作。"""
+        """Commit the selected task without dismissing or replacing the wheel."""
 
         selected_index = self.radial_selected_index
         actions = self.radial_actions
 
-        if selected_index is None or not 0 <= selected_index < len(actions):
-            # 中央死区相当于取消；关闭后恢复进入标注前的焦点与鼠标位置。
-            self._close_radial()
+        if self._wheel_exiting or selected_index is None or not 0 <= selected_index < len(actions):
             return
 
         action = actions[selected_index]
@@ -3171,155 +3257,103 @@ class LiveRecordingOverlay:
             return
 
         # 即时输入继续沿用同一个模态窗口，填写完成前不能恢复目标应用输入。
-        if action.action == "custom":
-            self._show_radial_intent_editor()
+        if action.action in ("custom", "empty"):
+            self._show_radial_intent_editor(selected_index if action.action == "empty" else None)
             return
 
-        # 其它动作先隐藏标注 UI 并恢复目标窗口，再发布任务边界命令。
-        self._close_radial()
-
-        # ------------------------------- 发布任务段动作 -------------------------------
-
-        if action.action == "preset":
-            self._switch_task(action.user_instruction)
-        elif action.action == "unlabeled":
-            self._switch_task("")
-        elif action.action == "end":
+        if action.action == "end":
             if self.send_command("task_end", {"status": "achieved"}):
-                self.set_status("结束当前任务段命令已发送")
+                self.set_status("结束本段指令已发送")
+                self._wheel_notice_until = time.monotonic() + 2
+        else:
+            self._switch_task(action.user_instruction)
+        # The sandbox applies commands synchronously. The live recorder will
+        # publish its updated snapshot through _refresh.
+        self._sync_radial_actions()
 
-    def _show_radial_intent_editor(self) -> None:
-        """把圆盘原位切换成紧凑意图输入面板，并保持当前模态输入隔离。"""
-
-        # ------------------------------- 校验并清理圆盘画布 -------------------------------
-
+    def _show_radial_intent_editor(self, slot=None):
         window = self.radial_window
         if window is None:
             return
-
+        self._wheel_key = None
+        self._editing_slot = slot
+        self.radial_canvas = self.radial_background_photo = None
         for child in window.winfo_children():
             child.destroy()
-
-        self.radial_canvas = None
-        self.radial_background_photo = None
-
-        # ------------------------------- 计算输入面板位置 -------------------------------
-
-        screen_left, screen_top, screen_right, screen_bottom = virtual_screen_bounds(
-            self.root
-        )
-        editor_width = min(420, max(1, screen_right - screen_left))
-        editor_height = min(184, max(1, screen_bottom - screen_top))
-        editor_x = max(
-            screen_left,
-            min(
-                self.radial_center_screen[0] - editor_width // 2,
-                screen_right - editor_width,
-            ),
-        )
-        editor_y = max(
-            screen_top,
-            min(
-                self.radial_center_screen[1] - editor_height // 2,
-                screen_bottom - editor_height,
-            ),
-        )
-        window.geometry(f"{editor_width}x{editor_height}{editor_x:+d}{editor_y:+d}")
-        window.configure(background="#FFFFFF")
-
-        # ------------------------------- 构造即时意图表单 -------------------------------
-
-        body = tk.Frame(
-            window,
-            background="#FFFFFF",
-            padx=20,
-            pady=16,
-        )
+        preview = self._radial_preview
+        width = max(360, self._wheel_size + 48)
+        self._position_wheel(width, 240)
+        window.configure(bg=_NIGHT)
+        body = tk.Frame(window, bg=_NIGHT, padx=22, pady=18)
         body.pack(fill="both", expand=True)
-
-        tk.Label(
-            body,
-            text="立即编写任务意图",
-            foreground="#111827",
-            background="#FFFFFF",
-            font=("Microsoft YaHei UI", 11, "bold"),
-        ).pack(anchor="w")
-
-        tk.Label(
-            body,
-            text="确认后在当前录制边界开始新的任务段。",
-            foreground="#64748B",
-            background="#FFFFFF",
-            font=("Microsoft YaHei UI", 9),
-        ).pack(anchor="w", pady=(3, 9))
-
-        entry = tk.Entry(
-            body,
-            font=("Microsoft YaHei UI", 10),
-            relief="solid",
-            borderwidth=1,
-        )
-        entry.pack(fill="x", ipady=5)
-
-        error_label = tk.Label(
-            body,
-            text="",
-            foreground="#D92727",
-            background="#FFFFFF",
-            font=("Microsoft YaHei UI", 8),
-            anchor="w",
-        )
-        error_label.pack(fill="x", pady=(3, 0))
-
-        actions = tk.Frame(body, background="#FFFFFF")
-        actions.pack(fill="x", pady=(7, 0))
-        self._compact_button(
-            actions,
-            text="取消",
-            command=self._close_radial,
-        ).pack(side="right")
-        self._compact_button(
-            actions,
-            text="开始任务段",
-            command=self._confirm_radial_intent,
-            primary=True,
-        ).pack(side="right", padx=(0, 8))
-
-        # ------------------------------- 发布编辑状态 -------------------------------
-
-        self.radial_intent_entry = entry
-        self.radial_intent_error_label = error_label
-        entry.bind(
-            "<Return>",
-            lambda _event: self._confirm_radial_intent(),
-        )
-        entry.bind(
-            "<Escape>",
-            lambda _event: self._close_radial(),
-        )
+        title = "编写任务" if slot is None else f"快捷任务   /   {slot+1:02d}"
+        tk.Label(body, text=title + ("   ·   试用" if preview else ""), bg=_NIGHT, fg=SURFACE,
+                 font=("Microsoft YaHei UI", -20, "bold")).pack(anchor="w")
+        subtitle = ("提交后开始一段新任务" if slot is None else "保存只修改此槽位，不切换当前任务")
+        tk.Label(body, text=subtitle, bg=_NIGHT, fg="#AFBFE5",
+                 font=("Microsoft YaHei UI", -13)).pack(anchor="w", pady=(3, 10))
+        edge = tk.Frame(body, bg="#8EE8DD")
+        edge.pack(fill="x")
+        entry = tk.Entry(edge, bg="#242C54", fg=SURFACE, font=("Microsoft YaHei UI", -16),
+                         insertbackground="#76F8D2", selectbackground="#5954BC",
+                         relief="flat", borderwidth=0, width=1)
+        entry.pack(fill="x", padx=2, pady=2, ipady=9)
+        if slot is not None:
+            entry.insert(0, self.radial_actions[slot].user_instruction)
+            entry.selection_range(0, "end")
+        error = tk.Label(body, text="", bg=_NIGHT, fg="#FFB9B2", font=("Microsoft YaHei UI", -13), anchor="w")
+        error.pack(fill="x", pady=(4, 6))
+        controls = tk.Frame(body, bg=_NIGHT)
+        controls.pack(fill="x")
+        def button(text, command, side, fill="#29335E", color="#E5ECFF"):
+            b = RoundedButton(controls, text, command, primary=False)
+            b.configure(background=fill, foreground=color, activeforeground=color,
+                        highlightbackground=fill, activebackground="#AEF5E6" if color == _NIGHT else "#394877")
+            b.pack(side=side, padx=3)
+        button("返回", self._show_wheel, "left")
+        button("开始任务" if slot is None else "保存槽位", self._confirm_radial_intent,
+               "right", "#72E6CE", _NIGHT)
+        if slot is not None and self.radial_actions[slot].user_instruction:
+            button("清空", lambda: self._save_wheel_slot(""), "right", "#452946", "#FFBAC1")
+        self.radial_intent_entry, self.radial_intent_error_label = entry, error
+        def submit(_):
+            self._confirm_radial_intent()
+            return "break"
+        entry.bind("<KeyRelease-Return>", submit)
+        entry.bind("<KeyRelease-KP_Enter>", submit)
         entry.focus_force()
 
-    def _confirm_radial_intent(self) -> None:
-        """校验即时输入文本，关闭标注窗口并开始命名任务段。"""
-
-        entry = self.radial_intent_entry
-        if entry is None:
+    def _save_wheel_slot(self, value):
+        values = list(normalize_task_presets(self._current_intent_presets()))
+        index = self._editing_slot
+        if value and any(v == value for i, v in enumerate(values) if i != index):
+            self.radial_intent_error_label.configure(text="这个任务已在其他槽位")
             return
+        values[index] = value
+        if not self._publish_intent_presets(values):
+            self.radial_intent_error_label.configure(text="未能发送修改，请重试")
+            return
+        self.set_status(f"快捷任务 {index + 1} 已更新")
+        self._show_wheel()
 
-        user_instruction = entry.get().strip()
-        if not user_instruction:
-            # 未命名任务已有独立扇区；即时编写动作必须提供真正的意图文本。
-            if self.radial_intent_error_label is not None:
-                self.radial_intent_error_label.configure(
-                    text="请输入任务意图；未命名任务请使用圆盘中的独立选项。"
-                )
+    def _confirm_radial_intent(self):
+        entry = self.radial_intent_entry
+        if entry is None or self._wheel_exiting:
+            return
+        value = entry.get().strip()
+        if not value:
+            self.radial_intent_error_label.configure(text="请先填写任务内容")
             entry.focus_force()
             return
+        if self._editing_slot is not None:
+            self._save_wheel_slot(value)
+        elif self._switch_task(value):
+            self._show_wheel()
+        else:
+            self.radial_intent_error_label.configure(text="任务未发送，请重试")
+            entry.focus_force()
 
-        self._close_radial()
-        self._switch_task(user_instruction)
-
-    def _switch_task(self, user_instruction: str) -> None:
+    def _switch_task(self, user_instruction: str) -> bool:
         """在当前提交边界开始命名或未命名任务段。"""
 
         segment_count = 0 if self.snapshot is None else len(self.snapshot.task_segments)
@@ -3331,20 +3365,71 @@ class LiveRecordingOverlay:
                 "notes": "",
             },
         ):
-            return
-        self.set_status(
-            "未命名任务段已开始"
-            if not str(user_instruction).strip()
-            else f"任务段已切换：{str(user_instruction).strip()}"
-        )
+            return False
+        self._wheel_notice_until = time.monotonic() + 2
+        self.set_status(f"切换任务已发送：{user_instruction[:15] or '未命名段'}")
+        return True
+
+    def _set_wheel_clock(self, freeze: bool) -> bool:
+        """Publish one clock edge and reflect it locally only when acknowledged by the queue."""
+        boundary_ns = time.perf_counter_ns()
+        command = "wheel_open" if freeze else "wheel_close"
+        try:
+            sent = self.send_command(command, {"boundary_perf_ns": boundary_ns})
+        except Exception:
+            sent = False
+        if not sent:
+            self._wheel_clock_error = (
+                "标注计时未冻结，圆盘未打开" if freeze else "恢复计时失败，请再按 Esc"
+            )
+            self.set_status(self._wheel_clock_error)
+            return False
+
+        self._wheel_clock_error = ""
+        if freeze:
+            self._wheel_started_ns = boundary_ns
+            self.set_status("计时已冻结 · Esc 返回游戏")
+        else:
+            # 仅移动时钟原点，避免多次打开时累计逐次取整误差。
+            self.visible_clock_anchor_perf += (boundary_ns - self._wheel_started_ns) / 1_000_000_000
+            self._wheel_started_ns = None
+            self.set_status(self._focus_caption())
+        self._paint_clock_stage()
+        return True
 
     def _close_radial(self) -> None:
         """幂等销毁模态标注窗口，并恢复进入标注前的焦点与光标。"""
+
+        if self.radial_window is None:
+            return
 
         # ------------------------------- 冻结并清空恢复目标 -------------------------------
 
         restore_window = self.radial_restore_foreground_window
         restore_cursor = self.radial_restore_cursor_position
+        if getattr(self, "_record_target", None) and not self._target_in_front():
+            # Do not reclaim the cursor or foreground after an intentional
+            # switch away from the wheel, or if the target HWND was recycled.
+            restore_window = restore_cursor = None
+
+        # Move the pointer back while the overlay still owns the foreground.
+        if restore_cursor is not None:
+            windows_set_cursor_position(restore_cursor)
+
+        if getattr(self, "_wheel_started_ns", None) is not None:
+            if self.closed or self.finishing:
+                # 子进程退出/收尾，不再向其投递命令。
+                self._wheel_started_ns = None
+            else:
+                # 先撤下浮层再恢复采图，调试模式允许浮层入镜时也不会拍到圆盘本身。
+                self.radial_window.withdraw()
+                if not self._set_wheel_clock(False):
+                    # 不能静默把焦点还给游戏：保留圆盘和原始恢复点以便 Esc 重试。
+                    self._wheel_exiting = False
+                    self.radial_window.deiconify()
+                    self.radial_window.grab_set()
+                    (self.radial_intent_entry or self.radial_window).focus_force()
+                    return
         self.radial_restore_foreground_window = None
         self.radial_restore_cursor_position = None
 
@@ -3372,8 +3457,8 @@ class LiveRecordingOverlay:
         # ------------------------------- 恢复外部交互状态 -------------------------------
 
         # 先恢复光标，再激活旧窗口；目标应用收到焦点时看到的就是打开圆盘前的完整输入状态。
-        windows_set_cursor_position(restore_cursor)
-        windows_activate_window(restore_window)
+        if restore_window is not None:
+            windows_activate_window(restore_window)
 
     # ------------------------------- 快捷键偏好设置 -------------------------------
 
@@ -3395,13 +3480,13 @@ class LiveRecordingOverlay:
         if not self.show_in_screenshots:
             windows_exclude_window_from_capture(window)
 
-        body = tk.Frame(window, background="#FFFFFF", padx=20, pady=18)
+        body = tk.Frame(window, background=SURFACE, padx=20, pady=18)
         body.pack(fill="both", expand=True)
         tk.Label(
             body,
             text="圆盘快捷键",
-            foreground="#111827",
-            background="#FFFFFF",
+            foreground=INK,
+            background=SURFACE,
             font=("Microsoft YaHei UI", 10, "bold"),
         ).pack(anchor="w")
 
@@ -3418,12 +3503,12 @@ class LiveRecordingOverlay:
         tk.Label(
             body,
             text="常用意图可直接在录制左栏编辑和拖动排序。",
-            foreground="#64748B",
-            background="#FFFFFF",
+            foreground=MUTED,
+            background=SURFACE,
             font=("Microsoft YaHei UI", 9),
         ).pack(anchor="w")
 
-        actions = tk.Frame(body, background="#FFFFFF")
+        actions = tk.Frame(body, background=SURFACE)
         actions.pack(fill="x", pady=(18, 0))
 
         def save_settings() -> None:

@@ -10,6 +10,7 @@ import argparse
 import subprocess
 import sys
 from pathlib import Path
+from guipilot.config_defaults import TRAINING_DEFAULTS, default_recording_output_dir
 
 from guipilot.capture import (
     PENDING_STEP_EDITS_RECOVERY_NAME,
@@ -49,7 +50,10 @@ from .desktop_geometry import (
 from .desktop_widgets import softened_hex_color
 from .processes import terminate_process_tree, write_recorder_control_command
 from .recording_config import (
+    DEFAULT_CAPTURE_MAX_BUFFER_MIB,
+    DEFAULT_CONTINUOUS_CAPTURE_FPS,
     RecorderLaunchConfig,
+    RecordingPrefill,
     build_launch_config_from_values,
     build_record_session_argv,
     validate_capture_region,
@@ -270,11 +274,32 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=Path("outputs") / "dnf-session",
+        default=default_recording_output_dir(),
     )
 
     # system-prompt 只预填录制页；真正开始录制时必须为非空文本。
     parser.add_argument("--system-prompt", default="")
+
+    from guipilot.window_policy import DEFAULT_PREDICTION_WINDOW_MS, PREDICTION_WINDOWS_MS
+    parser.add_argument(
+        "--recording-prediction-window-ms",
+        action=RecordingPrefill,
+        type=int,
+        choices=PREDICTION_WINDOWS_MS,
+        default=DEFAULT_PREDICTION_WINDOW_MS,
+    )
+    parser.add_argument(
+        "--recording-continuous-capture-fps",
+        action=RecordingPrefill,
+        type=float,
+        default=DEFAULT_CONTINUOUS_CAPTURE_FPS,
+    )
+    parser.add_argument(
+        "--recording-capture-max-buffer-mib",
+        action=RecordingPrefill,
+        type=int,
+        default=DEFAULT_CAPTURE_MAX_BUFFER_MIB,
+    )
 
     # overwrite 选择覆盖现有会话目录，否则默认续录。
     parser.add_argument("--overwrite", action="store_true")
@@ -292,7 +317,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # start-tab 显式指定首次显示录制、标注或训练页。
     parser.add_argument(
         "--start-tab",
-        choices=("record", "review", "training"),
+        choices=("record", "review", "training", "execution"),
         default=None,
     )
 
@@ -302,6 +327,35 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     # training-output-dir 是指标和检查点输出目录。
     parser.add_argument("--training-output-dir", type=Path, default=None)
+    parser.add_argument("--training-model-path", type=Path, default=None)
+    parser.add_argument("--training-training-mode", choices=("action_only", "history_only", "joint"), default=None,
+                        help="Prefill training stage; omitted inherits a checkpoint, otherwise action-only")
+    parser.add_argument("--training-inherit-optimizer", action=argparse.BooleanOptionalAction, default=None,
+                        help="Independently prefill whether to inherit compatible Adam states from the selected source")
+    parser.add_argument(
+        "--training-start-new-data-phase", action="store_true", default=False,
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument("--execution-model-path", type=Path, default=None)
+    parser.add_argument("--execution-intention-mode", choices=("disabled", "required", "optional"), default="optional")
+    parser.add_argument("--execution-max-history-prefix-tokens", type=int,
+                        default=TRAINING_DEFAULTS.max_history_prefix_tokens)
+    parser.add_argument("--training-learning-rate", type=float, default=None)
+    parser.add_argument("--training-max-steps", type=int, default=None)
+    parser.add_argument("--training-max-history-prefix-tokens", type=int, default=None,
+                        help="Per-sample history-prefix budget; current image/context and prediction are additional")
+    parser.add_argument("--training-shared-mlp-lora-rank", type=int, default=None)
+    parser.add_argument("--training-expert-lora-rank", type=int, default=None)
+    parser.add_argument("--training-dense-mlp-lora-rank", type=int, default=None)
+    parser.add_argument("--training-head-lora-rank", type=int, default=None,
+                        help="仅旧saved LoRA输出头使用；fresh输出头冻结旧词行、全参训练新增词行，此秩不生效")
+    parser.add_argument("--training-native-vision-checkpointing", action=argparse.BooleanOptionalAction,
+                        default=None)
+    parser.add_argument("--training-train-start-tokens", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Prefill whether fixed output-start tokens contribute to loss; omitted inherits the source checkpoint")
+    parser.add_argument("--training-loss-weighting", choices=("uniform", "inverse_frequency"), default=None,
+                        help="Prefill loss objective; omitted inherits the source checkpoint or shared fresh-training default")
 
     # training-target-epochs 是训练计划目标总轮数。
     parser.add_argument("--training-target-epochs", type=int, default=None)
@@ -312,11 +366,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # training-session-dirs 使用平台路径分隔符连接一个或多个会话目录。
     parser.add_argument("--training-session-dirs", type=str, default=None)
 
-    # training-max-resident-parameter-gb 限制冻结主干 GPU 常驻窗口容量。
+    # 单一 R 同时决定最大常驻层数和重算段宽。
     parser.add_argument(
-        "--training-max-resident-parameter-gb",
-        type=float,
-        default=4.0,
+        "--training-max-resident-layers",
+        type=int,
+        default=TRAINING_DEFAULTS.max_resident_layers,
     )
 
     # training-pinned-frozen-parameter-gb 限制冻结参数使用的 CPU 锁页内存。
@@ -326,9 +380,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_TRAINING_PINNED_FROZEN_PARAMETER_GB,
     )
 
-    # training-full-save-interval-steps 控制完整可恢复检查点的固定保存间隔。
     parser.add_argument(
-        "--training-full-save-interval-steps",
+        "--training-full-save-interval-windows",
         type=int,
         default=None,
     )
@@ -343,28 +396,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
     )
 
-    # training-checkpoint-recompute-layers 控制每个激活重算段覆盖的 Decoder Layer 数。
-    parser.add_argument(
-        "--training-checkpoint-recompute-layers",
-        type=int,
-        default=None,
-    )
-
-    # training-lora-rank 是 Qwen QKV Adapter 的 LoRA 秩。
+    # training-lora-rank 是注意力主要投影的 LoRA 秩，其余角色独立配置。
     parser.add_argument("--training-lora-rank", type=int, default=None)
-
-    # training-supervision-policy 选择全部样本或仅关键帧参与监督。
-    parser.add_argument(
-        "--training-supervision-policy",
-        choices=("all", "keyframes"),
-        default="keyframes",
-    )
 
     # training-debug-profile 启用训练阶段耗时和显存采样。
     parser.add_argument("--training-debug-profile", action="store_true")
 
     # training-profile-steps 限制详细 Profile 采集的训练起始步数。
-    parser.add_argument("--training-profile-steps", type=int, default=3)
+    parser.add_argument("--training-profile-steps", type=int, default=TRAINING_DEFAULTS.profile_steps)
 
     # ------------------------------- 返回解析器 -------------------------------
 

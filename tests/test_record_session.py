@@ -8,12 +8,27 @@ import numpy as np
 import pytest
 
 from guipilot.capture import (
+    ContinuousCaptureConfig,
+    ContinuousFrameTimeline,
     GuiInputSnapshot,
     RecordingSessionWriter,
+    iter_recording_input_events,
     iter_recording_steps,
     load_recording_session,
 )
 from guipilot.recorder import record_session as recorder
+
+
+def _capture_metadata():
+    config = ContinuousCaptureConfig()
+    return {
+        "frames_per_second": config.frames_per_second,
+        "observation_timing": "pre_event",
+        "callback_lateness_ms": config.callback_lateness_ms,
+        "ring_seconds": config.ring_seconds,
+        "max_buffer_bytes": config.max_buffer_bytes,
+        "calibration_status": "requires_hardware_validation",
+    }
 
 
 def test_task_end_without_active_segment_does_not_request_boundary_frame():
@@ -37,6 +52,187 @@ def test_task_end_without_active_segment_does_not_request_boundary_frame():
 
     assert flush_calls == [True]
     assert capture_boundary is False
+
+
+def test_capture_initialization_cleanup_preserves_original_error_and_closes_all():
+    original = ValueError("sampler start or initial-frame failure")
+    calls = []
+    def resource(label):
+        def close():
+            calls.append(label)
+            raise RuntimeError(label)
+        return SimpleNamespace(close=close)
+    recorder._close_capture_resources(
+        resource("sampler"), resource("timeline"), resource("writer"),
+        primary_error=original)
+    assert calls == ["sampler", "timeline", "writer"]
+    assert len(original.__notes__) == 3
+    assert "async recording writer close also failed" in original.__notes__[-1]
+
+
+def test_capture_cleanup_without_primary_error_raises_only_after_all_attempts():
+    calls = []
+    first = RuntimeError("sampler close failed")
+    def close_sampler():
+        calls.append("sampler")
+        raise first
+    def close_timeline():
+        calls.append("timeline")
+    def close_writer():
+        calls.append("writer")
+        raise RuntimeError("writer close failed")
+    with pytest.raises(RuntimeError, match="sampler close failed") as error:
+        recorder._close_capture_resources(
+            SimpleNamespace(close=close_sampler), SimpleNamespace(close=close_timeline),
+            SimpleNamespace(close=close_writer))
+    assert error.value is first
+    assert calls == ["sampler", "timeline", "writer"]
+    assert "async recording writer" in first.__notes__[0]
+
+
+def test_clock_probe_guards_the_selected_source_including_fallback():
+    from unittest.mock import Mock
+
+    from guipilot.capture import ScreenCaptureRegion
+    from tools.diagnostics.recorder_clock_run import _guard_factory
+
+    region = ScreenCaptureRegion(-30, 5, 16, 8)
+    source = Mock()
+    source.frame.side_effect = [b"first", b"fallback"]
+    factory = Mock(return_value=source)
+    visible = Mock(return_value=True)
+    create = _guard_factory(factory, region.bbox, visible)
+    for invalid in (None, ScreenCaptureRegion(-31, 5, 16, 8)):
+        with pytest.raises(RuntimeError, match="does not match"):
+            create(region=invalid)
+    factory.assert_not_called()
+    guarded = create(region=region)
+    factory.assert_called_once_with(region=region)
+    assert guarded.frame() == b"first"
+    # If obstructed before a capture, don't grab anything. If it happens
+    # during an internal fallback, don't return the pixels to the recorder.
+    visible.side_effect = [False, True, False]
+    with pytest.raises(RuntimeError, match="moved or covered"):
+        guarded.frame()
+    assert source.frame.call_count == 1
+    with pytest.raises(RuntimeError, match="changed during grab"):
+        guarded.frame()
+    assert source.frame.call_count == 2
+    guarded.close()
+    source.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize("first_frame_s,publish_delay_s", (
+    (.005, 0.),       # Already available fast startup frame.
+    (.200, 0.),       # A cold capture finishes after both initial input edges.
+    (.200, .150),     # Publication itself is delayed too.
+    (None, 0.),       # Capture never produces an initial observation.
+))
+def test_initial_frame_has_its_own_bounded_startup_budget(
+    tmp_path, first_frame_s, publish_delay_s,
+):
+    from time import monotonic
+    output_dir = tmp_path / "startup"
+    poller = SequenceInputPoller([
+        GuiInputSnapshot(0., 0, 0),
+        GuiInputSnapshot(.100, 0, 0, keys_down=("KEY_A",), capture_reason="key_press"),
+        GuiInputSnapshot(.150, 0, 0, capture_reason="key_release"),
+    ])
+    state = {"closed": False, "acquires": []}
+
+    class ObservedTimeline(ContinuousFrameTimeline):
+        def __init__(self, config):
+            super().__init__(config)
+            state["timeline"] = self
+
+        def acquire_earliest_frame(self, **kwargs):
+            state["acquires"].append(dict(kwargs))
+            return super().acquire_earliest_frame(**kwargs)
+
+    class StartupSampler:
+        def __init__(self, *, timeline, **_kwargs):
+            self.timeline = timeline
+            self.timer = None
+
+        def start(self):
+            if first_frame_s is None:
+                return
+
+            def publish():
+                for stamp, value in ((first_frame_s, 31), (.255, 47)):
+                    self.timeline.publish_frame(
+                        np.full((8, 16, 3), value, dtype=np.uint8),
+                        capture_started_s=stamp, capture_ended_s=stamp,
+                        input_sample_timestamp_s=stamp,
+                        input_snapshot=GuiInputSnapshot(stamp, 0, 0))
+
+            if publish_delay_s:
+                self.timer = threading.Timer(publish_delay_s, publish)
+                self.timer.start()
+            else:
+                publish()
+
+        def set_paused(self, _paused):
+            pass
+
+        def close(self):
+            if self.timer is not None:
+                self.timer.cancel()
+                self.timer.join(timeout=.5)
+                assert not self.timer.is_alive()
+            state["closed"] = True
+
+    def control_or_finish(_path, *, allowed, control_generation=None):
+        return "finish" if poller.exhausted and "finish" in allowed else None
+
+    # Exercise a real timed wait in the no-frame case, without spending the
+    # production two-second budget in each CPU regression run.
+    budget_s = .030 if first_frame_s is None else recorder._INITIAL_FRAME_WAIT_SECONDS
+    started = monotonic()
+    with (
+        patch.object(recorder, "_INITIAL_FRAME_WAIT_SECONDS", budget_s),
+        patch.object(recorder, "ContinuousFrameTimeline", ObservedTimeline),
+        patch.object(recorder, "ContinuousFrameSampler", StartupSampler),
+        patch.object(recorder, "create_recording_source", return_value=FakeFrameSource(width=16, height=8)),
+        patch.object(recorder, "_default_input_poller", return_value=poller),
+        patch.object(recorder, "_consume_control_file_command", side_effect=control_or_finish),
+        patch.object(recorder.time, "perf_counter", return_value=.250),
+    ):
+        if first_frame_s is None:
+            with pytest.raises(RuntimeError, match="no initial frame within 0.03 seconds"):
+                recorder.run_recording_session(_args(output_dir, overwrite=True))
+        else:
+            payload = recorder.run_recording_session(_args(output_dir, overwrite=True))
+
+    assert state["closed"] and poller.closed
+    assert state["timeline"].live_frame_bytes == 0
+    initial_request = state["acquires"][0]
+    assert initial_request["started_at_s"] == 0.
+    assert initial_request["ended_at_s"] == pytest.approx(.250 + budget_s)
+    assert initial_request["timeout_s"] == budget_s
+    if first_frame_s is None:
+        assert monotonic() - started < 1.
+        assert tuple(iter_recording_steps(output_dir)) == ()
+        assert tuple(iter_recording_input_events(output_dir)) == ()
+        return
+
+    assert payload["ok"] is True
+    assert payload["recording_metrics"]["initial_frame_delay_ms"] == round(first_frame_s * 1000)
+    steps = tuple(iter_recording_steps(output_dir))
+    assert steps[0]["timestamp_ms"] == round(first_frame_s * 1000)
+    assert steps[0]["input_observation"]["capture_ended_us"] == round(first_frame_s * 1_000_000)
+    assert steps[0]["input_observation"]["frame_role"] == "initial"
+    events = tuple(iter_recording_input_events(output_dir))
+    assert [event["event_index"] for event in events] == [0, 1]
+    assert [event["timestamp_us"] for event in events] == [100_000, 150_000]
+    assert [event["event_type"] for event in events] == ["key_press", "key_release"]
+    if first_frame_s > .150:
+        # Both events remain in FIFO order, but the late first image is never
+        # relabelled as a picture preceding either earlier input edge.
+        assert not any(step["input_observation"]["frame_role"] == "event_primary" for step in steps)
+    capture_config = load_recording_session(output_dir)["session"]["recorder"]["continuous_capture"]
+    assert "main_frame_window_ms" not in capture_config
+    assert capture_config["callback_lateness_ms"] == 100
 
 
 def test_record_session_run_with_fake_dependencies_writes_raw_timeline(tmp_path):
@@ -67,24 +263,36 @@ def test_record_session_run_with_fake_dependencies_writes_raw_timeline(tmp_path)
     assert payload["ok"] is True
     assert payload["source"] == "screen"
     assert payload["input"] == "windows"
-    assert payload["step_count"] == 3
-    assert payload["frame_count"] == 3
+    assert payload["step_count"] == 4
+    assert payload["frame_count"] == 4
     assert payload["thumbnail_count"] == 0
     assert payload["task_segments"] == []
     assert session["session"]["system_prompt"] == "你是地下城桌面操作助手。"
     assert session["session"]["recorder"]["frame_storage"]["format"] == "png"
     assert session["session"]["recorder"]["frame_storage"]["compression_level"] == 0
     assert session["session"]["recorder"]["thumbnail_enabled"] is False
-    assert session["session"]["recorder"]["capture_mode"] == "input_events"
+    assert session["session"]["recorder"]["capture_mode"] == "continuous_frames_with_input_events"
+    assert "version" not in session
+    assert session["events_path"] == "events.jsonl"
     assert "interval_ms" not in session["session"]["recorder"]
-    assert [step["timestamp_ms"] for step in steps] == [0, 50, 100]
+    assert [step["timestamp_ms"] for step in steps] == [0, 45, 95, 140]
     assert steps[0]["input_state"]["keys_down"] == []
-    assert steps[1]["input_state"]["keys_down"] == ["KEY_A"]
-    assert steps[2]["input_state"]["mouse_buttons_down"] == ["MOUSE_LEFT"]
+    assert steps[1]["input_state"]["keys_down"] == []
+    assert steps[2]["input_state"]["keys_down"] == ["KEY_A"]
+    assert steps[2]["input_state"]["mouse_buttons_down"] == []
+    assert steps[3]["input_state"]["mouse_buttons_down"] == ["MOUSE_LEFT"]
     assert steps[0]["input_observation"]["strategy"] == "initial_snapshot"
-    assert steps[1]["input_observation"]["strategy"] == "input_event"
-    assert steps[1]["input_observation"]["source_step"] == 0
-    assert steps[1]["input_observation"]["latency_ms"] == 50
+    assert steps[1]["input_observation"]["strategy"] == "event_primary"
+    assert steps[1]["input_observation"]["event_index"] == 0
+    assert steps[1]["input_observation"]["event_timestamp_ms"] == 50
+    assert steps[1]["input_observation"]["observation_timestamp_us"] == 45_000
+    assert steps[1]["input_observation"]["pre_event_frame_age_us"] == 5_000
+    assert "pre_event_window_met" not in steps[1]["input_observation"]
+    assert "pre_event_target_window_us" not in steps[1]["input_observation"]
+    assert steps[-1]["input_observation"]["strategy"] == "terminal_snapshot"
+    assert steps[-1]["input_observation"]["explicit_no_input"] is True
+    events = tuple(iter_recording_input_events(output_dir))
+    assert [event["timestamp_ms"] for event in events] == [50, 100]
     assert (
         steps[0]["input_state"]["cursor"]["coordinate"] == "capture_region_normalized"
     )
@@ -94,7 +302,7 @@ def test_record_session_run_with_fake_dependencies_writes_raw_timeline(tmp_path)
     assert (output_dir / "steps.jsonl").exists()
 
 
-def test_record_session_uses_actual_input_event_timestamps(tmp_path):
+def test_record_session_preserves_event_clock_separately_from_pre_event_frame_clock(tmp_path):
     output_dir = tmp_path / "session"
 
     payload = run_test_recording_session(
@@ -114,11 +322,149 @@ def test_record_session_uses_actual_input_event_timestamps(tmp_path):
     )
 
     steps = tuple(iter_recording_steps(output_dir))
-    assert [step["timestamp_ms"] for step in steps] == [0, 130]
-    assert payload["recording_metrics"]["dt_max_ms"] == 130
+    assert [step["timestamp_ms"] for step in steps] == [0, 125, 170]
+    assert [event["timestamp_ms"] for event in iter_recording_input_events(output_dir)] == [130]
+    observation = steps[1]["input_observation"]
+    assert observation["event_timestamp_us"] == 130_000
+    assert observation["observation_timestamp_us"] == 125_000
+    assert observation["capture_ended_us"] < observation["event_timestamp_us"]
+    assert observation["input_sample_timestamp_us"] < observation["event_timestamp_us"]
+    assert payload["recording_metrics"]["dt_max_ms"] == 125
 
 
-def test_record_session_long_key_hold_writes_only_press_and_release_frames(tmp_path):
+@pytest.mark.parametrize("device", ("keyboard", "mouse"))
+def test_same_system_millisecond_press_release_edges_keep_fifo_order_without_discard(tmp_path, device):
+    """Equal system-clock timestamps must not coalesce separate state edges."""
+    output_dir = tmp_path / device
+    initial = GuiInputSnapshot(timestamp_s=0., cursor_x=0, cursor_y=0)
+    snapshots = [initial]
+    for held in (True, False, True, False):
+        snapshots.append(GuiInputSnapshot(
+            timestamp_s=1., cursor_x=0, cursor_y=0,
+            keys_down=("KEY_A",) if device == "keyboard" and held else (),
+            mouse_buttons_down=("MOUSE_LEFT",) if device == "mouse" and held else (),
+            capture_reason=("key_" if device == "keyboard" else "mouse_")
+            + ("press" if held else "release")))
+    payload = run_test_recording_session(
+        _args(output_dir, overwrite=True),
+        frame_source=FakeFrameSource(width=16, height=8),
+        input_poller=SequenceInputPoller(snapshots))
+
+    events = tuple(iter_recording_input_events(output_dir))
+    prefix = "key_" if device == "keyboard" else "mouse_"
+    state_field = "keys_down" if device == "keyboard" else "mouse_buttons_down"
+    held_value = ["KEY_A"] if device == "keyboard" else ["MOUSE_LEFT"]
+    assert payload["event_count"] == 4
+    assert [event["event_index"] for event in events] == [0, 1, 2, 3]
+    assert [event["timestamp_ms"] for event in events] == [1000] * 4
+    assert [event["timestamp_us"] for event in events] == [1_000_000] * 4
+    assert [event["event_type"] for event in events] == [
+        prefix + "press", prefix + "release", prefix + "press", prefix + "release"]
+    assert [event["input_state"][state_field] for event in events] == [held_value, [], held_value, []]
+    # They share a real preceding picture; the recorder does not fabricate
+    # four new pictures or manufacture +1ms timestamps to distinguish them.
+    decisions = [step for step in iter_recording_steps(output_dir)
+                 if step["input_observation"]["frame_role"] == "event_primary"]
+    assert len(decisions) == 1
+    assert decisions[0]["input_observation"]["event_index"] == 0
+    assert decisions[0]["input_observation"]["capture_ended_us"] < 1_000_000
+
+
+@pytest.mark.parametrize("publish_pre_event_frame_late", (False, True))
+def test_delayed_input_consumption_uses_system_event_time_not_callback_time(
+    tmp_path, publish_pre_event_frame_late,
+):
+    """A mapped 100ms message is consumed at 250ms; 105/249ms images are invalid."""
+    output_dir = tmp_path / "delayed-system-event"
+    poller = SequenceInputPoller([
+        GuiInputSnapshot(timestamp_s=100., cursor_x=0, cursor_y=0),
+        GuiInputSnapshot(timestamp_s=100.100, cursor_x=0, cursor_y=0,
+                         keys_down=("KEY_A",), capture_reason="key_press"),
+    ])
+    capture = {}
+
+    class ExplicitFrameSampler:
+        def __init__(self, *, timeline, **_kwargs):
+            self.timeline = timeline
+            capture["timeline"] = timeline
+
+        def start(self):
+            publish(.001, .005, 1)
+            publish(.018, .020, 20)
+            if not publish_pre_event_frame_late:
+                publish_rest()
+
+        def set_paused(self, _paused):
+            pass
+
+        def close(self):
+            pass
+
+    def publish(started, ended, value):
+        capture["timeline"].publish_frame(
+            np.full((8, 16, 3), value, dtype=np.uint8),
+            capture_started_s=100. + started, capture_ended_s=100. + ended,
+            # The 105ms readback also presented before the 100ms event.
+            # Its input sample is still too late to make it eligible.
+            desktop_present_s=100. + ended - .009,
+            desktop_unchanged=(value == 99),
+            input_sample_timestamp_s=100. + ended,
+            input_snapshot=GuiInputSnapshot(100. + ended, 0, 0))
+
+    def publish_rest():
+        publish(.095, .099, 99)
+        publish(.102, .105, 105)
+        publish(.245, .249, 249)
+        publish(.251, .255, 255)
+
+    def control_or_finish(_path, *, allowed, control_generation=None):
+        if poller.exhausted and "finish" in allowed:
+            if publish_pre_event_frame_late:
+                # This frame was captured before 100ms but published only
+                # after open_event(). It can replace the stale 20ms candidate.
+                assert capture["timeline"].open_event_timestamp_s == pytest.approx(100.100)
+                publish_rest()
+            return "finish"
+        return None
+
+    args = _args(output_dir, overwrite=True)
+    args.capture_callback_lateness_ms = 0
+    with (
+        patch.object(recorder, "create_recording_source", return_value=FakeFrameSource(width=16, height=8)),
+        patch.object(recorder, "_default_input_poller", return_value=poller),
+        patch.object(recorder, "ContinuousFrameSampler", ExplicitFrameSampler),
+        patch.object(recorder, "_consume_control_file_command", side_effect=control_or_finish),
+        patch.object(recorder.time, "perf_counter", return_value=100.250),
+    ):
+        payload = recorder.run_recording_session(args)
+
+    events = tuple(iter_recording_input_events(output_dir))
+    steps = tuple(iter_recording_steps(output_dir))
+    assert payload["event_count"] == 1
+    assert events[0]["timestamp_ms"] == 100
+    assert events[0]["timestamp_us"] == 100_000
+    decisions = [step for step in steps if step["input_observation"]["frame_role"] == "event_primary"]
+    assert len(decisions) == 1
+    observation = decisions[0]["input_observation"]
+    assert observation["event_timestamp_us"] == 100_000
+    assert observation["observation_timestamp_us"] == 99_000
+    assert observation["capture_ended_us"] == 99_000
+    assert observation["desktop_present_age_us"] == 9_000
+    assert observation["desktop_unchanged"] is True
+    assert observation["input_sample_timestamp_us"] == 99_000
+    assert observation["pre_event_frame_age_us"] == 1_000
+    assert "pre_event_window_met" not in observation
+    assert "pre_event_target_window_us" not in observation
+    from PIL import Image
+    with Image.open(output_dir / decisions[0]["frame"]["path"]) as image:
+        assert image.getpixel((0, 0)) == (99, 99, 99)
+    # The 250ms callback/consumer clock and the tempting 249ms picture are
+    # neither substituted for the system event nor persisted as diagnostics.
+    for record in (*events, *(step["input_observation"] for step in steps)):
+        assert not any("callback" in name.lower() or "dispatch" in name.lower() for name in record)
+
+
+def test_record_session_long_key_hold_has_only_pre_event_decisions_and_terminal_result(tmp_path):
     output_dir = tmp_path / "session"
 
     run_test_recording_session(
@@ -145,13 +491,200 @@ def test_record_session_long_key_hold_writes_only_press_and_release_frames(tmp_p
     )
 
     steps = tuple(iter_recording_steps(output_dir))
-    assert [step["timestamp_ms"] for step in steps] == [0, 10, 8_010]
-    assert [step["dt_ms"] for step in steps] == [0, 10, 8_000]
+    assert [step["timestamp_ms"] for step in steps] == [0, 5, 8_005, 8_050]
+    assert [step["dt_from_previous_observation_ms"] for step in steps] == [0, 5, 8_000, 45]
     assert [step["input_state"]["keys_down"] for step in steps] == [
+        [],
         [],
         ["KEY_A"],
         [],
     ]
+    assert [step["input_observation"]["frame_role"] for step in steps] == [
+        "initial", "event_primary", "event_primary", "terminal_snapshot"]
+    assert [event["timestamp_ms"] for event in iter_recording_input_events(output_dir)] == [10, 8_010]
+
+
+def test_continuous_recording_keeps_unframed_edges_and_orders_selected_observations(
+    tmp_path, monkeypatch
+):
+    output_dir = tmp_path / "continuous-session"
+    poller = SequenceInputPoller(
+        [
+            GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0),
+            GuiInputSnapshot(
+                timestamp_s=0.100,
+                cursor_x=10,
+                cursor_y=0,
+                keys_down=("KEY_A",),
+                capture_reason="key_press",
+            ),
+            GuiInputSnapshot(
+                timestamp_s=0.105,
+                cursor_x=10,
+                cursor_y=0,
+                capture_reason="key_release",
+            ),
+            GuiInputSnapshot(
+                timestamp_s=2.000,
+                cursor_x=50,
+                cursor_y=0,
+                keys_down=("KEY_B",),
+                capture_reason="key_press",
+            ),
+        ]
+    )
+    poller.current_state_snapshot = lambda *, timestamp_s=None: GuiInputSnapshot(
+        timestamp_s=0.0 if timestamp_s is None else timestamp_s,
+        cursor_x=0,
+        cursor_y=0,
+    )
+
+    class DeterministicSampler:
+        def __init__(self, *, timeline, **_kwargs):
+            self.timeline = timeline
+
+        def start(self):
+            samples = (
+                (0.001, 0.005, 1, GuiInputSnapshot(0.005, 0, 0)),
+                (0.106, 0.110, 2, GuiInputSnapshot(0.110, 10, 0)),
+                (1.896, 1.900, 3, GuiInputSnapshot(1.900, 48, 0)),
+                (
+                    2.006,
+                    2.010,
+                    4,
+                    GuiInputSnapshot(2.010, 50, 0, keys_down=("KEY_B",)),
+                ),
+                (2.036, 2.040, 5, GuiInputSnapshot(2.040, 50, 0, keys_down=("KEY_B",))),
+            )
+            for started, ended, value, snapshot in samples:
+                frame = np.full((8, 16, 3), value, dtype=np.uint8)
+                self.timeline.publish_frame(
+                    frame,
+                    capture_started_s=started,
+                    capture_ended_s=ended,
+                    input_snapshot=snapshot,
+                )
+
+        def set_paused(self, _paused):
+            pass
+
+        def close(self):
+            pass
+
+    args = _args(output_dir, overwrite=True)
+    args.continuous_capture_fps = 60.0
+    args.capture_callback_lateness_ms = 0
+    args.capture_ring_seconds = 1.0
+
+    consume_control_command = recorder._consume_control_file_command
+
+    def consume_control_or_finish(
+        control_file, *, allowed, control_generation=None
+    ):
+        command = consume_control_command(
+            control_file,
+            allowed=allowed,
+            control_generation=control_generation,
+        )
+        if command is not None:
+            return command
+        if poller.exhausted and "finish" in allowed:
+            return "finish"
+        return None
+
+    with (
+        patch.object(
+            recorder,
+            "create_recording_source",
+            return_value=FakeFrameSource(width=16, height=8),
+        ),
+        patch.object(recorder, "_default_input_poller", return_value=poller),
+        patch.object(recorder, "ContinuousFrameSampler", DeterministicSampler),
+        patch.object(recorder.time, "perf_counter", side_effect=lambda: (
+            poller.current_snapshot.timestamp_s + .03 if poller.current_snapshot is not None else 0.0)),
+        patch.object(
+            recorder,
+            "_consume_control_file_command",
+            side_effect=consume_control_or_finish,
+        ),
+    ):
+        payload = recorder.run_recording_session(args)
+
+    session = load_recording_session(output_dir)
+    events = tuple(iter_recording_input_events(output_dir))
+    steps = tuple(iter_recording_steps(output_dir))
+    assert "version" not in session
+    assert payload["event_count"] == 3
+    assert payload["recording_metrics"]["continuous_capture_byte_budget"] == (
+        512 * 1024 * 1024
+    )
+    assert payload["recording_metrics"]["continuous_capture_peak_live_bytes"] > 0
+    assert [event["event_type"] for event in events] == [
+        "key_press",
+        "key_release",
+        "key_press",
+    ]
+    assert [event["timestamp_ms"] for event in events] == [100, 105, 2_000]
+    assert [step["timestamp_ms"] for step in steps] == [5, 1_900, 2_040]
+    assert all("dt_ms" not in step for step in steps)
+    assert [step["dt_from_previous_observation_ms"] for step in steps] == [
+        0,
+        1_895,
+        140,
+    ]
+    assert [step["input_observation"]["frame_role"] for step in steps] == [
+        "initial",
+        "event_primary",
+        "terminal_snapshot",
+    ]
+    # The 5ms down/up pair remains in events.jsonl even though it had no frame.
+    assert steps[1]["input_observation"]["event_index"] == 2
+    assert steps[1]["input_observation"]["event_timestamp_us"] == 2_000_000
+    assert steps[1]["input_observation"]["pre_event_frame_age_us"] == 100_000
+    assert "pre_event_window_met" not in steps[1]["input_observation"]
+    assert "pre_event_target_window_us" not in steps[1]["input_observation"]
+    assert [step["input_state"]["keys_down"] for step in steps] == [[], [], ["KEY_B"]]
+    assert steps[2]["input_state"]["cursor"]["x"] != steps[1]["input_state"]["cursor"]["x"]
+    assert steps[2]["input_state"]["wheel_delta"]["dx"] == 0
+    assert steps[2]["input_state"]["wheel_delta"]["dy"] == 0
+
+
+def test_fast_drag_path_and_wheel_are_all_recorded_without_intermediate_pngs(tmp_path):
+    output_dir = tmp_path / "trajectory"
+    snapshots = [
+        GuiInputSnapshot(timestamp_s=0., cursor_x=10, cursor_y=10),
+        GuiInputSnapshot(timestamp_s=.010, cursor_x=10, cursor_y=10,
+                         mouse_buttons_down=("MOUSE_LEFT",), capture_reason="mouse_press"),
+        GuiInputSnapshot(timestamp_s=.011, cursor_x=20, cursor_y=15,
+                         mouse_buttons_down=("MOUSE_LEFT",), capture_reason="mouse_drag"),
+        GuiInputSnapshot(timestamp_s=.012, cursor_x=10, cursor_y=25,
+                         mouse_buttons_down=("MOUSE_LEFT",), capture_reason="mouse_drag"),
+        GuiInputSnapshot(timestamp_s=.013, cursor_x=40, cursor_y=5,
+                         mouse_buttons_down=("MOUSE_LEFT",), capture_reason="mouse_drag"),
+        GuiInputSnapshot(timestamp_s=.014, cursor_x=40, cursor_y=5,
+                         mouse_buttons_down=("MOUSE_LEFT",), wheel_delta_y=1, capture_reason="wheel"),
+        GuiInputSnapshot(timestamp_s=.015, cursor_x=50, cursor_y=45, capture_reason="mouse_release"),
+    ]
+    payload = run_test_recording_session(
+        _args(output_dir, overwrite=True), frame_source=FakeFrameSource(width=16, height=8),
+        input_poller=SequenceInputPoller(snapshots))
+    events = tuple(iter_recording_input_events(output_dir))
+    observations = tuple(iter_recording_steps(output_dir))
+    assert payload["event_count"] == 6
+    assert [event["timestamp_us"] for event in events] == [10_000, 11_000, 12_000, 13_000, 14_000, 15_000]
+    assert [event["event_type"] for event in events] == [
+        "mouse_press", "mouse_drag", "mouse_drag", "mouse_drag", "wheel", "mouse_release"]
+    points = [event["input_state"]["cursor"] for event in events]
+    assert points[1]["x"] > points[2]["x"] and points[3]["x"] > points[1]["x"]
+    assert points[3]["y"] < points[1]["y"] < points[2]["y"]
+    assert [event["input_state"]["wheel_delta"]["dy"] for event in events] == [0, 0, 0, 0, 1, 0]
+    assert [event["input_state"]["mouse_buttons_down"] for event in events] == [["MOUSE_LEFT"]] * 5 + [[]]
+    assert [step["input_observation"]["frame_role"] for step in observations] == [
+        "initial", "event_primary", "event_primary", "terminal_snapshot"]
+    assert [step["input_observation"]["event_index"] for step in observations
+            if step["input_observation"]["frame_role"] == "event_primary"] == [0, 5]
+    assert len(tuple((output_dir / "frames").glob("frame_*.png"))) == 4
+    assert all(step["input_state"]["wheel_delta"]["dy"] == 0 for step in observations)
 
 
 def test_record_session_does_not_write_annotation_hotkey_edges(tmp_path):
@@ -193,9 +726,10 @@ def test_record_session_does_not_write_annotation_hotkey_edges(tmp_path):
     )
 
     steps = tuple(iter_recording_steps(output_dir))
-    assert len(steps) == 2
-    assert [step["timestamp_ms"] for step in steps] == [0, 300]
+    assert len(steps) == 3
+    assert [step["timestamp_ms"] for step in steps] == [0, 295, 340]
     assert [step["input_state"]["keys_down"] for step in steps] == [
+        [],
         [],
         ["KEY_A"],
     ]
@@ -208,6 +742,7 @@ def test_record_session_resume_overwrites_session_system_prompt(tmp_path):
         output_dir,
         system_prompt="旧系统提示词",
         source="screen",
+        continuous_capture=_capture_metadata(),
     ):
         pass
 
@@ -223,8 +758,28 @@ def test_record_session_resume_overwrites_session_system_prompt(tmp_path):
     assert payload["task_segments"] == []
     assert session["session"]["system_prompt"] == "新系统提示词"
     recorder_payload = session["session"]["recorder"]
-    assert recorder_payload["capture_mode"] == "input_events"
+    assert recorder_payload["capture_mode"] == "continuous_frames_with_input_events"
     assert "interval_ms" not in recorder_payload
+
+
+def test_record_session_refuses_to_append_pre_event_capture_to_old_timing_without_mutating_history(tmp_path):
+    output_dir = tmp_path / "old-session"
+    old_capture = {**_capture_metadata(), "observation_timing": "post_event", "main_frame_window_ms": 30,
+                   "long_interval_threshold_ms": 1000, "late_observation_margin_ms": 30}
+    with RecordingSessionWriter(output_dir, system_prompt="old", source="screen", continuous_capture=old_capture):
+        pass
+    original = (output_dir / "session.json").read_bytes()
+    exported_capture = load_recording_session(output_dir)["session"]["recorder"]["continuous_capture"]
+    assert exported_capture["observation_timing"] == "post_event"
+    assert "long_interval_threshold_ms" not in exported_capture
+    assert "late_observation_margin_ms" not in exported_capture
+    with pytest.raises(ValueError, match="continuous capture config does not match"):
+        run_test_recording_session(
+            _args(output_dir, system_prompt="new"), frame_source=FakeFrameSource(width=16, height=8),
+            input_poller=SequenceInputPoller([GuiInputSnapshot(timestamp_s=0., cursor_x=0, cursor_y=0)]))
+    assert (output_dir / "session.json").read_bytes() == original
+    assert tuple(iter_recording_input_events(output_dir)) == ()
+    assert tuple(iter_recording_steps(output_dir)) == ()
 
 
 def test_record_session_normal_finish_closes_existing_active_task(tmp_path):
@@ -234,6 +789,7 @@ def test_record_session_normal_finish_closes_existing_active_task(tmp_path):
         output_dir,
         system_prompt="旧系统提示词",
         source="screen",
+        continuous_capture=_capture_metadata(),
     ) as writer:
         writer.start_task("进图杀怪")
 
@@ -248,8 +804,8 @@ def test_record_session_normal_finish_closes_existing_active_task(tmp_path):
     session = load_recording_session(output_dir)
     assert session["session"]["system_prompt"] == "新系统提示词"
     assert session["task_segments"][0]["status"] == "achieved"
-    assert session["task_segments"][0]["end_step"] == 1
-    assert len(tuple(iter_recording_steps(output_dir))) == 1
+    assert session["task_segments"][0]["end_step"] == 2
+    assert len(tuple(iter_recording_steps(output_dir))) == 2
 
 
 def test_record_session_capture_region_defines_normalized_coordinate_space(tmp_path):
@@ -291,11 +847,15 @@ def test_record_session_capture_region_defines_normalized_coordinate_space(tmp_p
     }
 
 
-def test_record_session_append_continues_timestamp_without_process_gap(tmp_path):
+@pytest.mark.parametrize("initial_fps,initial_mib", ((60., 256), (120., 512)))
+def test_record_session_append_continues_timestamp_without_process_gap(tmp_path, initial_fps, initial_mib):
     output_dir = tmp_path / "session"
+    initial = _args(output_dir, overwrite=True)
+    initial.continuous_capture_fps = initial_fps
+    initial.capture_max_buffer_mib = initial_mib
 
     run_test_recording_session(
-        _args(output_dir, overwrite=True),
+        initial,
         frame_source=FakeFrameSource(width=16, height=8),
         input_poller=SequenceInputPoller(
             [
@@ -309,7 +869,9 @@ def test_record_session_append_continues_timestamp_without_process_gap(tmp_path)
             ]
         ),
     )
-    run_test_recording_session(
+    original = {path: path.read_bytes() for path in (output_dir / "steps.jsonl", output_dir / "events.jsonl")}
+    pictures = {path: path.read_bytes() for path in (output_dir / "frames").glob("*.png")}
+    appended = run_test_recording_session(
         _args(output_dir, overwrite=False),
         frame_source=FakeFrameSource(width=16, height=8),
         input_poller=SequenceInputPoller(
@@ -325,10 +887,32 @@ def test_record_session_append_continues_timestamp_without_process_gap(tmp_path)
         ),
     )
 
+    assert all(path.read_bytes().startswith(data) for path, data in original.items())
+    assert len(pictures) == 3 and all(path.read_bytes() == data for path, data in pictures.items())
+    assert appended["recording_metrics"]["run_start_step"] == 3
+    assert appended["recording_metrics"]["run_start_event"] == 1
+    metadata = load_recording_session(output_dir)["session"]["recorder"]
+    # Identical capture settings must not fuse separate recording runs.
+    # Both stops precede the asynchronously acquired review picture by 10ms.
+    assert metadata["recording_segments"] == [
+        dict(start_step=0, end_step=3, start_event=0, end_event=1, end_us=160_000),
+        dict(start_step=3, end_step=6, start_event=1, end_event=2, end_us=331_000),
+    ]
+    capture = metadata["continuous_capture"]
+    assert capture["frames_per_second"] == 120.
+    assert capture["max_buffer_bytes"] == 512 * 1024 * 1024
+    assert "main_frame_window_ms" not in capture
+    if initial_fps == 60.:
+        previous, current = metadata["capture_segments"]
+        assert previous["continuous_capture"]["frames_per_second"] == initial_fps
+        assert previous["continuous_capture"]["max_buffer_bytes"] == initial_mib * 1024 * 1024
+        assert (current["start_step"], current["start_event"]) == (3, 1)
+        assert current["continuous_capture"] == capture
     steps = tuple(iter_recording_steps(output_dir))
-    assert [step["step_index"] for step in steps] == [0, 1, 2, 3]
-    assert [step["timestamp_ms"] for step in steps] == [0, 130, 131, 261]
-    assert [step["dt_ms"] for step in steps] == [0, 130, 1, 130]
+    assert [step["step_index"] for step in steps] == [0, 1, 2, 3, 4, 5]
+    assert [step["timestamp_ms"] for step in steps] == [0, 125, 170, 171, 296, 341]
+    assert [step["dt_from_previous_observation_ms"] for step in steps] == [0, 125, 45, 1, 125, 45]
+    assert [event["timestamp_ms"] for event in iter_recording_input_events(output_dir)] == [130, 301]
 
 
 def test_next_recording_timestamp_ms_resolves_millisecond_rounding_collisions():
@@ -411,26 +995,22 @@ def test_record_session_preserves_loop_error_when_async_writer_close_also_fails(
     tmp_path, monkeypatch
 ):
     # 清理失败不能覆盖截图线程的原始异常，否则现场只剩次生错误。
-    class FailingAsyncWriter:
-        def __init__(self, _writer, **_kwargs):
-            pass
-
-        def start(self):
-            pass
-
+    original_async_writer = recorder.AsyncRecordingStepWriter
+    class FailingAsyncWriter(original_async_writer):
         def close(self):
+            super().close()
             raise OSError("异步写入器关闭失败")
 
-    class FailingFrameSource:
-        def frame(self, step_index=0):
-            raise ValueError(f"截图失败：{step_index}")
+    def fail_event_loop(*_args, **_kwargs):
+        raise ValueError("事件消费失败")
 
     monkeypatch.setattr(recorder, "AsyncRecordingStepWriter", FailingAsyncWriter)
+    monkeypatch.setattr(recorder, "_sample_next_input_state", fail_event_loop)
 
-    with pytest.raises(ValueError, match="截图失败") as exc_info:
+    with pytest.raises(ValueError, match="事件消费失败") as exc_info:
         run_test_recording_session(
             _args(tmp_path / "session", overwrite=True),
-            frame_source=FailingFrameSource(),
+            frame_source=FakeFrameSource(width=16, height=8),
             input_poller=SequenceInputPoller(
                 [GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0)]
             ),
@@ -567,7 +1147,7 @@ def test_record_session_preserves_and_consumes_only_current_control_generation(
     )
 
 
-def test_sample_next_input_state_ignores_cursor_only_change_until_non_cursor_input():
+def test_sample_next_input_state_returns_hover_motion_before_later_button_edge():
     baseline = GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0)
     poller = SequenceInputPoller(
         [
@@ -591,10 +1171,16 @@ def test_sample_next_input_state_ignores_cursor_only_change_until_non_cursor_inp
     )
 
     assert control_action is None
-    assert snapshot.cursor_x == 20
-    assert snapshot.mouse_buttons_down == ("MOUSE_LEFT",)
+    assert snapshot.cursor_x == 10
+    assert snapshot.timestamp_s == .001
+    assert snapshot.mouse_buttons_down == ()
     assert observation["strategy"] == "input_event"
     assert observation["changed"] is True
+    pressed, _observation, action = recorder._sample_next_input_state(
+        poller, baseline=snapshot, args=args, frame_step=3, frame_timestamp_ms=30)
+    assert action is None
+    assert pressed.timestamp_s == .002 and pressed.cursor_x == 20
+    assert pressed.mouse_buttons_down == ("MOUSE_LEFT",)
 
 
 def test_cursor_only_motion_without_held_button_does_not_require_capture():
@@ -608,7 +1194,7 @@ def test_cursor_only_motion_without_held_button_does_not_require_capture():
     assert recorder._snapshot_requires_capture(baseline, moved) is False
 
 
-def test_mouse_drag_middle_frames_are_rate_limited_but_release_is_not():
+def test_mouse_drag_middle_points_stay_in_events_without_opening_new_visual_decisions():
     # press 已经形成上一张严格对齐的事件帧。
     pressed = GuiInputSnapshot(
         timestamp_s=1.0,
@@ -627,7 +1213,7 @@ def test_mouse_drag_middle_frames_are_rate_limited_but_release_is_not():
         capture_reason="mouse_drag",
     )
 
-    # 到达内部 50ms 上限后保留一张轨迹帧。
+    # 即使距离前点超过50ms，轨迹中间点仍不增加截图决策。
     sampled_drag = GuiInputSnapshot(
         timestamp_s=1.05,
         cursor_x=40,
@@ -646,7 +1232,7 @@ def test_mouse_drag_middle_frames_are_rate_limited_but_release_is_not():
     )
 
     assert recorder._snapshot_requires_capture(pressed, dense_drag) is False
-    assert recorder._snapshot_requires_capture(pressed, sampled_drag) is True
+    assert recorder._snapshot_requires_capture(pressed, sampled_drag) is False
     assert recorder._snapshot_requires_capture(pressed, released) is True
 
 
@@ -718,8 +1304,8 @@ def test_recording_loop_enqueues_current_frame_before_waiting_for_next_event(
         ),
     )
 
-    assert operation_order == ["write", "wait"]
-    assert len(tuple(iter_recording_steps(output_dir))) == 1
+    assert operation_order == ["write", "wait", "write"]
+    assert len(tuple(iter_recording_steps(output_dir))) == 2
 
 
 def test_record_session_parser_no_longer_exposes_test_backend_switches(capsys):
@@ -732,6 +1318,48 @@ def test_record_session_parser_no_longer_exposes_test_backend_switches(capsys):
     assert "--input INPUT" not in output
     assert "--action-window-ms" not in output
     assert "--max-steps" not in output
+
+
+def test_record_session_parser_uses_shared_continuous_capture_defaults(tmp_path):
+    args = recorder.build_arg_parser().parse_args(
+        [
+            "--output-dir",
+            str(tmp_path / "session"),
+            "--system-prompt",
+            "测试系统提示词",
+        ]
+    )
+    assert not hasattr(args, "continuous_capture_enabled")
+    assert args.continuous_capture_fps == 120.0
+    assert recorder._continuous_capture_config_from_args(args) == ContinuousCaptureConfig()
+    assert ContinuousCaptureConfig().ring_capacity == 242
+    assert not hasattr(args, "event_main_frame_window_ms")
+    assert not hasattr(args, "long_interval_threshold_ms")
+    assert not hasattr(args, "late_observation_margin_ms")
+    assert args.capture_callback_lateness_ms == 100
+    assert args.capture_ring_seconds == 2.0
+    assert args.capture_max_buffer_mib == 512
+
+
+@pytest.mark.parametrize("legacy_flag", ("--continuous-capture", "--no-continuous-capture"))
+def test_record_session_parser_has_one_capture_path_not_a_format_switch(tmp_path, legacy_flag):
+    with pytest.raises(SystemExit) as caught:
+        recorder.build_arg_parser().parse_args([
+            "--output-dir", str(tmp_path / "session"),
+            "--system-prompt", "测试系统提示词", legacy_flag,
+        ])
+    assert caught.value.code == 2
+
+
+@pytest.mark.parametrize("legacy_flag", (
+    "--long-interval-threshold-ms", "--late-observation-margin-ms", "--event-main-frame-window-ms",
+))
+def test_record_session_parser_rejects_removed_capture_controls(tmp_path, legacy_flag):
+    with pytest.raises(SystemExit) as error:
+        recorder.build_arg_parser().parse_args([
+            "--output-dir", str(tmp_path), "--system-prompt", "test", legacy_flag, "30"])
+    assert error.value.code == 2
+    assert not (tmp_path / "session").exists()
 
 
 def test_wheel_interval_event_is_detected_only_on_the_new_snapshot():
@@ -963,14 +1591,121 @@ def test_async_recording_writer_cannot_restart_after_close(tmp_path):
             async_writer.start()
 
 
+def test_async_writer_releases_continuous_frame_lease_after_persist_ack(tmp_path):
+    timeline = ContinuousFrameTimeline(
+        ContinuousCaptureConfig(
+            frames_per_second=60,
+            callback_lateness_ms=0,
+            ring_seconds=1.0,
+        )
+    )
+    timeline.publish_frame(
+        np.zeros((8, 16, 3), dtype=np.uint8),
+        capture_started_s=0.0,
+        capture_ended_s=0.01,
+        input_snapshot=GuiInputSnapshot(0.01, 0, 0),
+    )
+    lease = timeline.acquire_earliest_frame(
+        started_at_s=0.0,
+        ended_at_s=0.02,
+        timeout_s=0.0,
+    )
+    assert lease is not None
+
+    with RecordingSessionWriter(
+        tmp_path / "continuous-ack",
+        system_prompt="测试系统提示词",
+        overwrite=True,
+        continuous_capture={
+            "frames_per_second": 60.0,
+            "observation_timing": "pre_event",
+            "callback_lateness_ms": 0,
+            "ring_seconds": 1.0,
+        },
+        capture_width=16,
+        capture_height=8,
+    ) as writer:
+        persist_started = threading.Event()
+        allow_persist = threading.Event()
+        original_write_step = writer.write_step
+
+        def delayed_write_step(*args, **kwargs):
+            persist_started.set()
+            if not allow_persist.wait(timeout=1.0):
+                raise RuntimeError("persist test barrier timed out")
+            return original_write_step(*args, **kwargs)
+
+        writer.write_step = delayed_write_step
+        async_writer = recorder.AsyncRecordingStepWriter(writer)
+        async_writer.start()
+        async_writer.write_step(
+            frame=lease.rgb_frame,
+            input_snapshot=lease.input_snapshot,
+            timestamp_ms=10,
+            input_observation={
+                "strategy": "event_primary",
+                "frame_role": "event_primary",
+                "changed": True,
+            },
+            frame_lease=lease,
+        )
+        assert persist_started.wait(timeout=1.0)
+        timeline.close()
+        assert timeline.live_frame_bytes > 0
+        allow_persist.set()
+        async_writer.close()
+
+    assert lease.released is True
+    assert timeline.live_frame_bytes == 0
+    with pytest.raises(RuntimeError, match="lease was released"):
+        _ = lease.rgb_frame
+
+
 def run_test_recording_session(
     args,
     *,
     frame_source,
     input_poller,
 ):
-    # 有限测试事件耗尽后模拟 GUI 发送 finish，生产循环本身不包含测试终止分支。
+    # Both independent input and frame sources are deterministic. The production
+    # continuous timeline still selects/persists its own PRE-event/terminal frames.
     consume_control_command = recorder._consume_control_file_command
+
+    class DeterministicSampler:
+        def __init__(self, *, timeline, **_kwargs):
+            self.timeline = timeline
+
+        def start(self):
+            samples = []
+            snapshots = input_poller.snapshots
+            for index, snapshot in enumerate(snapshots):
+                if index:
+                    previous = snapshots[index - 1]
+                    gap = snapshot.timestamp_s - previous.timestamp_s
+                    # A sampler sees the held PRE-event state, not the action
+                    # that the later Raw Input callback will report.
+                    before_s = snapshot.timestamp_s - min(.005, max(0., gap) / 2)
+                    samples.append((before_s, previous))
+                samples.append((snapshot.timestamp_s + .0001, snapshot))
+            samples.append((snapshots[-1].timestamp_s + .04, snapshots[-1]))
+            for capture_s, snapshot in sorted(samples, key=lambda item: item[0]):
+                sampled_state = GuiInputSnapshot(
+                    timestamp_s=capture_s, cursor_x=snapshot.cursor_x, cursor_y=snapshot.cursor_y,
+                    keys_down=snapshot.keys_down, mouse_buttons_down=snapshot.mouse_buttons_down,
+                )
+                self.timeline.publish_frame(
+                    frame_source.frame(),
+                    capture_started_s=capture_s,
+                    capture_ended_s=capture_s,
+                    input_sample_timestamp_s=capture_s,
+                    input_snapshot=sampled_state,
+                )
+
+        def set_paused(self, _paused):
+            pass
+
+        def close(self):
+            pass
 
     def consume_control_or_finish(
         control_file,
@@ -993,21 +1728,28 @@ def run_test_recording_session(
     with (
         patch.object(
             recorder,
-            "PillowScreenSource",
+            "create_recording_source",
             return_value=frame_source,
-        ),
+        ) as factory,
         patch.object(
             recorder,
             "_default_input_poller",
             return_value=input_poller,
         ),
+        patch.object(recorder, "ContinuousFrameSampler", DeterministicSampler),
+        patch.object(recorder.time, "perf_counter", side_effect=lambda: (
+            input_poller.current_snapshot.timestamp_s + .03
+            if input_poller.current_snapshot is not None else 0.0
+        )),
         patch.object(
             recorder,
             "_consume_control_file_command",
             side_effect=consume_control_or_finish,
         ),
     ):
-        return recorder.run_recording_session(args)
+        result = recorder.run_recording_session(args)
+        factory.assert_called_once_with(region=recorder._region_from_args(args))
+        return result
 
 
 def _args(
@@ -1091,6 +1833,23 @@ class SequenceInputPoller:
         if self.current_snapshot is None:
             raise StopIteration
         return self.current_snapshot
+
+    def current_state_snapshot(self, *, timestamp_s=None):
+        # The sampler does not consume queued edges when observing held state.
+        snapshot = self.current_snapshot or self.snapshots[0]
+        return GuiInputSnapshot(
+            timestamp_s=snapshot.timestamp_s if timestamp_s is None else timestamp_s,
+            cursor_x=snapshot.cursor_x,
+            cursor_y=snapshot.cursor_y,
+            keys_down=snapshot.keys_down,
+            mouse_buttons_down=snapshot.mouse_buttons_down,
+        )
+
+    def drain_pending_events_through(self, cutoff_s):
+        drained = []
+        while not self.exhausted and self.snapshots[self.index].timestamp_s <= cutoff_s:
+            drained.append(self.snapshot())
+        return tuple(drained)
 
     def close(self):
         self.closed = True

@@ -41,6 +41,9 @@ def test_decode_gui_action_logits_script_offsets_json(tmp_path, capsys):
     "MOVE dx=20 dy=0 duration=50ms",
     "KEY_DOWN gui_key_007",
     "MOUSE_DOWN left",
+    "KEY_UP gui_key_007",
+    "MOUSE_UP left",
+    "RELEASE_ALL",
   ]
 
 

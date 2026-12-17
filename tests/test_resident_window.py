@@ -10,6 +10,7 @@ from guipilot.training import (
   TrainingScheduleConfig,
 )
 from guipilot.training.safetensors_manifest import LayerWindowLoadPlan
+from guipilot.training.async_pipeline import ParameterStagingBackpressure
 
 
 class FakeLanguageModel(nn.Module):
@@ -447,6 +448,44 @@ def test_global_parameter_manager_rejects_bucket_request_outside_prefetch_order(
   manager.close()
 
 
+@pytest.mark.parametrize("retain_for_backward", [False, True])
+def test_staging_backpressure_defers_prefetch_without_skipping_bucket_or_gradient(
+    monkeypatch, retain_for_backward,
+):
+  _source, target, store, pool, manager = make_global_parameter_manager()
+  for parameter in target.parameters():
+    parameter.requires_grad_(False)
+  bucket_indices = store.bucket_indices_for_layers((0,))
+  original_copy = pool._copy_bucket_storage_to_slot
+  calls = []
+  staging_busy = True
+
+  def copy_with_staging_backpressure(*args, **kwargs):
+    nonlocal staging_busy
+    calls.append(kwargs["block"])
+    if staging_busy and not kwargs["block"]:
+      raise ParameterStagingBackpressure("in-flight DMA")
+    staging_busy = False
+    return original_copy(*args, **kwargs)
+
+  monkeypatch.setattr(pool, "_copy_bucket_storage_to_slot", copy_with_staging_backpressure)
+  value = torch.eye(2, requires_grad=retain_for_backward)
+  with manager.parameter_execution((0,), retain_for_backward=retain_for_backward) as execution:
+    # Initial prefetch found a free GPU slot but no reusable CPU staging slot.
+    assert execution._prefetch_cursor_position == 0
+    assert not manager.submitted_bucket_indices
+    assert pool.free_parameter_slots == pool.bucket_slot_count
+    output = target.model.language_model.layers[0](value)
+    assert execution._prefetch_cursor_position == len(bucket_indices)
+
+  assert calls[:2] == [False, True]
+  if retain_for_backward:
+    output.sum().backward()
+    assert value.grad is not None and torch.count_nonzero(value.grad)
+  assert pool.free_parameter_slots == pool.bucket_slot_count
+  manager.close()
+
+
 def test_global_parameter_manager_retains_recompute_buckets_until_backward():
   _source, target, _store, transfer_pool, manager = make_global_parameter_manager()
   for parameter in target.parameters():
@@ -495,6 +534,44 @@ def test_global_parameter_manager_prefetches_next_backward_segment_into_released
 
   assert next_value.grad is not None
   assert transfer_pool.free_parameter_slots == 3
+  manager.close()
+
+
+def test_backward_prefetch_staging_backpressure_recovers_in_next_execution(monkeypatch):
+  _source, target, store, pool, manager = make_global_parameter_manager(
+    layer_count=2, slot_count=2,
+  )
+  for parameter in target.parameters():
+    parameter.requires_grad_(False)
+  value = torch.eye(2, requires_grad=True)
+  execution = manager.parameter_execution(
+    (1,), retain_for_backward=True, prefetch_layer_indices=(0,),
+  )
+  with execution:
+    output = target.model.language_model.layers[1](value)
+
+  original_copy = pool._copy_bucket_storage_to_slot
+  blocked_calls = []
+
+  def staging_busy(*args, **kwargs):
+    if not kwargs["block"]:
+      blocked_calls.append(True)
+      raise ParameterStagingBackpressure("in-flight DMA")
+    return original_copy(*args, **kwargs)
+
+  monkeypatch.setattr(pool, "_copy_bucket_storage_to_slot", staging_busy)
+  output.sum().backward()
+  assert blocked_calls
+  assert pool.free_parameter_slots == 2
+  assert not manager.submitted_bucket_indices
+  assert execution._prefetch_cursor_position == len(store.bucket_indices_for_layers((1,)))
+
+  next_value = torch.eye(2, requires_grad=True)
+  with manager.parameter_execution((0,), retain_for_backward=True):
+    next_output = target.model.language_model.layers[0](next_value)
+  next_output.sum().backward()
+  assert next_value.grad is not None and torch.count_nonzero(next_value.grad)
+  assert pool.free_parameter_slots == 2
   manager.close()
 
 

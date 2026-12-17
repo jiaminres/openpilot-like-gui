@@ -4,8 +4,10 @@
   generate_gui_action_from_model,
 )
 from guipilot.inference.prompt import (
+  GuiConversationHistoryTurn,
   GuiPrompt,
   build_gui_prompt,
+  build_qwen_gui_conversation_prompt,
   gui_dt_bucket_index_for_ms,
   gui_dt_token_id_for_ms,
 )
@@ -22,11 +24,13 @@ __all__ = [
   "GuiAgentRuntimeConfig",
   "GuiAgentStepResult",
   "GuiPrompt",
+  "GuiConversationHistoryTurn",
   "GuiVisualMemoryBuffer",
   "QwenActionLogitsProvider",
   "GuiVLARuntimeModel",
   "RuntimeModelHandle",
   "build_gui_prompt",
+  "build_qwen_gui_conversation_prompt",
   "build_runtime_model",
   "generate_gui_action_from_prompt",
   "generate_gui_action_from_model",

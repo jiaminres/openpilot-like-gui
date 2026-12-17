@@ -3,16 +3,23 @@
 from __future__ import annotations
 
 import threading
+import math
+import hashlib
+from dataclasses import replace
 from pathlib import Path
 from tkinter import messagebox
 from typing import TYPE_CHECKING
 
 from PIL import Image
+from guipilot.config_defaults import resolve_gui_path
 
 if TYPE_CHECKING:
     from .desktop_controller import GuiRecorderDesktopApp
 
 from .review_metadata import training_action_space_from_session
+from .recording_quality import check_alignment
+from .decision_review_loader import load_canonical_review, review_cache_root
+from guipilot.decision_review import decision_review_source_versions
 from .review_steps import (
     DesktopReviewState,
     ReviewSessionLoadCancelled,
@@ -20,7 +27,8 @@ from .review_steps import (
     gallery_keyframe_indices,
     input_down_step_indices,
     load_desktop_review_state,
-    restore_pending_step_edits,
+    review_frame_indices,
+    review_nearest_step,
 )
 
 
@@ -28,7 +36,7 @@ class ReviewLoadingMixin:
     """异步载入审核会话并构建可取消的画廊缩略图缓存。"""
 
     def load_session(
-        self: GuiRecorderDesktopApp, *, preserve_step: bool = False
+        self: GuiRecorderDesktopApp, *, preserve_step: bool = False, force: bool = False
     ) -> None:
         """异步载入当前目录中的审核会话，并合并快速目录切换请求。"""
 
@@ -49,10 +57,14 @@ class ReviewLoadingMixin:
         # ------------------------------- 固化目录请求 -------------------------------
 
         # requested_dir 在启动 worker 前固定，用户随后修改输入框不会改变当前任务的数据源。
-        requested_dir = Path(self.session_dir.get()).resolve(strict=False)
+        if not self.session_dir.get().strip():
+            self.status.set("请选择录制目录后再载入")
+            messagebox.showerror("目录不能为空", "请选择需要审核的录制目录。")
+            return
+        requested_dir = resolve_gui_path(self.session_dir.get())
 
         # 同一目录已经在解析时不再启动第二个磁盘扫描线程。
-        if requested_dir == self.review_load_pending_dir:
+        if requested_dir == self.review_load_pending_dir and not force:
             self.status.set(f"会话正在载入 | 目录：{requested_dir}")
             return
 
@@ -127,6 +139,15 @@ class ReviewLoadingMixin:
 
         # 载入过程在底部状态栏可见。
         self.status.set(f"正在载入会话 | 目录：{requested_dir}")
+        refresh = getattr(self, "_refresh_review_edit_controls", None)
+        if callable(refresh):
+            refresh()
+
+        panel = getattr(self, "quality_panel", None)
+        run = panel.run if panel is not None and panel.directory == requested_dir else None
+        width_var = getattr(self, "recording_prediction_window_ms", None)
+        quality_width = (int(width_var.get()) if width_var is not None and panel is not None
+                         and panel.directory == requested_dir else None)
 
         def worker() -> None:
             # ------------------------------- 初始化后台载入结果 -------------------------------
@@ -143,8 +164,7 @@ class ReviewLoadingMixin:
                 if cancel_event.is_set():
                     return
 
-                # 上次关闭留下的 sidecar 必须先恢复到 JSONL，随后只读取已提交的统一时间轴。
-                recovered_pending_edits = restore_pending_step_edits(requested_dir)
+                # 浏览只读取已提交快照，不自动应用会改写素材的待恢复sidecar。
 
                 # sidecar 恢复完成后再次响应可能在磁盘写入期间到达的取消。
                 if cancel_event.is_set():
@@ -156,7 +176,23 @@ class ReviewLoadingMixin:
                     requested_dir,
                     # 解析循环内部定期检查取消令牌。
                     cancel_event=cancel_event,
+                    allow_locked_read=True,
                 )
+                projection = load_canonical_review(requested_dir, cancel_event=cancel_event)
+                if decision_review_source_versions(requested_dir) != state.source_versions:
+                    raise RuntimeError("素材在载入期间发生变化，请重新载入")
+                alignment = check_alignment(state, projection, run)
+                if quality_width is not None:
+                    from guipilot.window_samples import build_window_samples
+                    from .recording_quality import training_pictures
+                    rows = build_window_samples(state.session, requested_dir, window_ms=quality_width,
+                                                steps=state.steps, events=state.input_events)
+                    alignment = replace(alignment, training=training_pictures(
+                        rows, quality_width, first_step=alignment.run.first_step if alignment.run else 0))
+                    del rows
+                state = replace(state, decision_projection=projection, alignment=alignment)
+            except InterruptedError:
+                return
             except ReviewSessionLoadCancelled:
                 # 被新请求替代属于正常控制流，不向主线程排队错误弹窗。
                 return
@@ -235,6 +271,9 @@ class ReviewLoadingMixin:
         # 窗口正在完成关闭时不再启动新的磁盘扫描；取消关闭路径会显式重新登记本回调。
         if self._closing:
             return
+        refresh = getattr(self, "_refresh_review_edit_controls", None)
+        if callable(refresh):
+            refresh()
 
         # ------------------------------- 等待旧 Worker 退出 -------------------------------
 
@@ -258,7 +297,7 @@ class ReviewLoadingMixin:
         # ------------------------------- 丢弃输入框已变更请求 -------------------------------
 
         # 用户只修改输入框但未再次点击载入时，不应隐式扫描一个从未确认的新目录。
-        current_requested_dir = Path(self.session_dir.get()).resolve(strict=False)
+        current_requested_dir = resolve_gui_path(self.session_dir.get())
 
         if current_requested_dir != requested_dir:
             # 清空 pending 标记，让下一次显式载入从新目录开始。
@@ -338,8 +377,12 @@ class ReviewLoadingMixin:
         if self._closing:
             return
 
+        refresh = getattr(self, "_refresh_review_edit_controls", None)
+        if callable(refresh):
+            refresh()
+
         # 用户只修改了目录输入框但尚未再次点击载入时，也不能展示旧请求结果。
-        current_requested_dir = Path(self.session_dir.get()).resolve(strict=False)
+        current_requested_dir = resolve_gui_path(self.session_dir.get())
 
         # 输入框已经指向其它目录时丢弃旧结果。
         if current_requested_dir != requested_dir:
@@ -369,7 +412,8 @@ class ReviewLoadingMixin:
         self.review_recovered_pending_edits = bool(recovered_pending_edits)
 
         # 时间轴只在载入时完整扫描一次；后续上一/下一按下帧导航不再逐帧比较保持态。
-        self.review_input_down_steps = input_down_step_indices(state.steps)
+        self.review_input_down_steps = (tuple(item.source_step for item in state.decision_projection.decisions)
+            if state.decision_projection is not None else input_down_step_indices(state.steps, input_events=state.input_events))
 
         # 新载入快照的版本成为该 session 后续逐帧编辑的乐观并发基线。
         with self.steps_write_lock:
@@ -385,13 +429,15 @@ class ReviewLoadingMixin:
 
         # 同目录刷新时尽量保留原选中帧。
         if preserve_step and state.steps:
-            self.selected_step = max(0, min(previous_step, len(state.steps) - 1))
+            self.selected_step = review_nearest_step(state, previous_step)
         else:
             # 普通载入从首帧开始。
-            self.selected_step = 0
+            self.selected_step = review_frame_indices(state)[0] if review_frame_indices(state) else 0
 
         # 新时间轴不继承旧画廊多选下标。
         self.gallery_selection.clear()
+        if getattr(self, "quality_panel", None) is not None:
+            self.quality_panel.publish(state)
 
         # PhotoImage 绑定旧 session 帧，必须全部释放。
         self.player_photo_cache.clear()
@@ -419,8 +465,18 @@ class ReviewLoadingMixin:
 
         # 刷新绝对/相对动作空间按钮样式。
         self.render_training_action_space_buttons()
+        if state.decision_projection is not None:
+            for name in ("absolute_action_space_button", "relative_action_space_button"):
+                button = getattr(self, name, None)
+                if button is not None:
+                    button.configure(state="disabled")
 
         # ------------------------------- 只渲染当前可见标注页 -------------------------------
+        windows = getattr(self, "window_review", None)
+        if self.current_page == "review" and windows is not None and windows.active:
+            self.review_render_pending = True
+            windows.activate()
+            return
         if self.current_page == "review":
             # 当前页面可见，立即消费待渲染标志。
             self.review_render_pending = False
@@ -439,8 +495,10 @@ class ReviewLoadingMixin:
 
             # 状态栏汇总目录和帧数。
             self.status.set(
-                f"录制已载入 | 目录：{state.session_dir} | 帧数：{state.stats['step_count']}"
-                f"{recovery_text}"
+                f"决策视图已载入 | 目录：{state.session_dir} | 决策：{len(state.decision_by_source)}"
+                f" | 关键画面：{len(review_frame_indices(state))}"
+                + (" | 素材正在使用，只读浏览" if state.read_only else "")
+                + recovery_text
             )
         else:
             # 载入期间切到其它页面时只保留纯 Python 状态，进入标注页后再构建可视资源。
@@ -451,7 +509,10 @@ class ReviewLoadingMixin:
 
             # 告知用户数据已就绪但视觉资源尚未构造。
             self.status.set(
-                f"录制已载入 | 帧数：{state.stats['step_count']} | 切换到标注页查看{recovery_text}"
+                f"决策视图已载入 | 决策：{len(state.decision_by_source)}"
+                f" | 关键画面：{len(review_frame_indices(state))}"
+                + (" | 素材正在使用，只读浏览" if state.read_only else "")
+                + f" | 切换到标注页查看{recovery_text}"
             )
 
     def rebuild_gallery(
@@ -475,8 +536,11 @@ class ReviewLoadingMixin:
         # ------------------------------- 规范关键帧周期 -------------------------------
 
         try:
-            interval_s = max(1.0, float(self.keyframe_interval_s.get()))
-        except ValueError:
+            interval_s = float(self.keyframe_interval_s.get())
+            if not math.isfinite(interval_s) or not math.isfinite(interval_s * 1000.0):
+                raise ValueError("keyframe interval must be finite")
+            interval_s = max(1.0, interval_s)
+        except (TypeError, ValueError, OverflowError):
             # 非法输入恢复界面默认值 10 秒。
             interval_s = 10.0
             self.keyframe_interval_s.set("10")
@@ -486,12 +550,14 @@ class ReviewLoadingMixin:
 
         # ------------------------------- 重算语义关键帧 -------------------------------
 
-        # 画廊同时保留周期帧、任务边界、人工意图和键鼠动作边缘。
-        self.gallery_keyframes = gallery_keyframe_indices(
+        # 正常视图只用canonical锚点。周期索引仅保留给旧fixture/独立诊断。
+        self.gallery_keyframes = (list(review_frame_indices(self.review_state))
+            if self.review_state.decision_projection is not None else gallery_keyframe_indices(
             self.review_state.steps,
             self.review_state.session,
             interval_ms=interval_ms,
-        )
+            input_events=self.review_state.input_events,
+        ))
 
         # ------------------------------- 恢复选择并清理缓存 -------------------------------
 
@@ -610,7 +676,8 @@ class ReviewLoadingMixin:
         steps = self.review_state.steps
 
         # 缩略图内容只由源帧决定，与抽帧间隔无关；所有间隔复用同一缓存，避免磁盘目录持续膨胀。
-        cache_dir = session_dir / "thumbnails" / "gallery"
+        source_key = hashlib.sha256(str(session_dir.resolve()).encode("utf-8")).hexdigest()
+        cache_dir = review_cache_root() / "thumbnails" / source_key
 
         with self.gallery_cache_lock:
             # generation 更新和 worker 的发布校验使用同一把锁，旧代次不能在新任务启动后覆盖缓存。

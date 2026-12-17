@@ -1,6 +1,9 @@
 ﻿import json
 
 import pytest
+import os
+import subprocess
+import sys
 
 from guipilot.actions import replay_cli as replay
 
@@ -40,6 +43,9 @@ def test_replay_gui_action_tokens_from_offsets_json(capsys):
     "MOVE dx=20 dy=0 duration=50ms",
     "KEY_DOWN gui_key_007",
     "MOUSE_DOWN left",
+    "KEY_UP gui_key_007",
+    "MOUSE_UP left",
+    "RELEASE_ALL",
   ]
 
 
@@ -62,6 +68,67 @@ def test_replay_gui_action_tokens_native_executor_requires_arming():
       [
         "--executor",
         "native",
+        "--token-offset",
+        "4",
+        "--token-offset",
+        "4373",
+        "--token-offset",
+        "5",
+      ]
+    )
+
+
+def test_replay_json_subprocess_stdout_is_pure_json():
+  env = dict(os.environ)
+  env["CUDA_VISIBLE_DEVICES"] = "-1"
+  completed = subprocess.run(
+    [
+      sys.executable,
+      "-m",
+      "guipilot.actions.replay_cli",
+      "--json",
+      "--token-offset",
+      "4",
+      "--token-offset",
+      "4373",
+      "--token-offset",
+      "5",
+    ],
+    check=True,
+    capture_output=True,
+    text=True,
+    env=env,
+  )
+
+  assert json.loads(completed.stdout)["ok"] is True
+
+
+def test_replay_nonstrict_cannot_arm_native_execution():
+  with pytest.raises(ValueError, match="nonstrict"):
+    replay.main(
+      [
+        "--nonstrict",
+        "--executor",
+        "native",
+        "--token-offset",
+        "4",
+        "--token-offset",
+        "4373",
+        "--token-offset",
+        "5",
+      ]
+    )
+
+
+def test_armed_native_replay_requires_bound_target_window():
+  with pytest.raises(ValueError, match="target-hwnd"):
+    replay.main(
+      [
+        "--executor",
+        "native",
+        "--allow-real-input",
+        "--real-input-arming-phrase",
+        "I_UNDERSTAND_THIS_SENDS_REAL_INPUT",
         "--token-offset",
         "4",
         "--token-offset",

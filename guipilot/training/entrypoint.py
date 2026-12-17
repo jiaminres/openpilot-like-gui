@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from guipilot.training import _bootstrap as _training_bootstrap  # noqa: F401
+
 import logging
 import warnings
 

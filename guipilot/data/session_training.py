@@ -1,16 +1,21 @@
 from __future__ import annotations
 
 import logging
+import math
+import struct
 import hashlib
+import json
 import threading
 import weakref
-from collections import OrderedDict
+from collections import Counter, OrderedDict, deque
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from functools import lru_cache
+from numbers import Integral
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
+from bisect import bisect_left
 
 import numpy as np
 import torch
@@ -18,45 +23,74 @@ import torch
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
 
-from guipilot.capture import iter_recording_steps, load_recording_session
-from guipilot.capture.preprocess import qwen_smart_resize, rgb_pair_to_yuv420_12ch
-from guipilot.data.recording_session import input_state_target_action_token_ids
-from guipilot.data.text_pair import GuiTextPairBatch, IGNORE_INDEX
+from guipilot.capture import (
+    iter_recording_input_events,
+    iter_recording_steps,
+    load_recording_session,
+)
+from guipilot.capture.preprocess import qwen_smart_resize, rgb_to_yuv420_6ch
+from guipilot.data.recording_segments import is_terminal, recording_spans
+from guipilot.data.recording_session import (
+    input_event_sequence_action_token_ids,
+    input_state_target_action_token_ids,
+    quantized_action_dt_ms,
+    recording_input_event_timestamp_us,
+    recording_observation_timestamp_us,
+    recording_observation_available_timestamp_us,
+)
+from guipilot.data.text_pair import (
+    GuiTextPairBatch,
+    IGNORE_INDEX,
+    build_continuous_prefix_replay_batch,
+)
 from guipilot.inference.prompt import (
-    GUI_FRAME_MEMORY_PAD,
     GUI_TASK_BEGIN,
     GUI_TASK_END,
-    GUI_VISUAL_MEMORY_BEGIN,
-    GUI_VISUAL_MEMORY_END,
 )
+from guipilot.inference import conversation as shared_conversation
 from guipilot.models.gui_tokens import (
-    DT_BUCKETS_MS,
+    GuiTokenSchema,
+    GUI_ACTION_STEP_BEGIN,
+    GUI_FRAME_MEMORY_PAD_ID,
     INTENTION_BEGIN_TOKEN_ID,
     INTENTION_END_TOKEN_ID,
+    QWEN_NATIVE_IMAGE_TOKEN_ID,
     QWEN_IM_END_TOKEN_ID,
     QWEN_IM_START_TOKEN_ID,
-    QWEN_NATIVE_IMAGE_TOKEN_ID,
-    QWEN_TOOL_RESPONSE_BEGIN_TEXT,
-    QWEN_TOOL_RESPONSE_END_TEXT,
-    QWEN_VISION_END_TOKEN_ID,
-    QWEN_VISION_START_TOKEN_ID,
     SEQUENCE_MARKER_NAMES,
+    ABS_X_START, ABS_X_END, ABS_Y_START, ABS_Y_END, DX_START, DX_END, DY_START, DY_END,
 )
+from guipilot.sample_contract import current_sample_contract
+from guipilot.window_policy import validate_prediction_window
+from guipilot.model_training_mode import ACTION_ONLY, JOINT, history_images_enabled, normalize_training_mode
+from guipilot.action_protocol import (ActionProtocol,build_action_protocol,compose_system_prompt,
+    has_full_mouse_coordinate_protocol,validate_action_protocol_for_schema,validate_coordinate_system_prompt_budget)
+from guipilot.training.token_loss_policy import LOSS_WEIGHTINGS, TokenLossPolicy,loss_mask_policy_for_scope
+from guipilot.supervision_scope import (MOUSE_COORDINATES_ONLY,resolve_supervision_scope,train_start_tokens_for_scope)
+from guipilot.action_representation import GUI_TOKENS_V1, NATIVE_TEXT_V1, normalize_action_representation
+from guipilot.native_gui_codec import encode_assistant_target, NATIVE_HISTORY_ANCHOR_ID
 
 # 会话训练告警复用统一训练 logger，确保 CLI 中文格式和级别过滤同时生效。
 LOG = logging.getLogger("guipilot.training")
 
+
+def _turn_contract(mode, window_ms):
+    if window_ms is None:
+        return current_sample_contract(mode)
+    return current_sample_contract(mode, window_ms)
+
+
+def _action_protocol_payload(value: ActionProtocol | Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    return (value if isinstance(value, ActionProtocol) else ActionProtocol.from_dict(value)).to_dict()
+
 # 历史上下文超长时，默认最多保留 max_context_tokens 的 30% 给近端历史。
 DEFAULT_HISTORY_CONTEXT_RATIO = 0.30
 
-# all 表示每个相邻 step transition 都产生监督样本。
-SUPERVISION_POLICY_ALL = "all"
-
-# keyframes 表示只在按键/鼠标边缘和语义边界上产生监督样本。
-SUPERVISION_POLICY_KEYFRAMES = "keyframes"
-
-# 训练样本构造只允许这两个监督策略，避免脚本传入未定义策略。
-SUPERVISION_POLICIES = (SUPERVISION_POLICY_ALL, SUPERVISION_POLICY_KEYFRAMES)
+HISTORY_PREFIX_BUDGET = "history_prefix"
+LEGACY_TOTAL_CONTEXT_BUDGET = "total_context"
+CONTEXT_BUDGET_KINDS = (HISTORY_PREFIX_BUDGET, LEGACY_TOTAL_CONTEXT_BUDGET)
 
 # 每个 tokenizer 最多缓存 4096 段短文本，避免长时间 GUI 进程因不断出现的新意图文本无限增长。
 _TOKENIZER_ENCODE_CACHE_MAX_ENTRIES = 4096
@@ -87,6 +121,7 @@ class SessionBoundary:
     step_count: int
     # transition_count 是可训练 transition 数，通常为 step_count - 1。
     transition_count: int
+    omitted_event_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,13 +155,13 @@ class SessionTrainingTurn:
     system_prompt: str
     # source_step 是当前状态所在 step。
     source_step: int
-    # target_step 是下一状态所在 step，action token 由 current->target 生成。
-    target_step: int
+    # target_step identifies the real completed-result observation, not an invented future frame.
+    target_step: int | None
     # timestamp_ms 是 source_step 在原 session 内的时间戳。
     timestamp_ms: int
     # sequence_position_ms 是多 session 拼接后的全局时间位置。
     sequence_position_ms: int
-    # dt_ms 是 source_step 到 target_step 的时间间隔。
+    # dt_ms is the raw decision action/hold duration, excluding pre-event image age.
     dt_ms: int
     # task_text 是当前 user task 文本，来自 task_segments。
     task_text: str
@@ -144,14 +179,42 @@ class SessionTrainingTurn:
     training_mode: TrainingMode
     # current_frame_path 是当前 Qwen native 高保真帧路径。
     current_frame_path: str
-    # previous_frame_path 用于和 current_frame 组成 openpilot_like 历史帧对。
+    # previous_frame_path is legacy provenance, not an encoder input.
     previous_frame_path: str
     # current_image_token_count 是当前帧在 Qwen 原生视觉块中占用的 image_pad 数。
     current_image_token_count: int
     # supervision_keyframe 标记该 turn 是否是 keyframe 策略下的监督边界。
     supervision_keyframe: bool = True
     # supervision_reason 记录 keyframe 触发原因，例如 key_press/key_release。
-    supervision_reason: str = "all"
+    supervision_reason: str = "decision_span"
+
+    # Events are recorded independently from visual observations.
+    raw_input_event_count: int = 0
+    raw_input_event_types: tuple[str, ...] = ()
+    explicit_no_input: bool = False
+    dt_quantization_errors_ms: tuple[int, ...] = ()
+    post_event_observation_delay_ms: int | None = 0
+    recording_capture_policy: str = ""
+    result_frame_path: str | None = None
+    source_observation_us: int = 0
+    result_observation_us: int | None = None
+    decision_start_us: int = 0
+    decision_end_us: int = 0
+    source_event_gap_us: int = 0
+    raw_input_event_indices: tuple[int, ...] = ()
+    annotation_step: int | None = None
+    task_id: str = ""
+    recording_segment_index: int = 0
+    prediction_window_ms: int | None = None
+    window_id: str = ""
+    assistant_prefix_ids: tuple[int, ...] = ()
+    executed_history_ids: tuple[int, ...] = ()
+    window_coordinate_positions: tuple[int, ...] = ()
+    window_chain: int = 0
+
+    @property
+    def history_key(self) -> tuple[int, int]:
+        return self.session_index, (self.window_chain if self.prediction_window_ms else self.recording_segment_index)
 
     @property
     def loss_enabled(self) -> bool:
@@ -164,7 +227,7 @@ class SessionTrainingSample:
     # turn 保存该样本对应的原始 transition 元数据。
     turn: SessionTrainingTurn
 
-    # base_context_ids 是不可截断前缀，包含 system、已完成任务摘要和当前 user task。
+    # base_context_ids 是 system 及折入的已完成任务；当前 user task 位于 history_state。
     base_context_ids: tuple[int, ...]
 
     # history_state 是不可变历史链尾节点；相邻样本共享旧节点，只为新增历史分配一个节点。
@@ -176,7 +239,8 @@ class SessionTrainingSample:
     # target_ids 是当前 assistant 监督输出，包含意图标签、action token 和 im_end。
     target_ids: tuple[int, ...]
 
-    # continuous_prefix_token_count 是可被 base_state/KV cache 复用的共享前缀长度。
+    # This sample's entire reusable logical history, including system/tasks.
+    # A batch shares only its FIRST sample's prefix; later rows can be longer.
     continuous_prefix_token_count: int
 
     # current_context_suffix_token_count 是当前 observation + assistant start 的 token 长度。
@@ -200,6 +264,21 @@ class SessionTrainingSample:
     # current_image_token_id 是 Qwen native 图像占位 token id。
     current_image_token_id: int = QWEN_NATIVE_IMAGE_TOKEN_ID
 
+    # Shared immutable provenance from the complete raw turn stream, before
+    # compact/budget planning. It deliberately does not enter the legacy hashes.
+    ordered_data_fingerprint: str | None = field(default=None, repr=False, compare=False)
+    # Exact tokenizer-produced separator fragment; loss-only metadata, not input identity.
+    program_separator_token_ids: tuple[int, ...] = field(default=(), repr=False, compare=False)
+    # Hand-built legacy samples used joint history. Production always passes its explicit mode.
+    training_mode: str = JOINT
+    # Immutable full metadata, before any stage-specific visual selection or Compact.
+    uncropped_history_state: HistoryContextState | None = field(default=None, repr=False, compare=False)
+    has_uncropped_history_metadata: bool = field(default=False, repr=False, compare=False)
+    action_representation: str = GUI_TOKENS_V1
+    # Constructed spans, never a global mask over native subword IDs. An intent
+    # may mention the same coordinate tag without supervising that prose.
+    coordinate_target_positions: tuple[int, ...] = field(default=(), repr=False, compare=False)
+
     @property
     def context_ids(self) -> tuple[int, ...]:
         # context_ids 只在调试/检查时临时展开；生产 batch 使用 offset helper，不构造完整前缀。
@@ -220,6 +299,105 @@ class SessionTrainingSample:
         return 0 if self.history_state is None else int(self.history_state.visual_count)
 
 
+def _ignored_start_token_positions(
+        target_ids: Sequence[int], *, separator_token_ids: tuple[int, ...] = (),
+) -> tuple[int, ...]:
+    """Locate fixed structure starts, not arbitrary occurrences inside intent text.
+
+    An empty intention's closing tag is fixed too. A nonempty intention's
+    closing tag must remain supervised so the model learns when to end text.
+    Body-internal newlines remain trained. Only the exact tokenizer-produced
+    separator after intention and suffix after final EOS are program supplied.
+    """
+    ignored: list[int] = []
+    action_start = 0
+    intent_separator_start: int | None = None
+    if target_ids and int(target_ids[0]) == INTENTION_BEGIN_TOKEN_ID:
+        ignored.append(0)
+        action_start = len(target_ids)
+        for index in range(1, len(target_ids)):
+            if int(target_ids[index]) == INTENTION_END_TOKEN_ID:
+                if index == 1:
+                    ignored.append(index)
+                action_start = index + 1
+                intent_separator_start = action_start
+                break
+    for index in range(action_start, len(target_ids)):
+        if int(target_ids[index]) == GUI_ACTION_STEP_BEGIN:
+            # Later step starts decide whether a trajectory continues. They
+            # remain supervised along with EOS; only the response start is fixed.
+            ignored.append(index)
+            if (intent_separator_start is not None and separator_token_ids
+                    and tuple(target_ids[intent_separator_start:index]) == separator_token_ids):
+                ignored.extend(range(intent_separator_start, index))
+            break
+    if separator_token_ids:
+        last_eos = next((i for i in range(len(target_ids)-1, -1, -1)
+                         if int(target_ids[i]) == QWEN_IM_END_TOKEN_ID), None)
+        if last_eos is not None and tuple(target_ids[last_eos+1:]) == separator_token_ids:
+            ignored.extend(range(last_eos+1, len(target_ids)))
+    return tuple(sorted(ignored))
+
+
+def session_training_supervised_target_count(
+        sample: SessionTrainingSample, *, train_start_tokens: bool = True, supervision_scope: str | None = None,
+) -> int:
+    """Exact loss-token count for a target, independent of its input/history IDs."""
+    scope=resolve_supervision_scope(supervision_scope,train_start_tokens=train_start_tokens)
+    if not sample.turn.loss_enabled:
+        return 0
+    if sample.action_representation == NATIVE_TEXT_V1:
+        return (sum(token!=IGNORE_INDEX for token in session_training_target_labels(sample,
+            supervision_scope=scope)) if scope==MOUSE_COORDINATES_ONLY else len(sample.target_ids))
+    if scope==MOUSE_COORDINATES_ONLY:
+        return sum(token!=IGNORE_INDEX for token in session_training_target_labels(
+            sample,train_start_tokens=False,supervision_scope=scope))
+    train_start_tokens=train_start_tokens_for_scope(scope)
+    count = len(sample.target_ids)
+    return count if train_start_tokens else count - len(_ignored_start_token_positions(
+        sample.target_ids, separator_token_ids=sample.program_separator_token_ids))
+
+
+def session_training_target_labels(
+        sample: SessionTrainingSample, *, train_start_tokens: bool = True, ignore_index: int = IGNORE_INDEX,
+        supervision_scope: str | None = None,
+) -> tuple[int, ...]:
+    """Mask only prediction labels; callers must retain every target input ID."""
+    scope=resolve_supervision_scope(supervision_scope,train_start_tokens=train_start_tokens)
+    if not sample.turn.loss_enabled:
+        return (ignore_index,) * len(sample.target_ids)
+    if sample.action_representation == NATIVE_TEXT_V1:
+        if scope != MOUSE_COORDINATES_ONLY:
+            return tuple(sample.target_ids)
+        positions = set(sample.coordinate_target_positions)
+        if (len(positions)!=len(sample.coordinate_target_positions)
+                or any(type(index) is not int or not 0<=index<len(sample.target_ids) for index in positions)):
+            raise ValueError("native coordinate target span is outside its target")
+        return tuple(int(token) if index in positions else ignore_index
+                     for index,token in enumerate(sample.target_ids))
+    if scope==MOUSE_COORDINATES_ONLY:
+        end=len(sample.target_ids)
+        separator=sample.program_separator_token_ids
+        if separator and tuple(sample.target_ids[end-len(separator):])==separator:
+            end-=len(separator)
+        if end and sample.target_ids[end-1]==QWEN_IM_END_TOKEN_ID:
+            end-=1
+        actions=tuple(sample.turn.action_token_ids)
+        start=end-len(actions)
+        if start<0 or tuple(sample.target_ids[start:end])!=actions:
+            raise ValueError("coordinate supervision requires exact target/action-fragment alignment")
+        ranges=((ABS_X_START,ABS_X_END),(ABS_Y_START,ABS_Y_END),(DX_START,DX_END),(DY_START,DY_END))
+        return tuple(int(token) if start<=index<end and any(low<=int(token)<=high for low,high in ranges)
+                     else ignore_index for index,token in enumerate(sample.target_ids))
+    train_start_tokens=train_start_tokens_for_scope(scope)
+    if train_start_tokens:
+        return tuple(sample.target_ids)
+    ignored = set(_ignored_start_token_positions(
+        sample.target_ids, separator_token_ids=sample.program_separator_token_ids))
+    return tuple(ignore_index if index in ignored else int(token)
+                 for index, token in enumerate(sample.target_ids))
+
+
 @dataclass(frozen=True, slots=True)
 class SessionTrainingTokenMarker:
     # position 是 marker 在 context+target 拼接序列中的绝对位置。
@@ -230,6 +408,36 @@ class SessionTrainingTokenMarker:
     token_id: int
     # name 是该特殊 token 的可读名称。
     name: str
+
+
+@dataclass(frozen=True, slots=True)
+class SessionStreamingBatchMetadata:
+    """A cursor-bound batch preview with no image reads or tensor allocation."""
+    raw_cursor: int
+    indices: tuple[int, ...]
+    segment_id: int
+    shared_prefix_token_count: int
+    shared_prefix_history_count: int
+    selected_safe_total_tokens: int
+    selected_safe_history_count: int
+    selected_safe_sample_index: int
+    logical_lengths: tuple[int, ...]
+    prefix_lengths: tuple[int, ...]
+    history_lengths: tuple[int, ...]
+    current_context_suffix_lengths: tuple[int, ...]
+    target_lengths: tuple[int, ...]
+    supervised_counts: tuple[int, ...]
+    supervised_count: int
+    supervised_weight_mass: float
+    input_plan_fingerprint: str
+
+    @property
+    def metrics(self) -> dict[str, Any]:
+        return dict(batch_size=len(self.indices),full_batch_seq_len=max(self.logical_lengths),
+            full_batch_nonpad_tokens=sum(self.logical_lengths),logical_input_tokens_values=self.logical_lengths,
+            logical_input_tokens_max=max(self.logical_lengths),history_prefix_tokens_values=self.prefix_lengths,
+            history_prefix_tokens_max=max(self.prefix_lengths),supervised_token_count=self.supervised_count,
+            supervised_weight_mass=self.supervised_weight_mass)
 
 
 @dataclass(frozen=True, slots=True)
@@ -251,23 +459,22 @@ class SessionTrainingSummary:
     # keyframe_included_turn_count 是 keyframe 中仍参与 loss 的数量。
     keyframe_included_turn_count: int = 0
 
+    @property
+    def decision_sample_count(self) -> int:
+        return self.included_turn_count
 
-@dataclass(frozen=True, slots=True)
+
+@dataclass(frozen=True, slots=True, init=False)
 class SessionTrainingBuildConfig:
-    # max_context_tokens 是构造 token 序列时允许的最大上下文长度。
-    max_context_tokens: int = 32_768
+    prediction_window_ms: int | None = None
+    max_history_prefix_tokens: int = 32_768
+    context_budget_kind: str = HISTORY_PREFIX_BUDGET
 
     # history_context_ratio 是截断时留给近端历史的上下文比例。
     history_context_ratio: float = DEFAULT_HISTORY_CONTEXT_RATIO
 
-    # history_turn_sample_ratio 控制常态下非关键 turn 抽样；关键 turn 直接入栈，但 compact 时仍受历史比例限制。
-    history_turn_sample_ratio: float = 1.0
-
     # include_history_visual_memory 控制历史 observation 是否带 openpilot_like 视觉 memory。
     include_history_visual_memory: bool = True
-
-    # supervision_policy 控制 all 或 keyframes 两种样本生成策略。
-    supervision_policy: str = SUPERVISION_POLICY_ALL
 
     # history_frame_height 是历史帧解码后 resize 高度。
     history_frame_height: int = 768
@@ -275,33 +482,218 @@ class SessionTrainingBuildConfig:
     # history_frame_width 是历史帧解码后 resize 宽度。
     history_frame_width: int = 1344
 
+    # This changes loss positions only, never recorded targets or history tokens.
+    train_start_tokens: bool = True
+    loss_weighting: str = "uniform"
+    action_protocol: dict[str, Any] | None = None
+    training_mode: str = ACTION_ONLY
+    supervision_scope: str | None = None
+    action_representation: str = GUI_TOKENS_V1
+
+    def __init__(self, max_context_tokens: int | None = None,
+                 history_context_ratio: float = DEFAULT_HISTORY_CONTEXT_RATIO,
+                 include_history_visual_memory: bool = True,
+                 history_frame_height: int = 768, history_frame_width: int = 1344, *,
+                 max_history_prefix_tokens: int | None = None, context_budget_kind: str | None = None,
+                 train_start_tokens: bool = True, loss_weighting: str = "uniform",
+                 action_protocol: ActionProtocol | Mapping[str, Any] | None = None,
+                 training_mode: str = ACTION_ONLY, supervision_scope: str | None = None,
+                 action_representation: str = GUI_TOKENS_V1, prediction_window_ms: int | None = None):
+        # An explicit old keyword is a controlled legacy constructor, never a
+        # silent reinterpretation of a source checkpoint's total-sequence N.
+        if (max_context_tokens is not None and max_history_prefix_tokens is not None
+                and max_context_tokens != max_history_prefix_tokens):
+            raise ValueError('conflicting history-prefix and legacy context budgets')
+        budget = (max_history_prefix_tokens if max_history_prefix_tokens is not None else
+                  max_context_tokens if max_context_tokens is not None else 32_768)
+        kind = (context_budget_kind if context_budget_kind is not None else
+                LEGACY_TOTAL_CONTEXT_BUDGET if max_context_tokens is not None and max_history_prefix_tokens is None
+                else HISTORY_PREFIX_BUDGET)
+        scope=resolve_supervision_scope(supervision_scope,train_start_tokens=train_start_tokens)
+        representation=normalize_action_representation(action_representation)
+        protocol=_action_protocol_payload(action_protocol)
+        if prediction_window_ms is not None:
+            validate_prediction_window(prediction_window_ms)
+            if representation != NATIVE_TEXT_V1:
+                raise ValueError("双词元动作窗口只支持 Qwen 原生词表")
+            from guipilot.action_protocol import build_window_action_protocol
+            expected = build_window_action_protocol(prediction_window_ms).to_dict()
+            if protocol is not None and protocol != expected:
+                raise ValueError("保存的动作协议与预测窗口配置不一致")
+            protocol = expected
+        object.__setattr__(self, "prediction_window_ms", prediction_window_ms)
+        if scope==MOUSE_COORDINATES_ONLY and representation==GUI_TOKENS_V1:
+            if protocol is None:
+                protocol=build_action_protocol(supervision_scope=scope).to_dict()
+            if not has_full_mouse_coordinate_protocol(protocol):
+                raise ValueError("coordinate supervision requires the complete frozen mouse-coordinate protocol")
+        for name, value in dict(max_history_prefix_tokens=budget, context_budget_kind=kind,
+                history_context_ratio=history_context_ratio,
+                include_history_visual_memory=include_history_visual_memory,
+                history_frame_height=history_frame_height, history_frame_width=history_frame_width,
+                train_start_tokens=train_start_tokens_for_scope(scope), loss_weighting=loss_weighting,
+                supervision_scope=scope,
+                training_mode=normalize_training_mode(training_mode),
+                action_protocol=protocol,action_representation=representation).items():
+            object.__setattr__(self, name, value)
+
+    @property
+    def max_context_tokens(self) -> int:
+        """Compatibility numeric alias; its meaning is always given by kind."""
+        return self.max_history_prefix_tokens
+
     def validate(self) -> None:
+        scope=resolve_supervision_scope(self.supervision_scope,train_start_tokens=self.train_start_tokens)
+        if train_start_tokens_for_scope(scope)!=self.train_start_tokens:
+            raise ValueError("supervision_scope disagrees with train_start_tokens")
+        normalize_training_mode(self.training_mode)
+        normalize_action_representation(self.action_representation)
+        if self.action_representation==NATIVE_TEXT_V1 and self.loss_weighting!="uniform":
+            raise ValueError("native_text_v1 uses equal-weight cross entropy, not a token-frequency table")
+        if not isinstance(self.include_history_visual_memory, bool):
+            raise ValueError("include_history_visual_memory must be a bool")
+        if history_images_enabled(self.training_mode) and not self.include_history_visual_memory:
+            raise ValueError("historical image modes require visual memory; select action_only for text-only history")
+        _action_protocol_payload(self.action_protocol)
+        if not isinstance(self.train_start_tokens, bool):
+            raise ValueError("train_start_tokens must be a bool")
+        if self.loss_weighting not in LOSS_WEIGHTINGS:
+            raise ValueError(f"loss_weighting must be one of {LOSS_WEIGHTINGS}")
         # 上下文长度必须为正，才能容纳 system/user/current suffix。
-        if self.max_context_tokens <= 0:
+        if (isinstance(self.max_context_tokens, bool) or not isinstance(self.max_context_tokens, Integral)
+                or self.max_context_tokens <= 0):
             # 非正上下文会让截断和 batch padding 无法定义。
             raise ValueError("max_context_tokens must be positive")
+        if self.context_budget_kind not in CONTEXT_BUDGET_KINDS:
+            raise ValueError(f'unsupported context budget kind: {self.context_budget_kind}')
         # history_context_ratio 必须在 (0, 1]，表示历史最多占用的比例。
         if not (0.0 < self.history_context_ratio <= 1.0):
             # 0 会删除全部历史，>1 会超过总上下文预算。
             raise ValueError("history_context_ratio must be in (0, 1]")
-        # history_turn_sample_ratio 是非关键 turn 抽样比例；0 表示常态候选只收关键历史，1 表示全部入栈。
-        if not (0.0 <= self.history_turn_sample_ratio <= 1.0):
-            # 负数或超过 1 都无法映射为稳定的历史 turn 抽样步长。
-            raise ValueError("history_turn_sample_ratio must be in [0, 1]")
-        # supervision_policy 必须是显式支持的策略。
-        if self.supervision_policy not in SUPERVISION_POLICIES:
-            # 未知策略会改变样本生成语义，直接拒绝。
-            raise ValueError(f"supervision_policy must be one of {SUPERVISION_POLICIES}")
         # 历史帧尺寸必须为正，后续 YUV420 转换还要求偶数裁剪。
         if self.history_frame_height <= 0 or self.history_frame_width <= 0:
             # 非正尺寸无法 resize 图像。
             raise ValueError("history frame size must be positive")
 
 
+class LazySessionTrainingInputPlan(Sequence[SessionTrainingSample]):
+    """Stable decisions plus disposable, stage-specific metadata-only inputs.
+
+    No RGB tensors live here. Metadata budget scans may walk this sequence,
+    but clear_cached_input_plan discards their cuts before real cursor use.
+    A new mode/budget creates a new plan over the SAME decisions.
+    """
+
+    def __init__(self, decisions: Sequence[SessionTrainingSample], config: SessionTrainingBuildConfig):
+        config.validate()
+        self.decisions = tuple(decisions)
+        self.config = config
+        self.training_mode = config.training_mode
+        self.clear_cached_input_plan()
+
+    def __len__(self) -> int:
+        return len(self.decisions)
+
+    def __eq__(self, other) -> bool:
+        if not isinstance(other,Sequence):
+            return NotImplemented
+        return len(self)==len(other) and all(left==right for left,right in zip(self,other,strict=True))
+
+    @property
+    def cached_plan_count(self) -> int:
+        return len(self._cache)
+
+    def clear_cached_input_plan(self) -> None:
+        self._cache: list[SessionTrainingSample] = []
+        self._state = None
+        self._raw_tail = None
+        self._session = None
+        self._segment = -1
+        self._tasks: dict[str, HistoryContextEntry] = {}
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return tuple(self[item] for item in range(*index.indices(len(self))))
+        if not isinstance(index, Integral):
+            raise TypeError('sample index must be an integer')
+        index = int(index)
+        if index < 0:
+            index += len(self)
+        if not 0 <= index < len(self):
+            raise IndexError(index)
+        while len(self._cache) <= index:
+            self._append_next()
+        return self._cache[index]
+
+    def _entry_for_mode(self, entry: HistoryContextEntry) -> HistoryContextEntry:
+        if entry.frame_pair is None or history_images_enabled(self.training_mode):
+            return entry
+        # No empty fake observation in action-only history. Remove exactly
+        # the first observation MESSAGE, retaining the full assistant payload.
+        start = next(index for index,token in enumerate(entry.ids) if index>0 and token==QWEN_IM_START_TOKEN_ID)
+        ids = entry.ids[start:]
+        return replace(entry, ids=ids, frame_pair=None, frame_index=None, visual_memory_positions=())
+
+    def _compact(self, sample: SessionTrainingSample, budget: int,
+                 private: tuple[int, ...]) -> HistoryContextState | None:
+        current_task = self._tasks[sample.turn.task_text]
+        retained = select_retained_history_entries(
+            base_context_ids=sample.base_context_ids+current_task.ids,
+            history_entries=history_context_entries(self._state), current_suffix_ids=private,
+            max_context_tokens=budget, history_context_ratio=self.config.history_context_ratio)
+        while True:
+            restored = retained
+            if retained and retained[0].entry_kind != HistoryContextEntryKind.TASK:
+                restored = (self._tasks[retained[0].task_text or sample.turn.task_text],)+retained
+            last_task = next((entry for entry in reversed(restored)
+                              if entry.entry_kind == HistoryContextEntryKind.TASK), None)
+            if last_task is None or last_task.task_text != sample.turn.task_text:
+                restored += (current_task,)
+            if len(sample.base_context_ids)+len(private)+sum(len(entry.ids) for entry in restored) <= budget:
+                return history_context_state_from_entries(restored)
+            if not retained:
+                raise RuntimeError('fixed system/current task exceed the history-prefix budget')
+            retained = retained[1:]
+
+    def _append_next(self) -> None:
+        sample = self.decisions[len(self._cache)]
+        if self._session != sample.turn.history_key:
+            self._session = sample.turn.history_key
+            self._state, self._raw_tail = None, None
+            self._tasks = {}
+            self._segment += 1
+        raw = sample.uncropped_history_state
+        delta = []
+        cursor = raw
+        while cursor is not None and cursor is not self._raw_tail:
+            delta.append(cursor.entry)
+            cursor = cursor.previous
+        if self._raw_tail is not None and cursor is None:
+            raise ValueError('uncropped history is not a persistent append-only decision stream')
+        for original in reversed(delta):
+            entry = self._entry_for_mode(original)
+            if entry.entry_kind == HistoryContextEntryKind.TASK and entry.task_text is not None:
+                self._tasks[entry.task_text] = entry
+            self._state = append_history_context_state(self._state, entry)
+        self._raw_tail = raw
+        legacy = self.config.context_budget_kind == LEGACY_TOTAL_CONTEXT_BUDGET
+        budget = max(1,self.config.max_context_tokens-len(sample.target_ids)) if legacy else self.config.max_history_prefix_tokens
+        private = sample.current_suffix_ids if legacy else ()
+        prefix = len(sample.base_context_ids)+(0 if self._state is None else self._state.token_count)
+        if prefix+len(private) > budget:
+            self._segment += 1
+            self._state = self._compact(sample,budget,private)
+            prefix = len(sample.base_context_ids)+(0 if self._state is None else self._state.token_count)
+        if prefix+len(private) > budget:
+            raise RuntimeError('fixed system/current task exceed the history-prefix budget')
+        self._cache.append(replace(sample,history_state=self._state,continuous_prefix_token_count=prefix,
+            continuous_segment_id=self._segment,training_mode=self.training_mode))
+
+
 @dataclass(slots=True)
 class SessionTrainingBatchCycler:
     # samples 是已经从 session 实时数据构造出的训练样本序列。
-    samples: tuple[SessionTrainingSample, ...]
+    samples: Sequence[SessionTrainingSample]
 
     # max_context_tokens 用于最终 batch 打包长度校验。
     max_context_tokens: int = 32_768
@@ -314,6 +706,10 @@ class SessionTrainingBatchCycler:
 
     # micro_batch_size 是每次 batch_for_step 取出的样本数。
     micro_batch_size: int = 1
+
+    # Direct old-style sample construction remains a compatibility API.
+    # The production builder always propagates its explicit budget kind.
+    context_budget_kind: str = LEGACY_TOTAL_CONTEXT_BUDGET
 
     # root 预留给 GUI/CLI 记录数据根目录，不参与当前 batch 逻辑。
     root: Path | None = None
@@ -330,8 +726,13 @@ class SessionTrainingBatchCycler:
     # _epoch_batches 是按 compact/session 段预先切好的真实 epoch batch 计划；init=False 禁止调用方伪造派生状态。
     _epoch_batches: tuple[tuple[int, ...], ...] = field(init=False, repr=False)
 
-    # _epoch_batch_by_start 让运行时按样本 cursor O(1) 找到下一批；repr=False 避免日志展开全部下标。
+    # Legacy canonical plan only; a resumed sample cursor need not be one of its starts.
     _epoch_batch_by_start: dict[int, tuple[int, ...]] = field(init=False, repr=False)
+
+    # Every sample points to its real session/compact segment's exclusive end.
+    _segment_end_by_sample: tuple[int, ...] = field(init=False, repr=False)
+
+    _last_batch_start_sample_cursor: int | None = field(default=None, init=False, repr=False)
 
     # _max_continuous_suffix_tokens 在初始化时一次计算；该派生上界不接受构造参数，也不进入对象 repr。
     _max_continuous_suffix_tokens: int = field(init=False, repr=False)
@@ -342,26 +743,85 @@ class SessionTrainingBatchCycler:
     # _dataset_fingerprint 绑定样本内容、顺序、图像文件版本和 batch 约束；该摘要只允许初始化逻辑生成。
     _dataset_fingerprint: str = field(init=False, repr=False)
 
+    # Existing context-plan hash excludes B/G but intentionally still binds N/compact.
+    _sample_fingerprint: str = field(init=False, repr=False)
+    _context_plan_fingerprint: str = field(init=False, repr=False)
+    _ordered_data_fingerprint: str = field(init=False, repr=False)
+    _has_ordered_data_provenance: bool = field(init=False, repr=False)
+    _max_logical_input_tokens: int = field(init=False, repr=False)
+
     # _segment_stride 把 epoch generation 与 compact segment 合成不重复 cache ID；值来自当前样本段号上界。
     _segment_stride: int = field(init=False, repr=False)
 
+    # A phase's loss policy is independent of raw data/input-plan fingerprints.
+    train_start_tokens: bool = True
+    loss_weighting: str = "uniform"
+    token_loss_policy: TokenLossPolicy | None = None
+    action_protocol: dict[str, Any] | None = None
+    training_mode: str | None = None
+    supervision_scope: str | None = None
+    _training_mode_identity: str = field(init=False, repr=False)
+    _sample_weight_masses: tuple[float, ...] = field(init=False, repr=False)
+    _sample_supervised_counts: tuple[int, ...] = field(init=False, repr=False)
+    _loss_policy_identity: tuple[str, bool, str | None, str] = field(init=False, repr=False)
+    _action_protocol_identity: str | None = field(init=False, repr=False)
+
     def __post_init__(self) -> None:
+        self.supervision_scope=resolve_supervision_scope(self.supervision_scope,train_start_tokens=self.train_start_tokens)
+        self.train_start_tokens=train_start_tokens_for_scope(self.supervision_scope)
+        if not self.samples:
+            raise ValueError("samples cannot be empty")
+        sample_modes = ({self.samples.training_mode} if isinstance(self.samples, LazySessionTrainingInputPlan)
+                        else {normalize_training_mode(sample.training_mode) for sample in self.samples})
+        if len(sample_modes) != 1:
+            raise ValueError("samples must have exactly one model training_mode")
+        inferred_mode = next(iter(sample_modes))
+        self.training_mode = normalize_training_mode(inferred_mode if self.training_mode is None else self.training_mode)
+        if self.training_mode != inferred_mode:
+            raise ValueError("cycler training_mode disagrees with its samples")
+        self._training_mode_identity = self.training_mode
+        decisions=self.samples.decisions if isinstance(self.samples,LazySessionTrainingInputPlan) else self.samples
+        representations={normalize_action_representation(sample.action_representation) for sample in decisions}
+        if len(representations)!=1:
+            raise ValueError("one cycler cannot mix native-text and added-token action representations")
+        if next(iter(representations))==NATIVE_TEXT_V1 and self.loss_weighting!="uniform":
+            raise ValueError("native_text_v1 requires equal-weight cross entropy")
+        self.action_protocol = _action_protocol_payload(self.action_protocol)
+        if (self.supervision_scope==MOUSE_COORDINATES_ONLY and self.action_representation==GUI_TOKENS_V1
+                and any(sample.has_uncropped_history_metadata for sample in self.samples)
+                and not has_full_mouse_coordinate_protocol(self.action_protocol)):
+            raise ValueError("coordinate supervision must rebuild its inputs with the complete coordinate protocol")
+        self._action_protocol_identity = None if self.action_protocol is None else self.action_protocol["checksum"]
+        if self.action_protocol is not None:
+            for system in {sample.turn.system_prompt for sample in self.samples}:
+                if compose_system_prompt(system, protocol=self.action_protocol) != system:
+                    raise ValueError("samples do not contain their declared action protocol")
+        if not isinstance(self.train_start_tokens, bool):
+            raise ValueError("train_start_tokens must be a bool")
+        if self.loss_weighting not in LOSS_WEIGHTINGS:
+            raise ValueError(f"loss_weighting must be one of {LOSS_WEIGHTINGS}")
         # 直接构造与 from_samples 使用同一套生产约束。
         if not self.samples:
             # 空 cycler 无法生成 epoch batch，也无法计算最大 suffix 等派生属性。
             raise ValueError("samples cannot be empty")
 
-        if self.max_context_tokens <= 0:
+        if (isinstance(self.max_context_tokens, bool) or not isinstance(self.max_context_tokens, Integral)
+                or self.max_context_tokens <= 0):
             # 非正上下文长度无法约束 input_ids、prefix 和 suffix 的总 token 数。
             raise ValueError("max_context_tokens must be positive")
 
         if self.micro_batch_size <= 0:
             # 非正 batch size 会使 range 步长和 epoch step 计划失效。
             raise ValueError("micro_batch_size must be positive")
+        if self.context_budget_kind not in CONTEXT_BUDGET_KINDS:
+            raise ValueError(f'unsupported context budget kind: {self.context_budget_kind}')
 
         # 每个连续 segment 单独按 micro_batch_size 分批，禁止 compact/session 边界落入同一 batch。
         # batches 中每个 tuple 保存一批连续样本在 self.samples 中的下标。
         batches: list[tuple[int, ...]] = []
+        segment_ends = [0] * len(self.samples)
+        maximum_suffix = 0
+        maximum_logical = 0
 
         # segment_start 指向当前尚未分批的稳定前缀段首样本。
         segment_start = 0
@@ -386,6 +846,30 @@ class SessionTrainingBatchCycler:
                 # 当前候选样本仍可共享 prefix，继续扩展稳定段末尾。
                 segment_end += 1
 
+            # Any sample can be the first one after a batch-size change. A
+            # rolling prefix minimum covers every legal start, not only the
+            # old prepartitioned starts, in O(N) time even for a large B.
+            prefix_minima: deque[int] = deque()
+            for index in range(segment_start, segment_end):
+                segment_ends[index] = segment_end
+                earliest = max(segment_start, index-self.micro_batch_size+1)
+                while prefix_minima and prefix_minima[0] < earliest:
+                    prefix_minima.popleft()
+                prefix = int(self.samples[index].continuous_prefix_token_count)
+                if self.context_budget_kind == HISTORY_PREFIX_BUDGET and prefix > self.max_context_tokens:
+                    raise ValueError('sample history prefix exceeds max_history_prefix_tokens')
+                while (prefix_minima and
+                       int(self.samples[prefix_minima[-1]].continuous_prefix_token_count) >= prefix):
+                    prefix_minima.pop()
+                prefix_minima.append(index)
+                full_length = (session_sample_context_token_count(self.samples[index])
+                               + len(self.samples[index].target_ids))
+                maximum_logical = max(maximum_logical, full_length)
+                maximum_suffix = max(
+                    maximum_suffix, full_length
+                    - int(self.samples[prefix_minima[0]].continuous_prefix_token_count),
+                )
+
             # 只在当前稳定段内部按 micro_batch_size 切片，段末允许产生短 batch。
             for batch_start in range(segment_start, segment_end, self.micro_batch_size):
                 # batch_end 不越过稳定段末尾，保持左闭右开范围。
@@ -397,10 +881,11 @@ class SessionTrainingBatchCycler:
             # 当前稳定段已经全部分批，下次从 segment_end 继续扫描。
             segment_start = segment_end
 
-        # _epoch_batches 固化完整 epoch 的 batch 顺序，训练时不再重复扫描 segment。
+        # Retain the canonical old-B plan for exact legacy epoch-step decoding.
         self._epoch_batches = tuple(batches)
+        self._segment_end_by_sample = tuple(segment_ends)
 
-        # 以每批首样本下标建立 O(1) 索引，cursor 必须落在某个预规划 batch 的起点。
+        # Legacy lookup remains available to diagnostics; runtime starts are dynamic.
         self._epoch_batch_by_start = {indices[0]: indices for indices in self._epoch_batches}
 
         # 真实最大 batch 可能小于配置值，例如所有 segment 都短于 micro_batch_size。
@@ -409,28 +894,95 @@ class SessionTrainingBatchCycler:
         # 单个 epoch 内 segment id 范围为 [0, _segment_stride)，跨 epoch 时用该跨度生成不重复 id。
         self._segment_stride = max(int(sample.continuous_segment_id) for sample in self.samples) + 1
 
-        # 每个 batch 以首样本的 committed prefix 为共享起点，逐行计算需要私有执行的 context+target token 数。
-        self._max_continuous_suffix_tokens = max(
-
-            # 完整 context 加 target，再减去本 batch 可复用的共享 prefix，得到该行真实 suffix 长度。
-            session_sample_context_token_count(self.samples[index])
-            + len(self.samples[index].target_ids)
-            - int(self.samples[indices[0]].continuous_prefix_token_count)
-
-            # 遍历真实 epoch batch 计划，而不是假设固定 batch size 或跨 segment 合批。
-            for indices in self._epoch_batches
-            for index in indices
-        )
+        self._max_continuous_suffix_tokens = maximum_suffix
+        self._max_logical_input_tokens = maximum_logical
 
         # fingerprint 覆盖样本内容和 batch 约束，resume 时据此拒绝数据或分批计划发生变化。
-        self._dataset_fingerprint = session_training_dataset_fingerprint(
+        _old_dataset_plan, self._context_plan_fingerprint = _session_training_fingerprints(
             # samples 已固定为有序 tuple，指纹必须保留训练消费顺序。
             self.samples,
             # max_context_tokens 会改变 compact 边界和 continuous prefix 坐标。
             max_context_tokens=self.max_context_tokens,
             # micro_batch_size 会改变 epoch batch 切分，因此属于 resume 身份的一部分。
             micro_batch_size=self.micro_batch_size,
+            pad_token_id=self.pad_token_id,
+            ignore_index=self.ignore_index,
         )
+        self._sample_fingerprint = _stable_decision_sample_fingerprint(self.samples)
+        self._dataset_fingerprint = hashlib.sha256(
+            ("guipilot-stable-decision-dataset-v1:" + self._sample_fingerprint).encode()).hexdigest()
+        provenance = {sample.ordered_data_fingerprint for sample in self.samples}
+        if provenance == {None}:
+            # Custom from_samples callers describe only their own ordered
+            # turn stream. Production factories always supply full provenance.
+            self._has_ordered_data_provenance = False
+            self._ordered_data_fingerprint = _ordered_turn_data_fingerprint(
+                tuple(sample.turn for sample in self.samples),
+                tuple(sample.target_ids for sample in self.samples),
+                tuple(True for _ in self.samples), tokenizer_fingerprint='custom-samples', training_mode=self.training_mode)
+        elif None in provenance or len(provenance) != 1 or not all(isinstance(x, str) and x for x in provenance):
+            raise ValueError('samples have inconsistent raw ordered-data provenance')
+        else:
+            self._has_ordered_data_provenance = True
+            self._ordered_data_fingerprint = next(iter(provenance))
+        self._sample_supervised_counts=tuple(session_training_supervised_target_count(
+            sample,train_start_tokens=self.train_start_tokens,supervision_scope=self.supervision_scope)
+            for sample in self.samples)
+        if self.loss_weighting == "uniform":
+            if self.token_loss_policy is not None:
+                raise ValueError("uniform loss cannot use an inverse-frequency policy")
+            self._sample_weight_masses = tuple(float(count) for count in self._sample_supervised_counts)
+        else:
+            if self.token_loss_policy is None:
+                counts: Counter[int] = Counter()
+                for sample in self.samples:
+                    counts.update(token for token in session_training_target_labels(
+                        sample, train_start_tokens=self.train_start_tokens,supervision_scope=self.supervision_scope) if token != IGNORE_INDEX)
+                if self.supervision_scope==MOUSE_COORDINATES_ONLY and not counts:
+                    raise ValueError("selected dataset contains no supervised mouse-coordinate positions")
+                self.token_loss_policy = TokenLossPolicy.from_counts(counts,
+                    ordered_data_fingerprint=self.ordered_data_fingerprint,
+                    train_start_tokens=self.train_start_tokens,supervision_scope=self.supervision_scope)
+            policy = self.token_loss_policy
+            if (not isinstance(policy, TokenLossPolicy)
+                    or policy.ordered_data_fingerprint != self.ordered_data_fingerprint
+                    or policy.train_start_tokens != self.train_start_tokens
+                    or policy.supervision_scope != self.supervision_scope
+                    or policy.mask_policy != loss_mask_policy_for_scope(self.supervision_scope)):
+                raise ValueError("frozen token loss policy does not match data/mask identity")
+            # Match the exact F32 values placed in batch.loss_weights. Summing
+            # those values in CPU float64 avoids an avoidable F32 reduction mismatch.
+            by_id = {token: struct.unpack("f", struct.pack("f", policy.weight_for_token(token)))[0]
+                     for token, _count in policy.counts}
+            if any(not math.isfinite(value) or value <= 0 for value in by_id.values()):
+                raise ValueError("inverse-frequency weights must be representable as positive F32 values")
+            masses: list[float] = []
+            for sample in self.samples:
+                labels = session_training_target_labels(sample, train_start_tokens=self.train_start_tokens,
+                    supervision_scope=self.supervision_scope)
+                if any(token != IGNORE_INDEX and token not in by_id for token in labels):
+                    raise ValueError("active label absent from frozen token loss policy")
+                masses.append(math.fsum(by_id[token] for token in labels if token != IGNORE_INDEX))
+            self._sample_weight_masses = tuple(masses)
+        if self.supervision_scope==MOUSE_COORDINATES_ONLY and not any(self._sample_weight_masses):
+            raise ValueError("selected dataset contains no supervised mouse-coordinate positions")
+        self._loss_policy_identity = (self.loss_weighting, self.train_start_tokens,
+            None if self.token_loss_policy is None else self.token_loss_policy.checksum,self.supervision_scope)
+        if isinstance(self.samples, LazySessionTrainingInputPlan):
+            # The scan above establishes allocation bounds only. Do not retain
+            # startup Compact cuts: actual inputs are planned on cursor access.
+            self.samples.clear_cached_input_plan()
+
+    def _assert_frozen_loss_policy(self) -> None:
+        if self.training_mode != self._training_mode_identity:
+            raise RuntimeError("training_mode is frozen for this cycler; construct a new input phase")
+        protocol = _action_protocol_payload(self.action_protocol)
+        if (None if protocol is None else protocol["checksum"]) != self._action_protocol_identity:
+            raise RuntimeError("action protocol is frozen for this cycler; construct a new input phase")
+        current = (self.loss_weighting, self.train_start_tokens,
+            None if self.token_loss_policy is None else self.token_loss_policy.checksum,self.supervision_scope)
+        if current != self._loss_policy_identity:
+            raise RuntimeError("loss policy is frozen for this cycler; construct a new phase/cycler to change it")
 
     @property
     def may_use_visual_memory(self) -> bool:
@@ -439,12 +991,13 @@ class SessionTrainingBatchCycler:
 
     @property
     def epoch_step_count(self) -> int:
-        # epoch step 数来自真实分段 batch 计划，不能用 ceil(sample_count / micro_batch_size) 代替。
+        # Canonical from-epoch-start plan, retained for legacy checkpoint migration.
+        # Actual microstep progress across B changes is not inferred from this value.
         return len(self._epoch_batches)
 
     @property
     def max_continuous_suffix_tokens(self) -> int:
-        # KV pool 直接读取初始化期缓存的真实最大 suffix，避免训练热路径扫描 epoch。
+        # Shared-prefix suffix bound for any legal start, not an external Smax limit.
         return self._max_continuous_suffix_tokens
 
     @property
@@ -457,7 +1010,170 @@ class SessionTrainingBatchCycler:
         # checkpoint 保存该值；resume 必须与当前 cycler 完全一致后才能恢复 epoch cursor。
         return self._dataset_fingerprint
 
+    @property
+    def sample_fingerprint(self) -> str:
+        return self._sample_fingerprint
+
+    @property
+    def ordered_data_fingerprint(self) -> str:
+        return self._ordered_data_fingerprint
+
+    @property
+    def has_ordered_data_provenance(self) -> bool:
+        return self._has_ordered_data_provenance
+
+    @property
+    def ordered_sample_keys(self) -> tuple[tuple[int, int, int, int | None], ...]:
+        return tuple((s.turn.session_index, s.turn.sequence_index, s.turn.source_step, s.turn.target_step)
+                     for s in self.samples)
+
+    @property
+    def input_plan_fingerprint(self) -> str:
+        payload = dict(format='guipilot-input-plan-v2', context_budget_kind=self.context_budget_kind,
+                       token_budget=self.max_context_tokens, sample_fingerprint=self.sample_fingerprint,
+                       micro_batch_size=self.micro_batch_size, context_plan_fingerprint=self._context_plan_fingerprint,
+                       history_context_ratio=(self.samples.config.history_context_ratio
+                           if isinstance(self.samples,LazySessionTrainingInputPlan) else DEFAULT_HISTORY_CONTEXT_RATIO),
+                       sample_contract=self.sample_contract)
+        if self.action_representation!=GUI_TOKENS_V1:
+            payload["action_representation"]=self.action_representation
+        return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+    @property
+    def sample_contract(self) -> dict[str, str | int]:
+        return _turn_contract(self.training_mode, self.samples[0].turn.prediction_window_ms)
+
+    @property
+    def action_representation(self) -> str:
+        decisions=self.samples.decisions if isinstance(self.samples,LazySessionTrainingInputPlan) else self.samples
+        return decisions[0].action_representation
+
+    @property
+    def sample_identity_kind(self) -> str:
+        return 'stable_decision_v1'
+
+    @property
+    def max_history_prefix_tokens(self) -> int:
+        return self.max_context_tokens
+
+    @property
+    def max_logical_input_tokens(self) -> int:
+        """Derived full-sequence bound; unlike the history budget it includes the private suffix."""
+        return self._max_logical_input_tokens
+
+    @property
+    def epoch_sample_count(self) -> int:
+        return len(self.samples)
+
+    @property
+    def sample_cursor(self) -> int:
+        """Absolute number of consumed samples, including completed epochs."""
+        return int(self._cursor)
+
+    @property
+    def next_sample_index(self) -> int:
+        """Next sample's local index; zero at an exact epoch boundary."""
+        return self.sample_cursor % self.epoch_sample_count
+
+    def _indices_for_sample_cursor(self, sample_cursor: int) -> tuple[int, ...]:
+        if sample_cursor < 0:
+            raise RuntimeError('session training sample cursor cannot be negative')
+        start = int(sample_cursor) % len(self.samples)
+        first = self.samples[start]
+        end = start + 1
+        while end < min(start+self.micro_batch_size, len(self.samples)):
+            candidate = self.samples[end]
+            if (candidate.continuous_segment_id != first.continuous_segment_id
+                    or candidate.turn.session_dir != first.turn.session_dir):
+                break
+            end += 1
+        return tuple(range(start, end))
+
+    def seek_sample_cursor(self, sample_cursor: int) -> None:
+        if isinstance(sample_cursor, bool) or not isinstance(sample_cursor, Integral) or sample_cursor < 0:
+            raise ValueError('sample_cursor must be a nonnegative integer')
+        self._cursor = int(sample_cursor)
+        self._last_sample_indices = ()
+        self._last_batch_segment_id = None
+        self._last_batch_start_sample_cursor = None
+        if isinstance(self.samples, LazySessionTrainingInputPlan):
+            self.samples.clear_cached_input_plan()
+
+    def remaining_batch_count(self, target_epochs: int) -> int:
+        """Count real future batches from this exact cursor to the epoch target.
+
+        The first partial segment is regrouped from the next unconsumed sample;
+        later session/compact segments and epoch wraps remain hard boundaries.
+        """
+        if isinstance(target_epochs, bool) or not isinstance(target_epochs, Integral) or target_epochs < 0:
+            raise ValueError('target_epochs must be a nonnegative integer')
+        generation, start = divmod(self.sample_cursor, len(self.samples))
+        if generation >= int(target_epochs):
+            return 0
+        count = 0
+        while start < len(self.samples):
+            end = self._segment_end_by_sample[start]
+            count += (end-start+self.micro_batch_size-1)//self.micro_batch_size
+            start = end
+        return count+(int(target_epochs)-generation-1)*self.epoch_step_count
+
+    def next_accumulation_window_size(
+            self,
+            max_microbatches: int,
+            remaining_steps: int,
+            *,
+            steps_until_save: int | None = None,
+    ) -> tuple[int, int]:
+        """Peek a segment-bounded optimizer window and its token denominator.
+
+        Returns ``(actual_microbatches, supervised_tokens)``. No batch/image
+        tensors are built and no cursor or last-batch metadata is advanced.
+        ``steps_until_save`` is a positive *distance in microbatches* from
+        this cursor, not an absolute training/global/epoch step number.
+        """
+        self._assert_frozen_loss_policy()
+        for name, value, minimum in (
+                ("max_microbatches", max_microbatches, 1),
+                ("remaining_steps", remaining_steps, 0),
+        ):
+            if isinstance(value, bool) or not isinstance(value, Integral) or value < minimum:
+                raise ValueError(f"{name} must be an integer >= {minimum}")
+        if steps_until_save is not None and (
+                isinstance(steps_until_save, bool)
+                or not isinstance(steps_until_save, Integral)
+                or steps_until_save <= 0
+        ):
+            raise ValueError("steps_until_save must be a positive integer when provided")
+        limit = min(int(max_microbatches), int(remaining_steps))
+        if steps_until_save is not None:
+            limit = min(limit, int(steps_until_save))
+        if limit == 0:
+            return 0, 0
+
+        local_cursor = int(self._cursor)
+        initial_generation = local_cursor // len(self.samples)
+        initial_segment: tuple[Path, int] | None = None
+        actual_microbatches = 0
+        supervised_tokens = 0
+        for _ in range(limit):
+            # An epoch wrap invalidates every old cache, even when its first
+            # sample happens to use the same local segment/session number.
+            if local_cursor // len(self.samples) != initial_generation:
+                break
+            indices = self._indices_for_sample_cursor(local_cursor)
+            sample = self.samples[indices[0]]
+            segment = (sample.turn.session_dir, int(sample.continuous_segment_id))
+            if initial_segment is None:
+                initial_segment = segment
+            elif segment != initial_segment:
+                break
+            supervised_tokens += sum(self._sample_supervised_counts[index] for index in indices)
+            actual_microbatches += 1
+            local_cursor += len(indices)
+        return actual_microbatches, supervised_tokens
+
     def supervised_token_count_for_next_batches(self, batch_count: int) -> int:
+        self._assert_frozen_loss_policy()
         # batch_count 是当前梯度累积窗口还将消费的真实 batch 数。
 
         # count 把调用方传入值标准化为整数，避免后续 range 和边界判断使用不同类型。
@@ -478,36 +1194,37 @@ class SessionTrainingBatchCycler:
         for _batch_offset in range(count):
             # epoch 回绕后继续使用同一份稳定 batch 计划。
 
-            # batch_start 把跨 epoch 的单调预览游标映射回当前 samples 下标范围。
-            batch_start = local_cursor % len(self.samples)
+            # Resolve the same dynamic start as actual consumption, including wraps.
+            indices = self._indices_for_sample_cursor(local_cursor)
 
-            # indices 通过预计算索引 O(1) 取得以 batch_start 开始的完整 batch 样本下标。
-            indices = self._epoch_batch_by_start.get(batch_start)
-
-            # cursor 必须落在预规划 batch 首样本，落到 batch 中间说明恢复或推进状态已经错位。
-            if indices is None:
-                # 直接失败，避免按错误样本边界计算梯度窗口归一化分母。
-                raise RuntimeError(f"session training cursor {batch_start} is not a planned batch boundary")
-
-            # target_ids 全部是 assistant 监督区；exclude turn 的 labels 会全部置为 ignore_index。
-
-            # 对当前 batch 每个启用 loss 的样本累加完整 target 长度，禁用 loss 的样本贡献 0。
-            supervised_tokens += sum(
-                # 当前样本 target_ids 的元素数就是其监督 token 数。
-                len(self.samples[index].target_ids)
-
-                # indices 保持当前真实 batch 的样本顺序，但求和结果与顺序无关。
-                for index in indices
-
-                # loss_enabled=False 的 turn 在打包时全部使用 ignore_index，因此必须从预览中排除。
-                if self.samples[index].turn.loss_enabled
-            )
+            # Preview the exact same target mask used by batch construction;
+            # fixed starts and whole-turn exclusions must not enter the denominator.
+            supervised_tokens += sum(self._sample_supervised_counts[index] for index in indices)
 
             # 按当前真实 batch 的行数推进预览游标，兼容 compact/session 边界产生的短 batch。
             local_cursor += len(indices)
 
         # 返回未来整个梯度累积窗口的监督 token 总数，供各 micro-batch 使用统一分母缩放 loss。
         return supervised_tokens
+
+    def supervised_weight_mass_for_next_batches(self, batch_count: int) -> float:
+        self._assert_frozen_loss_policy()
+        if type(batch_count) is not int or batch_count <= 0:
+            raise ValueError("batch_count must be positive")
+        cursor = int(self._cursor)
+        masses: list[float] = []
+        for _ in range(batch_count):
+            indices = self._indices_for_sample_cursor(cursor)
+            masses.extend(self._sample_weight_masses[index] for index in indices)
+            cursor += len(indices)
+        return math.fsum(masses)
+
+    def next_accumulation_window_weight_mass(
+            self, max_microbatches: int, remaining_steps: int, *, steps_until_save: int | None = None,
+    ) -> tuple[int, float]:
+        size, _tokens = self.next_accumulation_window_size(
+            max_microbatches, remaining_steps, steps_until_save=steps_until_save)
+        return size, self.supervised_weight_mass_for_next_batches(size) if size else 0.0
 
     def seek_epoch_step(self, epoch_step: int) -> None:
         # resume 位置以真实 batch step 表达；直接乘 micro_batch_size 会在 compact 边界后错位。
@@ -521,16 +1238,13 @@ class SessionTrainingBatchCycler:
 
         if step == self.epoch_step_count:
             # epoch 末端使用 len(samples) 作为哨兵，下一次读取时由既有 epoch 回绕逻辑进入新一轮。
-            self._cursor = len(self.samples)
+            cursor = len(self.samples)
         else:
             # 普通恢复位置直接取预规划 batch 的首样本下标，兼容 compact 边界产生的短 batch。
-            self._cursor = self._epoch_batches[step][0]
+            cursor = self._epoch_batches[step][0]
 
         # seek 后旧批次下标不再代表当前游标位置，必须清空以免 metrics 或保存逻辑读取陈旧数据。
-        self._last_sample_indices = ()
-
-        # seek 是新的 cache 连续性起点，清空旧 segment 记录以禁止跨恢复边界复用 prefix cache。
-        self._last_batch_segment_id = None
+        self.seek_sample_cursor(cursor)
 
     @classmethod
     def from_samples(
@@ -540,6 +1254,15 @@ class SessionTrainingBatchCycler:
             max_context_tokens: int = 32_768,
             micro_batch_size: int = 1,
             pad_token_id: int = 248_044,
+            max_history_prefix_tokens: int | None = None,
+            context_budget_kind: str | None = None,
+            train_start_tokens: bool = True,
+            loss_weighting: str = "uniform",
+            token_loss_policy: TokenLossPolicy | None = None,
+            action_protocol: ActionProtocol | Mapping[str, Any] | None = None,
+            training_mode: str | None = None,
+            history_context_ratio: float | None = None,
+            supervision_scope: str | None = None,
     ) -> "SessionTrainingBatchCycler":
         # cycler 必须有至少一个样本，否则无法产生任何 batch。
         if not samples:
@@ -547,7 +1270,10 @@ class SessionTrainingBatchCycler:
             raise ValueError("samples cannot be empty")
 
         # max_context_tokens 必须为正，保证 batch 打包长度校验有意义。
-        if max_context_tokens <= 0:
+        if max_history_prefix_tokens is not None:
+            max_context_tokens = max_history_prefix_tokens
+        if (isinstance(max_context_tokens, bool) or not isinstance(max_context_tokens, Integral)
+                or max_context_tokens <= 0):
             # 非正上下文长度无法支持任何输入序列。
             raise ValueError("max_context_tokens must be positive")
 
@@ -556,13 +1282,68 @@ class SessionTrainingBatchCycler:
             # 非正 batch size 会让游标无法推进。
             raise ValueError("micro_batch_size must be positive")
 
+        resolved_kind = (context_budget_kind if context_budget_kind is not None else
+            HISTORY_PREFIX_BUDGET if max_history_prefix_tokens is not None else LEGACY_TOTAL_CONTEXT_BUDGET)
+        if isinstance(samples, LazySessionTrainingInputPlan) or all(
+                sample.has_uncropped_history_metadata for sample in samples):
+            previous_config = (samples.config if isinstance(samples,LazySessionTrainingInputPlan)
+                               else SessionTrainingBuildConfig(training_mode=samples[0].training_mode,
+                                   action_representation=samples[0].action_representation,
+                                   history_frame_height=samples[0].history_frame_height,
+                                   history_frame_width=samples[0].history_frame_width))
+            decisions = samples.decisions if isinstance(samples,LazySessionTrainingInputPlan) else samples
+            mode = normalize_training_mode(previous_config.training_mode if training_mode is None else training_mode)
+            plan_config = SessionTrainingBuildConfig(max_history_prefix_tokens=max_context_tokens,
+                context_budget_kind=resolved_kind,training_mode=mode,
+                history_context_ratio=(previous_config.history_context_ratio if history_context_ratio is None
+                                       else history_context_ratio),
+                history_frame_height=previous_config.history_frame_height,
+                history_frame_width=previous_config.history_frame_width,
+                train_start_tokens=train_start_tokens,loss_weighting=loss_weighting,supervision_scope=supervision_scope,
+                action_protocol=action_protocol,action_representation=previous_config.action_representation,
+                prediction_window_ms=samples[0].turn.prediction_window_ms)
+            action_protocol=plan_config.action_protocol
+            samples = LazySessionTrainingInputPlan(decisions,plan_config)
+
         # 返回标准化后的 cycler，内部 samples 固定为 tuple。
         return cls(
-            samples=tuple(samples),
+            samples=samples if isinstance(samples, LazySessionTrainingInputPlan) else tuple(samples),
             max_context_tokens=max_context_tokens,
             micro_batch_size=micro_batch_size,
             pad_token_id=pad_token_id,
+            action_protocol=_action_protocol_payload(action_protocol),
+            training_mode=training_mode,
+            context_budget_kind=resolved_kind,
+            train_start_tokens=train_start_tokens,
+            supervision_scope=supervision_scope,
+            loss_weighting=loss_weighting,
+            token_loss_policy=token_loss_policy,
         )
+
+    def reconfigured_for_input_plan(self, *, training_mode: str | None = None,
+            max_history_prefix_tokens: int | None = None, micro_batch_size: int | None = None,
+            history_context_ratio: float | None = None) -> SessionTrainingBatchCycler:
+        """Metadata-only replacement at a SAVED checkpoint boundary.
+
+        This does not touch a model/optimizer or a live KV cache. The caller
+        must discard that runtime and restore its saved weights independently.
+        No consumed decision is trained or skipped by this replan.
+        """
+        if not isinstance(self.samples,LazySessionTrainingInputPlan):
+            raise ValueError('replanning needs the original uncropped production decision metadata')
+        result = type(self).from_samples(self.samples,
+            max_history_prefix_tokens=self.max_context_tokens if max_history_prefix_tokens is None else max_history_prefix_tokens,
+            context_budget_kind=self.context_budget_kind,
+            micro_batch_size=self.micro_batch_size if micro_batch_size is None else micro_batch_size,
+            training_mode=self.training_mode if training_mode is None else training_mode,
+            history_context_ratio=history_context_ratio,
+            train_start_tokens=self.train_start_tokens,loss_weighting=self.loss_weighting,supervision_scope=self.supervision_scope,
+            token_loss_policy=self.token_loss_policy,action_protocol=self.action_protocol)
+        result.seek_sample_cursor(self.sample_cursor)
+        if (result.sample_fingerprint != self.sample_fingerprint
+                or result.ordered_data_fingerprint != self.ordered_data_fingerprint):
+            raise RuntimeError('input replanning changed stable decision identity')
+        return result
 
     def batch_for_step(
             self,
@@ -588,17 +1369,140 @@ class SessionTrainingBatchCycler:
         # raw_cursor 是当前持久游标，batch 构造成功后才会提交。
         raw_cursor = int(self._cursor)
 
-        # start 是当前 epoch 内的读取起点；到达尾部后从下一 epoch 第一个真实 batch 继续。
-        start = raw_cursor % len(self.samples)
-
-        # cursor 必须始终落在预先规划的 batch 起点；否则 resume/并发调用已经破坏流水状态。
-        indices = self._epoch_batch_by_start.get(start)
-
-        if indices is None:
-            raise RuntimeError(f"session training cursor {start} is not a planned batch boundary")
+        # At an epoch end the next batch begins at local sample zero, never across it.
+        indices = self._indices_for_sample_cursor(raw_cursor)
 
         # 返回当前 batch 样本下标。
         return raw_cursor, indices
+
+    def next_streaming_batch_metadata(self) -> SessionStreamingBatchMetadata:
+        """Preview the actual next batch using cached objective counts only."""
+        self._assert_frozen_loss_policy()
+        raw_cursor,indices=self.next_batch_indices()
+        selected=tuple(self.samples[index] for index in indices)
+        shared_tokens,shared_history=streaming_shared_continuous_prefix_metadata(selected)
+        prefixes=tuple(int(sample.continuous_prefix_token_count) for sample in selected)
+        histories=tuple(int(sample.history_frame_count) for sample in selected)
+        # This is exactly the old core selector's max positive suffix rule:
+        # all rows have one shared/base offset, and max() keeps the first tie.
+        row=max(range(len(selected)),key=lambda index:prefixes[index])
+        counts=tuple(self._sample_supervised_counts[index] for index in indices)
+        return SessionStreamingBatchMetadata(raw_cursor,indices,self._runtime_segment_id(raw_cursor,indices[0]),
+            shared_tokens,shared_history,prefixes[row],histories[row],row,
+            tuple(session_sample_context_token_count(sample)+len(sample.target_ids) for sample in selected),
+            prefixes,histories,tuple(session_sample_context_token_count(sample)-shared_tokens for sample in selected),
+            tuple(len(sample.target_ids) for sample in selected),counts,sum(counts),
+            math.fsum(self._sample_weight_masses[index] for index in indices),self.input_plan_fingerprint)
+
+    def build_unsupervised_streaming_history(self, metadata: SessionStreamingBatchMetadata, *,
+            loaded_prefix_token_count: int | None = None, loaded_history_start: int | None = None,
+            loaded_segment_id: int | None = None) -> tuple[GuiTextPairBatch | None, GuiTextPairBatch | None]:
+        """Build only a required B1 history root/delta, never current native pixels.
+
+        The caller decides whether a later supervised microbatch needs this
+        boundary. All-empty windows and final empty microbatches simply do not
+        call this method. No sample cursor is committed here.
+        """
+        if not isinstance(metadata,SessionStreamingBatchMetadata) or metadata!=self.next_streaming_batch_metadata():
+            raise RuntimeError("stale or foreign streaming batch metadata")
+        if metadata.supervised_count or metadata.supervised_weight_mass:
+            raise ValueError("unsupervised history view requires an empty-supervision batch")
+        if loaded_segment_id is not None and loaded_segment_id!=metadata.segment_id:
+            raise ValueError("streaming history base belongs to another segment")
+        if (loaded_prefix_token_count is None)!=(loaded_history_start is None):
+            raise ValueError("streaming history base needs both token and image-slot counts")
+        first=self.samples[metadata.indices[0]]
+        selected=self.samples[metadata.indices[metadata.selected_safe_sample_index]]
+        expected=_session_history_prefix_ids(first,0)
+        for index in metadata.indices[1:]:
+            if _session_history_prefix_ids(self.samples[index],0)[:metadata.shared_prefix_token_count]!=expected:
+                raise ValueError("continuous prefix replay requires identical prefix tokens across samples")
+        weighted=self.token_loss_policy is not None
+        root=None
+        if loaded_prefix_token_count is None:
+            if metadata.shared_prefix_token_count<=0:
+                raise ValueError("streaming history root must have a nonempty prefix")
+            root=_build_session_history_replay_view(first,start_tokens=0,start_history=0,
+                segment_id=metadata.segment_id,weighted=weighted)
+            start_tokens=metadata.shared_prefix_token_count
+            start_history=metadata.shared_prefix_history_count
+        else:
+            if (type(loaded_prefix_token_count) is not int or type(loaded_history_start) is not int
+                    or not 0<=loaded_prefix_token_count<=metadata.shared_prefix_token_count
+                    or not 0<=loaded_history_start<=metadata.shared_prefix_history_count):
+                raise ValueError("streaming history base is outside the shared safe prefix")
+            start_tokens,start_history=loaded_prefix_token_count,loaded_history_start
+        delta=_build_session_history_replay_view(selected,start_tokens=start_tokens,start_history=start_history,
+            segment_id=metadata.segment_id,weighted=False)
+        return root,delta
+
+    def prepare_streaming_window_start(self) -> tuple[GuiTextPairBatch, GuiTextPairBatch]:
+        """Build a B1 replay and B private suffixes without a B-wide history.
+
+        This stages a new window, not reuse of an already committed cache.
+        Neither the cursor nor the previous segment is published until both
+        inputs are ready. The caller must replay the returned prefix before
+        executing the suffix batch.
+        """
+        self._assert_frozen_loss_policy()
+        raw_cursor, indices = self.next_batch_indices()
+        selected_samples = [self.samples[index] for index in indices]
+        shared_prefix_len, shared_history_count = streaming_shared_continuous_prefix_metadata(selected_samples)
+        current_segment_id = self._runtime_segment_id(raw_cursor, indices[0])
+
+        # The old B-wide replay builder checked prefix token equality even
+        # for hand-constructed from_samples callers. Retain that exact check
+        # without allocating any B-wide pixels (or retaining B text tuples).
+        first = selected_samples[0]
+        shared_tokens = (session_sample_context_ids_from_offset(first, 0) + tuple(first.target_ids))[:shared_prefix_len]
+        for sample in selected_samples[1:]:
+            row_prefix = (session_sample_context_ids_from_offset(sample, 0) + tuple(sample.target_ids))[:shared_prefix_len]
+            if row_prefix != shared_tokens:
+                raise ValueError("continuous prefix replay requires identical prefix tokens across samples")
+        del shared_tokens
+        if len(selected_samples) > 1:
+            del row_prefix
+
+        # Only the first row needs the full shared history. Replay owns its
+        # exact storage; drop the temporary parent before allocating B tails,
+        # including when cyclic GC is disabled during training.
+        first_row = self.build_batch_for_indices((indices[0],))
+        prefix_replay_batch = build_continuous_prefix_replay_batch(first_row)
+        del first_row
+
+        # Do not pass these staged offsets through build_batch_for_indices:
+        # its committed-cache guard correctly rejects them for a new segment.
+        suffix_batch = build_session_training_batch(
+            selected_samples,
+            max_context_tokens=self.max_context_tokens,
+            context_budget_kind=self.context_budget_kind,
+            ignore_index=self.ignore_index,
+            # Match build_continuous_suffix_batch's historical padding even
+            # for compatibility callers with a custom full-batch pad token.
+            pad_token_id=248_044,
+            shared_prefix_token_count=shared_prefix_len,
+            shared_prefix_history_count=shared_history_count,
+            loaded_history_start=shared_history_count,
+            loaded_prefix_token_count=shared_prefix_len,
+            continuous_segment_id=current_segment_id,
+            train_start_tokens=self.train_start_tokens,
+            supervision_scope=self.supervision_scope,
+            token_loss_policy=self.token_loss_policy,
+        )
+        if self.ignore_index != IGNORE_INDEX:
+            suffix_batch.labels.masked_fill_(suffix_batch.attention_mask == 0, IGNORE_INDEX)
+        suffix_batch = replace(
+            suffix_batch,
+            continuous_prefix_history_lengths=tuple(0 for _ in indices),
+        )
+        self.commit_batch_indices(raw_cursor, indices)
+        return prefix_replay_batch, suffix_batch
+
+    def _runtime_segment_id(self, sample_cursor: int, sample_index: int) -> int:
+        # Runtime cache identities must distinguish epochs even at an
+        # arbitrary resumed sample cursor, not only canonical batch starts.
+        epoch_generation = int(sample_cursor) // len(self.samples)
+        return epoch_generation * self._segment_stride + int(self.samples[sample_index].continuous_segment_id)
 
     def build_batch_for_indices(
             self,
@@ -607,6 +1511,7 @@ class SessionTrainingBatchCycler:
             loaded_history_start: int | None = None,
             loaded_prefix_token_count: int | None = None,
     ) -> GuiTextPairBatch:
+        self._assert_frozen_loss_policy()
         # ------------------------------- 标准化并校验 Batch 样本下标 -------------------------------
         # indices 是 next_batch_indices 预览出的同段样本下标，空序列没有训练语义。
         indices = tuple(int(index) for index in indices)
@@ -619,13 +1524,8 @@ class SessionTrainingBatchCycler:
         selected_samples = [self.samples[index] for index in indices]
 
         # current_segment_id 是本 batch 所属稳定前缀段；next_batch_indices 已保证同 batch 不跨段。
-        sample_segment_id = int(selected_samples[0].continuous_segment_id)
-
-        # epoch_generation 随 cursor 每次完整回绕递增，阻止上一 epoch 末尾 cache 进入新一轮首批。
-        epoch_generation = int(self._cursor) // len(self.samples)
-
         # current_segment_id 在当前进程生命周期内不会跨 epoch 重复。
-        current_segment_id = epoch_generation * self._segment_stride + sample_segment_id
+        current_segment_id = self._runtime_segment_id(self._cursor, indices[0])
 
         # ------------------------------- 标准化已提交 Cache 起点 -------------------------------
         # loaded_prefix_token_count 是已提交到 KV cache 的 token 前缀长度；None 表示本轮构造完整输入。
@@ -727,6 +1627,7 @@ class SessionTrainingBatchCycler:
 
             # max_context_tokens 校验每行完整 context + target 不超过训练上下文上限。
             max_context_tokens=self.max_context_tokens,
+            context_budget_kind=self.context_budget_kind,
 
             # ignore_index 填充 context、padding 和关闭监督位置的 labels。
             ignore_index=self.ignore_index,
@@ -751,6 +1652,9 @@ class SessionTrainingBatchCycler:
             # ------------------------------- 连续轨迹身份 -------------------------------
             # continuous_segment_id 绑定 session、compact 段和 epoch generation，禁止跨边界复用 cache。
             continuous_segment_id=current_segment_id,
+            train_start_tokens=self.train_start_tokens,
+            supervision_scope=self.supervision_scope,
+            token_loss_policy=self.token_loss_policy,
         )
 
     def commit_batch_indices(self, raw_cursor: int, indices: Sequence[int]) -> None:
@@ -759,22 +1663,24 @@ class SessionTrainingBatchCycler:
 
         if not indices:
             raise ValueError("indices cannot be empty")
+        if isinstance(raw_cursor, bool) or not isinstance(raw_cursor, Integral) or raw_cursor < 0:
+            raise ValueError('raw_cursor must be a nonnegative integer')
+
+        # Validate before publishing any last-batch metadata. A batch-size
+        # change must never align by skipping or replaying samples.
+        if int(self._cursor) != int(raw_cursor):
+            raise RuntimeError("session training cycler cursor changed while building batch")
+        if indices != self._indices_for_sample_cursor(int(raw_cursor)):
+            raise ValueError('indices do not match the next contiguous segment-bounded batch')
 
         # 保存最近 batch 下标，供 metrics_for_last_batch 回看；只有 batch 构造成功才更新。
         self._last_sample_indices = indices
+        self._last_batch_start_sample_cursor = int(raw_cursor)
 
         # 保存最近 batch 的运行期稳定段；epoch 回绕也会得到新 ID，因此旧 cache 必然失效。
-        epoch_generation = int(raw_cursor) // len(self.samples)
-
-        self._last_batch_segment_id = (
-                epoch_generation * self._segment_stride
-                + int(self.samples[indices[0]].continuous_segment_id)
-        )
+        self._last_batch_segment_id = self._runtime_segment_id(raw_cursor, indices[0])
 
         # cursor 只有在 batch 构造成功后才前进，避免异常重试跳过样本。
-        if int(self._cursor) != int(raw_cursor):
-            raise RuntimeError("session training cycler cursor changed while building batch")
-
         self._cursor += len(indices)
 
     def metrics_for_last_batch(self) -> dict[str, Any]:
@@ -791,6 +1697,21 @@ class SessionTrainingBatchCycler:
 
         # metrics 保存当前 batch 的进度、训练有效性和 continuous batch 长度信息。
         metrics = {
+            "sample_cursor": self.sample_cursor,
+            "batch_start_sample_cursor": self._last_batch_start_sample_cursor,
+            "epoch_sample_count": self.epoch_sample_count,
+            "context_budget_kind": self.context_budget_kind,
+            "max_history_prefix_tokens": self.max_history_prefix_tokens,
+            "train_start_tokens": self.train_start_tokens,
+            "loss_weighting": self.loss_weighting,
+            "loss_mask_policy": loss_mask_policy_for_scope(self.supervision_scope),
+            "supervision_scope": self.supervision_scope,
+            "loss_objective_checksum": None if self.token_loss_policy is None else self.token_loss_policy.checksum,
+            "action_protocol_checksum": None if self.action_protocol is None else self.action_protocol["checksum"],
+            "history_prefix_tokens_values": [int(self.samples[i].continuous_prefix_token_count)
+                                              for i in self._last_sample_indices],
+            "history_prefix_tokens_max": max(int(self.samples[i].continuous_prefix_token_count)
+                                              for i in self._last_sample_indices),
             # ------------------------------- 主样本与全局序列定位 -------------------------------
             # sample_index 是主样本在 cycler.samples 中的下标。
             "sample_index": int(self._last_sample_indices[0]),
@@ -807,7 +1728,8 @@ class SessionTrainingBatchCycler:
 
             # source_step/target_step 标识当前监督 transition 的起点帧和目标帧。
             "source_step": int(turn.source_step),
-            "target_step": int(turn.target_step),
+            "target_step": turn.target_step,
+            "recording_segment_index": turn.recording_segment_index,
 
             # ------------------------------- 时间轴信息 -------------------------------
             # timestamp_ms 是 source step 在原始 session 内的时间戳。
@@ -823,12 +1745,19 @@ class SessionTrainingBatchCycler:
             # loss_enabled 表示主样本 target token 是否真正参与 loss。
             "loss_enabled": bool(turn.loss_enabled),
 
-            # training_mode 保存录制标注决定的 include/exclude 等训练模式。
-            "training_mode": turn.training_mode.mode,
+            # Model stage and per-sample supervision annotations are different policies.
+            "training_mode": self.training_mode,
+            "sample_supervision_mode": turn.training_mode.mode,
 
             # supervision_keyframe/reason 描述该 transition 是否为关键监督边界及其原因。
             "supervision_keyframe": bool(turn.supervision_keyframe),
             "supervision_reason": turn.supervision_reason,
+            "raw_input_event_count": int(turn.raw_input_event_count),
+            "explicit_no_input": bool(turn.explicit_no_input),
+            "dt_quantization_errors_ms": tuple(
+                int(value) for value in turn.dt_quantization_errors_ms
+            ),
+            "post_event_observation_delay_ms": turn.post_event_observation_delay_ms,
 
             # ------------------------------- Continuous Cache 长度 -------------------------------
             # continuous_prefix_tokens 是当前样本可作为稳定共享前缀提交的 token 数。
@@ -841,6 +1770,10 @@ class SessionTrainingBatchCycler:
             "continuous_suffix_tokens": int(sample.continuous_suffix_token_count),
         }
 
+        if turn.prediction_window_ms is not None:
+            metrics.update(prediction_window_ms=turn.prediction_window_ms,
+                           window_id=turn.window_id, prediction_start_us=turn.decision_start_us,
+                           prediction_end_us=turn.decision_end_us)
         # 多样本 batch 额外输出每个样本的关键字段序列。
         if len(self._last_sample_indices) > 1:
             # update 保留单样本字段，同时补充 batch 级 tuple。
@@ -884,18 +1817,207 @@ def session_training_dataset_fingerprint(
         *,
         max_context_tokens: int,
         micro_batch_size: int,
+        pad_token_id: int = 248_044,
+        ignore_index: int = IGNORE_INDEX,
 ) -> str:
-    """计算可恢复训练所绑定的数据、token 和分段计划指纹。"""
+    """Stable decision dataset identity; batching belongs only to input_plan."""
+    return hashlib.sha256(("guipilot-stable-decision-dataset-v1:"+
+        _stable_decision_sample_fingerprint(samples)).encode()).hexdigest()
+
+
+def session_training_sample_fingerprint(
+        samples: Sequence[SessionTrainingSample],
+        *,
+        max_context_tokens: int,
+        pad_token_id: int = 248_044,
+        ignore_index: int = IGNORE_INDEX,
+) -> str:
+    """Stable decisions/targets, independent of every historical input plan."""
+    return _stable_decision_sample_fingerprint(samples)
+
+
+def _stable_recording_policy(value: str) -> object:
+    try:
+        payload = json.loads(value)
+    except (TypeError, ValueError):
+        return value
+    if not isinstance(payload, dict):
+        return payload
+    return {key:item for key,item in payload.items() if key not in (
+        'version','training_mode','history_visual_encoding','history_visual_alignment','compact_policy')}
+
+
+def _raw_material_identity(root) -> dict[str, str | None]:
+    result = {}
+    for name in ('session.json','steps.jsonl','events.jsonl'):
+        try:
+            result[name] = hashlib.sha256((root/name).read_bytes()).hexdigest()
+        except (OSError, AttributeError):
+            result[name] = None
+    return result
+
+
+def _stable_decision_sample_fingerprint(samples: Sequence[SessionTrainingSample]) -> str:
+    decisions = samples.decisions if isinstance(samples, LazySessionTrainingInputPlan) else samples
+    digest = hashlib.sha256(b'guipilot-stable-decision-samples-v1')
+    seen_roots = set()
+    for sample in decisions:
+        turn = sample.turn
+        root = turn.session_dir.resolve(strict=False)
+        if str(root) not in seen_roots:
+            seen_roots.add(str(root))
+            digest.update(json.dumps(_raw_material_identity(root),sort_keys=True).encode())
+        payload = dict(root=str(root),session_id=turn.session_id,session_index=turn.session_index,
+            sequence_index=turn.sequence_index,source_step=turn.source_step,target_step=turn.target_step,
+            timestamp_ms=turn.timestamp_ms,decision_start_us=turn.decision_start_us,
+            decision_end_us=turn.decision_end_us,source_observation_us=turn.source_observation_us,
+            result_observation_us=turn.result_observation_us,raw_event_indices=turn.raw_input_event_indices,
+            task=turn.task_text,task_id=turn.task_id,intent=turn.assistant_intent_text,
+            supervision_mode=turn.training_mode.mode,supervision_source=turn.training_mode.source,
+            action_token_ids=turn.action_token_ids,target_ids=sample.target_ids)
+        if turn.prediction_window_ms is not None:
+            payload.update(window=turn.window_id,assistant_prefix_ids=turn.assistant_prefix_ids,window_chain=turn.window_chain,
+                           executed_ids=turn.executed_history_ids)
+        images = []
+        for relative in (turn.current_frame_path,turn.result_frame_path):
+            if not relative:
+                continue
+            path = (root/relative).resolve(strict=False)
+            try:
+                stat = path.stat()
+                version = (int(stat.st_size),int(stat.st_mtime_ns))
+            except OSError:
+                version = (-1,-1)
+            images.append((str(path),version))
+        payload['images'] = images
+        encoded = json.dumps(payload,sort_keys=True,ensure_ascii=False,separators=(',',':'),allow_nan=False).encode()
+        digest.update(len(encoded).to_bytes(8,'little'))
+        digest.update(encoded)
+    return digest.hexdigest()
+
+
+def _tokenizer_ordered_data_identity(tokenizer: object) -> str:
+    """Tokenizer semantics, excluding mutable batching padding/truncation state."""
+    backend = getattr(tokenizer, 'backend_tokenizer', None)
+    if backend is not None and callable(getattr(backend, 'to_str', None)):
+        payload = json.loads(backend.to_str())
+        payload.pop('padding', None)
+        payload.pop('truncation', None)
+    elif callable(getattr(tokenizer, 'get_vocab', None)):
+        payload = dict(vocab=tokenizer.get_vocab(), special_tokens=getattr(tokenizer, 'special_tokens_map', {}))
+    else:
+        # Explicit small test/custom tokenizers have no serialized vocabulary.
+        # Their actual target IDs are still bound below, never invented here.
+        payload = dict(custom_tokenizer=f'{type(tokenizer).__module__}.{type(tokenizer).__qualname__}')
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False,
+                                    separators=(',', ':'), allow_nan=False).encode('utf-8')).hexdigest()
+
+
+def _ordered_turn_data_fingerprint(
+        turns: Sequence[SessionTrainingTurn], targets: Sequence[tuple[int, ...]],
+        selected: Sequence[bool], *, tokenizer_fingerprint: str, training_mode: str = JOINT,
+) -> str:
+    """Raw ordered supervision/history identity, before any input-plan compact.
+
+    Every raw turn and its actual image *version* is bound, including turns
+    which keyframe supervision never emits. No image pixels are read. N,
+    history retention/compact, B and G are intentionally absent.
+    """
+    if not len(turns) == len(targets) == len(selected):
+        raise ValueError('ordered data fingerprint streams have different lengths')
+    digest = hashlib.sha256()
+
+    def canonical(value):
+        if isinstance(value, Mapping):
+            return {str(key): canonical(item) for key, item in value.items()}
+        if isinstance(value, (tuple, list)):
+            return [canonical(item) for item in value]
+        if isinstance(value, (set, frozenset)):
+            return sorted((canonical(item) for item in value), key=repr)
+        if isinstance(value, np.generic):
+            return value.item()
+        return value
+
+    def update(payload):
+        data = json.dumps(canonical(payload), sort_keys=True, ensure_ascii=False,
+                          separators=(',', ':'), allow_nan=False).encode('utf-8')
+        digest.update(len(data).to_bytes(8, 'little'))
+        digest.update(data)
+
+    update(dict(format='guipilot-ordered-supervised-data-v3', tokenizer=tokenizer_fingerprint,
+                decision_contract=_stable_recording_policy(json.dumps(_turn_contract(
+                    training_mode, turns[0].prediction_window_ms if turns else None))),
+                raw_turns=len(turns), selected_samples=sum(selected)))
+    for root in dict.fromkeys(turn.session_dir for turn in turns):
+        update(dict(root=str(root.resolve(strict=False)),raw_material_identity=_raw_material_identity(root)))
+    seen_paths: set[Path] = set()
+    for turn, target, emits in zip(turns, targets, selected, strict=True):
+        if turn.prediction_window_ms is not None:
+            update(dict(window=turn.window_id,assistant_prefix_ids=turn.assistant_prefix_ids,
+                        executed_ids=turn.executed_history_ids))
+        update(dict(session_dir=str(turn.session_dir.resolve(strict=False)), session_id=turn.session_id,
+                    session_index=turn.session_index, sequence_index=turn.sequence_index,
+                    source_step=turn.source_step, target_step=turn.target_step,
+                    timestamp_ms=turn.timestamp_ms, sequence_position_ms=turn.sequence_position_ms, dt_ms=turn.dt_ms,
+                    system_prompt=turn.system_prompt, task=turn.task_text, task_id=turn.task_id,
+                    intent=turn.assistant_intent_text,
+                    current_input=turn.current_input_state, target_input=turn.target_input_state,
+                    action_space=turn.action_space, action_ids=turn.action_token_ids, target_ids=target,
+                    loss_mode=turn.training_mode.mode, loss_enabled=turn.loss_enabled, emits_sample=emits,
+                    keyframe=turn.supervision_keyframe, keyframe_reason=turn.supervision_reason,
+                    raw_event_count=turn.raw_input_event_count, raw_event_types=turn.raw_input_event_types,
+                    explicit_no_input=turn.explicit_no_input, dt_errors=turn.dt_quantization_errors_ms,
+                    post_event_delay=turn.post_event_observation_delay_ms,
+                    capture_policy=_stable_recording_policy(turn.recording_capture_policy),
+                    current_frame=turn.current_frame_path, previous_frame=turn.previous_frame_path,
+                    result_frame=turn.result_frame_path, source_us=turn.source_observation_us,
+                    result_us=turn.result_observation_us, decision_start_us=turn.decision_start_us,
+                    decision_end_us=turn.decision_end_us, source_event_gap_us=turn.source_event_gap_us,
+                    event_indices=turn.raw_input_event_indices, annotation_step=turn.annotation_step,
+                    current_image_tokens=turn.current_image_token_count))
+        for relative in (turn.previous_frame_path, turn.current_frame_path, turn.result_frame_path):
+            if not relative:
+                continue
+            path = (turn.session_dir/relative).resolve(strict=False)
+            if path in seen_paths:
+                continue
+            seen_paths.add(path)
+            try:
+                stat = path.stat()
+                version = (int(stat.st_size), int(stat.st_mtime_ns))
+            except OSError:
+                version = (-1, -1)
+            update(dict(path=str(path), size=version[0], mtime_ns=version[1]))
+    return digest.hexdigest()
+
+
+def _session_training_fingerprints(
+        samples: Sequence[SessionTrainingSample],
+        *,
+        max_context_tokens: int,
+        micro_batch_size: int,
+        pad_token_id: int = 248_044,
+        ignore_index: int = IGNORE_INDEX,
+) -> tuple[str, str]:
+    """Hash both protocols in one traversal/stat pass, preserving v1 encoding."""
 
     # SHA-256 只在 cycler 初始化时计算一次，不进入逐 step 热路径。
-    digest = hashlib.sha256()
+    dataset_digest, sample_digest = hashlib.sha256(), hashlib.sha256()
+    modes = {normalize_training_mode(sample.training_mode) for sample in samples}
+    if len(modes) != 1:
+        raise ValueError("fingerprints require exactly one model training_mode")
+    contract_bytes = json.dumps(_turn_contract(next(iter(modes)),
+        samples[0].turn.prediction_window_ms if samples else None), sort_keys=True).encode()
+    dataset_digest.update(contract_bytes)
+    sample_digest.update(contract_bytes)
+    digests = (dataset_digest, sample_digest)
 
     def update_bytes(value: bytes) -> None:
         # 长度前缀消除字段拼接歧义，例如 ("ab", "c") 与 ("a", "bc") 不会碰撞。
-        digest.update(len(value).to_bytes(8, byteorder="little", signed=False))
-
-        # 长度写入后追加字段原始 bytes，字段边界因此不依赖分隔符转义。
-        digest.update(value)
+        for digest in digests:
+            digest.update(len(value).to_bytes(8, byteorder="little", signed=False))
+            # Length then payload, exactly as the original dataset-v1 protocol.
+            digest.update(value)
 
     def update_text(value: object) -> None:
         # 所有文本统一按 UTF-8 编码；None 使用独立标记，不能与空字符串混淆。
@@ -903,7 +2025,9 @@ def session_training_dataset_fingerprint(
 
     def update_int(value: int) -> None:
         # 有符号 64 位足以覆盖 token id、step、时间戳和文件尺寸。
-        digest.update(int(value).to_bytes(8, byteorder="little", signed=True))
+        encoded = int(value).to_bytes(8, byteorder="little", signed=True)
+        for digest in digests:
+            digest.update(encoded)
 
     def update_token_ids(values: Sequence[int]) -> None:
         # 先写长度，再逐 token 写固定宽度整数，避免构造大型中间字符串。
@@ -936,19 +2060,25 @@ def session_training_dataset_fingerprint(
         update_int(int(stat.st_mtime_ns))
 
     # 版本标记确保未来字段协议改变时不会与旧指纹偶然兼容。
-    update_text("guipilot-session-dataset-v1")
+    for digest, marker in zip(digests, ("guipilot-session-dataset-v1", "guipilot-session-samples-v1"), strict=True):
+        encoded_marker = marker.encode('utf-8')
+        digest.update(len(encoded_marker).to_bytes(8, byteorder='little', signed=False))
+        digest.update(encoded_marker)
 
     # max_context_tokens 会改变 compact 位置和每个样本可复用的 prefix。
     update_int(max_context_tokens)
 
     # micro_batch_size 会改变同段样本分组和真实 epoch step 计划。
-    update_int(micro_batch_size)
+    dataset_digest.update(int(micro_batch_size).to_bytes(8, byteorder="little", signed=True))
+    update_int(pad_token_id)
+    update_int(ignore_index)
 
     # 样本总数先进入摘要，避免尾部样本删除后仅依赖字段拼接差异。
     update_int(len(samples))
 
     # seen_image_paths 避免相邻 history frame pair 对同一图片重复执行 stat。
     seen_image_paths: set[Path] = set()
+    seen_history_node_ids: set[int] = set()
 
     # samples 按实际训练消费顺序遍历，任何重排都会得到不同摘要。
     for sample in samples:
@@ -971,7 +2101,7 @@ def session_training_dataset_fingerprint(
         update_int(turn.sequence_index)
         update_int(turn.session_index)
         update_int(turn.source_step)
-        update_int(turn.target_step)
+        update_int(-1 if turn.target_step is None else turn.target_step)
 
         # 时间戳、拼接位置和 dt 共同绑定动作时间语义。
         update_int(turn.timestamp_ms)
@@ -988,6 +2118,16 @@ def session_training_dataset_fingerprint(
         update_int(1 if turn.loss_enabled else 0)
         update_int(1 if turn.supervision_keyframe else 0)
         update_text(turn.supervision_reason)
+        update_int(turn.raw_input_event_count)
+        update_int(1 if turn.explicit_no_input else 0)
+        update_int(len(turn.raw_input_event_types))
+        for event_type in turn.raw_input_event_types:
+            update_text(event_type)
+        update_int(len(turn.dt_quantization_errors_ms))
+        for error_ms in turn.dt_quantization_errors_ms:
+            update_int(error_ms)
+        update_int(-1 if turn.post_event_observation_delay_ms is None else turn.post_event_observation_delay_ms)
+        update_text(turn.recording_capture_policy)
 
         # 前后帧路径和 native image token 数共同绑定视觉输入结构。
         update_text(turn.previous_frame_path)
@@ -1007,6 +2147,9 @@ def session_training_dataset_fingerprint(
         # segment ID 和视觉历史槽位数参与 batch/KV cache 对齐。
         update_int(sample.continuous_segment_id)
         update_int(sample.history_frame_count)
+        update_int(sample.history_frame_height)
+        update_int(sample.history_frame_width)
+        update_int(sample.current_image_token_id)
 
         # 同一路径只 stat 一次，避免相邻帧对重复触发文件系统查询。
         for relative_path in (turn.previous_frame_path, turn.current_frame_path, sample.current_image_path):
@@ -1021,11 +2164,30 @@ def session_training_dataset_fingerprint(
             seen_image_paths.add(image_path)
             update_file_version(image_path)
 
+        # Keyframe supervision can retain visual history from buffer/excluded
+        # turns that never become standalone samples.  Bind every unique linked
+        # history node's real frame files without repeatedly walking shared
+        # prefixes across adjacent samples.
+        history_cursor = sample.history_state
+        while history_cursor is not None and id(history_cursor) not in seen_history_node_ids:
+            seen_history_node_ids.add(id(history_cursor))
+            frame_pair = history_cursor.entry.frame_pair
+            if frame_pair is not None:
+                for relative_path in frame_pair:
+                    image_path = (turn.session_dir / relative_path).resolve(
+                        strict=False
+                    )
+                    if image_path not in seen_image_paths:
+                        seen_image_paths.add(image_path)
+                        update_file_version(image_path)
+            history_cursor = history_cursor.previous
+
     # 十六进制摘要可直接写入 JSON checkpoint manifest 并用于字符串比较。
-    return digest.hexdigest()
+    return dataset_digest.hexdigest(), sample_digest.hexdigest()
 
 
-def load_qwen_tokenizer_for_gui(model_path: str | Path) -> PreTrainedTokenizerBase:
+def load_qwen_tokenizer_for_gui(model_path: str | Path, *,
+        action_representation: str = GUI_TOKENS_V1) -> PreTrainedTokenizerBase:
     # Qwen tokenizer 来自 transformers，生产训练需要真实词表和特殊 token。
     try:
         # 延迟导入避免没有 transformers 的轻量测试环境导入失败。
@@ -1042,7 +2204,20 @@ def load_qwen_tokenizer_for_gui(model_path: str | Path) -> PreTrainedTokenizerBa
     tokenizer = AutoTokenizer.from_pretrained(str(model_path), local_files_only=True)
 
     # 向 tokenizer 注册 GUI/action/intention 等新增特殊 token。
-    extend_tokenizer_for_gui(tokenizer)
+    if normalize_action_representation(action_representation)==GUI_TOKENS_V1:
+        extend_tokenizer_for_gui(tokenizer)
+    else:
+        # No add_tokens/add_special_tokens, vocabulary resize, or schema rows.
+        # A native artifact must not silently reuse an extended saved tokenizer.
+        vocabulary=tokenizer.get_vocab() if callable(getattr(tokenizer,"get_vocab",None)) else {}
+        from guipilot.models.gui_tokens import GUI_ADDED_TOKENS, GUI_BASE_TOKEN_ID
+        if any(int(vocabulary.get(text,-1))>=GUI_BASE_TOKEN_ID for text in GUI_ADDED_TOKENS):
+            raise ValueError("native_text_v1 cannot load a tokenizer with registered added GUI words")
+        if tuple(tokenizer.encode("<|vision_pad|>",add_special_tokens=False))!=(NATIVE_HISTORY_ANCHOR_ID,):
+            raise ValueError("native history anchor differs from the original Qwen vision_pad vocabulary row")
+        sample=encode_assistant_target(tokenizer,action_token_ids=(GUI_ACTION_STEP_BEGIN,))
+        if not sample.token_ids:
+            raise ValueError("native GUI protocol text has no native BPE encoding")
 
     # 返回扩展完成的 Transformers tokenizer。
     return tokenizer
@@ -1063,7 +2238,8 @@ class HistoryContextEntry:
     # ids 是该历史 turn 写入文本上下文的 token 序列。
     ids: tuple[int, ...]
 
-    # frame_pair 只有历史 observation/action 条目才有；system/task 文本消息没有视觉帧对。
+    # (A source, B observed result) closes a causal transition. Pixels encode
+    # ONLY A as YUV6; B is provenance/availability, never part of this token.
     frame_pair: tuple[str, str] | None = None
 
     # frame_index 是历史 observation/action 条目对应的 source_step；纯文本消息为 None。
@@ -1077,161 +2253,48 @@ class HistoryContextEntry:
 
     # task_text 记录该条历史属于哪个用户任务；压缩后需要把当前任务条目放回正确位置。
     task_text: str | None = None
+    # Relative token offsets owned by this real image slot, not a reserved-ID
+    # scan. Native text may contain the very same reserved ID in ordinary prose.
+    visual_memory_positions: tuple[int, ...] = ()
 
 
-@dataclass(slots=True)
-class HistoryTurnAccumulator:
-    """累计一段连续原始 turn，最终编码成一个稀疏历史 turn。"""
-
-    # first_turn 提供累计 transition 的初始输入状态和起始视觉帧。
-    first_turn: SessionTrainingTurn
-
-    # last_turn 提供累计 transition 的最终目标状态、末尾视觉帧和 intention。
-    last_turn: SessionTrainingTurn
-
-    # total_dt_ms 是窗口内所有相邻原始 transition 时间间隔之和。
-    total_dt_ms: int
-
-    # wheel_dx/wheel_dy 是窗口内所有瞬时滚轮增量之和。
-    wheel_dx: int
-    wheel_dy: int
-
-    @classmethod
-    def from_turn(cls, turn: SessionTrainingTurn) -> "HistoryTurnAccumulator":
-        # 单 turn 窗口的累计时间就是该 turn 自身的 dt。
-        wheel_dx, wheel_dy = input_state_wheel_delta(turn.target_input_state)
-        return cls(
-            first_turn=turn,
-            last_turn=turn,
-            total_dt_ms=int(turn.dt_ms),
-            wheel_dx=wheel_dx,
-            wheel_dy=wheel_dy,
-        )
-
-    def append(self, turn: SessionTrainingTurn) -> None:
-        # 聚合窗口不能跨 session、task 或 action space，否则一个 action 无法表达唯一语义。
-        if int(turn.session_index) != int(self.first_turn.session_index):
-            raise ValueError("history turn accumulator cannot cross sessions")
-        if turn.task_text != self.first_turn.task_text:
-            raise ValueError("history turn accumulator cannot cross tasks")
-        if turn.action_space != self.first_turn.action_space:
-            raise ValueError("history turn accumulator cannot mix action spaces")
-
-        # 时间间隔按原始 turn 顺序累加，保留被抽掉区间的总持续时间。
-        self.total_dt_ms += int(turn.dt_ms)
-
-        # 滚轮是瞬时增量，必须逐 turn 求和，不能只读取最终 input state。
-        wheel_dx, wheel_dy = input_state_wheel_delta(turn.target_input_state)
-        self.wheel_dx += wheel_dx
-        self.wheel_dy += wheel_dy
-
-        # last_turn 始终指向当前累计窗口最晚的 transition。
-        self.last_turn = turn
-
-
-def input_state_wheel_delta(input_state: Mapping[str, Any]) -> tuple[int, int]:
-    # wheel_delta 描述当前 input state 对应的上一段瞬时滚轮量。
-    wheel_delta = input_state.get("wheel_delta", {})
-    if not isinstance(wheel_delta, Mapping):
-        raise ValueError("input_state.wheel_delta must be an object")
-    return int(wheel_delta.get("dx", 0)), int(wheel_delta.get("dy", 0))
-
-
-def input_state_without_wheel_delta(input_state: Mapping[str, Any]) -> dict[str, Any]:
-    # 浅复制足以替换顶层 wheel_delta；其它 cursor/键鼠字段只读复用。
-    copied = dict(input_state)
-    copied["wheel_delta"] = {"dx": 0, "dy": 0}
-    return copied
-
-
-def accumulated_history_action_token_ids(accumulator: HistoryTurnAccumulator) -> tuple[int, ...]:
-    # initial_state 是累计窗口首帧状态；相对鼠标位移必须以它作为差分起点。
-    initial_state = input_state_without_wheel_delta(accumulator.first_turn.current_input_state)
-
-    # final_state 采用窗口末 turn 的目标状态，并覆盖为窗口累计滚轮量。
-    final_state = dict(accumulator.last_turn.target_input_state)
-    final_state["wheel_delta"] = {
-        "dx": int(accumulator.wheel_dx),
-        "dy": int(accumulator.wheel_dy),
-    }
-
-    # DT token 当前最大表达 3000ms；更长窗口才拆成若干保持初始状态的等待 step。
-    max_dt_ms = int(DT_BUCKETS_MS[-1])
-    remaining_dt_ms = int(accumulator.total_dt_ms)
-    if remaining_dt_ms <= 0:
-        raise ValueError("accumulated history dt must be positive")
-
-    token_ids: list[int] = []
-    while remaining_dt_ms > max_dt_ms:
-        # 等待 step 不改变键鼠状态或滚轮，只消费一个最大 dt bucket。
-        token_ids.extend(
-            input_state_target_action_token_ids(
-                initial_state,
-                current_input_state=initial_state,
-                dt_ms=max_dt_ms,
-                action_space=accumulator.first_turn.action_space,
-            )
-        )
-        remaining_dt_ms -= max_dt_ms
-
-    # 最后一个 step 执行首状态到末状态的累计动作；relative mouse 在此按两个端点重新计算位移。
-    token_ids.extend(
-        input_state_target_action_token_ids(
-            final_state,
-            current_input_state=initial_state,
-            dt_ms=remaining_dt_ms,
-            action_space=accumulator.first_turn.action_space,
-        )
-    )
-    return tuple(token_ids)
-
-
-def history_entry_from_turn_accumulator(
+def history_entry_from_completed_turn(
         tokenizer: PreTrainedTokenizerBase,
-        accumulator: HistoryTurnAccumulator,
+        turn: SessionTrainingTurn,
         *,
         include_visual_memory: bool,
-        force_keep: bool,
+        action_representation: str = GUI_TOKENS_V1,
 ) -> HistoryContextEntry:
-    # action_ids 是被抽样窗口压成一个粗粒度 transition 后的累计动作序列。
-    action_ids = accumulated_history_action_token_ids(accumulator)
-
-    # intention 只可能出现在窗口末尾；非空 intention 会强制该 turn 立即结束当前累计窗口。
-    target_ids = assistant_target_ids(
-        tokenizer,
-        accumulator.last_turn.assistant_intent_text,
-        action_ids,
-    )
-
+    """Archive an observed result only after its next decision picture exists."""
+    if not turn.result_frame_path:
+        raise ValueError("a completed history transition needs a real result picture")
     if include_visual_memory:
-        # 单 turn 保持原始 previous/current 帧对；多 turn 使用窗口首尾 current frame 表达稀疏时间跨度。
-        frame_pair = (
-            (
-                accumulator.last_turn.previous_frame_path,
-                accumulator.last_turn.current_frame_path,
-            )
-            if accumulator.first_turn is accumulator.last_turn
-            else (
-                accumulator.first_turn.current_frame_path,
-                accumulator.last_turn.current_frame_path,
-            )
-        )
-        observation_ids = tool_response_message_ids(tokenizer, history_observation_content_ids())
-        frame_index: int | None = int(accumulator.last_turn.source_step)
+        pair = (turn.current_frame_path, turn.result_frame_path)
+        content=history_observation_content_ids(tokenizer,action_representation=action_representation)
+        observation = tool_response_message_ids(tokenizer,content)
+        if action_representation==NATIVE_TEXT_V1:
+            position=(len(message_start_ids(tokenizer,"user"))
+                +len(shared_conversation.encode_raw_text(tokenizer,"<tool_response>\n"))
+                +len(shared_conversation.encode_raw_text(tokenizer,"<|gui_visual_memory_begin|>")))
+        else:
+            position=observation.index(GUI_FRAME_MEMORY_PAD_ID)
+        memory_positions=(position,)
+        index = turn.sequence_index if turn.prediction_window_ms else turn.source_step
     else:
-        # 关闭历史视觉时仍写空 tool response，保持 user/tool -> assistant 的合法消息交替。
-        frame_pair = None
-        observation_ids = tool_response_message_ids(tokenizer, ())
-        frame_index = None
-
-    # 一个被保留的累计窗口形成一个完整历史 turn；未抽中的窗口不会创建 action-only 条目。
+        pair, index = None, None
+        observation = ()
+        memory_positions=()
+    if turn.prediction_window_ms and not turn.executed_history_ids:
+        raise ValueError("missing executed actions at the next observation boundary")
+    response = (turn.executed_history_ids + message_end_ids(tokenizer)
+                if turn.prediction_window_ms else
+                assistant_target_ids(tokenizer, turn.assistant_intent_text, turn.action_token_ids,
+                                     action_representation=action_representation))
     return HistoryContextEntry(
-        ids=observation_ids + message_start_ids(tokenizer, "assistant") + target_ids,
-        frame_pair=frame_pair,
-        frame_index=frame_index,
-        force_keep=bool(force_keep),
-        entry_kind=HistoryContextEntryKind.TURN,
-        task_text=accumulator.last_turn.task_text,
+        ids=observation + message_start_ids(tokenizer, "assistant") + response,
+        frame_pair=pair, frame_index=index, force_keep=False,
+        entry_kind=HistoryContextEntryKind.TURN, task_text=turn.task_text,
+        visual_memory_positions=memory_positions,
     )
 
 
@@ -1332,10 +2395,10 @@ def append_history_context_state(
         # 第二个 None 对应 current frame path。
         update_text(None)
     else:
-        # frame_pair[0] 是该视觉 history slot 的上一帧路径。
+        # Source A is the only encoded picture.
         update_text(entry.frame_pair[0])
 
-        # frame_pair[1] 是该视觉 history slot 的当前帧路径。
+        # Result B remains causal provenance and contributes to identity, not pixels.
         update_text(entry.frame_pair[1])
 
     # ------------------------------- 创建不可变新链尾 -------------------------------
@@ -1510,7 +2573,7 @@ def history_visual_entries_from_offset(
     while cursor is not None and int(cursor.visual_count) > start:
         # 只有带 frame_pair 的节点才对应一个需要编码的视觉 history slot。
         if cursor.entry.frame_pair is not None:
-            # 视觉槽位必须同时携带 frame_index，bridge 用它编码历史顺序。
+            # Source indices preserve provenance; sequence positions are handled by the backbone.
             if cursor.entry.frame_index is None:
                 # frame_pair 与 frame_index 不完整会造成 clips 和索引错位，必须直接失败。
                 raise ValueError("visual history entry must include frame_index")
@@ -1528,51 +2591,15 @@ def history_visual_entries_from_offset(
     return tuple(reversed_entries)
 
 
-def history_turn_sample_stride(history_turn_sample_ratio: float) -> int | None:
-    # 1.0 表示所有非关键历史都保留，不需要计数 stride。
-    if history_turn_sample_ratio >= 1.0:
-        return 1
-
-    # 0.0 表示非关键历史 turn 全部丢弃，只保留 force_keep 关键历史。
-    if history_turn_sample_ratio <= 0.0:
-        return None
-
-    # ratio=0.1 对应 stride=10，即每 10 个连续非关键历史 turn 保留 1 个累计窗口。
-    return max(1, int(round(1.0 / history_turn_sample_ratio)))
 
 
-def should_keep_history_turn(
-        *,
-        force_keep: bool,
-        sample_stride: int | None,
-        non_key_counter: int,
-) -> tuple[bool, int]:
-    # 关键历史在常态抽样阶段完整进入候选历史并重置计数；后续 compact 仍可按严格预算删除它。
-    if force_keep:
-        return True, 0
-
-    # sample_stride=None 表示不保留任何非关键历史 turn。
-    if sample_stride is None:
-        return False, non_key_counter
-
-    # stride<=1 表示非关键历史 turn 全部保留。
-    if sample_stride <= 1:
-        return True, non_key_counter
-
-    # 非关键 turn 按连续计数抽样；鼠标按住期间没有边缘事件时也会按此周期保留轨迹帧。
-    non_key_counter += 1
-    if non_key_counter >= sample_stride:
-        return True, 0
-
-    # 未达到 stride 时不生成历史条目，其 dt、滚轮和首尾状态继续留在累计窗口中。
-    return False, non_key_counter
-
-
-def inspect_session_training_sequence(session_dirs: Sequence[str | Path]) -> SessionTrainingSummary:
+def inspect_session_training_sequence(session_dirs: Sequence[str | Path], *,
+                                      prediction_window_ms: int | None = None) -> SessionTrainingSummary:
     # 先校验 session 目录，确保每个目录都有 session.json 和 steps.jsonl。
     dirs = validate_session_dirs(session_dirs)
     # _load_turns 把多个 session 的相邻 step 转换成拼接长序列 turn。
-    turns, boundaries = load_turns(dirs)
+    turns, boundaries = (load_turns(dirs) if prediction_window_ms is None
+                         else load_window_turns(dirs, prediction_window_ms))
     # included 统计参与 loss 的 turn 数。
     included = sum(1 for turn in turns if turn.loss_enabled)
     # excluded 统计只进入上下文但不参与 loss 的 turn 数。
@@ -1644,6 +2671,12 @@ def build_session_training_cycler(
         samples,
         max_context_tokens=config.max_context_tokens,
         micro_batch_size=micro_batch_size,
+        context_budget_kind=config.context_budget_kind,
+        train_start_tokens=config.train_start_tokens,
+        supervision_scope=config.supervision_scope,
+        loss_weighting=config.loss_weighting,
+        action_protocol=config.action_protocol,
+        training_mode=config.training_mode,
     )
 
 
@@ -1653,275 +2686,103 @@ def build_session_training_samples(
         tokenizer: PreTrainedTokenizerBase,
         config: SessionTrainingBuildConfig = SessionTrainingBuildConfig(),
         limit: int | None = None,
-) -> tuple[SessionTrainingSample, ...]:
-    # ------------------------------- 校验配置与输入目录 -------------------------------
-    # 校验构造配置，保证上下文长度、历史比例和监督策略合法。
+) -> Sequence[SessionTrainingSample]:
     config.validate()
-
-    # limit 只允许正数，None 表示不截断。
+    if config.action_protocol is not None:
+        validate_action_protocol_for_schema(config.action_protocol, GuiTokenSchema())
     if limit is not None and limit <= 0:
-        # 非正 limit 会让样本集合语义不明确。
         raise ValueError("limit must be positive when provided")
-
-    # 校验并标准化 session 目录。
-    dirs = validate_session_dirs(session_dirs)
-
-    # ------------------------------- 读取 transition turns -------------------------------
-    # 从 steps.jsonl/session.json 读取所有 transition turn。
-    turns, _ = load_turns(dirs)
-
-    # limit 存在时只保留前 limit 个 transition，常用于测试/profile。
-    if limit is not None:
-        # 这里按拼接长序列顺序截断。
-        turns = turns[:limit]
-
-    # 没有 turn 说明 session 不足两个 step，无法生成 transition。
-    if not turns:
-        # 直接失败，让 GUI/CLI 给用户明确提示。
-        raise ValueError("selected sessions contain no trainable turns")
-
-    # ------------------------------- 初始化 tokenizer 与系统上下文 -------------------------------
-    # 生产路径必须显式传入真实 Qwen tokenizer；测试需要的 fake tokenizer 放在测试文件本地。
     if tokenizer is None:
         raise ValueError("tokenizer is required")
-
-    # text_tokenizer 只保存调用方显式提供的 tokenizer，不再隐式创建测试替身。
-    text_tokenizer = tokenizer
-
-    # samples 累积最终可训练样本。
+    dirs = validate_session_dirs(session_dirs)
+    if config.prediction_window_ms is not None:
+        from guipilot.window_actions import validate_window_tokenizer
+        validate_window_tokenizer(tokenizer)
+        turns, _ = load_window_turns(dirs, config.prediction_window_ms, action_protocol=config.action_protocol,
+                                    training_mode=config.training_mode)
+    else:
+        turns, _ = load_turns(dirs, action_protocol=config.action_protocol, training_mode=config.training_mode)
+    if config.supervision_scope==MOUSE_COORDINATES_ONLY and config.action_representation==GUI_TOKENS_V1:
+        for prompt in {turn.system_prompt for turn in turns}:
+            budget=validate_coordinate_system_prompt_budget(tokenizer,prompt,config.action_protocol)
+            if budget["system_token_count"]>=config.max_history_prefix_tokens:
+                raise ValueError("coordinate system prompt uses "
+                    f"{budget['system_token_count']} tokens before the task, but max_history_prefix_tokens="
+                    f"{config.max_history_prefix_tokens}; increase the history-prefix budget before training")
+    if limit is not None:
+        turns = turns[:limit]
+    if not turns:
+        raise ValueError("selected sessions contain no closed causal decision spans")
+    encodings=(tuple(encode_assistant_target(tokenizer,action_token_ids=turn.action_token_ids,
+        intention_text=turn.assistant_intent_text) for turn in turns)
+        if config.action_representation==NATIVE_TEXT_V1 and config.prediction_window_ms is None else None)
+    targets = (tuple(turn.action_token_ids+(QWEN_IM_END_TOKEN_ID,) for turn in turns)
+        if config.prediction_window_ms else
+        tuple(encoding.token_ids for encoding in encodings) if encodings is not None else
+        tuple(assistant_target_ids(tokenizer, turn.assistant_intent_text, turn.action_token_ids) for turn in turns))
+    program_separator = tuple(shared_conversation.encode_raw_text(tokenizer, "\n"))
+    selected = tuple(turn.loss_enabled for turn in turns)
+    identity = _ordered_turn_data_fingerprint(
+        turns, targets, selected, tokenizer_fingerprint=_tokenizer_ordered_data_identity(tokenizer),
+        training_mode=config.training_mode)
     samples: list[SessionTrainingSample] = []
-
-    # history_state 保存已经发生的历史 observation + assistant 输出；相邻样本共享旧链节点。
-    history_state: HistoryContextState | None = None
-
-    # base_context_ids 是当前压缩段的稳定 base；正常增长阶段不随每个样本重建。
-    base_context_ids: tuple[int, ...] = ()
-
-    # history_sample_stride 是完整非关键 history turn 的持久抽样步长。
-    history_sample_stride = history_turn_sample_stride(config.history_turn_sample_ratio)
-
-    # non_key_history_counter 记录连续非关键 turn 数量，遇到关键 turn 或 task 边界后重置。
-    non_key_history_counter = 0
-
-    # pending_history_turns 累计尚未达到抽样周期的原始 turn，只保存窗口首尾和累计标量。
-    pending_history_turns: HistoryTurnAccumulator | None = None
-
-    # active_session_index 记录当前流式上下文属于哪个 session；切换 session 时要重置上下文。
-    active_session_index: int | None = None
-
-    # active_task_text 记录当前流式上下文最后一次写入的 task 文本。
-    active_task_text: str | None = None
-
-    # completed_task_texts 只保存已切换离开的任务，后续会折叠进 system message。
-    completed_task_texts: list[str] = []
-
-    # continuous_segment_id 标记稳定前缀段；新 session 或 compact 后必须切 batch。
-    continuous_segment_id = -1
-
-    # ------------------------------- 按时间顺序构造训练样本 -------------------------------
-    # 逐个 turn 构造样本；即使 turn 不监督，也会追加进历史上下文。
-    for turn in turns:
-        # ------------------------------- 维护 session/task 流式前缀 -------------------------------
-        # 新 session 不能复用上一个 session 的历史，先清空可截断历史和任务摘要状态。
-        if active_session_index != int(turn.session_index):
-            # 新 session 的历史和 KV prefix 不能与上一 session 共享，开启新的稳定段。
-            continuous_segment_id += 1
-
-            # history_state 只描述当前 session 内已经发生的 observation/action；跨 session 复用会污染上下文。
-            history_state = None
-
-            # base_context_ids 从当前 session 的 system prompt 开始，后续只在压缩事件发生时更新。
-            base_context_ids = fixed_session_base_ids(
-                text_tokenizer,
-                system_prompt=turn.system_prompt,
-                completed_task_texts=(),
-            )
-
-            # 新 session 是新的历史流，非关键抽样计数也必须重新开始。
-            non_key_history_counter = 0
-
-            # 上一个 session 尚未写入的非关键累计窗口不能跨 session 复用。
-            pending_history_turns = None
-
-            # active_session_index 切到当前 turn 所属 session，后续同 session turn 会继续累积历史。
-            active_session_index = int(turn.session_index)
-
-            # active_task_text 重置为 None，保证当前 session 的第一个 task 会重新写入 user message。
-            active_task_text = None
-
-            # completed_task_texts 只总结当前 session 内已完成任务，新 session 必须从空摘要开始。
-            completed_task_texts = []
-
-        # ------------------------------- 处理任务切换边界 -------------------------------
-        # task 文本变化表示上一个任务已经完成；完成任务折叠进 system，当前任务保留为 user message。
-        if active_task_text != turn.task_text:
-            # 任务切换前先提交上一任务尚未达到周期的累计窗口，保持历史消息顺序。
-            if pending_history_turns is not None:
-                history_state = append_history_context_state(
-                    history_state,
-                    history_entry_from_turn_accumulator(
-                        text_tokenizer,
-                        pending_history_turns,
-                        include_visual_memory=config.include_history_visual_memory,
-                        force_keep=False,
-                    ),
-                )
-                pending_history_turns = None
-
-            if active_task_text is not None and active_task_text.strip():
-                completed_task_texts.append(active_task_text.strip())
-
-            active_task_text = turn.task_text
-
-            # task user message 是关键历史边界，作为流式 entry 追加，而不是每个样本重建 base。
-            task_entry = task_history_entry(text_tokenizer, turn.task_text)
-
-            # task entry 必须直接写入流式历史，保证后续样本能看到“当前任务从这里开始”的 user 边界。
-            history_state = append_history_context_state(history_state, task_entry)
-
-            # task 边界会打断非关键帧抽样周期；后续非关键历史重新从当前任务开始计数。
-            non_key_history_counter = 0
-
-        # ------------------------------- 构造当前 turn 的文本与目标 token -------------------------------
-        # target_ids 是当前 assistant 输出：可选意图标签 + action token + im_end。
-        target_ids = assistant_target_ids(
-            text_tokenizer,
-            turn.assistant_intent_text,
-            turn.action_token_ids
-        )
-
-        # 根据监督策略判断当前 turn 是否要产生训练样本。
-        if turn_emits_training_sample(turn, config.supervision_policy):
-            # ------------------------------- 拼接并截断上下文 -------------------------------
-            # current_suffix_ids 是 Qwen 默认 tool_response 图像块和 assistant role start。
-            current_suffix_ids = tool_response_message_ids(
-                text_tokenizer,
-                current_observation_content_ids(turn.current_image_token_count),
-            ) + message_start_ids(text_tokenizer, "assistant")
-
-            # context_token_budget 是扣除 target 后，本样本 context 最多可用 token 数。
-            context_token_budget = max(1, config.max_context_tokens - len(target_ids))
-
-            # 正常增长阶段不压缩历史；只有候选上下文超过上限时，才触发一次持久压缩。
-            history_token_count = 0 if history_state is None else int(history_state.token_count)
-
-            if len(base_context_ids) + history_token_count + len(current_suffix_ids) > context_token_budget:
-                # compact 会重写 base/history 结构，不能与 compact 前样本放进同一个 continuous batch。
-                continuous_segment_id += 1
-
-                # 压缩事件会更新稳定 base：已完成任务折叠进 system，当前 task 仍作为 history entry 保留。
-                base_context_ids = fixed_session_base_ids(
-                    text_tokenizer,
-                    system_prompt=turn.system_prompt,
-                    completed_task_texts=tuple(completed_task_texts),
-                )
-
-                # retained history 成为后续样本继续增长的新历史基线。
-                retained_entries = compress_stream_history_for_context_budget(
-                    tokenizer=text_tokenizer,
-                    base_context_ids=base_context_ids,
-                    history_entries=history_context_entries(history_state),
-                    current_suffix_ids=current_suffix_ids,
-                    max_context_tokens=context_token_budget,
-                    history_context_ratio=config.history_context_ratio,
-                    current_task_text=turn.task_text,
-                )
-
-                # compact 后重建一条新的共享链；该操作只发生在越过上下文上限时。
-                history_state = history_context_state_from_entries(retained_entries)
-
-                # 尚未进入 history_state 的累计窗口跨越了 compact 边界，必须丢弃并从当前 turn 重新累计。
-                pending_history_turns = None
-
-                # compact 是新的历史抽样段，非关键 turn 周期重新计数。
-                non_key_history_counter = 0
-
-            # current_context_suffix_token_count 是当前 Qwen native observation + assistant start 长度。
-            current_context_suffix_token_count = len(current_suffix_ids)
-
-            # continuous_prefix_token_count 是已经可提交到 base_state 的上下文长度。
-            continuous_prefix_token_count = len(base_context_ids) + (
-                0 if history_state is None else int(history_state.token_count)
-            )
-
-            # continuous_suffix_token_count 是本样本需要私有前向的 suffix 长度。
-            continuous_suffix_token_count = current_context_suffix_token_count + len(target_ids)
-
-            # ------------------------------- 写入监督样本 -------------------------------
-            # 生成一个训练样本；历史视觉可按配置关闭但历史文本仍保留。
-            samples.append(
-                SessionTrainingSample(
-                    turn=turn,
-                    base_context_ids=base_context_ids,
-                    history_state=history_state,
-                    current_suffix_ids=current_suffix_ids,
-                    target_ids=target_ids,
-                    continuous_prefix_token_count=continuous_prefix_token_count,
-                    current_context_suffix_token_count=current_context_suffix_token_count,
-                    continuous_suffix_token_count=continuous_suffix_token_count,
-                    current_image_path=turn.current_frame_path,
-                    continuous_segment_id=continuous_segment_id,
-                    history_frame_height=config.history_frame_height,
-                    history_frame_width=config.history_frame_width,
-                )
-            )
-
-        # ------------------------------- 抽样并回写历史上下文 -------------------------------
-        # 每个原始 turn 都先进入累计窗口；只有周期命中或关键帧才生成完整历史 entry。
-
-        if pending_history_turns is None:
-            # 当前 turn 开启新的累计窗口。
-            pending_history_turns = HistoryTurnAccumulator.from_turn(turn)
-        else:
-            # 当前 turn 与此前未抽中的 turn 合并，累计 dt、滚轮和最终状态。
-            pending_history_turns.append(turn)
-
-        # marked_intention=True 表示 assistant 真实输出了非空意图；显式空 intention 和未设置 intention 都不算关键历史。
-        marked_intention = (
-                isinstance(turn.assistant_intent_text, str)
-                and bool(turn.assistant_intent_text.strip())
-        )
-
-        # keyframe 覆盖键鼠边缘、滚轮、task/intention 等语义边界；常态抽样时优先完整写入候选历史。
-        force_keep_history = bool(marked_intention or turn.supervision_keyframe)
-
-        # 非关键完整 turn 按持久比例抽样；鼠标按住期间的 buffer turn 也会按同一周期留下轨迹锚点。
-        keep_history_turn, non_key_history_counter = should_keep_history_turn(
-            force_keep=force_keep_history,
-            sample_stride=history_sample_stride,
-            non_key_counter=non_key_history_counter,
-        )
-
-        if keep_history_turn:
-            # 保留时把累计窗口编码成一条完整 observation/action 历史，未抽中的中间 turn 不单独留下 token。
-            history_entry = history_entry_from_turn_accumulator(
-                text_tokenizer,
-                pending_history_turns,
-                include_visual_memory=config.include_history_visual_memory,
-                force_keep=force_keep_history,
-            )
-
-            # 新 entry 成为后续样本共享历史链的新链尾。
-            history_state = append_history_context_state(history_state, history_entry)
-
-            # 累计窗口已经提交，下一 turn 从新的时间起点开始聚合。
-            pending_history_turns = None
-
-    # ------------------------------- 校验并返回样本 -------------------------------
-    # 过滤后仍没有样本时，说明 keyframe 策略或训练标注让本次选择无监督样本。
+    history: HistoryContextState | None = None
+    previous: SessionTrainingTurn | None = None
+    active_session: tuple[int, int] | None = None
+    active_task: tuple[str, str] | None = None
+    segment = -1
+    base: tuple[int, ...] = ()
+    for turn_index,(turn, target, emits) in enumerate(zip(turns, targets, selected, strict=True)):
+        if active_session != turn.history_key:
+            history, previous, active_task = None, None, None
+            active_session = turn.history_key
+            segment += 1
+            base = tuple(shared_conversation.system_message_ids(tokenizer, turn.system_prompt))
+        if previous is not None:
+            # The result picture is observable now, never in the previous
+            # sample's own input. Archive one whole completed decision.
+            if previous.result_observation_us is None or previous.result_observation_us > turn.source_observation_us:
+                raise ValueError("completed transition result would leak a future picture")
+            history = append_history_context_state(
+                history, history_entry_from_completed_turn(
+                    tokenizer, previous, include_visual_memory=True,action_representation=config.action_representation))
+        if active_task != (turn.task_id, turn.task_text):
+            history = append_history_context_state(history, task_history_entry(tokenizer, turn.task_text,
+                action_representation=config.action_representation))
+            active_task = (turn.task_id, turn.task_text)
+        if emits:
+            observation = current_observation_content_ids(turn.current_image_token_count)
+            # Already scheduled events are user-supplied decoder context, not
+            # targets. No separator, EOS or role boundary before continuation.
+            current = (tool_response_message_ids(tokenizer, observation)
+                       + message_start_ids(tokenizer, "assistant") + turn.assistant_prefix_ids)
+            prefix = len(base) + (0 if history is None else history.token_count)
+            # No Compact or stage-specific visual selection at dataset construction.
+            # These are disposable inputs planned lazily for the consuming cursor.
+            samples.append(SessionTrainingSample(
+                turn=turn, base_context_ids=base, history_state=history,
+                current_suffix_ids=current, target_ids=target,
+                continuous_prefix_token_count=prefix,
+                current_context_suffix_token_count=len(current),
+                continuous_suffix_token_count=len(current) + len(target),
+                current_image_path=turn.current_frame_path, continuous_segment_id=segment,
+                history_frame_height=config.history_frame_height, history_frame_width=config.history_frame_width,
+                ordered_data_fingerprint=identity, program_separator_token_ids=program_separator,
+                training_mode=config.training_mode, uncropped_history_state=history,
+                has_uncropped_history_metadata=True,action_representation=config.action_representation,
+                coordinate_target_positions=(turn.window_coordinate_positions if encodings is None
+                                             else encodings[turn_index].coordinate_positions)))
+        previous = turn
     if not samples:
-        # 错误信息包含策略名，便于用户在 GUI 调整设置。
-        raise ValueError(
-            f"selected sessions contain no training samples for supervision_policy={config.supervision_policy}")
-
-    # 返回不可变样本序列。
-    return tuple(samples)
+        raise ValueError("selected sessions contain no effective decision samples")
+    return LazySessionTrainingInputPlan(tuple(samples),config)
 
 
 def build_session_training_batch(
         samples: Sequence[SessionTrainingSample],
         *,
         max_context_tokens: int,
+        context_budget_kind: str = LEGACY_TOTAL_CONTEXT_BUDGET,
         shared_prefix_token_count: int,
         shared_prefix_history_count: int,
         ignore_index: int = IGNORE_INDEX,
@@ -1929,12 +2790,23 @@ def build_session_training_batch(
         loaded_history_start: int | None = None,
         loaded_prefix_token_count: int | None = None,
         continuous_segment_id: int,
+        train_start_tokens: bool = True,
+        token_loss_policy: TokenLossPolicy | None = None,
+        supervision_scope: str | None = None,
 ) -> GuiTextPairBatch:
     # ------------------------------- 校验 batch 输入 -------------------------------
     # 至少需要一个样本才能形成 batch。
     if not samples:
         # 空 batch 没有任何可训练 token。
         raise ValueError("samples cannot be empty")
+    scope=resolve_supervision_scope(supervision_scope,train_start_tokens=train_start_tokens)
+    train_start_tokens=train_start_tokens_for_scope(scope)
+    if token_loss_policy is not None and (
+            not isinstance(token_loss_policy, TokenLossPolicy)
+            or token_loss_policy.train_start_tokens != train_start_tokens
+            or token_loss_policy.supervision_scope != scope
+            or token_loss_policy.mask_policy != loss_mask_policy_for_scope(scope)):
+        raise ValueError("batch token loss policy does not match its loss mask")
 
     # ------------------------------- 解析 continuous cache 坐标 -------------------------------
     # prefix_len 由生产流 segment 元数据提供，避免在这里逐 token 推导。
@@ -1969,7 +2841,12 @@ def build_session_training_batch(
         full_input_len = full_context_len + len(sample.target_ids)
 
         # 单样本长度不能超过训练配置的最大上下文长度。
-        if full_input_len > max_context_tokens:
+        if context_budget_kind not in CONTEXT_BUDGET_KINDS:
+            raise ValueError(f'unsupported context budget kind: {context_budget_kind}')
+        if (context_budget_kind == HISTORY_PREFIX_BUDGET
+                and int(sample.continuous_prefix_token_count) > max_context_tokens):
+            raise ValueError('sample history prefix exceeds max_history_prefix_tokens')
+        if context_budget_kind == LEGACY_TOTAL_CONTEXT_BUDGET and full_input_len > max_context_tokens:
             # 超长说明截断逻辑或配置有问题，不能静默裁剪 target。
             raise ValueError(f"packed input length {full_input_len} exceeds max_context_tokens {max_context_tokens}")
 
@@ -1982,9 +2859,10 @@ def build_session_training_batch(
         # labels 的本地 context 部分全部忽略，不参与 loss。
         labels = [ignore_index] * len(local_context_ids)
 
-        # target 部分只有 loss_enabled=True 时参与 loss；exclude 样本全部忽略。
-        labels.extend(sample.target_ids
-                      if sample.turn.loss_enabled else [ignore_index] * len(sample.target_ids))
+        # Loss policy affects labels only: target_ids remain in input_ids so
+        # subsequent DT/action/text positions see the identical true prefix.
+        labels.extend(session_training_target_labels(
+            sample, train_start_tokens=train_start_tokens, ignore_index=ignore_index,supervision_scope=scope))
 
         # 保存当前样本 input_ids。
         packed_inputs.append(list(input_ids))
@@ -2031,15 +2909,28 @@ def build_session_training_batch(
 
     # tensor_labels: [B, T] long，ignore_index 位置不参与 loss。
     tensor_labels = torch.tensor(batch_labels, dtype=torch.long)
+    history_memory_mask = None
+    if samples[0].action_representation==NATIVE_TEXT_V1:
+        history_memory_mask=torch.zeros_like(tensor_input_ids,dtype=torch.bool)
+        for row,sample in enumerate(samples):
+            for position in session_sample_history_memory_positions(sample,start_token_count=loaded_prefix_token_count):
+                history_memory_mask[row,position]=True
+        if torch.any(tensor_input_ids[history_memory_mask]!=NATIVE_HISTORY_ANCHOR_ID):
+            raise ValueError("native history slot does not contain its original reserved anchor")
 
     # attention_mask: [B, T] long，padding 位置为 0。
     attention_mask = torch.tensor(batch_attention, dtype=torch.long)
+    loss_weights = None
+    if token_loss_policy is not None:
+        loss_weights = torch.tensor([
+            [0.0 if token == ignore_index else token_loss_policy.weight_for_token(int(token))
+             for token in row] for row in batch_labels], dtype=torch.float32)
 
     # ------------------------------- 构造历史视觉增量 -------------------------------
     # loaded_history_start 标记整个 batch 从哪个共享历史 slot 开始实际加载视觉张量。
     loaded_history_start = normalize_loaded_history_start_count(samples, loaded_history_start)
 
-    # history_clips: [B, M_tail, 12, H/2, W/2] 或 None。
+    # history_clips: [B, M_tail, 6, H/2, W/2] or None.
     history_clips, frame_indices = build_history_batch_tensors(
         samples,
         loaded_history_start=loaded_history_start,
@@ -2058,18 +2949,21 @@ def build_session_training_batch(
         input_ids=tensor_input_ids,
         # labels 与 input_ids 对齐，context/pad 位置使用 ignore_index。
         labels=tensor_labels,
+        loss_weights=loss_weights,
         # attention_mask 标记真实 token 和右侧 padding。
         attention_mask=attention_mask,
         # context_lengths 是当前 input_ids 中 target 之前的本地 context 长度。
         context_lengths=tuple(local_context_lengths),
-        # target_lengths 是每个样本参与监督的 assistant target 长度。
+        # Physical target lengths include fixed starts even when their labels
+        # are ignored; supervised counts must come from the loss mask.
         target_lengths=tuple(len(sample.target_ids) for sample in samples),
         # target_chunk_starts 当前生产路径不切分 target，统一从 0 开始。
         target_chunk_starts=tuple(0 for _sample in samples),
 
         # ------------------------------- 历史视觉 memory 输入 -------------------------------
-        # history_clips 是 openpilot_like 历史视觉帧对张量；已加载 prefix 对应的槽位会被裁掉。
+        # Single-source C6 history; already-loaded prefix slots are omitted.
         history_clips=history_clips,
+        history_memory_mask=history_memory_mask,
         # frame_indices 与 history_clips 的 history slot 对齐。
         frame_indices=frame_indices,
 
@@ -2111,6 +3005,87 @@ def build_session_training_batch(
         # continuous_safe_commit_history_lengths 是 safe commit 边界对应的历史视觉 slot 数。
         continuous_safe_commit_history_lengths=tuple(sample.history_frame_count for sample in samples),
     )
+
+
+def _session_history_prefix_ids(sample: SessionTrainingSample, start: int) -> tuple[int, ...]:
+    end=int(sample.continuous_prefix_token_count)
+    if not 0<=start<=end:
+        raise ValueError("history replay offset exceeds the safe prefix")
+    base=len(sample.base_context_ids)
+    if start<base:
+        return tuple(sample.base_context_ids[start:])+history_context_token_ids(sample.history_state)
+    return history_context_token_ids_from_offset(sample.history_state,start-base)
+
+
+def session_sample_history_memory_positions(sample: SessionTrainingSample, *,
+        start_token_count: int = 0, end_token_count: int | None = None) -> tuple[int, ...]:
+    """Explicit slot offsets relative to the requested local token slice.
+
+    Walk only retained history metadata. Text containing the same reserved
+    vocabulary row does not acquire ownership of a visual embedding.
+    """
+    end=session_sample_context_token_count(sample) if end_token_count is None else int(end_token_count)
+    if not 0<=start_token_count<=end<=session_sample_context_token_count(sample):
+        raise ValueError("history memory slice exceeds its context")
+    positions=[]
+    base=len(sample.base_context_ids)
+    cursor=sample.history_state
+    while cursor is not None:
+        entry_start=base+cursor.token_count-len(cursor.entry.ids)
+        if entry_start+len(cursor.entry.ids)<=start_token_count:
+            break
+        offsets=cursor.entry.visual_memory_positions
+        if cursor.entry.frame_pair is not None and not offsets:
+            if sample.action_representation==NATIVE_TEXT_V1:
+                raise ValueError("native history image is missing its explicit anchor position")
+            offsets=tuple(i for i,token in enumerate(cursor.entry.ids) if token==GUI_FRAME_MEMORY_PAD_ID)
+        for offset in offsets:
+            if type(offset) is not int or not 0<=offset<len(cursor.entry.ids):
+                raise ValueError("history anchor offset is outside its entry")
+            absolute=entry_start+offset
+            if start_token_count<=absolute<end:
+                positions.append(absolute-start_token_count)
+        cursor=cursor.previous
+    return tuple(sorted(positions))
+
+
+def _build_session_history_replay_view(sample: SessionTrainingSample, *, start_tokens: int,
+        start_history: int, segment_id: int, weighted: bool) -> GuiTextPairBatch | None:
+    end=int(sample.continuous_prefix_token_count)
+    history=int(sample.history_frame_count)
+    if not 0<=start_history<=history:
+        raise ValueError("history replay slot offset exceeds the safe prefix")
+    tokens=_session_history_prefix_ids(sample,start_tokens)
+    if len(tokens)!=end-start_tokens:
+        raise ValueError("history replay token length differs from its safe boundary")
+    if sample.current_image_token_id in tokens:
+        raise ValueError("history replay cannot include native current-image tokens")
+    history_delta=history-start_history
+    positions=session_sample_history_memory_positions(sample,start_token_count=start_tokens,end_token_count=end)
+    if len(positions)!=history_delta:
+        raise ValueError("history replay token/slot offsets do not describe the same boundary")
+    if not tokens:
+        return None
+    # Only genuine retained historical A images may be decoded here. This
+    # never calls build_current_image_batch_tensors or reads current native B.
+    clips,indices=build_history_batch_tensors((sample,),loaded_history_start=start_history)
+    ids=cast(torch.LongTensor,torch.tensor((tokens,),dtype=torch.long))
+    memory_mask=None
+    if sample.action_representation==NATIVE_TEXT_V1:
+        memory_mask=torch.zeros_like(ids,dtype=torch.bool)
+        memory_mask[0,list(positions)]=True
+        if torch.any(ids[memory_mask]!=NATIVE_HISTORY_ANCHOR_ID):
+            raise ValueError("native replay slot is not its reserved history anchor")
+    length=len(tokens)
+    return GuiTextPairBatch(input_ids=ids,labels=cast(torch.LongTensor,torch.full_like(ids,IGNORE_INDEX)),
+        attention_mask=cast(torch.LongTensor,torch.ones_like(ids)),context_lengths=(length,),target_lengths=(0,),
+        target_chunk_starts=(0,),history_clips=clips,frame_indices=indices,history_memory_mask=memory_mask,pixel_values=None,image_grid_thw=None,
+        mm_token_type_ids=cast(torch.IntTensor,torch.zeros_like(ids,dtype=torch.int32)),
+        continuous_prefix_lengths=(start_tokens,),continuous_suffix_lengths=(length,),
+        current_context_suffix_lengths=(length,),continuous_prefix_history_lengths=(start_history,),
+        continuous_suffix_history_lengths=(history_delta,),continuous_safe_commit_lengths=(end,),
+        continuous_safe_commit_history_lengths=(history,),loaded_history_start_lengths=(start_history,),
+        continuous_segment_ids=(segment_id,),loss_weights=torch.zeros_like(ids,dtype=torch.float32) if weighted else None)
 
 
 def session_sample_context_token_count(sample: SessionTrainingSample) -> int:
@@ -2221,19 +3196,6 @@ def normalize_loaded_history_start_count(
     return start
 
 
-def turn_emits_training_sample(turn: SessionTrainingTurn, supervision_policy: str) -> bool:
-    # all 策略下每个 turn 都生成训练样本，即使 loss 被 exclude 也会形成上下文样本。
-    if supervision_policy == SUPERVISION_POLICY_ALL:
-        # 直接保留当前 turn。
-        return True
-
-    # keyframes 策略只对有效且处在 keyframe 边界的 turn 做监督。
-    if supervision_policy == SUPERVISION_POLICY_KEYFRAMES:
-        # exclude 的 turn 仍会进历史，但不作为当前监督样本输出。
-        return bool(turn.loss_enabled and turn.supervision_keyframe)
-
-    # 其他策略没有定义，直接失败。
-    raise ValueError(f"unsupported supervision_policy: {supervision_policy}")
 
 
 def supervision_keyframe_for_transition(
@@ -2471,148 +3433,279 @@ def resolve_assistant_intent_text(session: Mapping[str, Any], step_index: int) -
     return None
 
 
+def _turns_in_recording_span(
+        *, session: Mapping[str, Any], root: Path, session_index: int,
+        segment_index: int, prompt: str, sequence_offset: int, sequence_ms: int,
+        training_mode: str, steps: Sequence[Mapping[str, Any]], events: Sequence[Mapping[str, Any]],
+        times: Sequence[int], available_times: Sequence[int], event_times: Sequence[int],
+        recorded_stop_us: int | None,
+) -> list[SessionTrainingTurn]:
+    """Only this segment's pictures, action state and events are visible here."""
+    if not steps:
+        return []
+    stop_us = recorded_stop_us if recorded_stop_us is not None else times[-1]
+    local_turns: list[SessionTrainingTurn] = []
+    candidates: dict[int, dict[str, Any]] = {}
+
+    def candidate(timestamp: int, frame: int, reason: str, *, hard: bool = False,
+                  annotation: int | None = None) -> None:
+        if frame < 0 or timestamp >= stop_us or is_terminal(steps[frame]):
+            return
+        item = candidates.setdefault(timestamp, dict(time=timestamp, frame=frame,
+            annotation=frame, hard=False, reasons=[]))
+        item["frame"] = min(item["frame"], frame)
+        item["hard"] = item["hard"] or hard
+        item["reasons"].append(reason)
+        if annotation is not None:
+            item["annotation"] = annotation
+
+    previous_state = steps[0]["input_state"]
+    started = False
+    for event, timestamp in zip(events, event_times, strict=True):
+        state = event["input_state"]
+        edge = (
+            input_state_set(previous_state, "keys_down") != input_state_set(state, "keys_down")
+            or input_state_set(previous_state, "mouse_buttons_down") != input_state_set(state, "mouse_buttons_down"))
+        focus = previous_state.get("focus") != state.get("focus")
+        if (not started or edge or focus) and times:
+            frame = bisect_left(times, timestamp) - 1
+            while frame >= 0 and available_times[frame] >= timestamp:
+                frame -= 1
+            if frame >= 0 and timestamp < stop_us:
+                candidate(timestamp, frame, "input_edge" if edge else "focus" if focus else "first_input",
+                          hard=focus)
+                started = True
+        previous_state = state
+
+    previous_policy = None
+    for index, step in enumerate(steps):
+        step_id = int(step["step_index"])
+        task_segment = segment_for_step(session.get("task_segments", ()), step_id)
+        policy = ("" if task_segment is None else task_segment.get("task_id", ""),
+                  resolve_task_text(session, step_id), resolve_training_mode(session, step_id).mode,
+                  step["input_state"].get("focus"))
+        intent = frame_intent_override_for_step(session, step_id)
+        changed = previous_policy is not None and policy != previous_policy
+        if intent is not None or changed:
+            candidate(available_times[index], index, "annotation_boundary", hard=True, annotation=index)
+        previous_policy = policy
+
+    ordered = sorted(candidates.values(), key=lambda item: item["time"])
+    if ordered:
+        current = ordered[0]
+        # A sealed stop closes the action even if the optional result
+        # capture failed. Never reuse the action's source as its result.
+        final_index = len(steps) - 1 if recorded_stop_us is None or is_terminal(steps[-1]) else None
+        terminal = dict(time=stop_us, frame=final_index, hard=True)
+        for following in [*ordered[1:], terminal]:
+            start_us, end_us = int(current["time"]), int(following["time"])
+            lo, hi = bisect_left(event_times, start_us), bisect_left(event_times, end_us)
+            interval = events[lo:hi]
+            source_index, result_index = current["frame"], following["frame"]
+            result_us = times[result_index] if result_index is not None else None
+            if result_index is None:
+                closed = bool(interval) and end_us > start_us
+            else:
+                closed = (result_index > source_index and end_us > start_us
+                          and (not interval or result_us > event_times[hi-1]))
+            if not closed:
+                if following["hard"]:
+                    LOG.warning("未闭合决策已省略 | session=%s | start_us=%d | end_us=%d | events=%d",
+                                root, start_us, end_us, len(interval))
+                    current = following
+                # A physical edge with no intervening observed result stays
+                # inside the response, preserving its down/up ordering.
+                continue
+            source = steps[source_index]
+            result = steps[result_index] if result_index is not None else None
+            annotation = steps[int(current["annotation"])]
+            annotation_id = int(annotation["step_index"])
+            initial_position = bisect_left(event_times, start_us) - 1
+            initial_state = events[initial_position]["input_state"] if initial_position >= 0 else source["input_state"]
+            action_space = resolve_action_space(session)
+            if interval:
+                action_ids, errors = input_event_sequence_action_token_ids(
+                    interval, current_input_state=initial_state,
+                    source_timestamp_ms=int(source["timestamp_ms"]), source_timestamp_us=times[source_index],
+                    end_timestamp_us=end_us, action_space=action_space)
+                effective_start = event_times[lo]
+            else:
+                # Only an explicit semantic boundary can create this hold;
+                # arbitrary late/periodic screenshots never create samples.
+                persistent = dict(initial_state)
+                persistent["wheel_delta"] = {"dx": 0, "dy": 0}
+                duration = max(1, int(round((end_us - start_us) / 1000)))
+                action_ids = input_state_target_action_token_ids(
+                    persistent, current_input_state=persistent, dt_ms=duration, action_space=action_space)
+                errors = (quantized_action_dt_ms(duration) - duration,)
+                effective_start = start_us
+            mode = resolve_training_mode(session, annotation_id)
+            task_segment = segment_for_step(session.get("task_segments", ()), annotation_id)
+            if (not bool(initial_state.get("focus", {}).get("focused", True))
+                    or any(not bool(event["input_state"].get("focus", {}).get("focused", True))
+                           for event in interval)):
+                mode = TrainingMode("exclude", "focus", "source_not_focused")
+            turn = SessionTrainingTurn(
+                sequence_index=sequence_offset + len(local_turns), session_index=session_index,
+                recording_segment_index=segment_index,
+                session_dir=root, session_id=session_id(session), system_prompt=prompt,
+                source_step=int(source["step_index"]), target_step=int(result["step_index"]) if result else None,
+                timestamp_ms=int(source["timestamp_ms"]),
+                sequence_position_ms=sequence_ms + int(source["timestamp_ms"]),
+                dt_ms=max(1, int(round((end_us-effective_start)/1000))),
+                task_text=resolve_task_text(session, annotation_id),
+                assistant_intent_text=resolve_assistant_intent_text(session, annotation_id),
+                current_input_state=initial_state,
+                target_input_state=(result or interval[-1])["input_state"],
+                action_space=action_space, action_token_ids=action_ids, training_mode=mode,
+                current_frame_path=str(source["frame"]["path"]),
+                previous_frame_path=(local_turns[-1].current_frame_path if local_turns
+                                     else str(source["frame"]["path"])),
+                result_frame_path=str(result["frame"]["path"]) if result else None,
+                current_image_token_count=current_image_token_count(source["frame"]),
+                supervision_keyframe=True, supervision_reason="+".join(current["reasons"]),
+                raw_input_event_count=len(interval),
+                raw_input_event_types=tuple(str(event["event_type"]) for event in interval),
+                raw_input_event_indices=tuple(int(event["event_index"]) for event in interval),
+                explicit_no_input=not bool(interval), dt_quantization_errors_ms=tuple(errors),
+                source_observation_us=times[source_index], result_observation_us=result_us,
+                decision_start_us=effective_start, decision_end_us=end_us,
+                source_event_gap_us=effective_start-times[source_index], annotation_step=annotation_id,
+                task_id="" if task_segment is None else str(task_segment.get("task_id", "")),
+                post_event_observation_delay_ms=(None if result_us is None else
+                    int(round((result_us-event_times[hi-1])/1000)) if interval else 0),
+                recording_capture_policy=json.dumps(current_sample_contract(training_mode), sort_keys=True))
+            local_turns.append(turn)
+            current = following
+    return local_turns
+
+
+def load_window_turns(session_dirs: tuple[Path, ...], window_ms: int, *,
+                      action_protocol=None, training_mode: str = JOINT
+                      ) -> tuple[tuple[SessionTrainingTurn, ...], tuple[SessionBoundary, ...]]:
+    """Build one decision per cluster of input edges, never per elapsed tick."""
+    from guipilot.window_samples import (
+        build_window_samples, executed_between_observations,
+    )
+
+    validate_prediction_window(window_ms)
+    policy = json.dumps(current_sample_contract(training_mode, window_ms), sort_keys=True)
+    turns, boundaries = [], []
+    base_ms = 0
+    for session_index, root in enumerate(session_dirs):
+        session = load_recording_session(root)
+        prompt = compose_system_prompt(resolve_system_prompt(session), protocol=action_protocol)
+        rows = build_window_samples(session, root, window_ms=window_ms)
+        origin = rows[0].observation_us if rows else 0
+        stop = rows[-1].target_end_us if rows else origin
+        chain = -1
+        prev = None
+        for row in rows:
+            if not row.loss_enabled:
+                prev = None
+                continue
+            if not row.image_path or not row.target_ids or row.target_ids[-1] != QWEN_IM_END_TOKEN_ID:
+                raise ValueError(f"窗口 {row.window_id} 缺少有效画面或动作结束符")
+            if (not prev or row.history_break or prev.recording_segment_index != row.recording_segment_index
+                    or prev.target_end_us != row.target_start_us or prev.task_text != row.task_text):
+                chain += 1
+            else:
+                try:
+                    executed = executed_between_observations(prev, row)
+                except ValueError as exc:
+                    # A sub-ms burst may not fit between observations. Reset
+                    # history instead of using the entire plan as a fallback.
+                    LOG.warning("无法安全归档已执行区间，重新建立历史 | %s | %s", row.window_id, exc)
+                    chain += 1
+                else:
+                    turns[-1] = replace(turns[-1], target_step=row.source_step,
+                                        result_frame_path=row.image_path, result_observation_us=row.observation_us,
+                                        executed_history_ids=executed)
+            turns.append(SessionTrainingTurn(
+                sequence_index=len(turns), session_index=session_index, session_dir=root,
+                session_id=session_id(session), system_prompt=prompt, source_step=row.source_step,
+                target_step=None, timestamp_ms=row.observation_us//1000,
+                sequence_position_ms=base_ms+(row.observation_us-origin)//1000, dt_ms=row.duration_ms,
+                task_text=row.task_text, task_id=row.task_id, assistant_intent_text=None,
+                current_input_state=row.initial_state, target_input_state=row.final_state,
+                action_space=row.action_space, action_token_ids=tuple(row.target_ids[:-1]),
+                training_mode=TrainingMode(mode="include", source="prediction_window"),
+                current_frame_path=row.image_path, previous_frame_path=row.image_path,
+                current_image_token_count=current_image_token_count(
+                    dict(width=row.image_width, height=row.image_height)),
+                supervision_reason="edge_group", raw_input_event_count=len(row.target_events),
+                explicit_no_input=not row.target_changes, recording_capture_policy=policy,
+                source_observation_us=row.observation_us, decision_start_us=row.target_start_us,
+                decision_end_us=row.target_end_us, annotation_step=row.annotation_step,
+                recording_segment_index=row.recording_segment_index, prediction_window_ms=window_ms,
+                window_chain=chain, window_id=row.window_id, assistant_prefix_ids=row.prefix_ids,
+                window_coordinate_positions=tuple(i for i, flag in enumerate(row.coordinate_mask) if flag)))
+            prev = row
+        end_ms = base_ms + max(0, (stop-origin)//1000)
+        valid = sum(row.loss_enabled for row in rows)
+        LOG.info("事件触发 | session=%s | 合并=%d ms | 总组数=%d | 有效=%d | 跳过=%d",
+                 root, window_ms, len(rows), valid, len(rows)-valid)
+        boundaries.append(SessionBoundary(session_index=session_index, session_dir=root,
+            session_id=session_id(session), start_ms=base_ms, end_ms=end_ms,
+            step_count=len(rows), transition_count=valid))
+        base_ms = end_ms
+    return tuple(turns), tuple(boundaries)
+
+
+
 def load_turns(
         session_dirs: tuple[Path, ...],
+        *, action_protocol: ActionProtocol | Mapping[str, Any] | None = None,
+        training_mode: str = ACTION_ONLY,
 ) -> tuple[tuple[SessionTrainingTurn, ...], tuple[SessionBoundary, ...]]:
-    # ------------------------------- 初始化拼接状态 -------------------------------
-    # turns 累积所有 session 拼接后的 transition。
+    """Derive closed decisions from real events and already available pictures.
+
+    Keyboard/button edges begin decisions. Pointer/wheel events inside a
+    decision remain ordered action steps without new visual anchors. Edges
+    without an intervening result picture share one response, never a fake
+    duplicate result. Hard annotation/focus boundaries cannot be merged away.
+    """
+    training_mode = normalize_training_mode(training_mode)
     turns: list[SessionTrainingTurn] = []
-
-    # boundaries 记录每个 session 在拼接时间轴里的范围。
     boundaries: list[SessionBoundary] = []
-
-    # sequence_position_ms 是拼接长序列中的当前时间位置。
-    sequence_position_ms = 0
-
-    # sequence_index 是拼接长序列中的 transition 序号。
-    sequence_index = 0
-
-    # ------------------------------- 逐个读取 session -------------------------------
-    # 按用户选择顺序读取多个 session。
-    for session_index, session_dir in enumerate(session_dirs):
-        # session 保存任务段、单帧覆盖、训练有效性和 action space 配置。
-        session = load_recording_session(session_dir)
-
-        # system_prompt 是该 session 全部历史和新增 Step 共用的 system role 文本。
-        system_prompt = resolve_system_prompt(session)
-
-        # steps 是原始录制帧/输入状态序列。
-        steps = tuple(iter_recording_steps(session_dir))
-
-        # 少于两个 step 无法形成 current->target transition。
-        if len(steps) < 2:
-            # 仍然记录 session boundary，方便 GUI 显示空 session。
-            boundaries.append(
-                SessionBoundary(
-                    session_index=session_index,
-                    session_dir=session_dir,
-                    session_id=session_id(session),
-                    start_ms=sequence_position_ms,
-                    end_ms=sequence_position_ms,
-                    step_count=len(steps),
-                    transition_count=0,
-                )
+    sequence_ms = 0
+    for session_index, root in enumerate(session_dirs):
+        session = load_recording_session(root)
+        prompt = compose_system_prompt(resolve_system_prompt(session), protocol=action_protocol)
+        steps = tuple(iter_recording_steps(root))
+        events = tuple(iter_recording_input_events(root, recording_session=session))
+        times = tuple(recording_observation_timestamp_us(step) for step in steps)
+        available_times = tuple(recording_observation_available_timestamp_us(step) for step in steps)
+        event_times = tuple(recording_input_event_timestamp_us(event) for event in events)
+        if any(a > b for a, b in zip(times, times[1:])) or any(a > b for a, b in zip(event_times, event_times[1:])):
+            raise ValueError("recording clocks must be ordered")
+        local_turns: list[SessionTrainingTurn] = []
+        used_events: set[int] = set()
+        spans = recording_spans(session, steps, event_times)
+        for segment_index, span in enumerate(spans):
+            pictures = slice(span.start_step, span.end_step)
+            inputs = slice(span.start_event, span.end_event)
+            batch = _turns_in_recording_span(
+                session=session, root=root, session_index=session_index, segment_index=segment_index,
+                prompt=prompt, sequence_offset=len(turns) + len(local_turns), sequence_ms=sequence_ms,
+                training_mode=training_mode, steps=steps[pictures], events=events[inputs],
+                times=times[pictures], available_times=available_times[pictures],
+                event_times=event_times[inputs], recorded_stop_us=span.end_us,
             )
-            # 当前 session 没有 turn，继续下一个 session。
-            continue
-
-        # session_start_ms 记录当前 session 在拼接时间轴的起点。
-        session_start_ms = sequence_position_ms
-
-        # resolved_action_space 决定动作 token 使用绝对坐标还是其他空间。
-        resolved_action_space = resolve_action_space(session)
-
-        # ------------------------------- 构造 current -> target transition -------------------------------
-        # 相邻 step 组成一个训练 turn：current observation -> target action。
-        for transition_position, (current, target) in enumerate(zip(steps, steps[1:])):
-            # step_index 是 current 的原始 step 下标。
-            step_index = int(current["step_index"])
-
-            # target_step_index 是下一状态 step 下标。
-            target_step_index = int(target["step_index"])
-
-            # dt_ms 至少为 1，避免时间 bucket 和动作 token 出现 0/负间隔。
-            dt_ms = max(1, int(target["timestamp_ms"]) - int(current["timestamp_ms"]))
-
-            # current_frame 是当前 Qwen native 图像帧元数据。
-            current_frame = current["frame"]
-
-            # previous_frame 必须按 steps.jsonl 的真实序列位置读取；原始 step_index 可能不连续，不能当列表下标。
-            previous_frame = current_frame if transition_position == 0 else steps[transition_position - 1]["frame"]
-
-            # assistant_intent_text 是当前 action 前的意图文本。
-            assistant_intent_text = resolve_assistant_intent_text(session, step_index)
-
-            # action_ids 描述 current input_state 到 target input_state 的 GUI 操作。
-            action_ids = input_state_target_action_token_ids(
-                target["input_state"],
-                current_input_state=current["input_state"],
-                dt_ms=dt_ms,
-                action_space=resolved_action_space,
-            )
-
-            # ------------------------------- 计算监督边界 -------------------------------
-            # semantic_reason 记录当前帧是否任务边界或标注帧。
-            semantic_reason = semantic_keyframe_reason(session, step_index)
-
-            # keyframe 标记当前 transition 是否是边缘监督点。
-            keyframe, keyframe_reason = supervision_keyframe_for_transition(
-                current_input_state=current["input_state"],
-                target_input_state=target["input_state"],
-                semantic_keyframe_reason=semantic_reason,
-            )
-
-            # ------------------------------- 写入训练 turn -------------------------------
-            # 创建训练 turn，后续 sample 构造会决定是否监督该 turn。
-            turns.append(
-                SessionTrainingTurn(
-                    sequence_index=sequence_index,
-                    session_index=session_index,
-                    session_dir=session_dir,
-                    session_id=session_id(session),
-                    system_prompt=system_prompt,
-                    source_step=step_index,
-                    target_step=target_step_index,
-                    timestamp_ms=int(current["timestamp_ms"]),
-                    sequence_position_ms=sequence_position_ms,
-                    dt_ms=dt_ms,
-                    task_text=resolve_task_text(session, step_index),
-                    assistant_intent_text=assistant_intent_text,
-                    current_input_state=current["input_state"],
-                    target_input_state=target["input_state"],
-                    action_space=resolved_action_space,
-                    action_token_ids=action_ids,
-                    training_mode=resolve_training_mode(session, step_index),
-                    current_frame_path=str(current_frame["path"]),
-                    previous_frame_path=str(previous_frame["path"]),
-                    current_image_token_count=current_image_token_count(current_frame),
-                    supervision_keyframe=keyframe,
-                    supervision_reason=keyframe_reason,
-                )
-            )
-
-            # transition 序号前进一个。
-            sequence_index += 1
-
-            # 拼接时间轴按当前 transition 的 dt 前进。
-            sequence_position_ms += dt_ms
-
-        # ------------------------------- 记录 session 边界 -------------------------------
-        # 当前 session 处理完后记录它在拼接序列中的边界。
-        boundaries.append(
-            SessionBoundary(
-                session_index=session_index,
-                session_dir=session_dir,
-                session_id=session_id(session),
-                start_ms=session_start_ms,
-                end_ms=sequence_position_ms,
-                step_count=len(steps),
-                transition_count=max(0, len(steps) - 1),
-            )
-        )
-
-    # ------------------------------- 返回不可变结果 -------------------------------
-    # 返回不可变 turn 列表和 session boundary 列表。
+            local_turns.extend(batch)
+            for turn in batch:
+                used_events.update(turn.raw_input_event_indices)
+        omitted = len(events) - len(used_events)
+        if omitted:
+            LOG.warning("无有效前图或段内结束依据的事件未用于监督 | session=%s | omitted=%d", root, omitted)
+        turns.extend(local_turns)
+        last_stop = max((span.end_us or 0 for span in spans), default=0)
+        duration_ms = max(0, int((max(times[-1], last_stop) - times[0])/1000)) if times else 0
+        boundaries.append(SessionBoundary(
+            session_index=session_index, session_dir=root, session_id=session_id(session),
+            start_ms=sequence_ms, end_ms=sequence_ms + duration_ms, step_count=len(steps),
+            transition_count=len(local_turns), omitted_event_count=omitted))
+        sequence_ms += duration_ms
     return tuple(turns), tuple(boundaries)
 
 
@@ -2826,45 +3919,27 @@ def cached_tokenizer_encode(tokenizer: PreTrainedTokenizerBase, text: str, *, mo
 
 
 def message_start_ids(tokenizer: PreTrainedTokenizerBase, role: str) -> tuple[int, ...]:
-    # Qwen chat message 以 im_start + role + newline 开始。
-    return (QWEN_IM_START_TOKEN_ID,) + encode_raw_text(tokenizer, f"{role}\n")
+    return shared_conversation.message_start_ids(tokenizer, role)
 
 
 def message_end_ids(tokenizer: PreTrainedTokenizerBase) -> tuple[int, ...]:
-    # Qwen chat message 以 im_end + newline 结束。
-    return (QWEN_IM_END_TOKEN_ID,) + encode_raw_text(tokenizer, "\n")
+    return shared_conversation.message_end_ids(tokenizer)
 
 
 def message_ids(tokenizer: PreTrainedTokenizerBase, role: str, content_ids: Sequence[int]) -> tuple[int, ...]:
-    # 完整 message = start(role) + content + end。
-    return (
-            message_start_ids(tokenizer, role) +
-            tuple(int(token_id) for token_id in content_ids) +
-            message_end_ids(tokenizer)
-    )
+    return shared_conversation.message_ids(tokenizer, role, content_ids)
 
 
-def fixed_session_base_ids(
-        tokenizer: PreTrainedTokenizerBase,
-        *,
-        system_prompt: str,
-        completed_task_texts: Sequence[str],
-) -> tuple[int, ...]:
-    # base 只包含 system 和压缩后的已完成任务摘要；当前 task 作为流式 history entry 保留。
-    return message_ids(
-        tokenizer,
-        "system",
-        encode_text(tokenizer, system_prompt_with_completed_tasks(system_prompt, completed_task_texts)),
-    )
 
 
-def task_history_entry(tokenizer: PreTrainedTokenizerBase, task_text: str) -> HistoryContextEntry:
+def task_history_entry(tokenizer: PreTrainedTokenizerBase, task_text: str, *,
+        action_representation: str = GUI_TOKENS_V1) -> HistoryContextEntry:
     # user task 是关键历史边界，压缩前作为流式条目存在，压缩后可折叠进 system 摘要。
     return HistoryContextEntry(
         ids=message_ids(
             tokenizer,
             "user",
-            task_content_ids(tokenizer, task_text),
+            task_content_ids(tokenizer, task_text,action_representation=action_representation),
         ),
         force_keep=True,
         entry_kind=HistoryContextEntryKind.TASK,
@@ -2872,92 +3947,45 @@ def task_history_entry(tokenizer: PreTrainedTokenizerBase, task_text: str) -> Hi
     )
 
 
-def system_prompt_with_completed_tasks(system_prompt: str, completed_task_texts: Sequence[str]) -> str:
-    # completed 只保留非空任务文本，避免摘要里出现空条目。
-    completed = tuple(text.strip() for text in completed_task_texts if text.strip())
-
-    # 没有已完成任务时，保持原始 system prompt。
-    if not completed:
-        return system_prompt
-
-    # 已完成任务折叠到 system，给模型保留全局流程但不重复保存完整远端交互。
-    lines = [system_prompt.strip(), "", "已完成任务:"]
-    lines.extend(f"{index}. {task_text}" for index, task_text in enumerate(completed, start=1))
-    return "\n".join(lines).strip()
 
 
 def tool_response_message_ids(tokenizer: PreTrainedTokenizerBase, content_ids: Sequence[int]) -> tuple[int, ...]:
-    # Qwen chat_template 的 tool role 会渲染为 user message 内的 <tool_response> 块。
-    return (
-        # 外层仍使用 Qwen 原生 user role，避免引入模型未预训练过的新 role 名称。
-            message_start_ids(tokenizer, "user") +
-
-            # <tool_response> 是 Qwen chat_template 约定的工具返回起始文本。
-            encode_raw_text(tokenizer, QWEN_TOOL_RESPONSE_BEGIN_TEXT) +
-
-            # content_ids 放入真实 observation 内容，例如 Qwen 原生图像 token 或 GUI visual memory token。
-            tuple(int(token_id) for token_id in content_ids) +
-
-            # </tool_response> 结束工具返回块，防止后续 assistant role start 被当成工具内容。
-            encode_raw_text(tokenizer, QWEN_TOOL_RESPONSE_END_TEXT) +
-
-            # message_end 写入 <|im_end|>\n，结束当前 user/tool_response message。
-            message_end_ids(tokenizer)
-    )
+    return shared_conversation.tool_response_message_ids(tokenizer, content_ids)
 
 
-def task_content_ids(tokenizer: PreTrainedTokenizerBase, task_text: str) -> tuple[int, ...]:
+def task_content_ids(tokenizer: PreTrainedTokenizerBase, task_text: str, *,
+        action_representation: str = GUI_TOKENS_V1) -> tuple[int, ...]:
     # task 内容只用 GUI_TASK 包裹；Qwen message 本身已经提供外层上下文边界。
+    if normalize_action_representation(action_representation)==NATIVE_TEXT_V1:
+        return encode_raw_text(tokenizer,"<|gui_task_begin|>")+encode_text(tokenizer,task_text)+encode_raw_text(tokenizer,"<|gui_task_end|>")
     return (GUI_TASK_BEGIN,) + encode_text(tokenizer, task_text) + (GUI_TASK_END,)
 
 
 def current_observation_content_ids(image_token_count: int) -> tuple[int, ...]:
-    # 当前 Qwen native 图像必须至少有一个 image_pad token。
-    if image_token_count <= 0:
-        # 非正 token 数说明 frame 尺寸或 Qwen grid 计算异常。
-        raise ValueError("image_token_count must be positive")
-
-    # 当前 observation 直接使用 Qwen 原生 vision_start/image_pad/vision_end。
-    return (
-        QWEN_VISION_START_TOKEN_ID,
-        *((QWEN_NATIVE_IMAGE_TOKEN_ID,) * int(image_token_count)),
-        QWEN_VISION_END_TOKEN_ID,
+    return shared_conversation.current_observation_content_ids(
+        image_token_count
     )
 
 
-def history_observation_content_ids() -> tuple[int, ...]:
-    # 历史 observation 直接写 openpilot_like 视觉 memory 占位。
-    return history_observation_ids()
+def history_observation_content_ids(tokenizer=None, *, action_representation: str = GUI_TOKENS_V1) -> tuple[int, ...]:
+    return shared_conversation.history_observation_content_ids(tokenizer,action_representation=action_representation)
 
 
 def assistant_target_ids(tokenizer: PreTrainedTokenizerBase,
                          intent_text: str | None,
-                         action_token_ids: Sequence[int]) -> tuple[int, ...]:
-    # action_ids 是已经生成好的 GUI action token 序列。
-    action_ids = tuple(int(token_id) for token_id in action_token_ids)
-
-    # intent_text=None 表示没有人工意图标注，target 从 action 直接开始。
-    if intent_text is None:
-        # action 后仍写 message end，结束 assistant 输出。
-        return action_ids + message_end_ids(tokenizer)
-
-    # intent_ids 是 action 前的自然语言意图 token；空字符串会得到空 token 序列。
-    intent_ids = encode_text(tokenizer, intent_text)
-
-    # intention_ids 用新增 <intention> 标签包裹意图文本；显式空意图保留 begin/end。
-    intention_ids = (INTENTION_BEGIN_TOKEN_ID,) + tuple(intent_ids) + (INTENTION_END_TOKEN_ID,)
-
-    # intention 后加换行，再接 action token 和 im_end。
-    return intention_ids + encode_raw_text(tokenizer, "\n") + action_ids + message_end_ids(tokenizer)
+                         action_token_ids: Sequence[int], *,
+                         action_representation: str = GUI_TOKENS_V1) -> tuple[int, ...]:
+    return shared_conversation.assistant_payload_ids(
+        tokenizer,
+        action_token_ids=action_token_ids,
+        intention_text=intent_text,
+        include_message_end=True,
+        action_representation=action_representation,
+    )
 
 
 def history_observation_ids() -> tuple[int, ...]:
-    # 历史视觉以 memory begin/end 包裹；每个槽位只保留 memory pad。
-    return (
-        GUI_VISUAL_MEMORY_BEGIN,
-        GUI_FRAME_MEMORY_PAD,
-        GUI_VISUAL_MEMORY_END,
-    )
+    return shared_conversation.history_observation_content_ids()
 
 
 def select_retained_history_entries(
@@ -2968,62 +3996,20 @@ def select_retained_history_entries(
         max_context_tokens: int,
         history_context_ratio: float,
 ) -> tuple[HistoryContextEntry, ...]:
-    # fixed_budget 是 system/当前任务/current observation 这些不可删除部分的 token 数。
-    fixed_budget = len(base_context_ids) + len(current_suffix_ids)
-
-    # 固定部分已经超预算时，即使删除全部历史也无法构造合法样本。
-    if fixed_budget > max_context_tokens:
-        # system、current task 和 current observation 都不可裁剪，直接报告配置/样本不可能满足。
-        raise RuntimeError(
-            "Fixed session context exceeds the context token budget: "
-            f"required={fixed_budget} available={max_context_tokens}"
-        )
-
-    # max_history_tokens 是 compact 后全部历史共同遵守的严格比例上限，关键历史也不能突破该预算。
-    max_history_tokens = max(0, int(max_context_tokens * history_context_ratio))
-
-    # hard_history_limit 是扣除固定部分后，历史在总上下文中真正可占用的硬上限。
-    hard_history_limit = max(0, max_context_tokens - fixed_budget)
-
-    # available_history 同时受严格比例和固定上下文剩余空间约束，不再因 force_keep 条目增长而扩张。
-    available_history = min(hard_history_limit, max_history_tokens)
-
-    # retained_indices 记录最终保留的 history_entries 下标。
-    retained_indices: set[int] = set()
-
-    # retained_tokens 统计当前已保留历史 token 数。
-    retained_tokens = 0
-
-    # compact 仍优先保留最近关键历史，但关键条目只享有优先级，不享有突破比例预算的永久保留权。
-    for retain_force_keep in (True, False):
-        # 每一优先级都从最近历史向更早历史扫描，使有限预算优先覆盖近端上下文。
-        for index in range(len(history_entries) - 1, -1, -1):
-            # 已在更高优先级阶段保留的条目无需重复处理。
-            if index in retained_indices:
-                continue
-
-            # entry 是当前候选历史条目。
-            entry = history_entries[index]
-
-            # 当前阶段只处理对应 force_keep 优先级的条目。
-            if bool(entry.force_keep) != retain_force_keep:
-                continue
-
-            # entry_len 是当前历史条目的 token 数。
-            entry_len = len(entry.ids)
-
-            # 加上该条会超过严格历史比例时直接删除；关键条目同样遵守该上限。
-            if retained_tokens + entry_len > available_history:
-                continue
-
-            # 记录当前条目，最终会按原始时间顺序恢复排列。
-            retained_indices.add(index)
-
-            # 累计已保留 token 数。
-            retained_tokens += entry_len
-
-    # 按原始时间顺序恢复 retained entries，保证模型看到的上下文顺序仍然正确。
-    return tuple(history_entries[index] for index in sorted(retained_indices))
+    """Retain a contiguous suffix of whole entries, never skip a newer entry."""
+    fixed = len(base_context_ids) + len(current_suffix_ids)
+    if fixed > max_context_tokens:
+        raise RuntimeError("Fixed session context exceeds the context token budget")
+    available = min(int(max_context_tokens * history_context_ratio), max_context_tokens - fixed)
+    total = 0
+    first = len(history_entries)
+    for index in range(len(history_entries)-1, -1, -1):
+        size = len(history_entries[index].ids)
+        if total + size > available:
+            break
+        total += size
+        first = index
+    return tuple(history_entries[first:])
 
 
 def compress_stream_history_for_context_budget(
@@ -3036,27 +4022,26 @@ def compress_stream_history_for_context_budget(
         history_context_ratio: float,
         current_task_text: str,
 ) -> tuple[HistoryContextEntry, ...]:
-    # 压缩时 task 文字由 system 摘要和当前 task entry 承载，历史选择只处理真实 turn 条目。
-    turn_entries = tuple(entry for entry in history_entries if entry.entry_kind != HistoryContextEntryKind.TASK)
-
-    # 当前 task 必须作为 user message 保留，保证压缩段之后的当前目标仍然明确。
-    current_task_entry = task_history_entry(tokenizer, current_task_text)
-
-    # 选择 turn 历史时，把当前 task entry 计入不可裁剪前缀预算。
-    retained_turn_entries = select_retained_history_entries(
-        base_context_ids=tuple(base_context_ids) + tuple(current_task_entry.ids),
-        history_entries=turn_entries,
-        current_suffix_ids=current_suffix_ids,
-        max_context_tokens=max_context_tokens,
-        history_context_ratio=history_context_ratio,
-    )
-
-    # 已完成任务的 retained turn 放在当前 task 之前，当前任务内 retained turn 放在当前 task 之后。
-    previous_task_entries = tuple(entry for entry in retained_turn_entries if entry.task_text != current_task_text)
-    current_task_entries = tuple(entry for entry in retained_turn_entries if entry.task_text == current_task_text)
-
-    # 返回压缩后的持久历史状态，后续样本会在此基础上继续追加。
-    return previous_task_entries + (current_task_entry,) + current_task_entries
+    # Restore the real task scope of a suffix that begins inside a task. Task
+    # instructions stay user messages; they never become success claims.
+    task = task_history_entry(tokenizer, current_task_text)
+    retained = select_retained_history_entries(
+        base_context_ids=tuple(base_context_ids) + task.ids,
+        history_entries=history_entries, current_suffix_ids=current_suffix_ids,
+        max_context_tokens=max_context_tokens, history_context_ratio=history_context_ratio)
+    while True:
+        restored = retained
+        if retained and retained[0].entry_kind != HistoryContextEntryKind.TASK:
+            restored = (task_history_entry(tokenizer, retained[0].task_text or current_task_text),) + retained
+        last_task = next((entry for entry in reversed(restored)
+                          if entry.entry_kind == HistoryContextEntryKind.TASK), None)
+        if last_task is None or last_task.task_text != current_task_text:
+            restored += (task,)
+        if len(base_context_ids) + len(current_suffix_ids) + sum(len(entry.ids) for entry in restored) <= max_context_tokens:
+            return restored
+        if not retained:
+            raise RuntimeError("fixed system/current task exceed the history-prefix budget")
+        retained = retained[1:]
 
 
 def build_history_batch_tensors(
@@ -3064,6 +4049,10 @@ def build_history_batch_tensors(
         *,
         loaded_history_start: int,
 ) -> tuple[torch.Tensor | None, torch.LongTensor | None]:
+    if any(not history_images_enabled(getattr(sample, "training_mode", JOINT)) for sample in samples):
+        if any(sample.history_frame_count for sample in samples):
+            raise ValueError("action_only samples must not contain historical image slots")
+        return None, None
     # 所有样本都没有历史帧时，openpilot_like 视觉分支不需要 batch 输入。
     if not any(sample.history_frame_count > 0 for sample in samples):
         # clips 和 frame_indices 都返回 None。
@@ -3077,22 +4066,44 @@ def build_history_batch_tensors(
         # 返回 None，让训练侧跳过本轮 visual memory suffix 编码。
         return None, None
 
-    # sample_shape 是单样本视觉 history suffix 形状 [M, 12, H/2, W/2]。
+    # sample_shape is [M, 6, H/2, W/2], one action-source image per token.
     sample_shape = (
         max_slots,
-        12,
+        6,
         samples[0].history_frame_height // 2,
         samples[0].history_frame_width // 2,
     )
 
-    # batch_clips 是批量 openpilot_like 输入，形状 [B, M, 12, H/2, W/2]，空槽用 0 padding。
+    # Batch C6 source pictures; unused slots stay zero padding.
     batch_clips = np.zeros((len(samples), *sample_shape), dtype=np.uint8)
 
     # frame_indices 是每个 history slot 的源 step 序号，形状 [B, M]。
     frame_indices = np.zeros((len(samples), max_slots), dtype=np.int64)
 
-    # clip_slot_by_key 复用同一 batch 内重复 frame pair 已写入的输出槽位，避免重复解码和 YUV 转换。
-    clip_slot_by_key: dict[tuple[Path, str, str, int, int], tuple[int, int]] = {}
+    # Reuse identical source pictures even when completed-result provenance differs.
+    clip_slot_by_key: dict[tuple[Path, str, int, int], tuple[int, int]] = {}
+
+    # RGB 解码已有独立的 8 帧 LRU；这里只保留最多 2 帧转换结果，复用
+    # (f0,f1),(f1,f2) 的共同一半，不让 YUV 缓存随历史长度增长。
+    frame_yuv_by_key: OrderedDict[tuple[Path, str, int, int], np.ndarray] = OrderedDict()
+
+    def load_frame_yuv(sample: SessionTrainingSample, relative_path: str) -> np.ndarray:
+        key = (sample.turn.session_dir, relative_path,
+               int(sample.history_frame_height), int(sample.history_frame_width))
+        cached = frame_yuv_by_key.get(key)
+        if cached is not None:
+            frame_yuv_by_key.move_to_end(key)
+            return cached
+        # 先驱逐再计算，连本次新返回值也不产生第 3 份常驻 YUV 帧。
+        if len(frame_yuv_by_key) >= 2:
+            frame_yuv_by_key.popitem(last=False)
+        rgb = load_history_rgb(
+            sample.turn.session_dir / relative_path,
+            height=sample.history_frame_height, width=sample.history_frame_width,
+        )
+        converted = rgb_to_yuv420_6ch(rgb)
+        frame_yuv_by_key[key] = converted
+        return converted
 
     # 逐样本填充私有 history suffix。
     for batch_index, sample in enumerate(samples):
@@ -3112,18 +4123,17 @@ def build_history_batch_tensors(
             if entry.frame_pair is None or entry.frame_index is None:
                 raise RuntimeError("history visual entry is missing frame metadata")
 
-            previous_path, current_path = entry.frame_pair
+            source_path, _result_path = entry.frame_pair
 
             # clip_key 同时包含 session、相对路径和目标尺寸，避免跨 session 同名帧错误复用。
             clip_key = (
                 sample.turn.session_dir,
-                previous_path,
-                current_path,
+                source_path,
                 int(sample.history_frame_height),
                 int(sample.history_frame_width),
             )
 
-            # 相邻样本通常共享长历史前缀；直接复制前一行已转换的 12 通道槽位。
+            # Shared source image bytes need no second decode/convert.
             existing_slot = clip_slot_by_key.get(clip_key)
 
             if existing_slot is not None:
@@ -3132,22 +4142,8 @@ def build_history_batch_tensors(
                 frame_indices[batch_index, slot_index] = int(entry.frame_index)
                 continue
 
-            # previous 是当前 history slot 的上一帧 RGB，形状 [H, W, 3]。
-            previous = load_history_rgb(
-                sample.turn.session_dir / previous_path,
-                height=sample.history_frame_height,
-                width=sample.history_frame_width,
-            )
-
-            # current 是当前 history slot 的后一帧 RGB，形状 [H, W, 3]。
-            current = load_history_rgb(
-                sample.turn.session_dir / current_path,
-                height=sample.history_frame_height,
-                width=sample.history_frame_width,
-            )
-
-            # 写入 [B, M, 12, H/2, W/2] 的当前样本、当前 slot。
-            batch_clips[batch_index, slot_index] = rgb_pair_to_yuv420_12ch(previous, current)
+            # Never read B's pixels: it remains a real causal archive boundary.
+            batch_clips[batch_index, slot_index] = load_frame_yuv(sample, source_path)
 
             # 记录已转换输出所在槽位；后续重复 frame pair 直接从 batch_clips 内复制。
             clip_slot_by_key[clip_key] = (batch_index, slot_index)
@@ -3155,7 +4151,7 @@ def build_history_batch_tensors(
             # frame_indices 与刚写入的视觉 slot 一一对应，尾部 padding 保持 0。
             frame_indices[batch_index, slot_index] = int(entry.frame_index)
 
-    # clip_tensor: [B, M, 12, H/2, W/2]。
+    # clip_tensor: [B, M, 6, H/2, W/2].
     clip_tensor = torch.from_numpy(batch_clips)
 
     # frame_index_tensor: [B, M]，dtype=torch.long。
@@ -3164,7 +4160,7 @@ def build_history_batch_tensors(
         torch.from_numpy(frame_indices).to(dtype=torch.long),
     )
 
-    # 返回 clips=[B, M, 12, H/2, W/2]、frame_indices=[B, M]。
+    # clips=[B, M, 6, H/2, W/2], frame_indices=[B, M].
     return clip_tensor, frame_index_tensor
 
 

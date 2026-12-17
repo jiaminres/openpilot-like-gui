@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from guipilot.config_defaults import TRAINING_DEFAULTS
+
 # Qwen3.6-35B-A3B 文本主干默认 40 层；每 4 层中第 4 层是 full attention，其余是 linear attention。
 DEFAULT_QWEN36_LAYER_TYPES: tuple[str, ...] = tuple(
     "full_attention" if index % 4 == 3 else "linear_attention" for index in range(40)
@@ -35,29 +37,63 @@ class LayerWindow:
         return self.end_exclusive - self.start
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False)
 class TrainingScheduleConfig:
     """冻结 Qwen 主干参数的运行期 resident 调度配置。
 
     旧的 train-layer-window 策略已经删除。当前训练策略中，Qwen 主干权重冻结；
     可训练状态由常驻显存的 LoRA adapter 和非主干模块承载。本配置只控制冻结主干参数
-    如何按 bucket 驻留，以及反向阶段如何重算。
+    如何按完整层驻留，以及反向阶段如何重算。生产入口只配置 R。
     """
 
     # num_layers 是冻结 Qwen 文本主干总层数。
     num_layers: int = 40
 
-    # resident_bucket_slots 是 GPU 上最多同时保留的冻结主干参数 bucket slot 数。
+    # 通用桶 API 的内部兼容字段；生产解析时固定等于 R，不是第二个用户配置。
     resident_bucket_slots: int = 2
 
-    # checkpoint_recompute_layers 是激活 checkpoint 重算粒度，影响反向显存峰值和计算时间。
-    checkpoint_recompute_layers: int = 4
+    # 生产调度只配置最大常驻层数 R；激活重算段宽始终等于同一个 R。
+    max_resident_layers: int = TRAINING_DEFAULTS.max_resident_layers
 
     # gradient_accumulation_steps 是梯度累积步数；LoRA resident 训练仍保留该通用训练参数。
     gradient_accumulation_steps: int = 1
 
     # layer_types 描述每层 attention 类型，长度必须等于 num_layers。
     layer_types: tuple[str, ...] = DEFAULT_QWEN36_LAYER_TYPES
+
+    def __init__(
+        self,
+        num_layers: int = 40,
+        resident_bucket_slots: int | None = None,
+        checkpoint_recompute_layers: int | None = None,
+        gradient_accumulation_steps: int = 1,
+        layer_types: tuple[str, ...] = DEFAULT_QWEN36_LAYER_TYPES,
+        *,
+        max_resident_layers: int | None = None,
+    ) -> None:
+        # Legacy internal callers may still name the checkpoint width. It is
+        # an input alias for R, not a second stored or user-visible setting.
+        # Explicit legacy replacement wins over dataclasses.replace's copied R.
+        resolved_r = (
+            checkpoint_recompute_layers
+            if checkpoint_recompute_layers is not None
+            else TRAINING_DEFAULTS.max_resident_layers
+            if max_resident_layers is None
+            else max_resident_layers
+        )
+        for name, value in (
+            ("num_layers", num_layers),
+            ("resident_bucket_slots", resolved_r if resident_bucket_slots is None else resident_bucket_slots),
+            ("max_resident_layers", resolved_r),
+            ("gradient_accumulation_steps", gradient_accumulation_steps),
+            ("layer_types", layer_types),
+        ):
+            object.__setattr__(self, name, value)
+
+    @property
+    def checkpoint_recompute_layers(self) -> int:
+        """Read-only compatibility name: the segment width is always R."""
+        return self.max_resident_layers
 
     def validate(self) -> None:
         # 主干至少需要 1 层，否则 schedule 无法构造任何 chunk。
@@ -68,13 +104,14 @@ class TrainingScheduleConfig:
         if len(self.layer_types) != self.num_layers:
             raise ValueError(f"layer_types length {len(self.layer_types)} != num_layers {self.num_layers}")
 
-        # resident bucket slot 至少包含当前计算 bucket。
+        if (isinstance(self.max_resident_layers, bool)
+                or not isinstance(self.max_resident_layers, int)
+                or self.max_resident_layers < 1):
+            raise ValueError("max_resident_layers (checkpoint_recompute_layers) must be a positive integer")
+
+        # Explicit legacy slots remain only for generic internal callers.
         if self.resident_bucket_slots < 1:
             raise ValueError("resident_bucket_slots must be positive")
-
-        # checkpoint 重算粒度至少为 1 层。
-        if self.checkpoint_recompute_layers < 1:
-            raise ValueError("checkpoint_recompute_layers must be positive")
 
         # 梯度累积步数必须为正整数。
         if self.gradient_accumulation_steps <= 0:

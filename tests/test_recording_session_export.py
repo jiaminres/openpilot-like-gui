@@ -3,7 +3,11 @@ import json
 import numpy as np
 
 from guipilot.actions import parse_gui_action_tokens
-from guipilot.capture import GuiInputSnapshot, RecordingSessionWriter, load_recording_session
+from guipilot.capture import (
+  GuiInputSnapshot,
+  RecordingSessionWriter,
+  load_recording_session,
+)
 from guipilot.data import (
   GuiActionBatchCycler,
   export_recording_session_gui_action_jsonl,
@@ -12,6 +16,77 @@ from guipilot.data import (
   load_gui_action_jsonl,
 )
 from guipilot.data import export_cli as export_script
+from tests.canonical_recording_helpers import EventfulTestSessionWriter
+
+
+def test_canonical_offline_export_preserves_multiple_edges_between_observations(tmp_path):
+  session_dir = tmp_path / "event-export"
+  frame = np.zeros((8, 16, 3), dtype=np.uint8)
+  with RecordingSessionWriter(
+    session_dir,
+    system_prompt="测试系统提示词",
+    overwrite=True,
+    continuous_capture={
+      "frames_per_second": 60.0,
+      "main_frame_window_ms": 30,
+      "long_interval_threshold_ms": 1000,
+      "late_observation_margin_ms": 30,
+      "callback_lateness_ms": 100,
+      "ring_seconds": 2.0,
+    },
+    capture_width=16,
+    capture_height=8,
+  ) as writer:
+    writer.write_input_event(
+      timestamp_ms=100,
+      timestamp_us=100_000,
+      event_type="key_press",
+      input_snapshot=GuiInputSnapshot(
+        0.100, 0, 0, keys_down=("KEY_A",)
+      ),
+    )
+    writer.write_input_event(
+      timestamp_ms=100,
+      timestamp_us=100_500,
+      event_type="key_release",
+      input_snapshot=GuiInputSnapshot(0.1005, 0, 0),
+    )
+    writer.write_step(
+      frame,
+      timestamp_ms=5,
+      input_snapshot=GuiInputSnapshot(0.005, 0, 0),
+      input_observation={
+        "strategy": "initial_snapshot",
+        "frame_role": "initial",
+        "observation_timestamp_us": 5_000,
+        "changed": False,
+      },
+    )
+    writer.write_step(
+      frame,
+      timestamp_ms=110,
+      input_snapshot=GuiInputSnapshot(0.110, 0, 0),
+      input_observation={
+        "strategy": "event_primary",
+        "frame_role": "event_primary",
+        "observation_timestamp_us": 110_000,
+        "changed": True,
+      },
+    )
+
+  records = list(
+    iter_recording_session_action_records(
+      session_dir,
+      include_native_current_image=False,
+    )
+  )
+  assert len(records) == 1
+  parsed = parse_gui_action_tokens(records[0].target_action_ids, strict=True)
+  assert len(parsed.steps) == 2
+  assert records[0].metadata["raw_input_event_count"] == 2
+  assert records[0].metadata["raw_input_event_indices"] == [0, 1]
+  assert records[0].metadata["explicit_no_input"] is False
+  assert records[0].metadata["post_event_observation_delay_ms"] == 10
 
 
 def test_export_recording_session_gui_action_jsonl_builds_training_records(tmp_path):
@@ -45,6 +120,60 @@ def test_export_recording_session_gui_action_jsonl_builds_training_records(tmp_p
   assert batch.image_grid_thw.tolist() == [[1, 2, 2]]
   assert batch.mm_token_type_ids is not None
   assert int((batch.mm_token_type_ids == 1).sum().item()) == 1
+
+
+def test_export_ends_at_stop_without_a_result_image_and_resets_on_append(tmp_path):
+  folder = tmp_path / "two-runs"
+  image = np.zeros((8, 16, 3), dtype=np.uint8)
+  settings = dict(system_prompt="测试", capture_width=16, capture_height=8,
+                  continuous_capture={"observation_timing": "pre_event"})
+
+  def picture(writer, ms, role, held=()):
+    writer.write_step(
+      image, timestamp_ms=ms, input_snapshot=GuiInputSnapshot(ms / 1000, 0, 0, keys_down=held),
+      input_observation=dict(strategy="initial_snapshot" if role == "initial" else role,
+                             frame_role=role, observation_timestamp_us=ms * 1000))
+
+  def edge(writer, ms, held=()):
+    writer.write_input_event(
+      timestamp_ms=ms, timestamp_us=ms * 1000, event_type="key_press" if held else "key_release",
+      input_snapshot=GuiInputSnapshot(ms / 1000, 0, 0, keys_down=held))
+
+  with RecordingSessionWriter(folder, overwrite=True, **settings) as writer:
+    picture(writer, 95, "initial")
+    edge(writer, 100, ("KEY_A",))
+    writer.finish_recording_segment(end_us=150_000)
+  output = tmp_path / "actions.jsonl"
+  assert export_recording_session_gui_action_jsonl(folder, output) == 1
+  first_only = output.read_text(encoding="utf-8").splitlines()[0]
+  with RecordingSessionWriter(folder, **settings) as writer:
+    picture(writer, 151, "initial")
+    picture(writer, 5150, "event_primary")
+    edge(writer, 5160, ("KEY_B",))
+    picture(writer, 5250, "event_primary", ("KEY_B",))
+    edge(writer, 5260)
+    picture(writer, 5375, "terminal_snapshot")
+    writer.finish_recording_segment(end_us=5_360_000)
+
+  assert export_recording_session_gui_action_jsonl(folder, output) == 3
+  assert output.read_text(encoding="utf-8").splitlines()[0] == first_only
+  first, second, third = load_gui_action_jsonl(output)
+  assert [r.metadata["recording_segment_index"] for r in (first, second, third)] == [0, 1, 1]
+  assert first.metadata["target_step_index"] is None
+  assert first.metadata["target_frame_path"] is None
+  assert first.metadata["result_observation_us"] is None
+  assert first.metadata["post_event_observation_delay_ms"] is None
+  assert first.metadata["decision_end_us"] == 150_000
+  assert first.sample.native_current_image_path == "frames/frame_000000.png"
+  assert parse_gui_action_tokens(first.sample.target_action_ids, strict=True).steps[0].dt_ms == 50
+  assert second.metadata["step_index"] == 2
+  start, end = second.sample.prompt.action_history_range
+  assert start == end
+  start, end = third.sample.prompt.action_history_range
+  assert third.sample.prompt.token_ids[start:end] == second.sample.target_action_ids
+  assert third.metadata["target_step_index"] == 4
+  assert third.metadata["result_observation_us"] == 5_375_000
+  assert third.metadata["decision_end_us"] == 5_360_000
 
 
 def test_export_recording_session_actions_script_outputs_json(tmp_path, capsys):
@@ -196,7 +325,7 @@ def test_input_state_target_action_token_ids_emits_wheel_only_step():
   assert parsed.steps[0].wheel_y == 5
 
 
-def test_input_state_target_action_token_ids_splits_long_hold_before_release():
+def test_input_state_target_action_token_ids_releases_first_then_splits_post_hold():
   target_ids = input_state_target_action_token_ids(
     {
       "keys_down": [],
@@ -224,7 +353,7 @@ def test_input_state_target_action_token_ids_splits_long_hold_before_release():
   parsed = parse_gui_action_tokens(target_ids, strict=True)
 
   assert [step.dt_ms for step in parsed.steps] == [3_000, 3_000, 2_000]
-  assert [step.key_down_ids for step in parsed.steps] == [(7,), (7,), ()]
+  assert [step.key_down_ids for step in parsed.steps] == [(), (), ()]
 
 
 def test_input_state_target_action_token_ids_splits_large_wheel_delta_and_preserves_held_state():
@@ -320,7 +449,7 @@ def test_iter_records_uses_only_frame_intent_overrides(tmp_path):
 def _write_session(tmp_path):
   session_dir = tmp_path / "session"
   frame = np.zeros((8, 16, 3), dtype=np.uint8)
-  with RecordingSessionWriter(
+  with EventfulTestSessionWriter(
     session_dir,
     system_prompt="测试系统提示词",
     capture_width=16,
@@ -353,7 +482,7 @@ def _write_session(tmp_path):
 def _write_four_step_session(tmp_path):
   session_dir = tmp_path / "session"
   frame = np.zeros((8, 16, 3), dtype=np.uint8)
-  with RecordingSessionWriter(
+  with EventfulTestSessionWriter(
     session_dir,
     system_prompt="测试系统提示词",
     capture_width=16,

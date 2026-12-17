@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -11,15 +12,20 @@ from pathlib import Path
 from tkinter import filedialog, messagebox
 from typing import TYPE_CHECKING, Any, Mapping
 
-from PIL import Image, ImageEnhance, ImageGrab, ImageTk
+from PIL import Image, ImageDraw, ImageEnhance, ImageGrab, ImageTk
 
-from guipilot.capture import load_recording_session
+from guipilot.capture import (
+    load_recording_session,
+)
+from guipilot.config_defaults import resolve_gui_path
+from guipilot.window_policy import DEFAULT_PREDICTION_WINDOW_MS, PREDICTION_WINDOWS_MS
 
 if TYPE_CHECKING:
     from .desktop_controller import GuiRecorderDesktopApp
 
 from .constants import (
     DESKTOP_COMPOSITION_SETTLE_DELAY_MS,
+    RECORDER_WHEEL_COMMANDS,
     RECORD_VIEWPORT_RESIZE_DEBOUNCE_MS,
 )
 from .desktop_geometry import (
@@ -28,17 +34,25 @@ from .desktop_geometry import (
     flush_windows_desktop_composition,
     virtual_screen_bounds,
     visible_window_snap_rectangles,
-    windows_process_is_admin,
 )
+from .capture_access import check_capture_access
 from .desktop_selector import DesktopRegionSelector
+from .desktop_widgets import AutoHideScrollbar, RoundedDropdown
+from .aurora import set_panel_heading
+from .theme import ACCENT, BORDER, CANVAS, FIELD_EDGE, FONT, INK, MUTED, SUBTLE, SURFACE, TEXT, TINT, glyph
 from .live_annotation import LiveRecordingOverlay
+from .recording_quality import read_saved_run
+from .recording_quality_ui import RecordingQualityPanel
 from .processes import terminate_process_tree, write_recorder_control_command
 from .recording_config import (
+    DEFAULT_CAPTURE_MAX_BUFFER_MIB,
+    DEFAULT_CONTINUOUS_CAPTURE_FPS,
     RECORDER_OUTPUT_MODE_CONTINUE,
     RECORDER_OUTPUT_MODE_OVERWRITE,
     build_launch_config_from_values,
     build_record_session_argv,
     normalize_recorder_output_mode,
+    saved_capture_options,
 )
 
 
@@ -48,15 +62,75 @@ def recording_output_contains_session_artifacts(output_dir: Path) -> bool:
     # ------------------------------- 检查提交日志 -------------------------------
 
     # session.json 或 steps.jsonl 任一存在，都表示目录已经承载过录制事务。
-    if (output_dir / "session.json").is_file() or (
-        output_dir / "steps.jsonl"
-    ).is_file():
+    if (
+        (output_dir / "session.json").is_file()
+        or (output_dir / "steps.jsonl").is_file()
+        or (output_dir / "events.jsonl").is_file()
+        or next((output_dir / "predictions").glob("event_*.png"), None) is not None
+    ):
         return True
 
     # ------------------------------- 检查帧目录 -------------------------------
 
     # 崩溃可能留下没有主元数据的帧；覆盖确认同样必须覆盖这种破坏性清理。
     return next((output_dir / "frames").glob("frame_*.png"), None) is not None
+
+
+def _recording_stop_status(output: str, directory: Path, generation: str | None) -> tuple[bool, bool]:
+    """Only accept a terminal receipt from the child that owns this page."""
+    if output and generation:
+        try:
+            result = json.loads(output[output.rfind("\n{") + 1:].lstrip())
+            if (isinstance(result, dict) and result.get("ok") is True
+                    and result.get("control_generation") == generation
+                    and Path(result["output_dir"]).resolve() == directory.resolve()):
+                metrics = result.get("recording_metrics", {})
+                return result.get("recording_not_started") is True, metrics.get("target_closed") is True
+        except (AttributeError, KeyError, OSError, TypeError, ValueError):
+            pass
+    return False, False
+
+
+def _record_stage(width: int, height: int, monitors, selection, *, empty: bool) -> Image.Image:
+    """Drafting surface only. Captured pixels are drawn separately over it."""
+    shade = Image.radial_gradient("L").resize((width, height), Image.Resampling.BILINEAR)
+    image = Image.new("RGB", (width, height), "#263159")
+    image.paste("#10182F", (0, 0, width, height), shade)
+    pen = ImageDraw.Draw(image, "RGBA")
+    cx, cy = width // 2, height // 2
+    pitch = max(18, min(32, width // 32))
+    for x in range(cx % pitch, width, pitch):
+        pen.line((x, 0, x, height), fill=(144, 176, 228, 17))
+    for y in range(cy % pitch, height, pitch):
+        pen.line((0, y, width, y), fill=(144, 176, 228, 17))
+    step = pitch * 4
+    for x in range(cx % step, width, step):
+        for y in range(cy % step, height, step):
+            pen.line((x-3, y, x+3, y), fill=(153, 190, 236, 60))
+            pen.line((x, y-3, x, y+3), fill=(153, 190, 236, 60))
+    for bounds in monitors:
+        pen.rectangle(bounds, fill=(73, 97, 168, 23), outline=(166, 190, 245, 120))
+    if selection is not None:
+        pen.rectangle(selection, fill=(80, 108, 203, 31), outline=(139, 176, 255, 184))
+    if empty and height >= 224 and width >= 270:
+        # Supersampled viewfinder and pointer mark, not a simulated screenshot.
+        size = 72
+        symbol = Image.new("RGBA", (size * 3, size * 3))
+        draw = ImageDraw.Draw(symbol)
+        draw.rounded_rectangle((9, 11, 191, 165), radius=34, fill="#344679", outline="#85B5FF", width=5)
+        draw.rounded_rectangle((26, 29, 174, 146), radius=22, fill="#465B99")
+        for x, dx in ((49, 1), (151, -1)):
+            for y, dy in ((51, 1), (124, -1)):
+                draw.line((x+dx*24, y, x, y, x, y+dy*19), fill="#A1FFF0", width=7)
+        draw.polygon([(105, 76), (202, 136), (164, 145), (189, 185),
+                      (163, 201), (139, 160), (114, 190)],
+                     fill="#F7FAFF", outline="#19274F", width=6)
+        symbol = symbol.resize((size, size), Image.Resampling.LANCZOS)
+        image.paste(symbol, (cx-size//2, cy-79), symbol)
+    mask = Image.new("L", (width, height), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, width-1, height-1), radius=12, fill=255)
+    image.putalpha(mask)
+    return image
 
 
 class RecordingPageMixin:
@@ -115,282 +189,232 @@ class RecordingPageMixin:
     show_in_screenshots: bool
 
     def _build_record_tab(self: GuiRecorderDesktopApp) -> None:
-        # ------------------------------- 页面双栏骨架 -------------------------------
+        # The preview and the final permission check stay visible while only
+        # the settings rail scrolls on short / high-DPI workbenches.
+        root = tk.Frame(self.record_tab, background=CANVAS)
+        root.pack(fill="both", expand=True, padx=18, pady=16)
+        dpi = float(self.root.tk.call("tk", "scaling"))
+        wide = dpi >= 1.85
+        compact = dpi > 2.2
+        rail_shell, rail = self._rounded_container(root, width=364 if wide else 342, pad=12)
+        rail_shell.pack(side="left", fill="y", padx=(0, 15))
+        rail_inner = tk.Frame(rail, background=SURFACE)
+        rail_inner.pack(fill="both", expand=True, padx=7, pady=(5, 4))
 
-        # root 是录制页的全尺寸背景容器，后续左栏和录制区域预览都放在其中。
-        root = tk.Frame(
-            # record_tab 是顶部导航为录制页预建的页面容器。
-            self.record_tab,
-            # 使用工作区浅灰底色，区分内部白色配置面板。
-            background="#F4F7FB",
-        )
+        wheel_bar = tk.Frame(rail_inner, background=SURFACE)
+        wheel_bar.pack(side="bottom", fill="x", pady=(12, 0))
+        tk.Frame(rail_inner, background=BORDER, height=1).pack(side="bottom", fill="x", pady=(10, 0))
+        self.record_wheel_button = self.record_button(
+            wheel_bar, "试用圆盘", lambda: LiveRecordingOverlay.preview(self.root), primary=False)
+        self.record_wheel_button.configure(background=SUBTLE, foreground=ACCENT, highlightbackground=BORDER)
+        self.record_wheel_button.pack(side="right")
+        self._wheel_icon = ImageTk.PhotoImage(glyph("keyboard", MUTED, 19), master=wheel_bar)
+        tk.Label(wheel_bar, text="  任务标注", image=self._wheel_icon, compound="left",
+                 font=(FONT, 10), foreground=TEXT, background=SURFACE).pack(side="left")
+        key_shell, key = self._rounded_container(wheel_bar, width=48, height=29, pad=3,
+                                                 bg=SURFACE, fill=SUBTLE, border=BORDER, radius=6)
+        key_shell.pack(side="left", padx=7)
+        tk.Label(key, textvariable=self.recording_annotation_hotkey, foreground=INK, background=SUBTLE,
+                 font=("Consolas", -14, "bold"), padx=0, pady=0).pack(fill="both", expand=True)
 
-        # root 同时填满录制页的水平和垂直可用空间。
-        root.pack(fill="both", expand=True)
+        form_shell = tk.Frame(rail_inner, background=SURFACE)
+        form_shell.pack(fill="both", expand=True)
+        form_canvas = tk.Canvas(form_shell, background=SURFACE, width=1, height=1,
+                                highlightthickness=0, bd=0, yscrollincrement=12)
+        form_bar = AutoHideScrollbar(form_shell, orient="vertical", width=9,
+                                     command=form_canvas.yview, relief="flat", bd=0, highlightthickness=0)
+        form_canvas.configure(yscrollcommand=form_bar.set)
+        form_canvas.pack(side="left", fill="both", expand=True)
+        form_bar.pack(side="right", fill="y", before=form_canvas)
+        rail_content = tk.Frame(form_canvas, background=SURFACE)
+        form_item = form_canvas.create_window(0, 0, anchor="nw", window=rail_content)
 
-        # ------------------------------- 左侧录制配置栏 -------------------------------
+        def sync_form(_event=None):
+            form_canvas.configure(scrollregion=form_canvas.bbox("all"))
 
-        # 左栏固定宽度承载录制配置，右栏把剩余空间全部交给捕获区域编辑器。
-        rail_shell, rail = self._rounded_container(
-            # 左栏外壳直接放入录制页根容器。
-            root,
-            # 固定宽度防止窗口拉伸时字段和按钮被无意义放宽。
-            width=328,
-            # rail 内部使用白色表单背景。
-            fill="#FFFFFF",
-            # 圆角之外与页面背景保持一致。
-            bg="#F4F7FB",
-            # 14 像素圆角匹配工作台主面板视觉规格。
-            radius=14,
-            # 浅灰描边分隔配置栏与工作区。
-            border="#D3DCE8",
-            # 为圆角描边预留内部安全边距。
-            pad=8,
-        )
+        def resize_form(event):
+            form_canvas.itemconfigure(form_item, width=max(1, event.width))
+            # Expand the editor into unused height. Measure only siblings:
+            # deriving its size from the enclosing scrolling region would
+            # cause Tk to repeatedly resize during a scrollbar transition.
+            fixed = 0
+            for widget in rail_content.pack_slaves():
+                if widget is prompt_shell:
+                    continue
+                inset = widget.pack_info()["pady"]
+                fixed += widget.winfo_reqheight() + (
+                    sum(map(int, inset)) if isinstance(inset, tuple) else 2 * int(inset)
+                )
+            prompt_shell.configure(height=max(81, min(390, event.height - fixed - 10)))
+            sync_form()
 
-        # rail_shell 固定在左侧，只沿垂直方向填充页面。
-        rail_shell.pack(side="left", fill="y", padx=(22, 25), pady=(26, 24))
+        def scroll_form(event):
+            if form_canvas.yview() == (0.0, 1.0):
+                return "break"
+            delta = int(getattr(event, "delta", 0))
+            if delta:
+                form_canvas.yview_scroll((-1 if delta > 0 else 1) * max(2, abs(delta)//60), "units")
+            return "break"
 
-        # 禁止 rail 根据子控件反向改变固定宽度。
-        rail.pack_propagate(False)
+        def field(name):
+            tk.Label(rail_content, text=name, background=SURFACE, foreground=TEXT,
+                     font=(FONT, 10), padx=0, pady=0).pack(anchor="w", pady=(6, 3) if compact else (11, 6))
 
-        # rail_inner 把配置内容和固定主命令分开，二者直接使用左栏可用高度。
-        rail_inner = tk.Frame(
-            # rail 是圆角外壳中的真实内容容器。
-            rail,
-            # 内部保持纯白表单背景。
-            background="#FFFFFF",
-        )
+        set_panel_heading(rail_content, "会话设置", "settings", size=12).pack(anchor="w", pady=(0, 3))
+        field("录制目录")
+        location = tk.Frame(rail_content, background=SURFACE)
+        location.pack(fill="x")
+        self.record_button(location, "浏览", self.choose_output_dir, primary=False).pack(
+            side="right", padx=(7, 0))
+        self.record_path_field = self._record_entry(location, self.output_dir, path_field=True)
+        self.record_path_field.pack(side="left", fill="x", expand=True)
 
-        # rail_inner 填满左栏，并为标题、字段和主按钮留出统一内边距。
-        rail_inner.pack(fill="both", expand=True, padx=23, pady=(20, 18))
-
-        # ------------------------------- 固定底部主命令 -------------------------------
-
-        # 主命令固定在左栏底部，窗口缩放不会改变它与配置字段的相对位置。
-        self.start_button = self.record_button(
-            # 按钮由 rail_inner 的底部布局管理。
-            rail_inner,
-            # 文本直接表达唯一主操作。
-            "开始录制",
-            # 点击后进入配置校验和录制子进程启动流程。
-            self.start_recording,
-            # primary=True 使用实心主色按钮。
-            primary=True,
-        )
-
-        # 按钮固定在底部并横向铺满，ipady 增加可点击高度。
-        self.start_button.pack(side="bottom", fill="x", pady=(12, 0), ipady=5)
-
-        # ------------------------------- 可用高度内的配置表单 -------------------------------
-
-        # 录制字段数量固定且能在窗口最小高度内完整展示，直接使用普通 Frame。
-        # 不创建 Canvas/Scrollbar，也不拦截鼠标滚轮，放大窗口时不会出现空滚动轨或宽度错位。
-        rail_content = tk.Frame(
-            # 配置区与底部主命令共享 rail_inner。
-            rail_inner,
-            # 背景与左栏保持一致。
-            background="#FFFFFF",
-        )
-
-        # 配置区占据主按钮上方的全部剩余空间。
-        rail_content.pack(side="top", fill="both", expand=True)
-
-        # config_title 是配置表单的局部标题。
-        config_title = tk.Label(
-            # 标题放在配置区首行。
-            rail_content,
-            # 标题明确当前左栏职责。
-            text="录制配置",
-            # 背景与表单一致，不产生独立色块。
-            background="#FFFFFF",
-            # 深色文字保证层级和可读性。
-            foreground="#0F172A",
-            # 13pt 字号高于字段标签、低于窗口标题。
-            font=("Microsoft YaHei UI", 13),
-        )
-
-        # 标题左对齐，并与第一个字段保留 10 像素间隔。
-        config_title.pack(anchor="w", pady=(0, 10))
-
-        # ------------------------------- 输出目录 -------------------------------
-
-        # 输出目录标签说明下一行输入框的用途。
-        self._record_label(rail_content, "输出目录")
-
-        # 输出目录输入框与 output_dir StringVar 双向绑定。
-        self._record_entry(rail_content, self.output_dir).pack(fill="x")
-
-        # choose_output_button 打开系统目录选择器，不直接启动录制。
-        choose_output_button = self.record_button(
-            # 按钮位于输出目录输入框下方。
-            rail_content,
-            # “选择”表示从文件系统选择目录。
-            "选择",
-            # choose_output_dir 负责弹窗并提交用户选择。
-            self.choose_output_dir,
-            # 目录选择属于次级命令，使用白底描边样式。
-            primary=False,
-        )
-
-        # 选择按钮保持内容宽度并左对齐。
-        choose_output_button.pack(
-            anchor="w",
-            pady=(8, 16),
-            ipadx=22,
-        )
-
-        # ------------------------------- 输出覆盖策略 -------------------------------
-
-        # 输出模式标签说明下面两个互斥按钮的共同语义。
-        self._record_label(rail_content, "输出模式")
-
-        # continue_mode_button 选择在现有会话目录后继续追加。
+        modes = tk.Frame(rail_content, background=SURFACE)
+        modes.pack(fill="x", pady=(9, 0))
+        modes.grid_columnconfigure((0, 1), weight=1, uniform="mode")
         self.continue_mode_button = self.record_button(
-            # 按钮占据配置区完整宽度。
-            rail_content,
-            # 文本说明不会删除已有步骤。
-            "续录当前目录",
-            # 回调只修改模式状态，再由统一渲染函数刷新样式。
-            lambda: self._set_output_mode("continue"),
-            # 初始样式稍后由 _render_output_mode 根据 StringVar 修正。
-            primary=True,
-        )
-
-        # 续录按钮与覆盖按钮之间保留 8 像素间隔。
-        self.continue_mode_button.pack(fill="x", pady=(0, 8))
-
-        # overwrite_mode_button 选择清空并从第 0 步重新录制。
+            modes, "追加录制", lambda: self._set_output_mode("continue"), primary=False)
         self.overwrite_mode_button = self.record_button(
-            # 按钮与续录按钮使用相同父容器和宽度。
-            rail_content,
-            # 文本明确覆盖行为及起始 step。
-            "覆盖并从 0 开始",
-            # 回调通过同一状态入口切换为 overwrite。
-            lambda: self._set_output_mode("overwrite"),
-            # 构造时先使用次级样式，随后统一同步真实状态。
-            primary=False,
+            modes, "覆盖重录", lambda: self._set_output_mode("overwrite"), primary=False)
+        self.continue_mode_button.grid(row=0, column=0, sticky="ew", padx=(0, 3))
+        self.overwrite_mode_button.grid(row=0, column=1, sticky="ew", padx=(3, 0))
+
+        prompt_header = tk.Frame(rail_content, background=SURFACE)
+        prompt_header.pack(fill="x", pady=(7, 3) if compact else (12, 6))
+        tk.Label(prompt_header, text="系统提示词", font=(FONT, 10), background=SURFACE,
+                 foreground=TEXT, padx=0, pady=0).pack(side="left")
+        count = tk.Label(prompt_header, font=(FONT, 9), foreground=MUTED, background=SURFACE, pady=0)
+        count.pack(side="right")
+        prompt_shell, prompt_body = self._rounded_container(
+            rail_content, height=106, bg=SURFACE, border=FIELD_EDGE, radius=9, pad=7)
+        prompt_shell.pack(fill="x")
+        prompt = tk.Text(prompt_body, height=3, width=1, wrap="char", undo=True,
+                         font=(FONT, 10), foreground=INK, background=SURFACE, spacing3=3,
+                         relief="flat", bd=0, highlightthickness=0, padx=5, pady=3,
+                         insertbackground=ACCENT, selectbackground=TINT, selectforeground=INK)
+        prompt.pack(fill="both", expand=True)
+        hint = tk.Label(prompt, text="描述助手的角色与目标…", foreground="#8692AD",
+                        font=(FONT, 10), background=SURFACE, anchor="nw", padx=0, pady=0)
+        hint.bind("<Button-1>", lambda _e: prompt.focus_set())
+
+        def sync_hint(_event=None):
+            value = self.system_prompt.get()
+            count.configure(text=f"{len(value)} 字" if value else "必填")
+            if value or prompt.focus_get() == prompt:
+                hint.place_forget()
+            else:
+                hint.place(x=5, y=3, relwidth=1, width=-10)
+
+        def load_prompt(*_):
+            value = self.system_prompt.get()
+            if value != prompt.get("1.0", "end-1c"):
+                prompt.delete("1.0", "end")
+                prompt.insert("1.0", value)
+                prompt.edit_reset()
+                prompt.edit_modified(False)
+            sync_hint()
+
+        def edit_prompt(_event):
+            if prompt.edit_modified():
+                prompt.edit_modified(False)
+                value = prompt.get("1.0", "end-1c")
+                if value != self.system_prompt.get():
+                    self.system_prompt.set(value)
+
+        load_prompt()
+        prompt.bind("<<Modified>>", edit_prompt)
+        prompt.bind("<FocusIn>", sync_hint)
+        prompt.bind("<FocusOut>", sync_hint)
+        prompt.bind("<Tab>", lambda _e: (prompt.tk_focusNext().focus_set(), "break")[1])
+        prompt.bind("<Shift-Tab>", lambda _e: (prompt.tk_focusPrev().focus_set(), "break")[1])
+        self.system_prompt.trace_add("write", load_prompt)
+        self.record_prompt_text = prompt
+
+        tk.Frame(rail_content, background=BORDER, height=1).pack(fill="x", pady=(8, 7) if compact else (17, 14))
+        set_panel_heading(rail_content, "采集参数", "sliders", size=11).pack(anchor="w", pady=(0, 5 if compact else 9))
+        row = tk.Frame(rail_content, background=SURFACE)
+        row.pack(fill="x")
+        row.grid_columnconfigure((0, 1), uniform="captures", weight=1)
+        for column, (label, variable) in enumerate((
+            ("帧率 · FPS", self.recording_continuous_capture_fps),
+            ("缓冲 · MiB", self.recording_capture_max_buffer_mib),
+        )):
+            self._record_small_entry(row, label, variable, column, vertical_padding=(0, 0))
+        window_row = tk.Frame(rail_content, background=SURFACE)
+        window_row.pack(fill="x", pady=(7 if compact else 12, 1))
+        tk.Label(window_row, text="密集操作合并 · ms", font=(FONT, 10),
+                 foreground=TEXT, background=SURFACE, padx=0, pady=0).pack(side="left")
+        self.recording_window_dropdown = RoundedDropdown(
+            window_row, self.recording_prediction_window_ms,
+            choices=tuple(str(ms) for ms in PREDICTION_WINDOWS_MS),
         )
+        self.recording_window_dropdown.configure(width=103 if wide else 110)
+        self.recording_window_dropdown.pack(side="right")
 
-        # 覆盖按钮下方留出 16 像素，分隔系统提示词字段。
-        self.overwrite_mode_button.pack(fill="x", pady=(0, 16))
+        def bind_form_wheel(widget):
+            if widget is not prompt:
+                widget.bind("<MouseWheel>", scroll_form, add="+")
+            for child in widget.winfo_children():
+                bind_form_wheel(child)
 
-        # 根据 output_mode 的初始值同步两个按钮的选中视觉状态。
+        bind_form_wheel(rail_content)
+        rail_content.bind("<Configure>", sync_form)
+        form_canvas.bind("<Configure>", resize_form)
+        form_canvas.bind("<MouseWheel>", scroll_form)
+
+        stage = tk.Frame(root, background=CANVAS)
+        stage.pack(side="left", fill="both", expand=True)
+        control_height = 112 if compact else (98 if wide else 90)
+        control_shell, controls = self._rounded_container(stage, height=control_height, pad=12)
+        control_shell.pack(side="bottom", fill="x", pady=(13, 0))
+        self.start_button = self.record_button(controls, "开始录制", self.start_recording, primary=True)
+        self.start_button.configure(width=196 if wide else 188, height=46)
+        self.start_button.pack(side="right", padx=(10, 6))
+        self.record_access_button = self.record_button(controls, "检查权限", self._preview_capture_access,
+                                                      primary=False)
+        self.record_access_button.configure(height=40)
+        self.record_access_button.pack(side="right", padx=(6, 0))
+        self._target_dot = tk.Canvas(controls, width=32, height=38, background=SURFACE,
+                                     highlightthickness=0, bd=0)
+        self._target_dot.pack(side="left", padx=(5, 10))
+        target = tk.Frame(controls, background=SURFACE)
+        target.pack(side="left", fill="x", expand=True)
+        self.record_target_caption = tk.Label(target, text="录制目标", font=(FONT, 11, "bold"),
+                                              background=SURFACE, foreground=INK, anchor="w", width=1)
+        self.record_target_caption.pack(fill="x")
+        self._target_note = tk.Label(target, background=SURFACE, foreground=MUTED, anchor="w",
+                                     font=(FONT, 9), width=1, pady=0)
+        self._target_note.pack(fill="x", pady=(2, 0))
+        self._remember_target_preview(None)
         self._render_output_mode()
 
-        # ------------------------------- 会话系统提示词 -------------------------------
-
-        # 系统提示词定义模型在整个会话中的身份、环境和长期目标，不能替代标注页任务分段。
-        self._record_label(rail_content, "系统提示词")
-
-        # 续录时以当前输入覆盖同一 session 的旧值，因此一个会话始终只有一份系统提示词。
-        self._record_entry(rail_content, self.system_prompt).pack(fill="x")
-
-        # ------------------------------- 右侧捕获区域面板 -------------------------------
-
-        # canvas_shell 提供右侧区域的圆角边框，canvas_panel 承载标题和预览。
-        canvas_shell, canvas_panel = self._rounded_container(
-            # 右侧面板与左栏并列放入页面根容器。
-            root,
-            # 面板内部使用浅蓝灰色突出桌面预览。
-            fill="#E8EEF6",
-            # 圆角之外继续使用页面背景色。
-            bg="#F4F7FB",
-            # 较小圆角使工具面板保持克制。
-            radius=8,
-            # 边框比内部背景略深，明确可用区域。
-            border="#D6DEE9",
-            # 为圆角边框预留 8 像素内边距。
-            pad=8,
-        )
-
-        # 右侧面板占据左栏之外的全部剩余宽度和完整工作高度。
-        canvas_shell.pack(
-            # side="left" 让右侧面板紧接左栏横向排列。
-            side="left",
-            # fill="both" 允许面板同时填满可用宽高。
-            fill="both",
-            # expand=True 把页面剩余空间全部分配给捕获区域。
-            expand=True,
-            # padx 保留面板右侧页面边距。
-            padx=(0, 22),
-            # pady 与左栏使用相同的上下页面边距。
-            pady=(26, 24),
-        )
-
-        # ------------------------------- 捕获区域标题栏 -------------------------------
-
-        # viewport_header 固定承载区域名称和桌面取框命令。
-        viewport_header = tk.Frame(
-            # 标题栏放在右侧真实内容容器顶部。
-            canvas_panel,
-            # 背景与预览面板一致。
-            background="#E8EEF6",
-            # 固定高度防止按钮文本改变预览区纵向位置。
-            height=52,
-        )
-
-        # 标题栏横向铺满，并与圆角边框保持统一间距。
-        viewport_header.pack(fill="x", padx=14, pady=(10, 2))
-
-        # 禁止标题栏根据按钮请求高度改变固定尺寸。
-        viewport_header.pack_propagate(False)
-
-        # viewport_title 标识右侧区域的编辑对象。
-        viewport_title = tk.Label(
-            # 标题放在标题栏左侧。
-            viewport_header,
-            # 文本保持简短，避免与右侧命令挤压。
-            text="录制区域",
-            # 背景融入标题栏。
-            background="#E8EEF6",
-            # 深色文字保证可扫描性。
-            foreground="#0F172A",
-            # 字号低于左栏主标题。
-            font=("Microsoft YaHei UI", 11),
-        )
-
-        # 标题靠左放置，并与容器边缘保留 2 像素。
-        viewport_title.pack(side="left", padx=(2, 0))
-
-        # desktop_select_button 打开透明桌面选区层。
+        canvas_shell, canvas_panel = self._rounded_container(stage, pad=10)
+        canvas_shell.pack(fill="both", expand=True)
+        header = tk.Frame(canvas_panel, background=SURFACE)
+        header.pack(fill="x", padx=9, pady=(6, 14))
+        set_panel_heading(header, "录制区域", "monitor", size=12).pack(side="left")
         self.desktop_select_button = self.record_button(
-            # 按钮位于标题栏右侧。
-            viewport_header,
-            # 文本明确进入桌面级取框模式。
-            "桌面取框",
-            # 回调负责隐藏主窗口、枚举吸附目标并创建透明选择层。
-            self.open_desktop_region_selector,
-            # 这是右侧面板的主要编辑命令。
-            primary=True,
-        )
-
-        # 按钮靠右放置，并增加水平和垂直点击面积。
-        self.desktop_select_button.pack(side="right", ipadx=18, ipady=3)
-
-        # ------------------------------- 桌面捕获区域预览 -------------------------------
-
-        # Canvas 只显示最近一次取框时的桌面与最终捕获区域；真实编辑在透明桌面层完成。
-        self.record_canvas = tk.Canvas(
-            # Canvas 占据标题栏下方的右侧面板空间。
-            canvas_panel,
-            # 背景与面板一致，预览内容由 render_record_viewport 绘制。
-            background="#E8EEF6",
-            # 关闭默认焦点描边，避免出现不协调的黑色边框。
-            highlightthickness=0,
-            # 关闭 Canvas 自身边框。
-            bd=0,
-            # Canvas 只承担预览，不提供点击取框入口。
-            cursor="arrow",
-        )
-
-        # Canvas 同时扩展到剩余水平和垂直空间。
-        self.record_canvas.pack(fill="both", expand=True, padx=0, pady=0)
-
-        # ------------------------------- 预览事件绑定 -------------------------------
-
-        # Configure 在 Canvas 尺寸变化后重新计算桌面缩放比例和居中位置。
+            header, "桌面取框", self.open_desktop_region_selector, primary=False)
+        self.desktop_select_button.configure(background=TINT, foreground=ACCENT,
+                                              activebackground="#E2E3FF", highlightbackground="#D5D8FC")
+        self.desktop_select_button.pack(side="right", ipadx=9)
+        footer = tk.Frame(canvas_panel, background=SURFACE)
+        footer.pack(side="bottom", fill="x", padx=10, pady=(12, 6))
+        self._display_icon = ImageTk.PhotoImage(glyph("monitor", MUTED, 17), master=footer)
+        self.viewport_source_caption = tk.Label(
+            footer, image=self._display_icon, compound="left", font=(FONT, 9),
+            foreground=MUTED, background=SURFACE)
+        self.viewport_source_caption.pack(side="left")
+        self.viewport_origin_caption = tk.Label(
+            footer, font=("Consolas", -15 if wide else -14), foreground=TEXT, background=SURFACE)
+        self.viewport_origin_caption.pack(side="right")
+        self.record_canvas = tk.Canvas(canvas_panel, background=SURFACE, highlightthickness=0,
+                                       bd=0, width=1, height=1, takefocus=1, cursor="hand2")
+        self.record_canvas.pack(fill="both", expand=True, padx=7)
         self.record_canvas.bind("<Configure>", self._on_record_canvas_configure)
+        for event in ("<ButtonRelease-1>", "<Return>", "<space>"):
+            self.record_canvas.bind(event, lambda _e: self.open_desktop_region_selector())
+        self.quality_panel = RecordingQualityPanel(self, header, canvas_panel)
 
     def _set_output_mode(self: GuiRecorderDesktopApp, value: str) -> None:
         """提交录制目录写入模式，并刷新两个互斥按钮。"""
@@ -401,7 +425,12 @@ class RecordingPageMixin:
         output_mode = normalize_recorder_output_mode(value)
 
         # 更新唯一 StringVar，再统一刷新两个互斥模式按钮。
+        changed = self.output_mode.get() != output_mode
         self.output_mode.set(output_mode)
+        if (changed and output_mode == RECORDER_OUTPUT_MODE_CONTINUE
+                and isinstance(getattr(self, "_record_directory", None), Path)
+                and (self._record_directory / "session.json").is_file()):
+            self._restore_recording_directory(force=True)
 
         # 根据新状态同步按钮配色。
         self._render_output_mode()
@@ -425,24 +454,15 @@ class RecordingPageMixin:
             (RECORDER_OUTPUT_MODE_CONTINUE, self.continue_mode_button),
             (RECORDER_OUTPUT_MODE_OVERWRITE, self.overwrite_mode_button),
         ):
-            # active 模式使用实心蓝底，另一模式保持白底描边。
             active = current_mode == value
-
-            # 一次配置完整更新当前按钮的背景、文字和轮廓颜色。
-            button.configure(
-                # background 是按钮常态填充色。
-                background="#2176D2" if active else "#FFFFFF",
-                # activebackground 是鼠标悬停和按压时的填充色。
-                activebackground="#1D67B8" if active else "#F2F6FB",
-                # foreground 是按钮常态文字颜色。
-                foreground="#FFFFFF" if active else "#0F172A",
-                # activeforeground 是按钮交互状态下的文字颜色。
-                activeforeground="#FFFFFF" if active else "#0F172A",
-                # highlightbackground 同步自定义按钮未聚焦时的轮廓色。
-                highlightbackground="#2176D2" if active else "#CBD5E1",
-                # highlightcolor 同步键盘聚焦时的轮廓色。
-                highlightcolor="#2176D2" if active else "#CBD5E1",
-            )
+            selected_fill, selected_text, selected_edge = (
+                ("#FFF1EF", "#AC3529", "#E4AFA9") if value == RECORDER_OUTPUT_MODE_OVERWRITE
+                else (TINT, ACCENT, "#A5BFEF"))
+            button.configure(background=selected_fill if active else SURFACE,
+                             activebackground=selected_fill if active else SUBTLE,
+                             foreground=selected_text if active else TEXT,
+                             activeforeground=selected_text if active else INK,
+                             highlightbackground=selected_edge if active else FIELD_EDGE)
 
         # 主命令同步写出即将执行的事务语义，避免用户只凭按钮颜色猜测是否会删除旧会话。
         if hasattr(self, "start_button"):
@@ -461,7 +481,7 @@ class RecordingPageMixin:
 
         # 目录选择器从当前输出目录的父目录打开，取消时保持原值。
         selected = filedialog.askdirectory(
-            initialdir=str(Path(self.output_dir.get()).parent)
+            initialdir=str(resolve_gui_path(self.output_dir.get()).parent)
         )
 
         # ------------------------------- 提交用户选择 -------------------------------
@@ -469,37 +489,189 @@ class RecordingPageMixin:
         # 空字符串表示用户取消，不覆盖当前输入框内容。
         if selected:
             self.output_dir.set(selected)
-            self._prefill_existing_system_prompt(Path(selected))
+            self._restore_recording_directory()
 
-    def _prefill_existing_system_prompt(
-        self: GuiRecorderDesktopApp,
-        output_dir: Path,
-    ) -> None:
-        """输入框为空时读取续录会话已有的唯一 System Prompt。"""
+    def _init_recording_directory(self: GuiRecorderDesktopApp, args) -> None:
+        """Bind the form to one directory, including paths pasted into the entry."""
+        self._record_directory = None
+        self._record_session_id = None
+        self._restore_recording_directory(initial=args)
+        entry = self.record_path_field.entry
+        entry.bind("<FocusOut>", lambda _e: self._restore_recording_directory(), add="+")
+        entry.bind("<Return>", lambda _e: self._restore_recording_directory(), add="+")
 
-        # ------------------------------- 确认存在可续录会话 -------------------------------
+        def changed(*_):
+            # Don't read session.json for every character of a partially typed path.
+            if self.root.focus_get() is not entry:
+                self._restore_recording_directory()
 
-        # 已有显式输入、覆盖模式和新目录都不应读取旧 Prompt。
-        if (
-            self.system_prompt.get().strip()
-            or self.output_mode.get() != RECORDER_OUTPUT_MODE_CONTINUE
-            or not (output_dir / "session.json").is_file()
-        ):
-            return
+        self.output_dir.trace_add("write", changed)
 
-        # ------------------------------- 读取规范会话元数据 -------------------------------
-
+    def _restore_recording_directory(
+        self: GuiRecorderDesktopApp, *, initial=None, force: bool = False,
+    ) -> bool:
+        """Read only the chosen session's metadata. Never write or capture on selection."""
+        raw = self.output_dir.get().strip()
         try:
-            # 通过正式 loader 读取并校验 session，避免从损坏 JSON 中提取部分字段。
-            session = load_recording_session(output_dir)
-        except (OSError, ValueError):
-            # 目录问题会在开始录制时完整报告；选择目录动作只负责尽力回填。
+            directory = resolve_gui_path(raw) if raw else None
+        except (OSError, ValueError, RuntimeError):
+            directory = None
+        if initial is None and not force and directory == self._record_directory:
+            return False
+
+        self._record_directory = directory
+        self._record_session_id = None
+        self._record_capture_options = {}
+        self._record_region_unavailable = False
+        self._release_record_desktop_snapshot()
+        self.desktop_viewport_rect = None
+        self._record_auto_rect = None
+        prompt = ""
+        fps = DEFAULT_CONTINUOUS_CAPTURE_FPS
+        window_ms = DEFAULT_PREDICTION_WINDOW_MS
+        buffer_mib = DEFAULT_CAPTURE_MAX_BUFFER_MIB
+        notice = ""
+        if directory is not None and self.output_mode.get() == RECORDER_OUTPUT_MODE_CONTINUE:
+            try:
+                if (directory / "session.json").is_file():
+                    session = load_recording_session(directory)["session"]
+                    settings = saved_capture_options(session)
+                    prompt = session["system_prompt"].strip()
+                    self._record_session_id = session["session_id"]
+                    fps = settings.pop("continuous_capture_fps")
+                    window_ms = settings.pop("prediction_window_ms")
+                    buffer_mib = settings.pop("capture_max_buffer_mib")
+                    self._record_capture_options = settings
+                    notice = "已恢复续录配置，可直接调整"
+                    region = session["capture"].get("region")
+                    if region:
+                        left, top = region["left"], region["top"]
+                        saved = (left, top, left + region["width"], top + region["height"])
+                        bounds = virtual_screen_bounds(self.root)
+                        rect = clamp_desktop_rectangle(saved, bounds, minimum_width=1, minimum_height=1)
+                        if rect == saved:
+                            self.desktop_viewport_rect = rect
+                        else:
+                            self._record_region_unavailable = True
+                            notice = "上次选区已超出当前桌面，请重新取框"
+            except (OSError, ValueError) as exc:
+                notice = f"无法读取续录配置：{exc}"
+
+        # Explicit launch overrides apply only to the initial path.
+        if initial is not None:
+            prompt = getattr(initial, "system_prompt", "").strip() or prompt
+            overrides = getattr(initial, "recording_prefills", ())
+            if "recording_continuous_capture_fps" in overrides:
+                fps = initial.recording_continuous_capture_fps
+            if "recording_prediction_window_ms" in overrides:
+                window_ms = initial.recording_prediction_window_ms
+            if "recording_capture_max_buffer_mib" in overrides:
+                buffer_mib = initial.recording_capture_max_buffer_mib
+        self.system_prompt.set(prompt)
+        self.recording_continuous_capture_fps.set(str(fps))
+        self.recording_prediction_window_ms.set(str(window_ms))
+        self.recording_capture_max_buffer_mib.set(str(buffer_mib))
+        if self.desktop_viewport_rect is None and self.record_canvas.winfo_width() >= 160:
+            self.desktop_viewport_rect = self._default_desktop_viewport_rectangle()
+        self.render_record_viewport()
+        self.status.set(notice or ("就绪" if initial is not None else "已切换录制目录"))
+        return True
+
+    def _confirm_recording_prompt(self: GuiRecorderDesktopApp, config) -> bool:
+        """Check the on-disk prompt before hiding the UI or launching a writer."""
+        if config.output_mode != RECORDER_OUTPUT_MODE_CONTINUE:
+            return True
+        path = config.output_dir
+        session = load_recording_session(path)["session"] if (path / "session.json").is_file() else None
+        if (session["session_id"] if session else None) != self._record_session_id:
+            self._restore_recording_directory(force=True)
+            self.status.set("目录中的会话已变更，已重新载入，请核对后再开始")
+            return False
+        if not session or config.system_prompt == session["system_prompt"].strip():
+            return True
+        if messagebox.askyesno(
+            "修改会话系统提示词",
+            f"续录将修改「{path.name}」的系统提示词，已有样本和新增样本都会使用新提示词。\n\n确认修改并继续录制？",
+            default=messagebox.NO, parent=self.root,
+        ):
+            return True
+        self.status.set("已取消续录，原系统提示词未修改")
+        return False
+
+    def _remember_target_preview(self, report):
+        caption = getattr(self, "record_target_caption", None)
+        if caption is None:
             return
+        hwnd, pid = getattr(report, "hwnd", None), getattr(report, "pid", None)
+        self._previewed_target = (hwnd, pid) if hwnd and pid else None
+        self._previewed_target_name = getattr(report, "program", "")
+        known = bool(self._previewed_target)
+        caption.configure(text=(self._previewed_target_name or "目标窗口") if known else "未识别目标窗口",
+                          foreground=INK)
+        if not hasattr(self, "_target_note"):
+            return
+        if known and getattr(report, "status", "") == "lower":
+            note, tone, glow = "录制权限低于目标窗口", "#B35123", "#FFF2DE"
+        elif known and getattr(report, "status", "") == "unknown":
+            note, tone, glow = "请先检查输入权限", "#A65C12", "#FEF2DA"
+        elif known:
+            note, tone, glow = "切出自动暂停，切回后恢复", "#057B75", "#DEF7F2"
+        else:
+            note, tone, glow = "重新取框，或按固定区域录制", MUTED, "#EEF1FB"
+        self._target_note.configure(text=note, foreground=tone)
+        dot = self._target_dot
+        dot.delete("all")
+        dot.create_oval(0, 3, 32, 35, fill=glow, outline="")
+        dot.create_oval(9, 12, 23, 26, outline=tone, width=2)
+        dot.create_oval(13, 16, 19, 22, fill=tone, outline="")
 
-        # ------------------------------- 恢复会话级 System Prompt -------------------------------
+    def _preview_capture_access(self):
+        report = check_capture_access(self._selected_viewport_geometry())
+        self._remember_target_preview(report)
+        if report is not None:
+            self.status.set(report.describe())
+            if report.warning():
+                messagebox.showwarning("检查输入权限", report.warning(), parent=self.root)
+            else:
+                label = "权限匹配" if report.status == "matched" else "录制器权限高于目标窗口"
+                messagebox.showinfo(label, report.describe(), parent=self.root)
 
-        # v2 loader 已保证 System Prompt 是非空字符串，可以直接回填续录表单。
-        self.system_prompt.set(session["session"]["system_prompt"].strip())
+    def _confirm_capture_access(self, viewport):
+        self._record_target = None
+        self._record_target_name = ""
+        report = check_capture_access(viewport)
+        description = report.describe() if report is not None else "无法识别目标窗口。"
+        self.status.set(description)
+        warning = report.warning() if report is not None else ""
+        hwnd, pid = getattr(report, "hwnd", None), getattr(report, "pid", None)
+        identified = all(type(value) is int and value > 0 for value in (hwnd, pid))
+        expected = getattr(self, "_previewed_target", None)
+        if identified and expected is not None and expected != (hwnd, pid):
+            if not messagebox.askyesno(
+                "录制目标已变化",
+                f"上次识别：{self._previewed_target_name}\n现在识别：{report.program}\n\n"
+                "如果游戏被遮挡，请取消并将游戏置于前台后重新取框。要绑定当前窗口吗？",
+                parent=self.root, default=messagebox.NO, icon="warning",
+            ):
+                self.status.set("录制目标已变化，本次未启动")
+                return False
+        self._remember_target_preview(report)
+        title = "录制权限不匹配" if getattr(report, "status", None) == "lower" else "无法确认录制权限"
+        if not identified:
+            title = "未绑定目标窗口"
+            warning = (warning or description) + (
+                "\n\n按固定区域录制时，切换窗口或最小化不会自动暂停，关闭目标也不会自动结束。"
+                "其他窗口的画面和操作可能被录入。")
+        if warning and not messagebox.askyesno(
+            title, warning + ("\n\n仍要开始录制吗？" if identified else "\n\n仍按固定区域录制吗？"),
+            default=messagebox.NO, parent=self.root, icon="warning",
+        ):
+            self.status.set("已取消录制  ·  " + description)
+            return False
+        if identified:
+            self._record_target = (hwnd, pid)
+            self._record_target_name = report.program
+        return True
 
     def start_recording(self: GuiRecorderDesktopApp) -> None:
         """校验录制参数，隐藏主窗口并启动唯一录制子进程。"""
@@ -512,7 +684,36 @@ class RecordingPageMixin:
             self.status.set("录制进程已经在运行")
             return
 
+        execution = getattr(self, "execution_process", None)
+        if execution is not None and execution.poll() is None:
+            self.status.set("执行任务运行中，停止执行后才能开始录制")
+            messagebox.showerror("执行任务运行中", "请先停止执行任务，避免同时录入模型的键鼠操作。")
+            return
+
+        # Freeze-source ownership is also enforced by the backend OS lock.
+        # Catch the common same-client conflict before hiding the workbench or
+        # creating an overlay (especially before an overwrite confirmation).
+        training = getattr(self, "training_process", None)
+        if training is not None and training.poll() is None:
+            sources = getattr(self, "active_training_session_dirs", ())
+            if not sources:
+                getter = getattr(self, "_training_session_dir_list", None)
+                if getter is not None:
+                    try:
+                        sources = getter()
+                    except Exception:
+                        sources = ()
+            requested = resolve_gui_path(self.output_dir.get())
+            if requested in {resolve_gui_path(str(path)) for path in sources}:
+                self.status.set("此目录正在训练，停止训练后才能续录或覆盖")
+                messagebox.showerror("目录正在使用", "训练正在读取此录制目录，不能同时续录或覆盖。请先停止训练，或选择其它输出目录。")
+                return
+
         # ------------------------------- 校验录制配置 -------------------------------
+
+        if self._restore_recording_directory():
+            self.status.set("已切换录制目录，请核对配置后再开始")
+            return
 
         # 先刷新布局，保证默认桌面取框读取到最终 Canvas 尺寸和屏幕坐标。
         self.root.update_idletasks()
@@ -529,12 +730,17 @@ class RecordingPageMixin:
 
             # config 完成字符串解析、范围校验和路径规范化。
             config = build_launch_config_from_values(values)
+            if self._record_region_unavailable:
+                raise ValueError("上次的录制区域已超出当前桌面，请先点击「桌面取框」重新选择。")
+            if not self._confirm_recording_prompt(config):
+                return
 
             # viewport 是当前已提交的物理像素录制区域。
             viewport = self._selected_viewport_geometry()
 
             # argv 是交给录制模块子进程的完整命令行。
             argv = build_record_session_argv(config, viewport)
+            argv.append("--json")
         except Exception as exc:
             # 所有配置解析错误都在启动任何窗口或子进程之前反馈。
             messagebox.showerror("配置错误", str(exc))
@@ -553,7 +759,7 @@ class RecordingPageMixin:
             confirmed = messagebox.askyesno(
                 "确认覆盖录制",
                 "当前目录已经包含录制数据。继续后将删除原 session.json、"
-                "steps.jsonl 和录制帧，并从第 0 步重新开始。\n\n确认覆盖吗？",
+                "steps.jsonl、events.jsonl 和录制帧，并从第 0 步重新开始。\n\n确认覆盖吗？",
             )
 
             # 取消只终止本次启动；目录和当前模式选择都保持不变，便于用户重新核对。
@@ -561,21 +767,13 @@ class RecordingPageMixin:
                 self.status.set("已取消覆盖，原录制数据未修改")
                 return
 
-        # ------------------------------- 检查受保护输入采集权限 -------------------------------
-
-        # Windows 非管理员进程可能无法读取管理员游戏窗口的全局键鼠事件。
-        if sys.platform == "win32" and not windows_process_is_admin():
-            # 用户可以明确接受风险后继续录制普通桌面应用。
-            keep_going = messagebox.askyesno(
-                "权限提示",
-                "当前客户端不是管理员权限。DNF 等受保护游戏可能无法采集键盘和鼠标按下事件。\n\n"
-                "建议关闭客户端后，以管理员身份重新启动再录制。\n\n仍然继续录制吗？",
-            )
-
-            # 拒绝后保持所有页面状态和输入值不变。
-            if not keep_going:
-                self.status.set("已取消录制：受保护程序需要管理员权限")
-                return
+        # The child inherits our integrity level. Check again on every launch
+        # before opening any controller window, file or recording process.
+        if not self._confirm_capture_access(viewport):
+            return
+        if getattr(self, "_record_target", None) is not None:
+            hwnd, pid = self._record_target
+            argv.extend(("--target-hwnd", str(hwnd), "--target-pid", str(pid)))
 
         # ------------------------------- 隐藏录制器并准备控制窗 -------------------------------
 
@@ -645,6 +843,8 @@ class RecordingPageMixin:
 
         # Popen 成功后再发布 active 引用；后续按钮和 waiter 只操作这个确定存在的进程。
         self.recording_process = process
+        if getattr(self, "quality_panel", None) is not None:
+            self.quality_panel.clear()
 
         # 冻结当前输出目录，用户随后修改输入框不会影响完成回调。
         self.active_recording_output_dir = config.output_dir
@@ -656,10 +856,8 @@ class RecordingPageMixin:
         self.active_control_generation = config.control_generation
 
         # 状态栏展示实际物理像素区域。
-        self.status.set(
-            f"正在录制 | 区域：({viewport['left']}, {viewport['top']}) "
-            f"{viewport['width']} x {viewport['height']}"
-        )
+        self.status.set("等待目标窗口回到前台" if getattr(self, "_record_target", None)
+                        else f"固定区域录制 · {viewport['width']} × {viewport['height']}")
 
         # 活动录制结束前禁止再次点击开始。
         self.start_button.configure(state="disabled")
@@ -939,6 +1137,7 @@ class RecordingPageMixin:
 
         # waiter 已经完成或由兜底 poll 替代。
         self.recording_worker_thread = None
+        generation = getattr(self, "active_control_generation", None)
 
         # 清空本次冻结的输出目录。
         self.active_recording_output_dir = None
@@ -965,14 +1164,23 @@ class RecordingPageMixin:
 
         # 退出码 0 表示录制器已经正常 flush 并提交会话数据。
         if return_code == 0:
-            # 状态栏显示成功摘要。
-            self.status.set("录制已保存")
+            not_started, target_closed = _recording_stop_status(process_output, output_dir, generation)
+            if not_started:
+                self.status.set(("目标窗口已关闭" if target_closed else "已取消等待") + " · 未开始录制")
+                return
+            self.status.set("目标窗口已关闭 · 录制已保存" if target_closed else "录制已保存")
 
             # 标注页默认指向刚完成的录制目录。
             self.session_dir.set(str(output_dir))
 
             # 立即加载会话，用户可以直接切到标注页审核。
-            self.load_session()
+            if getattr(self, "quality_panel", None) is not None:
+                run = read_saved_run(process_output, output_dir, generation)
+                if run and self._record_directory == run.directory:
+                    self._record_session_id = run.session_id
+                self.quality_panel.request(output_dir, run)
+            else:
+                self.load_session()
 
         # ------------------------------- 处理异常退出 -------------------------------
 
@@ -1007,8 +1215,10 @@ class RecordingPageMixin:
 
         # 只采集录制页生产参数；控件字符串到强类型配置的转换集中在 build_launch_config_from_values。
         return {
+            **self._record_capture_options,
             # 输出目录保留用户输入文本，由配置构造器转换为 Path。
-            "output_dir": self.output_dir.get(),
+            "output_dir": (str(resolve_gui_path(self.output_dir.get()))
+                           if self.output_dir.get().strip() else ""),
             # system_prompt 是会话级唯一系统提示词；续录时覆盖 session.json 中的旧值。
             "system_prompt": self.system_prompt.get(),
             # annotation_hotkey 是录制期间呼出任务圆盘的全局功能键。
@@ -1017,6 +1227,11 @@ class RecordingPageMixin:
             "controller_process_id": os.getpid(),
             # output_mode 保留用户最后一次明确选择，不再压缩成容易被缺省值混淆的 bool。
             "output_mode": normalize_recorder_output_mode(self.output_mode.get()),
+            "continuous_capture_fps": self.recording_continuous_capture_fps.get(),
+            "prediction_window_ms": self.recording_prediction_window_ms.get(),
+            "capture_max_buffer_mib": (
+                self.recording_capture_max_buffer_mib.get()
+            ),
         }
 
     def show_control_window(
@@ -1044,6 +1259,10 @@ class RecordingPageMixin:
             self.root,
             # session_dir 由 reader 增量读取 session.json、steps.jsonl 和任务起始帧。
             session_dir=session_dir,
+            control_file=control_file,
+            control_generation=control_generation,
+            record_target=getattr(self, "_record_target", None),
+            target_name=getattr(self, "_record_target_name", ""),
             # viewport 决定四块常驻面板优先放在捕获区域外侧的位置。
             viewport=viewport,
             # annotation_hotkey 是本轮已校验的 F1-F12 全局功能键。
@@ -1092,6 +1311,14 @@ class RecordingPageMixin:
     ) -> bool:
         """原子写入控制命令、同步可见状态，并返回是否成功发布。"""
 
+        overlay = self.live_recording_overlay
+        if overlay is not None and getattr(overlay, "_focus_path", None) is not None:
+            if overlay.finishing or overlay.closed:
+                return False
+            if not overlay._has_recorded and command not in ("pause", "resume", "finish"):
+                overlay.set_status("请先切回目标窗口开始录制")
+                return False
+
         # ------------------------------- 原子发布控制命令 -------------------------------
 
         # 每次点击生成独立原子命令文件，快速 pause/resume/finish 不会互相覆盖。
@@ -1114,8 +1341,6 @@ class RecordingPageMixin:
 
         # ------------------------------- 同步控制窗状态 -------------------------------
 
-        overlay = self.live_recording_overlay
-
         # pause 成功入队后禁止重复暂停，并允许继续。
         if command == "pause":
             if overlay is not None:
@@ -1132,7 +1357,7 @@ class RecordingPageMixin:
                 overlay.set_finishing()
 
         # 任务命令由覆盖层自己的状态文本反馈；不能误把它当 finish 禁用全部按钮。
-        elif overlay is not None:
+        elif overlay is not None and command not in RECORDER_WHEEL_COMMANDS:
             overlay.set_status("实时任务标注命令已发送")
 
         # 没有覆盖层的降级路径只处理生命周期按钮。
@@ -1255,10 +1480,10 @@ class RecordingPageMixin:
         # ------------------------------- 收紧到虚拟桌面 -------------------------------
 
         # clamp 保证默认选区完整位于当前虚拟桌面内，并满足最小尺寸。
-        return clamp_desktop_rectangle(
-            (left, top, left + width, top + height),
-            virtual_screen_bounds(self.root),
+        self._record_auto_rect = clamp_desktop_rectangle(
+            (left, top, left + width, top + height), virtual_screen_bounds(self.root),
         )
+        return self._record_auto_rect
 
     def _capture_record_desktop_snapshot(
         self: GuiRecorderDesktopApp,
@@ -1453,21 +1678,7 @@ class RecordingPageMixin:
         width = max(1, canvas.winfo_width())
         height = max(1, canvas.winfo_height())
 
-        # 先填充完整预览背景。
-        canvas.create_rectangle(
-            # x1=0 从 Canvas 左边缘开始。
-            0,
-            # y1=0 从 Canvas 上边缘开始。
-            0,
-            # x2=width 覆盖当前 Canvas 完整宽度。
-            width,
-            # y2=height 覆盖当前 Canvas 完整高度。
-            height,
-            # fill 是桌面预览外围的浅蓝灰背景。
-            fill="#E8EEF6",
-            # outline 为空，避免 Canvas 边缘出现额外描边。
-            outline="",
-        )
+        canvas._layout_photo = None
 
         # 局部引用固定本次重绘使用的已提交物理截图边界，并让类型检查器完成 None 收窄。
         desktop_viewport_rect = self.desktop_viewport_rect
@@ -1475,6 +1686,10 @@ class RecordingPageMixin:
         # 没有选区或可用尺寸过小时只显示背景，不绘制不可读的缩放内容。
         if desktop_viewport_rect is None or width < 120 or height < 90:
             return
+        if (hasattr(self, "record_target_caption") and
+                getattr(self, "_previewed_rect", None) != desktop_viewport_rect):
+            self._previewed_rect = desktop_viewport_rect
+            self._remember_target_preview(check_capture_access(self._selected_viewport_geometry()))
 
         # virtual_screen_bounds 返回包含全部显示器的物理像素边界。
         desktop_left, desktop_top, desktop_right, desktop_bottom = (
@@ -1487,8 +1702,8 @@ class RecordingPageMixin:
         # 虚拟桌面总高度用于计算统一缩放比例。
         desktop_height = desktop_bottom - desktop_top
 
-        # 预览四周保留 34 像素空白。
-        padding = 34
+        # 预览四周保留 26 像素空白。
+        padding = 26
 
         # available_width 是扣除左右 padding 后的绘制宽度。
         available_width = max(1, width - padding * 2)
@@ -1536,218 +1751,62 @@ class RecordingPageMixin:
 
         # 把最终录制选区转换为与桌面快照相同的 Canvas 坐标。
         selection_rectangle = preview_rectangle(desktop_viewport_rect)
-        selection_left, selection_top, selection_right, selection_bottom = (
-            selection_rectangle
-        )
-
-        # ------------------------------- 绘制显示器与最终选区 -------------------------------
-
-        # 先绘制覆盖整个虚拟桌面的中性圆角底板。
-        self._draw_round_rect(
-            # canvas 是录制页右侧预览画布。
-            canvas,
-            # x1=origin_x 是缩放虚拟桌面左边缘。
-            origin_x,
-            # y1=origin_y 是缩放虚拟桌面上边缘。
-            origin_y,
-            # x2 是预览原点加缩放桌面宽度。
-            origin_x + preview_width,
-            # y2 是预览原点加缩放桌面高度。
-            origin_y + preview_height,
-            # radius=8 是桌面底板圆角半径。
-            8,
-            # fill 是尚无快照时的桌面占位底色。
-            fill="#DCE5F0",
-            # outline 区分虚拟桌面边界和面板背景。
-            outline="#AEBED1",
-            # tags 让桌面底板随预览统一重绘。
-            tags="desktop_preview",
-        )
-
-        # 桌面快照存在时先绘制真实桌面，并突出显示最终选区。
+        monitors = [preview_rectangle(bounds) for bounds in self.desktop_monitor_rectangles]
+        bounds = desktop_left, desktop_top, desktop_right, desktop_bottom
+        has_snapshot = self.record_desktop_image is not None and self.record_desktop_snapshot_bounds == bounds
+        empty = not has_snapshot and desktop_viewport_rect == getattr(self, "_record_auto_rect", None)
+        if empty:
+            # Give the initial invitation its own graphic frame. The physical
+            # rectangle used for recording and for the footer is never changed.
+            pad_x, pad_y = max(22, int(width * .14)), max(16, int(height * .16))
+            selection_rectangle = (pad_x, pad_y, width-pad_x, height-pad_y)
+        art = _record_stage(width, height, () if empty or has_snapshot else monitors,
+                            None if has_snapshot else selection_rectangle, empty=empty)
+        canvas._layout_photo = ImageTk.PhotoImage(art, master=canvas)
+        canvas.create_image(0, 0, image=canvas._layout_photo, anchor="nw", tags="desktop_preview")
         desktop_snapshot_drawn = self._draw_record_desktop_snapshot(
-            # canvas 是右侧录制区域预览画布。
-            canvas,
-            # desktop_bounds 是快照覆盖的完整虚拟桌面物理边界。
-            desktop_bounds=(
-                desktop_left,
-                desktop_top,
-                desktop_right,
-                desktop_bottom,
-            ),
-            # preview_origin 是虚拟桌面缩放图在 Canvas 中的左上角。
-            preview_origin=(origin_x, origin_y),
-            # preview_size 是保持桌面比例后的缩放图尺寸。
-            preview_size=(preview_width, preview_height),
-            # selection_rectangle 是最终录制区域对应的 Canvas 坐标。
-            selection_rectangle=selection_rectangle,
+            canvas, desktop_bounds=bounds, preview_origin=(origin_x, origin_y),
+            preview_size=(preview_width, preview_height), selection_rectangle=selection_rectangle,
         )
-
-        # 每个真实显示器在统一虚拟桌面坐标中绘制一个独立矩形。
-        for monitor_index, monitor_rectangle in enumerate(
-            self.desktop_monitor_rectangles,
-        ):
-            # 把当前显示器物理边界转换为预览坐标。
-            monitor_left, monitor_top, monitor_right, monitor_bottom = (
-                preview_rectangle(monitor_rectangle)
-            )
-
-            # 显示器使用白色内容区和浅灰蓝边框。
-            canvas.create_rectangle(
-                # x1=monitor_left 是当前显示器预览左边缘。
-                monitor_left,
-                # y1=monitor_top 是当前显示器预览上边缘。
-                monitor_top,
-                # x2=monitor_right 是当前显示器预览右边缘。
-                monitor_right,
-                # y2=monitor_bottom 是当前显示器预览下边缘。
-                monitor_bottom,
-                # 有真实桌面图像时只画边界，不能用白色填充遮住截图。
-                fill="" if desktop_snapshot_drawn else "#F8FAFC",
-                # outline 用浅灰蓝描出显示器物理边界。
-                outline="#B8C6D8",
-                # width=1 保持多显示器分界轻量。
-                width=1,
-                # tags 让显示器边界随桌面预览统一重绘。
-                tags="desktop_preview",
-            )
-
-            # 左上角编号帮助用户识别多显示器布局。
-            canvas.create_text(
-                # x 位于当前显示器左边缘内侧 10 像素。
-                monitor_left + 10,
-                # y 位于当前显示器上边缘内侧 9 像素。
-                monitor_top + 9,
-                # anchor="nw" 让编号从给定坐标向右下展开。
-                anchor="nw",
-                # text 使用从 1 开始的显示器序号。
-                text=str(monitor_index + 1),
-                # fill 使用弱化色，避免遮挡桌面内容。
-                fill="#94A3B8",
-                # font 使用紧凑字号。
-                font=("Microsoft YaHei UI", 8),
-                # tags 让编号随桌面预览统一重绘。
-                tags="desktop_preview",
-            )
-
-        # 第一层白色粗轮廓保证选区在任意显示器背景上清晰可见。
-        canvas.create_rectangle(
-            # x1=selection_left 是最终录制区域预览左边缘。
-            selection_left,
-            # y1=selection_top 是最终录制区域预览上边缘。
-            selection_top,
-            # x2=selection_right 是最终录制区域预览右边缘。
-            selection_right,
-            # y2=selection_bottom 是最终录制区域预览下边缘。
-            selection_bottom,
-            # 无截图时使用浅蓝占位；有截图时保持选中区域原始像素可见。
-            fill="" if desktop_snapshot_drawn else "#EAF3FF",
-            # outline 是在任意桌面背景上都可见的白色外描边。
-            outline="#FFFFFF",
-            # width=4 让外描边包围后续蓝色精确边界。
-            width=4,
-            # tags 让选区外描边随桌面预览统一重绘。
-            tags="desktop_preview",
-        )
-
-        # 第二层品牌蓝细轮廓精确标识最终边界。
-        canvas.create_rectangle(
-            # x1=selection_left 与实际录制区域左边缘一致。
-            selection_left,
-            # y1=selection_top 与实际录制区域上边缘一致。
-            selection_top,
-            # x2=selection_right 与实际录制区域右边缘一致。
-            selection_right,
-            # y2=selection_bottom 与实际录制区域下边缘一致。
-            selection_bottom,
-            # outline 是表示最终捕获边界的品牌蓝色。
-            outline="#2176D2",
-            # width=2 提供精确且不过度遮挡的边界。
-            width=2,
-            # tags 让选区内描边随桌面预览统一重绘。
-            tags="desktop_preview",
-        )
-
-        # ------------------------------- 绘制物理坐标摘要 -------------------------------
-
-        # 解包选区真实物理像素边界。
-        selected_left, selected_top, selected_right, selected_bottom = (
-            desktop_viewport_rect
-        )
-
-        # selected_width 是录制器实际截图宽度。
-        selected_width = selected_right - selected_left
-
-        # selected_height 是录制器实际截图高度。
-        selected_height = selected_bottom - selected_top
-
-        # info 同时显示尺寸和虚拟桌面左上角坐标。
-        info = (
-            f"{selected_width} × {selected_height}  "
-            f"左 {selected_left}  上 {selected_top}"
-        )
-
-        # 信息条宽度根据文本估算，并限制在 220 至 390 像素。
-        pill_width = min(390, max(220, len(info) * 9 + 28))
-
-        # 信息条固定高度保证版式稳定。
-        pill_height = 34
-
-        # pill_x 优先位于选区左上角内部，同时收紧到虚拟桌面预览边界内。
-        pill_x = max(
-            origin_x + 10,
-            min(
-                selection_left + 10,
-                origin_x + preview_width - pill_width - 10,
-            ),
-        )
-
-        # pill_y 优先位于选区顶部下方，同时收紧到虚拟桌面预览边界内。
-        pill_y = max(
-            origin_y + 10,
-            min(
-                selection_top + 18,
-                origin_y + preview_height - pill_height - 10,
-            ),
-        )
-
-        # 绘制白底圆角信息条。
-        self._draw_round_rect(
-            # canvas 是录制页右侧预览画布。
-            canvas,
-            # x1=pill_x 是信息条左边缘。
-            pill_x,
-            # y1=pill_y 是信息条上边缘。
-            pill_y,
-            # x2 是左边缘加动态估算的信息条宽度。
-            pill_x + pill_width,
-            # y2 是上边缘加固定信息条高度。
-            pill_y + pill_height,
-            # radius=6 是紧凑信息条圆角半径。
-            6,
-            # fill 是确保文字可读的白色背景。
-            fill="#FFFFFF",
-            # outline 是信息条浅色边框。
-            outline="#CBD5E1",
-            # tags 允许单独识别坐标信息条。
-            tags="viewport_info",
-        )
-
-        # 信息文本在圆角条内左对齐并垂直居中。
-        canvas.create_text(
-            # x 在信息条左边缘内缩 14 像素。
-            pill_x + 14,
-            # y 位于信息条垂直中心。
-            pill_y + pill_height // 2,
-            # anchor="w" 让文字从给定位置向右展开。
-            anchor="w",
-            # text 包含选区物理尺寸和左上角坐标。
-            text=info,
-            # fill 是信息条主文字颜色。
-            fill="#111827",
-            # font 指定信息条紧凑字体和字号。
-            font=("Microsoft YaHei UI", 9),
-        )
+        if desktop_snapshot_drawn:
+            for monitor in monitors:
+                canvas.create_rectangle(*monitor, outline="#7483A8", tags="desktop_preview")
+        elif not empty:
+            for number, (left, top, right, bottom) in enumerate(monitors, 1):
+                if right-left > 100 and bottom-top > 40:
+                    canvas.create_text(left+16, top+14, text=f"显示器 {number}",
+                                       anchor="nw", fill="#DAE6FF", font=(FONT, 10), tags="desktop_preview")
+        x1, y1, x2, y2 = selection_rectangle
+        selected_left, selected_top, right, bottom = desktop_viewport_rect
+        dimensions = f"{right-selected_left} × {bottom-selected_top}"
+        self.viewport_source_caption.configure(
+            text="  桌面快照" if desktop_snapshot_drawn else ("  默认选区" if empty else "  显示器布局"))
+        self.viewport_origin_caption.configure(text=f"{dimensions} px    ·    X {selected_left}   Y {selected_top}")
+        edge = "#73E8DA" if not desktop_snapshot_drawn else "#6362FF"
+        if desktop_snapshot_drawn:
+            canvas.create_rectangle(x1,y1,x2,y2,outline=SURFACE,width=4,tags="desktop_preview")
+        if not empty:
+            canvas.create_rectangle(x1, y1, x2, y2, outline=edge, width=2, tags="desktop_preview")
+        if x2-x1 > 40 and y2-y1 > 40:
+            arm = min(24, (x2-x1)//5, (y2-y1)//5)
+            for x, dx in ((x1, 1), (x2, -1)):
+                for y, dy in ((y1, 1), (y2, -1)):
+                    canvas.create_line(x+dx*arm, y, x, y, x, y+dy*arm,
+                                       width=3, fill=edge, capstyle="round", tags="desktop_preview")
+        if empty and width >= 240:
+            large = height >= 224 and width >= 270
+            cy = height//2 + (21 if large else -9)
+            canvas.create_text(width//2, cy, text="选择录制区域", fill="#F7FAFF",
+                               font=(FONT, -22 if large else -16, "bold"), tags="viewport_info")
+            if height >= 120 and width >= 340:
+                canvas.create_text(width//2, cy+32, text="点击此处取框，按 Enter 确认",
+                                   fill="#BCD0F2", font=(FONT, -14), tags="viewport_info")
+        elif not desktop_snapshot_drawn and x2-x1 >= 182 and y2-y1 >= 108:
+            cx, cy = (x1+x2)//2, (y1+y2)//2
+            canvas.create_text(cx, cy-10, text=dimensions, fill=SURFACE,
+                               font=("Segoe UI", -22, "bold"), tags="viewport_info")
+            canvas.create_text(cx, cy+15, text="当前选区", fill="#CAE8FF",
+                               font=(FONT, -13), tags="viewport_info")
 
     def open_desktop_region_selector(self: GuiRecorderDesktopApp) -> None:
         """隐藏主窗口，并在完整虚拟桌面上打开透明可吸附选区层。"""
@@ -1897,6 +1956,8 @@ class RecordingPageMixin:
 
             # 把已确认的非空选区发布到应用状态。
             self.desktop_viewport_rect = selected_viewport_rectangle
+            self._record_auto_rect = None
+            self._record_region_unavailable = False
 
         # ------------------------------- 取消选择并直接恢复 -------------------------------
 

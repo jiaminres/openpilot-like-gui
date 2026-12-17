@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import ctypes
 import gc
+import json
 import logging
+import math
 import os
 import threading
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from time import perf_counter
 from typing import Any, cast
@@ -28,6 +30,8 @@ from guipilot.models.qwen3_5_moe_local import (
     GuiPilotQwen3_5MoeDecoderLayer,
     GuiPilotQwen3_5MoeTextModel,
 )
+from guipilot.models.gui_tokens import GuiTokenSchema
+from guipilot.models.backbone import ModelSpec
 from guipilot.models.qwen3_5_moe_runtime import (
     qwen_create_causal_mask,
     qwen_final_norm,
@@ -44,10 +48,11 @@ from guipilot.models.qwen_gui_vla import (
 )
 from guipilot.models.qwen_lora import (
     DEFAULT_QWEN36_QKV_LORA_RANK,
-    LoRALinear,
+    LoRAAttachSummary,
+    LoRARecipe,
     QwenQkvLoRAAttachSummary,
-    attach_qwen_text_qkv_lora,
-    iter_lora_module_names,
+    configure_gui_training_modules,
+    iter_lora_parameter_bindings,
 )
 from guipilot.models.qwen_weight_mapping import DEFAULT_QWEN_WEIGHT_NAME_MAPPING
 from guipilot.quant import W4A16QATConfig, fake_quantize_routed_expert_parameters_inplace_
@@ -62,8 +67,6 @@ from guipilot.training.continuous_batch import (
     QwenCommittedCacheState,
     build_qwen_continuous_cache_from_committed_state,
     build_qwen_continuous_cache,
-    build_qwen_full_attention_kv_block_pool,
-    build_qwen_linear_attention_cache_pool,
     commit_qwen_continuous_cache_sample_working_state,
     commit_qwen_continuous_cache_working_state,
 )
@@ -73,6 +76,11 @@ from guipilot.training.layers import (
     set_trainability_for_lora_resident_training,
 )
 from guipilot.training.metrics import TrainingMetricsJsonlWriter, TrainingMetricsRecord
+from guipilot.training.sample_progress import SampleProgress
+from guipilot.training.history_position_migration import (
+    MIGRATION_FIELD, history_position_migration_receipts, prepare_history_position_migration,
+)
+from guipilot.training.gradient_probes import cuda_host_allocator_stats, make_gradient_probe
 from guipilot.training.non_backbone import (
     ResidentParameterLoadStats,
     load_qwen_resident_parameters,
@@ -83,6 +91,7 @@ from guipilot.training.parameter_residency import (
     ParameterBucketResidentManager,
 )
 from guipilot.training.parameter_store import CpuMasterParameterStore
+from guipilot.training.layer_residency_layout import plan_layer_residency
 from guipilot.training.production_checkpoint import (
     RESIDENT_OPTIMIZER_INDEX_FILENAME,
     RESIDENT_OPTIMIZER_STATE_FORMAT,
@@ -100,7 +109,6 @@ from guipilot.training.safetensors_manifest import (
 from guipilot.training.schedule import (
     LayerWindow,
     TrainingScheduleConfig,
-    estimate_resident_parameter_bucket_slots,
 )
 from guipilot.training.triton_runtime import ensure_triton_allocator_for_cuda
 
@@ -115,6 +123,685 @@ _WINDOWS_GPU_PROCESS_COUNTER_LOCK = threading.Lock()
 _WINDOWS_GPU_PROCESS_COUNTER: _WindowsGpuProcessMemoryCounter | None = None
 # 默认最多将 60GiB 冻结主干 CPU 参数转为 pinned host 参数。
 DEFAULT_PINNED_FROZEN_PARAMETER_BYTES = 60 * 1024 ** 3
+
+
+def output_head_training_kind(model: Any) -> str:
+    head = getattr(getattr(model, "qwen", None), "lm_head", None)
+    if getattr(head,'native_frozen_vocab',False):
+        return 'native_frozen'
+    if callable(getattr(head, "partitioned_loss_components", None)):
+        return "partitioned"
+    if callable(getattr(head, "lora_loss_components", None)):
+        return "lora"
+    return "legacy_full"
+
+
+def input_embedding_initialization_kind(model: Any) -> str:
+    receipt = getattr(model, "input_embedding_initialization_receipt", None)
+    if isinstance(receipt, Mapping):
+        return str(receipt.get("kind", "qwen_normal"))
+    return str(getattr(getattr(model, "config", None), "input_embedding_initialization_kind", "qwen_normal"))
+
+
+def build_guipilot_training_artifact_config(
+        model: GuiVLAModel,
+        *,
+        lora_recipe: LoRARecipe,
+        model_spec: ModelSpec | None = None,
+) -> dict[str, Any]:
+    """Build the self-describing config fragment saved with a training artifact.
+
+    The caller merges the returned top-level mapping into the source
+    ``config.json``.  Keeping this helper outside the CLI makes checkpoint and
+    inference exporters share one schema without teaching them how the model
+    was assembled in memory.
+    """
+
+    config = model.config
+    from guipilot.action_representation import NATIVE_TEXT_V1,GUI_TOKENS_V1
+    representation=getattr(config,'action_representation',GUI_TOKENS_V1)
+    native=representation==NATIVE_TEXT_V1
+    from guipilot.model_training_mode import JOINT, normalize_training_mode
+    training_mode = normalize_training_mode(getattr(config, "training_mode", JOINT))
+    input_embeddings = model.qwen.get_input_embeddings()
+    base_vocab_size = getattr(input_embeddings, "base_vocab_size", None)
+    if base_vocab_size is None:
+        base_vocab_size = getattr(config, "gui_base_vocab_size", None)
+    if base_vocab_size is None or int(base_vocab_size) <= 0:
+        raise ValueError("partitioned input embedding requires a positive base_vocab_size")
+
+    lora_manifest = getattr(model, "lora_manifest", None)
+    if not isinstance(lora_manifest, Mapping):
+        raise ValueError("training artifact export requires model.lora_manifest")
+
+    output_head = model.qwen.lm_head
+    partitioned_output = callable(getattr(output_head, "partitioned_loss_components", None))
+    output_policy = ({'kind':'native_frozen','vocab_size':int(input_embeddings.weight.shape[0]),
+        'base_weight':'frozen'} if native else {
+        "kind": "partitioned", "base_vocab_size": int(output_head.base_vocab_size),
+        "base_rows": "frozen", "gui_rows": "trainable",
+        "initialization": "copy_input_gui_rows_once", "shared_input_output_parameters": False,
+    } if partitioned_output else {
+        "kind": "lora", "base_weight": "frozen", "rank": int(lora_recipe.head_rank),
+    })
+    if partitioned_output and int(output_head.base_vocab_size) != int(base_vocab_size):
+        raise ValueError("Input/output vocabulary partitions differ")
+    initialization = getattr(model, "input_embedding_initialization_receipt", None)
+    if initialization is None:
+        initialization = {"kind": getattr(config, "input_embedding_initialization_kind", "qwen_normal")}
+    if native:
+        initialization={'kind':'native_frozen','vocab_size':int(input_embeddings.weight.shape[0])}
+        if (output_head.weight.shape!=input_embeddings.weight.shape or output_head.weight.requires_grad
+                or input_embeddings.weight.requires_grad or hasattr(input_embeddings,'trainable_rows')
+                or partitioned_output or callable(getattr(output_head,'lora_loss_components',None))):
+            raise ValueError('Native artifact must retain both original frozen vocabulary matrices')
+    if (not isinstance(initialization, Mapping) or initialization.get("kind") not in
+            ("qwen_normal", "semantic_mean_norm_noise_v1",'native_frozen')):
+        raise ValueError("Input embedding initialization descriptor is invalid")
+    if ("base_vocab_size" in initialization
+            and initialization["base_vocab_size"] != int(base_vocab_size)):
+        raise ValueError("Input initialization vocabulary boundary differs from model")
+    training_payload: dict[str, Any] = {
+        "version": 1,
+        "training_mode": training_mode,
+        'action_representation':representation,
+        "lora_recipe": lora_recipe.to_dict(),
+        "lora_manifest": dict(lora_manifest),
+        "native_vision_kind": "lora" if any(
+            name.startswith("qwen.model.visual.") for name in lora_manifest.get("module_ranks", {})
+        ) else "full",
+        **({'semantic_action_schema':GuiTokenSchema().to_dict(),'native_vocab_size':int(input_embeddings.weight.shape[0])}
+           if native else {'token_schema':GuiTokenSchema().to_dict()}),
+        "input_embedding": {
+            "kind": "native_frozen" if native else "partitioned",
+            "base_vocab_size": int(base_vocab_size),
+            "base_rows": "frozen",
+            "gui_rows": "absent" if native else "trainable",
+            "initialization": dict(initialization),
+        },
+        "output_head": output_policy,
+        "gui_config": {
+            'action_representation':representation,
+            **({'history_memory_pad_id':int(config.gui_frame_memory_pad_id)} if native else {}),
+            "vision": asdict(config.vision),
+            "bridge": asdict(config.bridge),
+        },
+        "training_options": {
+            "native_vision_checkpointing": bool(
+                getattr(
+                    getattr(getattr(model.qwen, "model", None), "visual", None),
+                    "gradient_checkpointing",
+                    False,
+                )
+            ),
+            "prefix_vjp": "deferred_transition_v1",
+        },
+    }
+    if model_spec is not None:
+        # ModelSpec.manifest retains the source model_type (qwen3_5 versus
+        # qwen3_5_moe); never infer architecture from a marketing model name.
+        training_payload["architecture"] = model_spec.manifest()
+    return {"guipilot_training": training_payload}
+
+
+def require_deterministic_prefix_vjp_replay(model: GuiVLAModel) -> None:
+    """Reject stochastic modules whose masks cannot be reconstructed from a cache artifact."""
+
+    stochastic_dropout = tuple(
+        name
+        for name, module in model.named_modules()
+        if isinstance(module, torch.nn.Dropout) and float(module.p) != 0.0
+    )
+    attention_dropout = float(
+        getattr(model.qwen.model.language_model.config, "attention_dropout", 0.0)
+    )
+    if stochastic_dropout or attention_dropout != 0.0:
+        raise RuntimeError(
+            "deferred prefix VJP requires deterministic prefix replay; "
+            f"dropout_modules={stochastic_dropout} attention_dropout={attention_dropout}"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class QwenPrefixBoundaryIdentity:
+    """A stable identity for one differentiable prefix-cache boundary.
+
+    ``parameter_version`` is a training-window generation chosen by the caller.
+    It prevents cotangents produced by different optimizer versions from being
+    merged merely because their token/history coordinates happen to match.
+    """
+
+    segment_id: int
+    token_count: int
+    history_count: int
+    parameter_version: int
+
+    def __post_init__(self) -> None:
+        for name, value in (
+                ("segment_id", self.segment_id),
+                ("token_count", self.token_count),
+                ("history_count", self.history_count),
+                ("parameter_version", self.parameter_version),
+        ):
+            if int(value) < 0:
+                raise ValueError(f"{name} cannot be negative")
+
+
+@dataclass(frozen=True, slots=True)
+class QwenPrefixBoundary:
+    """Named tensors forming a complete cache cut-set at one prefix boundary.
+
+    Names are deliberately supplied by the model/cache adapter.  The training
+    engine therefore does not assume that every architecture has only K/V, or
+    that linear-attention state is laid out like the current Qwen model.
+    """
+
+    identity: QwenPrefixBoundaryIdentity
+    tensors: tuple[tuple[str, torch.Tensor], ...]
+
+    @classmethod
+    def from_mapping(
+            cls,
+            identity: QwenPrefixBoundaryIdentity,
+            tensors: Mapping[str, torch.Tensor],
+    ) -> QwenPrefixBoundary:
+        return cls(identity=identity, tensors=tuple(tensors.items()))
+
+    def __post_init__(self) -> None:
+        if not self.tensors:
+            raise ValueError("prefix cache boundary cannot be empty")
+        names = tuple(name for name, _tensor in self.tensors)
+        if any(not name for name in names):
+            raise ValueError("prefix cache tensor names cannot be empty")
+        if len(set(names)) != len(names):
+            raise ValueError("prefix cache tensor names must be unique")
+        for name, tensor in self.tensors:
+            if not isinstance(tensor, torch.Tensor):
+                raise TypeError(f"prefix cache entry is not a tensor: {name}")
+            if not torch.is_floating_point(tensor):
+                raise TypeError(f"prefix cache tensor must be floating point: {name}")
+
+    def tensor_mapping(self) -> dict[str, torch.Tensor]:
+        return dict(self.tensors)
+
+    def detached_leaf_copy(self) -> QwenPrefixBoundary:
+        """Clone the boundary before a reusable pool slot may be overwritten."""
+
+        return QwenPrefixBoundary(
+            identity=self.identity,
+            tensors=tuple(
+                (name, tensor.detach().clone().requires_grad_(True))
+                for name, tensor in self.tensors
+            ),
+        )
+
+    def detached_cpu_copy(self) -> QwenPrefixBoundary:
+        """Archive one immutable numerical boundary outside reusable GPU pools."""
+
+        return QwenPrefixBoundary(
+            identity=self.identity,
+            tensors=tuple(
+                (name, tensor.detach().to(device="cpu", copy=True))
+                for name, tensor in self.tensors
+            ),
+        )
+
+
+def _qwen_prefix_cache_tensor_name(model_layer_index: int, state_name: str) -> str:
+    return f"layers.{int(model_layer_index)}.{state_name}"
+
+
+def extract_qwen_prefix_boundary(
+        cache: QwenContinuousCache,
+        identity: QwenPrefixBoundaryIdentity,
+) -> QwenPrefixBoundary:
+    """Copy the committed cache cut-set before its pool slots can be reused."""
+
+    base_state = cache.base_state
+    if base_state is None:
+        raise ValueError("a differentiable prefix boundary requires a committed base state")
+    if int(base_state.context_token_count) != int(identity.token_count):
+        raise ValueError(
+            "prefix boundary identity token count does not match committed cache: "
+            f"identity={identity.token_count} cache={base_state.context_token_count}"
+        )
+
+    tensors: dict[str, torch.Tensor] = {}
+    for layer in cache.layers:
+        model_layer_index = int(layer.model_layer_index)
+        if layer.layer_type == "full_attention":
+            if layer.full_layer_index is None:
+                raise RuntimeError("full-attention cache layer has no compressed layer index")
+            key_states, value_states = cache.full_kv_pool.read_sequence(
+                layer_index=int(layer.full_layer_index),
+                block_table=base_state.full_kv_block_table,
+                token_count=int(base_state.context_token_count),
+            )
+            tensors[_qwen_prefix_cache_tensor_name(model_layer_index, "full_key")] = key_states
+            tensors[_qwen_prefix_cache_tensor_name(model_layer_index, "full_value")] = value_states
+            continue
+
+        if layer.linear_layer_index is None:
+            raise RuntimeError("linear-attention cache layer has no compressed layer index")
+        if cache.linear_cache_pool is None or base_state.linear_cache_slot is None:
+            raise RuntimeError("linear-attention prefix boundary is missing its committed state slot")
+        state_store = cache.linear_cache_pool.state_store(base_state.linear_cache_slot)
+        tensors[_qwen_prefix_cache_tensor_name(model_layer_index, "linear_conv")] = (
+            state_store.conv_state_view(int(layer.linear_layer_index))
+        )
+        tensors[_qwen_prefix_cache_tensor_name(model_layer_index, "linear_recurrent")] = (
+            state_store.recurrent_state_view(int(layer.linear_layer_index))
+        )
+
+    # Pool views remain valid for the whole suffix step: safe-commit writes a
+    # different KV table/linear slot, and the base is released only after the
+    # deferred VJP/optimizer boundary.  Avoid cloning a 32K KV cache on GPU;
+    # ``QwenPrefixVJPWindow`` archives the numerical value directly to CPU.
+    return QwenPrefixBoundary(
+        identity=identity,
+        tensors=tuple(
+            (name, tensor.detach())
+            for name, tensor in tensors.items()
+        ),
+    )
+
+
+class QwenPrefixCotangentAccumulator:
+    """Accumulate already-normalized cache cotangents for deferred prefix VJP.
+
+    The class never applies an additional micro-batch or token-count scale.
+    Callers must backpropagate the same token-normalized loss used for direct
+    suffix parameter gradients before calling :meth:`capture_leaf_grads`.
+    """
+
+    def __init__(
+            self,
+            *,
+            storage_device: torch.device | str | None = None,
+            require_all_grads: bool = False,
+    ) -> None:
+        self._cotangents: dict[
+            QwenPrefixBoundaryIdentity,
+            dict[str, torch.Tensor],
+        ] = {}
+        self.storage_device = (
+            None if storage_device is None else torch.device(storage_device)
+        )
+        self.require_all_grads = bool(require_all_grads)
+
+    @property
+    def boundary_count(self) -> int:
+        return len(self._cotangents)
+
+    @property
+    def total_bytes(self) -> int:
+        return sum(
+            int(tensor.numel()) * int(tensor.element_size())
+            for tensors in self._cotangents.values()
+            for tensor in tensors.values()
+        )
+
+    def capture_leaf_grads(self, boundary: QwenPrefixBoundary) -> None:
+        """Clone and accumulate gradients before cache storage is recycled."""
+
+        captured: dict[str, torch.Tensor] = {}
+        for name, tensor in boundary.tensors:
+            if not tensor.is_leaf or not tensor.requires_grad:
+                raise ValueError(
+                    f"suffix cache boundary must contain grad-enabled leaves: {name}"
+                )
+            gradient = tensor.grad
+            if gradient is None and self.require_all_grads:
+                raise RuntimeError(
+                    "prefix cache state received no suffix cotangent; the active attention "
+                    f"kernel cannot support exact deferred VJP for {name}"
+                )
+            if gradient is None:
+                captured_gradient = torch.zeros_like(
+                    tensor,
+                    device=(tensor.device if self.storage_device is None else self.storage_device),
+                )
+            elif self.storage_device is None:
+                captured_gradient = gradient.detach().clone()
+            else:
+                # Transfer directly from leaf.grad; cloning on the GPU first
+                # would transiently double a long-prefix KV cotangent.
+                captured_gradient = gradient.detach().to(
+                    device=self.storage_device,
+                    copy=True,
+                )
+            captured[name] = captured_gradient
+            # A boundary leaf is single-use.  Clearing the field makes an
+            # accidental second capture without another backward observable.
+            tensor.grad = None
+
+        existing = self._cotangents.get(boundary.identity)
+        if existing is None:
+            self._cotangents[boundary.identity] = captured
+            return
+
+        if tuple(existing) != tuple(captured):
+            raise ValueError("prefix cache tensor layout changed for one boundary")
+        for name, gradient in captured.items():
+            previous = existing[name]
+            if (
+                    previous.shape != gradient.shape
+                    or previous.dtype != gradient.dtype
+                    or previous.device != gradient.device
+            ):
+                raise ValueError(
+                    f"prefix cache cotangent geometry changed for {name}"
+                )
+            existing[name] = previous + gradient
+
+    @property
+    def identities(self) -> tuple[QwenPrefixBoundaryIdentity, ...]:
+        return tuple(self._cotangents)
+
+    def cotangents_for(
+            self,
+            identity: QwenPrefixBoundaryIdentity,
+            *,
+            like: Mapping[str, torch.Tensor] | None = None,
+    ) -> dict[str, torch.Tensor]:
+        if identity not in self._cotangents:
+            return {}
+        result: dict[str, torch.Tensor] = {}
+        for name, gradient in self._cotangents[identity].items():
+            if like is None:
+                result[name] = gradient
+                continue
+            target = like.get(name)
+            if target is None:
+                raise ValueError(f"prefix cache layout is missing cotangent target {name}")
+            result[name] = gradient.to(device=target.device, dtype=target.dtype)
+        return result
+
+    def add_cotangents(
+            self,
+            identity: QwenPrefixBoundaryIdentity,
+            cotangents: Mapping[str, torch.Tensor],
+    ) -> None:
+        """Add a transition VJP propagated from a later cache boundary."""
+
+        captured: dict[str, torch.Tensor] = {}
+        for name, gradient in cotangents.items():
+            value = gradient.detach()
+            if self.storage_device is not None:
+                value = value.to(device=self.storage_device, copy=True)
+            else:
+                value = value.clone()
+            captured[str(name)] = value
+        if not captured:
+            return
+        existing = self._cotangents.get(identity)
+        if existing is None:
+            self._cotangents[identity] = captured
+            return
+        if tuple(existing) != tuple(captured):
+            raise ValueError("propagated prefix cotangent layout changed for one boundary")
+        for name, gradient in captured.items():
+            previous = existing[name]
+            if previous.shape != gradient.shape or previous.dtype != gradient.dtype:
+                raise ValueError(f"propagated prefix cotangent geometry changed for {name}")
+            existing[name] = previous + gradient
+
+    def discard(self, identity: QwenPrefixBoundaryIdentity) -> None:
+        self._cotangents.pop(identity, None)
+
+    def clear(self) -> None:
+        self._cotangents.clear()
+
+    def apply_recomputed_vjp(
+            self,
+            recomputed_boundaries: Sequence[QwenPrefixBoundary],
+            *,
+            clear: bool = True,
+    ) -> None:
+        """Apply all boundary cotangents to one connected recomputation graph.
+
+        Passing every evolving boundary in a single call is important: later
+        boundaries may depend on earlier ones, and autograd must see those
+        dependencies when summing the tuple VJP.
+        """
+
+        recomputed_by_identity: dict[
+            QwenPrefixBoundaryIdentity,
+            QwenPrefixBoundary,
+        ] = {}
+        for boundary in recomputed_boundaries:
+            if boundary.identity in recomputed_by_identity:
+                raise ValueError("duplicate recomputed prefix boundary identity")
+            recomputed_by_identity[boundary.identity] = boundary
+
+        expected = set(self._cotangents)
+        actual = set(recomputed_by_identity)
+        if expected != actual:
+            raise ValueError(
+                "recomputed prefix boundaries do not match captured cotangents: "
+                f"missing={sorted(expected - actual, key=repr)} "
+                f"unexpected={sorted(actual - expected, key=repr)}"
+            )
+
+        outputs: list[torch.Tensor] = []
+        cotangents: list[torch.Tensor] = []
+        for identity, captured in self._cotangents.items():
+            recomputed = recomputed_by_identity[identity].tensor_mapping()
+            if tuple(recomputed) != tuple(captured):
+                raise ValueError(
+                    f"recomputed prefix cache layout changed at {identity}"
+                )
+            for name, gradient in captured.items():
+                output = recomputed[name]
+                if not output.requires_grad:
+                    raise ValueError(
+                        f"recomputed prefix cache tensor has no grad_fn: {name}"
+                    )
+                if (
+                        output.shape != gradient.shape
+                        or output.dtype != gradient.dtype
+                ):
+                    raise ValueError(
+                        f"recomputed prefix cache geometry changed for {name}"
+                    )
+                outputs.append(output)
+                cotangents.append(gradient.to(device=output.device))
+
+        torch.autograd.backward(outputs, grad_tensors=cotangents)
+        if clear:
+            self._cotangents.clear()
+
+
+@dataclass(frozen=True, slots=True)
+class QwenPrefixReplayTransition:
+    """One initial-prefix or incremental-prefix replay in an optimizer window."""
+
+    output_identity: QwenPrefixBoundaryIdentity
+    batch: GuiTextPairBatch
+    input_identity: QwenPrefixBoundaryIdentity | None = None
+
+    def __post_init__(self) -> None:
+        if int(self.batch.input_ids.shape[0]) != 1:
+            raise ValueError("prefix replay transition batch size must be 1")
+        expected_delta = int(self.output_identity.token_count) - (
+            0 if self.input_identity is None else int(self.input_identity.token_count)
+        )
+        if expected_delta <= 0:
+            raise ValueError("prefix replay transition must advance the token boundary")
+        if int(self.batch.attention_mask.sum().item()) != expected_delta:
+            raise ValueError(
+                "prefix replay transition token count does not match its identities: "
+                f"batch={int(self.batch.attention_mask.sum().item())} expected={expected_delta}"
+            )
+        if self.input_identity is not None:
+            if self.input_identity.segment_id != self.output_identity.segment_id:
+                raise ValueError("prefix replay transition cannot cross compact/session segments")
+            if self.input_identity.parameter_version != self.output_identity.parameter_version:
+                raise ValueError("prefix replay transition cannot cross parameter versions")
+
+
+class QwenPrefixVJPWindow:
+    """CPU-offloaded cache cotangents plus reverse transition replay metadata."""
+
+    def __init__(self, *, parameter_version: int) -> None:
+        if int(parameter_version) < 0:
+            raise ValueError("parameter_version cannot be negative")
+        self.parameter_version = int(parameter_version)
+        self.cotangents = QwenPrefixCotangentAccumulator(
+            storage_device="cpu",
+            require_all_grads=True,
+        )
+        self._archived_boundaries: dict[
+            QwenPrefixBoundaryIdentity,
+            QwenPrefixBoundary,
+        ] = {}
+        self._transitions: dict[
+            QwenPrefixBoundaryIdentity,
+            QwenPrefixReplayTransition,
+        ] = {}
+
+    @property
+    def boundary_count(self) -> int:
+        return len(self._archived_boundaries)
+
+    @property
+    def transition_count(self) -> int:
+        return len(self._transitions)
+
+    def leaf_for_cache(
+            self,
+            cache: QwenContinuousCache,
+            identity: QwenPrefixBoundaryIdentity,
+            *,
+            archive_for_transition: bool = True,
+    ) -> QwenPrefixBoundary:
+        if identity.parameter_version != self.parameter_version:
+            raise ValueError("prefix cache boundary belongs to another parameter version")
+        numerical = extract_qwen_prefix_boundary(cache, identity)
+        return self.leaf_for_boundary(
+            numerical,
+            archive_for_transition=archive_for_transition,
+        )
+
+    def leaf_for_boundary(
+            self,
+            numerical: QwenPrefixBoundary,
+            *,
+            archive_for_transition: bool = True,
+    ) -> QwenPrefixBoundary:
+        identity = numerical.identity
+        if identity.parameter_version != self.parameter_version:
+            raise ValueError("prefix cache boundary belongs to another parameter version")
+        if archive_for_transition:
+            archived = self._archived_boundaries.get(identity)
+            if archived is None:
+                self._archived_boundaries[identity] = numerical.detached_cpu_copy()
+            else:
+                current = numerical.tensor_mapping()
+                previous = archived.tensor_mapping()
+                if tuple(current) != tuple(previous):
+                    raise ValueError("prefix cache tensor layout changed for one archived boundary")
+                for name in current:
+                    if current[name].shape != previous[name].shape or current[name].dtype != previous[name].dtype:
+                        raise ValueError(f"prefix cache geometry changed for archived tensor {name}")
+        # ``extract_qwen_prefix_boundary`` already returned private clones, so
+        # they can become leaves in place after the CPU archive is complete.
+        return QwenPrefixBoundary(
+            identity=identity,
+            tensors=tuple(
+                (name, tensor.detach().requires_grad_(True))
+                for name, tensor in numerical.tensors
+            ),
+        )
+
+    def record_transition(self, transition: QwenPrefixReplayTransition) -> None:
+        if transition.output_identity.parameter_version != self.parameter_version:
+            raise ValueError("prefix replay transition belongs to another parameter version")
+        previous = self._transitions.get(transition.output_identity)
+        if previous is not None and previous is not transition:
+            raise ValueError("multiple transitions produce the same prefix boundary")
+        self._transitions[transition.output_identity] = transition
+
+    def capture_leaf_grads(self, boundary: QwenPrefixBoundary) -> None:
+        self.cotangents.capture_leaf_grads(boundary)
+
+    def apply_reverse_vjp(
+            self,
+            recompute: Callable[
+                [QwenPrefixReplayTransition, QwenPrefixBoundary | None],
+                QwenPrefixBoundary,
+            ],
+            *,
+            device: torch.device | str,
+    ) -> None:
+        """Replay each transition once in reverse, never each sample's full history."""
+
+        while self.cotangents.identities:
+            # Child boundaries always have larger token coordinates within one
+            # segment, so processing the furthest boundary first accumulates
+            # every downstream contribution before its parent VJP.
+            identity = max(
+                self.cotangents.identities,
+                key=lambda value: (value.segment_id, value.token_count, value.history_count),
+            )
+            transition = self._transitions.get(identity)
+            if transition is None:
+                raise RuntimeError(f"missing prefix replay transition for {identity}")
+
+            base_leaf: QwenPrefixBoundary | None = None
+            if transition.input_identity is not None:
+                archived_base = self._archived_boundaries.get(transition.input_identity)
+                if archived_base is None:
+                    raise RuntimeError(
+                        f"missing archived input boundary for {transition.input_identity}"
+                    )
+                base_leaf = QwenPrefixBoundary(
+                    identity=archived_base.identity,
+                    tensors=tuple(
+                        (
+                            name,
+                            tensor.to(device=torch.device(device)).detach().requires_grad_(True),
+                        )
+                        for name, tensor in archived_base.tensors
+                    ),
+                )
+
+            recomputed = recompute(transition, base_leaf)
+            output_mapping = recomputed.tensor_mapping()
+            gradients = self.cotangents.cotangents_for(identity, like=output_mapping)
+            if tuple(output_mapping) != tuple(gradients):
+                raise ValueError("recomputed prefix cache layout changed during reverse VJP")
+            torch.autograd.backward(
+                tuple(output_mapping.values()),
+                grad_tensors=tuple(gradients.values()),
+            )
+            self.cotangents.discard(identity)
+
+            if base_leaf is not None:
+                missing_base_grads = tuple(
+                    name for name, tensor in base_leaf.tensors if tensor.grad is None
+                )
+                if missing_base_grads:
+                    raise RuntimeError(
+                        "prefix transition kernel did not propagate cache-state gradients: "
+                        f"{missing_base_grads}"
+                    )
+                propagated = {
+                    name: cast(torch.Tensor, tensor.grad)
+                    for name, tensor in base_leaf.tensors
+                }
+                self.cotangents.add_cotangents(base_leaf.identity, propagated)
+                del propagated
+
+            # Only one transition graph may remain live on the GPU.  Parameter
+            # .grad survives; cache outputs/leaves and moved cotangents do not.
+            del recomputed
+            del output_mapping
+            del gradients
+            del base_leaf
+
+        self._archived_boundaries.clear()
+        self._transitions.clear()
 
 
 def abort_parameter_execution(
@@ -197,12 +884,12 @@ class QwenLoraResidentTrainingRuntime:
     model: GuiVLAModel
 
     # lora_summary 记录 LoRA rank、模块路径和参数量。
-    lora_summary: QwenQkvLoRAAttachSummary
+    lora_summary: QwenQkvLoRAAttachSummary | LoRAAttachSummary
 
     # trainability 记录冻结主干、训练 LoRA 和非主干参数后的参数分布。
     trainability: TrainabilitySummary
 
-    # resident_parameter_store 保存 LoRA、Qwen 非主干模块和 GUI 自有模块的 CPU Master 参数。
+    # resident_parameter_store 只保存可训练 LoRA/非主干参数的 CPU FP32 master。
     resident_parameter_store: CpuMasterParameterStore
 
     # resident_parameter_load_stats 保存上述参数的加载、补齐和 Materialize 统计。
@@ -229,7 +916,7 @@ class QwenLoraResidentTrainingRuntime:
     # backbone_resident_manager 负责冻结主干参数 bucket 的 H2D、prefetch 和 evict。
     backbone_resident_manager: ParameterBucketResidentManager
 
-    # parameter_transfer_pool 持有冻结主干的固定 GPU bucket slot ring 和 CPU pinned staging ring。
+    # 固定的逐层大小 GPU 空间及配套 pinned staging；容量只由 R 与真实层布局派生。
     parameter_transfer_pool: LayerParameterTransferPool
 
     # qwen_layer_types_by_index 按 decoder layer 下标缓存 attention 类型，避免每个 segment 重复读取。
@@ -240,6 +927,17 @@ class QwenLoraResidentTrainingRuntime:
 
     # continuous_linear_cache_pool 固定持有两套单行状态槽和最大 Micro Batch 工作区。
     continuous_linear_cache_pool: QwenLinearAttentionCachePool | None = field(repr=False)
+
+    # frozen_resident_store 保存无需 FP32 master/moment 的常驻冻结输入/输出 base 权重。
+    frozen_resident_store: CpuMasterParameterStore | None = field(default=None, repr=False)
+    # Production cache state lives on CPU; two bounded arenas serve R layers.
+    streaming_cache: Any | None = field(default=None, repr=False)
+    # Physical model-parameter .grad storage only. Not a KV/cache-state arena,
+    # registered model buffer, checkpoint weight or optimizer identity field.
+    resident_gradient_arena: Any | None = field(default=None, repr=False, kw_only=True)
+    # Owns in-place registrations of existing frozen CPU storage. External
+    # registrations are not managed by Torch's caching host allocator.
+    frozen_host_registration_owner: Any | None = field(default=None, repr=False, kw_only=True)
 
     # _closed 防止 schedule 和异常路径重复释放资源。
     _closed: bool = False
@@ -253,24 +951,26 @@ class QwenLoraResidentTrainingRuntime:
         # cleanup_errors 保存各资源的关闭异常；单项失败不能阻止后续资源释放。
         cleanup_errors: list[tuple[str, BaseException]] = []
 
-        def run_cleanup(name: str, callback: Callable[[], None]) -> None:
+        def run_cleanup(name: str, callback: Callable[[], None]) -> bool:
             # 每个清理动作独立执行，并保留原异常作为最终错误原因。
             try:
                 # callback 是一个无参数资源释放动作。
                 callback()
+                return True
             except BaseException as exc:
                 # 保存阶段名和原异常，继续释放后续相互独立的资源。
                 cleanup_errors.append((name, exc))
+                return False
 
         # backbone_resident_manager 先释放冻结主干 active/prefetched 参数 bucket。
-        run_cleanup("resident_manager", self.backbone_resident_manager.close)
+        producers_closed = run_cleanup("resident_manager", self.backbone_resident_manager.close)
 
         # manager 归还全部 slot 后，释放固定 GPU slot ring 和 pinned staging ring。
-        run_cleanup("parameter_transfer_pool", self.parameter_transfer_pool.close)
+        producers_closed = run_cleanup("parameter_transfer_pool", self.parameter_transfer_pool.close) and producers_closed
 
         if self.resolved_device.type == "cuda":
             # resident 参数回灌使用当前 CUDA stream；释放其 staging/参数引用前必须等待全部设备工作完成。
-            run_cleanup("cuda_synchronize", lambda: torch.cuda.synchronize(self.resolved_device))
+            producers_closed = run_cleanup("cuda_synchronize", lambda: torch.cuda.synchronize(self.resolved_device)) and producers_closed
 
         def close_continuous_kv_pool() -> None:
             # Runtime close 发生在训练 Forward/Backward 完成后，可统一撤销仍残留的 Block 所有权记录。
@@ -287,7 +987,9 @@ class QwenLoraResidentTrainingRuntime:
                 )
 
         # KV Pool 的 keys/values 是 Runtime 级持久显存；全部 CUDA 工作完成后再执行统一关闭。
-        run_cleanup("continuous_kv_pool", close_continuous_kv_pool)
+        if self.streaming_cache is not None:
+            producers_closed = run_cleanup("streaming_cache", self.streaming_cache.close) and producers_closed
+        producers_closed = run_cleanup("continuous_kv_pool", close_continuous_kv_pool) and producers_closed
 
         def close_continuous_linear_cache_pool() -> None:
             # Linear State Storage 同样由 Runtime 持有；关闭时解除最后一层长期引用。
@@ -296,10 +998,27 @@ class QwenLoraResidentTrainingRuntime:
             self.continuous_linear_cache_pool = None
 
         # Linear Cache Pool 不持有异步事件，CUDA 同步后可直接清零并解除引用。
-        run_cleanup("continuous_linear_cache_pool", close_continuous_linear_cache_pool)
+        producers_closed = run_cleanup("continuous_linear_cache_pool", close_continuous_linear_cache_pool) and producers_closed
 
         # CPU AdamW 线程池关闭后，不再有线程访问 master/moment storage。
-        run_cleanup("resident_optimizer", self.resident_optimizer.close)
+        producers_closed = run_cleanup("resident_optimizer", self.resident_optimizer.close) and producers_closed
+        if self.frozen_host_registration_owner is not None:
+            if producers_closed:
+                released = run_cleanup("frozen_host_registration", self.frozen_host_registration_owner.close)
+                if not released:
+                    run_cleanup("frozen_host_registration_quarantine", self.frozen_host_registration_owner.quarantine)
+                producers_closed = released and producers_closed
+            else:
+                run_cleanup("frozen_host_registration_quarantine", self.frozen_host_registration_owner.quarantine)
+                LOG.warning("冻结CPU权重注册保留：生产者或DMA清理未完成，不能注销或释放原存储")
+        if self.resident_gradient_arena is not None:
+            # closed may mean a quarantined failed close, not released storage.
+            # Always retry close once every producer/drain has succeeded.
+            if producers_closed:
+                run_cleanup("resident_gradient_arena", self.resident_gradient_arena.close)
+            else:
+                run_cleanup("resident_gradient_arena_quarantine", self.resident_gradient_arena.quarantine)
+                LOG.warning("常驻参数梯度连续区保留：生产者或梯度传输清理未完成，可重试关闭")
 
         # 驱逐 resident 训练参数，释放 embedding/norm/lm_head/LoRA/视觉模块等显存。
         run_cleanup(
@@ -309,6 +1028,14 @@ class QwenLoraResidentTrainingRuntime:
                 self.resident_parameter_store.names,
             ),
         )
+        if self.frozen_resident_store is not None:
+            run_cleanup(
+                "frozen_resident_parameters",
+                lambda: self.frozen_resident_store.evict_from_model(
+                    self.model,
+                    self.frozen_resident_store.names,
+                ),
+            )
 
         if self.resolved_device.type == "cuda":
             # 参数引用解除后再归还 caching allocator 的空闲块。
@@ -323,6 +1050,33 @@ class QwenLoraResidentTrainingRuntime:
         self._closed = True
 
 
+def resolve_runtime_training_mode(model_path, training_mode, reset_optimizer_on_mode_change=False):
+    from guipilot.model_training_mode import normalize_training_mode, resolve_saved_training_mode
+    if not isinstance(reset_optimizer_on_mode_change, bool):
+        raise TypeError("reset_optimizer_on_mode_change must be a bool")
+    source_config_path = Path(model_path)/"config.json"
+    source_payload = json.loads(source_config_path.read_text(encoding="utf-8")) if source_config_path.exists() else {}
+    source_mode = resolve_saved_training_mode(source_payload)
+    requested_mode = normalize_training_mode(training_mode) if training_mode is not None else source_mode
+    changed_mode = isinstance(source_payload.get("guipilot_training"), dict) and requested_mode != source_mode
+    return requested_mode, source_mode, changed_mode
+
+
+def restore_runtime_optimizer(optimizer, model_path, *, inherit_optimizer=True, compatible=False):
+    if not isinstance(inherit_optimizer, bool):
+        raise TypeError("inherit_optimizer must be a bool")
+    if not inherit_optimizer:
+        if optimizer.checkpoint_step != 0:
+            raise RuntimeError("Fresh optimizer selection requires a newly constructed zero-state Adam optimizer")
+        optimizer.optimizer_inheritance_summary = {"inherited": False, "source": str(model_path), "reason": "user_disabled"}
+    else:
+        if compatible:
+            optimizer.load_checkpoint_from_model_dir(model_path, compatible=True)
+        else:
+            optimizer.load_checkpoint_from_model_dir(model_path)
+    optimizer.inherit_optimizer = inherit_optimizer
+
+
 def build_qwen_lora_resident_training_runtime(
         *,
         model_path: str | Path,
@@ -331,44 +1085,58 @@ def build_qwen_lora_resident_training_runtime(
         dtype: torch.dtype,
         learning_rate: float,
         qat_routed_experts: bool,
-        max_resident_parameter_bytes: int,
-        continuous_cache_block_size_tokens: int,
         max_context_tokens: int,
-        max_continuous_suffix_tokens: int,
-        max_batch_size: int,
         lora_rank: int,
+        lora_recipe: LoRARecipe | None = None,
+        native_vision_checkpointing: bool = True,
+        frozen_compute: str = "bf16",
         pinned_frozen_parameter_bytes: int = DEFAULT_PINNED_FROZEN_PARAMETER_BYTES,
+        training_mode: str | None = None,
+        action_representation: str | None = None,
+        reset_optimizer_on_mode_change: bool = False,
+        inherit_optimizer: bool = True,
 ) -> QwenLoraResidentTrainingRuntime:
     """构造一次生产训练共享的模型、CPU master、优化器、传输池和冻结主干 manager。
 
-    ``requested_schedule`` 保存调用方请求的重算与梯度累积配置；函数会根据
-    ``max_resident_parameter_bytes`` 和真实冻结主干 bucket 布局派生最终 schedule。
-    ``pinned_frozen_parameter_bytes`` 只控制冻结参数锁页预算，不包含优化器已实际
-    分配的梯度与 reload staging storage。``lora_rank`` 控制 qkv adapter 宽度，
+    ``requested_schedule.max_resident_layers`` 是唯一的主干驻留设置，checkpoint
+    段宽与其相等。冻结权重按层连续存储，复用空间按真实层大小规划，不再由 GiB
+    预算推导统一桶槽数。
+    ``pinned_frozen_parameter_bytes`` 控制冻结参数、视觉和文本重算边界共享预算，不包含优化器已实际
+    分配的梯度与 reload staging storage。``lora_rank`` 是 attention role 的兼容入口，
+    完整角色宽度由 ``lora_recipe`` 控制，
     ``qat_routed_experts`` 决定是否在冻结 expert materialize 后执行 W4A16 fake quant。
     """
 
-    # requested_schedule 保存调用方请求的层数、重算宽度和梯度累积配置；resident slot 稍后按真实预算派生。
+    gradient_arena_requested = resident_parameter_gradient_arena_requested()
+    if not isinstance(inherit_optimizer, bool):
+        raise TypeError("inherit_optimizer must be a bool")
+    from guipilot.model_training_mode import history_images_enabled
+    requested_mode, source_mode, changed_mode = resolve_runtime_training_mode(
+        model_path, training_mode, reset_optimizer_on_mode_change)
+    # Model geometry is authoritative.  The caller supplies runtime knobs, not
+    # a second hard-coded copy of layer count/type metadata.
+    resolved_model_path = Path(model_path)
+    model_spec = ModelSpec.from_model_path(resolved_model_path)
+    requested_schedule = replace(
+        requested_schedule,
+        num_layers=int(model_spec.num_layers),
+        layer_types=tuple(model_spec.layer_types),
+    )
     requested_schedule.validate()
 
     # learning_rate 必须在创建大模型和 CPU optimizer 之前完成校验，避免无效配置触发高成本初始化。
     if learning_rate <= 0:
         raise ValueError("learning_rate must be positive")
 
-    # lora_rank 决定每层新增参数形状，非正值无法构造有效 adapter。
+    # lora_rank 是 attention role 的兼容值，非正值无法构造有效 adapter。
     if lora_rank <= 0:
         raise ValueError("lora_rank must be positive")
-
-    # 生产路径要求显式给出正的冻结主干 GPU resident 容量，不提供自动预算分支。
-    if max_resident_parameter_bytes <= 0:
-        raise ValueError("max_resident_parameter_bytes must be positive")
+    if not isinstance(native_vision_checkpointing, bool):
+        raise TypeError("native_vision_checkpointing must be a bool")
 
     # KV Pool 容量在 Runtime 构造期固定，所有数据集上限必须在创建模型前完成校验。
     for name, value in (
-            ("continuous_cache_block_size_tokens", continuous_cache_block_size_tokens),
             ("max_context_tokens", max_context_tokens),
-            ("max_continuous_suffix_tokens", max_continuous_suffix_tokens),
-            ("max_batch_size", max_batch_size),
     ):
         if int(value) <= 0:
             raise ValueError(f"{name} must be positive")
@@ -377,18 +1145,20 @@ def build_qwen_lora_resident_training_runtime(
     if pinned_frozen_parameter_bytes < 0:
         raise ValueError("pinned_frozen_parameter_bytes cannot be negative")
 
-    # resolved_model_path 把 str | Path 统一为唯一模型目录对象，原生目录和 resume 目录使用同一语义。
-    resolved_model_path = Path(model_path)
-
     # resolved_device 标准化设备。
     resolved_device = resolve_device(device)
 
     # ------------------------------- 核验训练设备与算子 -------------------------------
+    from guipilot.training.frozen_compute import validate_backend
+    validate_backend(frozen_compute, resolved_device, model_spec)
 
     # CUDA 路径检查训练算子并重置显存统计；这是整个 schedule 生命周期的一次性操作。
     if resolved_device.type == "cuda":
         # require_training_operator_stack 确认 flash-attn/Triton/Liger 等生产 CUDA 算子可用。
-        require_training_operator_stack()
+        require_training_operator_stack(
+            require_qwen_linear_attention="linear_attention" in model_spec.layer_types,
+            require_grouped_moe=model_spec.adapter.feed_forward_kind == "moe",
+        )
 
         # 清理上一次同进程运行遗留的空闲 allocator block，避免影响本次初始化基线。
         torch.cuda.empty_cache()
@@ -399,13 +1169,20 @@ def build_qwen_lora_resident_training_runtime(
     # ------------------------------- 注册构建失败清理栈 -------------------------------
     # build_cleanup 只在 runtime 构造失败时执行；成功后通过 pop_all 把资源所有权交给 runtime。
     with (ExitStack() as build_cleanup):
-        def register_cleanup(name: str, callback: Callable[[], None]) -> None:
+        build_producers_closed = True
+
+        def register_cleanup(
+                name: str, callback: Callable[[], None], *, drains_gradient_arena: bool = False,
+        ) -> None:
             # 构建失败的清理不能覆盖原始初始化异常，因此单项失败只写日志并继续。
             def run_cleanup() -> None:
+                nonlocal build_producers_closed
                 try:
                     # callback 释放当前阶段已经创建成功的资源。
                     callback()
-                except Exception:
+                except BaseException:
+                    if drains_gradient_arena:
+                        build_producers_closed = False
                     # 清理异常写日志但不向上抛出，保留真正的 Runtime 初始化异常。
                     LOG.exception("训练 Runtime 构建失败后的资源清理异常 | 阶段：%s", name)
 
@@ -419,13 +1196,35 @@ def build_qwen_lora_resident_training_runtime(
         # ------------------------------- 构造 Meta 模型与 LoRA -------------------------------
 
         # 构造统一 meta 模型；Qwen、openpilot_like 视觉模块和 bridge 后续由加载/驻留流程整体 materialize。
-        training_model = GuiVLAModel.from_config_on_meta(model_path=resolved_model_path)
+        training_model = GuiVLAModel.from_config_on_meta(model_path=resolved_model_path,
+            **({"training_mode": requested_mode} if training_mode is not None else {}),
+            **({"action_representation":action_representation} if action_representation is not None else {}))
+        if training_mode is not None and getattr(training_model.config, "training_mode", requested_mode) != requested_mode:
+            raise ValueError("Constructed model training mode differs from the requested runtime mode")
+        training_model.qwen.model.visual.gradient_checkpointing = bool(
+            native_vision_checkpointing
+        )
 
-        # 给 Qwen 文本主干的非 MoE qkv 投影挂载 resident LoRA adapter。
-        lora_attach_summary = attach_qwen_text_qkv_lora(training_model, rank=lora_rank)
+        # Partition old/new input rows and attach the versioned role-specific
+        # adapter recipe.  The scalar CLI rank remains a compatibility
+        # override for the attention role only.
+        lora_recipe = lora_recipe or LoRARecipe(attention_rank=int(lora_rank))
+        if int(lora_recipe.attention_rank) != int(lora_rank):
+            raise ValueError(
+                "lora_rank compatibility value must match recipe.attention_rank"
+            )
+        lora_attach_summary = configure_gui_training_modules(
+            training_model,
+            recipe=lora_recipe,
+        )
+
+        # Prefix cache VJP recomputes transitions at the window boundary; a
+        # stochastic prefix would require recording per-transition RNG masks.
+        require_deterministic_prefix_vjp_replay(training_model)
 
         # 生产策略冻结 Qwen base 主干，只训练 LoRA 和非主干常驻参数。
-        trainability_summary = set_trainability_for_lora_resident_training(training_model)
+        trainability_summary = set_trainability_for_lora_resident_training(training_model,
+            training_mode=requested_mode if training_mode is not None else None)
 
         # -------- 加载 Resident 训练参数, 包括CPU fp32 和 GPU bf16 -------------------------------
 
@@ -435,16 +1234,71 @@ def build_qwen_lora_resident_training_runtime(
             model_path=resolved_model_path,
             device=resolved_device,
             dtype=dtype,
+            allow_missing_history_initialization=changed_mode and not history_images_enabled(source_mode)
+                and history_images_enabled(requested_mode),
         )
 
         # 构造失败时把已经 materialize 的 resident 参数恢复为 meta，立即释放其设备 storage。
-        register_cleanup(
-            "resident_parameters",
-            lambda: resident_parameter_load.store.evict_from_model(
+        def evict_loaded_resident_parameters() -> None:
+            resident_parameter_load.store.evict_from_model(
                 training_model,
                 resident_parameter_load.store.names,
-            ),
+            )
+            frozen_resident_store = getattr(resident_parameter_load, "frozen_store", None)
+            if frozen_resident_store is not None:
+                frozen_resident_store.evict_from_model(
+                    training_model,
+                    frozen_resident_store.names,
+                )
+
+        register_cleanup(
+            "resident_parameters",
+            evict_loaded_resident_parameters,
         )
+
+        # Attach only after actual trainable device Parameters exist, but
+        # before the CPU optimizer's cleanup registration. The reverse failure
+        # stack then drains/closes the optimizer before the grad storage owner.
+        resident_gradient_arena = build_resident_parameter_gradient_arena(
+            training_model, device=resolved_device, requested=gradient_arena_requested,
+        )
+        if resident_gradient_arena is not None:
+            def close_built_gradient_arena() -> None:
+                if build_producers_closed:
+                    resident_gradient_arena.close()
+                else:
+                    # A caller may drop a failed build immediately. Retain
+                    # storage globally until the unknown readers are drained.
+                    resident_gradient_arena.quarantine()
+                    LOG.warning("常驻参数梯度连续区保留：构建清理未完成，需排空传输后重试关闭")
+
+            register_cleanup("resident_gradient_arena", close_built_gradient_arena)
+            LOG.info(
+                "常驻参数梯度连续区 | 启用：是（启动预绑定）| 空间：%.3f MiB | 有效梯度：%.3f MiB | 参数张量：%d | dtype空间数：%d",
+                resident_gradient_arena.allocated_bytes / 1024**2,
+                resident_gradient_arena.logical_bytes / 1024**2,
+                resident_gradient_arena.parameter_count, resident_gradient_arena.storage_count,
+            )
+        else:
+            LOG.info("常驻参数梯度连续区 | 启用：否%s",
+                     "（当前非CUDA设备，保持原行为）" if gradient_arena_requested else "（已显式关闭）")
+
+        # Pre-register a deferred owner cleanup BEFORE every producer/drain.
+        # ExitStack reverses registration order: even late sync/optimizer
+        # cleanup failures must be known before deciding whether A may unpin.
+        frozen_host_registration_owner = None
+
+        def close_built_host_registration() -> None:
+            if frozen_host_registration_owner is None:
+                return
+            if build_producers_closed:
+                frozen_host_registration_owner.close()
+            else:
+                frozen_host_registration_owner.quarantine()
+                LOG.warning("冻结CPU权重注册保留：构建清理未完成，需排空DMA后重试")
+
+        register_cleanup("frozen_host_registration", close_built_host_registration,
+                         drains_gradient_arena=True)
 
         # ------------------------------- 构建 Resident CPU 优化器 -------------------------------
 
@@ -456,17 +1310,37 @@ def build_qwen_lora_resident_training_runtime(
             dtype=dtype,
             learning_rate=learning_rate,
             resident_parameter_store=resident_parameter_load.store,
+            resident_gradient_arena=resident_gradient_arena,
         )
-
         # optimizer 可能持有线程池和 pinned gradient/reload storage，后续任一步失败都必须关闭。
-        register_cleanup("resident_optimizer", resident_optimizer.close)
+        register_cleanup("resident_optimizer", resident_optimizer.close, drains_gradient_arena=True)
+
+        # The CLI save callback intentionally receives stores/optimizer rather
+        # than the live model.  Carry the versioned reconstruction schema on
+        # the optimizer so every artifact exporter writes identical metadata.
+        resident_optimizer.artifact_config_fragment = build_guipilot_training_artifact_config(
+            training_model,
+            lora_recipe=lora_recipe,
+            model_spec=model_spec,
+        )
+        resident_optimizer.frozen_resident_store = getattr(
+            resident_parameter_load,
+            "frozen_store",
+            None,
+        )
 
         if resolved_device.type == "cuda":
             # 逆序执行时该同步位于 transfer pool 之后、optimizer 和 resident 参数之前。
-            register_cleanup("cuda_synchronize", lambda: torch.cuda.synchronize(resolved_device))
+            register_cleanup(
+                "cuda_synchronize", lambda: torch.cuda.synchronize(resolved_device),
+                drains_gradient_arena=True,
+            )
 
         # 项目导出目录存在 optimizer index 时原位恢复 moment；原生 Qwen 目录没有该文件，AdamW 从 0 开始。
-        resident_optimizer.load_checkpoint_from_model_dir(resolved_model_path)
+        restore_runtime_optimizer(resident_optimizer, resolved_model_path,
+            inherit_optimizer=inherit_optimizer, compatible=changed_mode)
+        LOG.info("优化器继承 | 选择：%s | 状态：%s", inherit_optimizer,
+            getattr(resident_optimizer, "optimizer_inheritance_summary", {}))
 
         # ------------------------------- 加载冻结主干 CPU Store -------------------------------
 
@@ -482,44 +1356,45 @@ def build_qwen_lora_resident_training_runtime(
 
         # ------------------------------- 派生最终训练调度 -------------------------------
 
-        # 根据真实 CPU bucket 布局和用户显存预算推导 resident bucket slot 与 checkpoint 重算粒度。
-        resolved_schedule = derive_schedule_from_resident_parameter_budget(
+        # R 同时控制完整层驻留数与重算段宽；CPU 布局必须已经是一层一块。
+        resolved_schedule = derive_layer_resident_schedule(
             requested_schedule=requested_schedule,
             backbone_store=backbone_store,
-            max_resident_parameter_bytes=max_resident_parameter_bytes,
         )
 
         # 派生后再次校验，保证 manager 看到的是最终生产 schedule。
         resolved_schedule.validate()
 
         # 输出最终派生的 resident 配置，供 GUI/日志确认实际训练运行参数。
+        residency_layout = plan_layer_residency(
+            backbone_store, max_resident_layers=resolved_schedule.max_resident_layers,
+        )
         LOG.info(
-            "训练调度 | 常驻参数上限：%s | Bucket 槽位：%d | 检查点重算层数：%d",
-            f"{max_resident_parameter_bytes / 1024 ** 3:.3f} GiB",
-            estimate_resident_parameter_bucket_slots(resolved_schedule),
+            "训练调度 | 最大常驻层数 R：%d | checkpoint 段宽：%d | 冻结参数空间：%.3f GiB | 各层空间 MiB：%s",
+            resolved_schedule.max_resident_layers,
             resolved_schedule.checkpoint_recompute_layers,
+            sum(residency_layout.slot_capacities_bytes) / 1024 ** 3,
+            ", ".join(f"{size / 1024 ** 2:.3f}" for size in residency_layout.slot_capacities_bytes),
         )
 
         # ------------------------------- 规划冻结主干锁页内存 -------------------------------
 
         # CUDA 训练在 runtime 内部对冻结主干 CPU bucket store 做 pinned host 参数规划。
         if resolved_device.type == "cuda":
+            from guipilot.training.activation_depot import checkpoint_budget
             pinned_backbone_budget_bytes = resolve_pinned_host_parameter_budget(
                 backbone_store,
-                pinned_frozen_parameter_bytes=pinned_frozen_parameter_bytes,
+                pinned_frozen_parameter_bytes=pinned_frozen_parameter_bytes - checkpoint_budget(
+                    pinned_frozen_parameter_bytes),
             )
 
-            # ------------------------------- 执行冻结主干 Bucket 锁页计划 -------------------------------
-
-            # 根据最终可用预算按 layer 执行顺序选择完整 bucket，并把命中的 pageable CPU storage 转为 pinned storage。
-            # 该步骤只改变冻结主干的 CPU 存储类型，不创建 GPU 参数，也不处理 optimizer 已分配的传输缓冲区。
-            apply_pinned_host_parameter_plan(
-                # backbone_store 提供冻结 decoder 参数、连续 bucket 布局和实际 CPU storage。
+            # Register existing A in place: no replacement, payload copy or
+            # host-allocator power-of-two allocation for these masters.
+            frozen_host_registration_owner = register_frozen_host_parameter_plan(
                 backbone_store,
-                # resolved_schedule 提供最终层数，用于按 forward/backward 顺序设置 bucket pinning 优先级。
                 resolved_schedule=resolved_schedule,
-                # pinned_backbone_budget_bytes 是 CLI 配置与冻结主干真实体积取较小值后的锁页字节数。
                 pinned_backbone_budget_bytes=pinned_backbone_budget_bytes,
+                device=resolved_device,
             )
 
         # qat_post_materialize_hook 只在 routed expert QAT 开启时创建，普通训练保持 None。
@@ -540,7 +1415,7 @@ def build_qwen_lora_resident_training_runtime(
         )
 
         # pool 持有固定 GPU 参数 slot ring 和 pinned staging ring，manager 构造失败时也必须释放。
-        register_cleanup("parameter_transfer_pool", parameter_transfer_pool.close)
+        register_cleanup("parameter_transfer_pool", parameter_transfer_pool.close, drains_gradient_arena=True)
 
         # backbone_resident_manager 负责按运行 chunk materialize/evict 冻结 Qwen 层参数。
         backbone_resident_manager = build_qwen_parameter_bucket_resident_manager(
@@ -555,63 +1430,60 @@ def build_qwen_lora_resident_training_runtime(
         )
 
         # manager 可能持有 active/prefetched bucket，必须在 transfer pool 之前关闭。
-        register_cleanup("resident_manager", backbone_resident_manager.close)
+        register_cleanup("resident_manager", backbone_resident_manager.close, drains_gradient_arena=True)
 
         # qwen_layer_types_by_index 按层下标缓存 attention 类型，训练 segment 和 KV 规划反复使用。
         qwen_layer_types_by_index = qwen_layer_types(training_model.qwen.model.language_model)
+        if qwen_layer_types_by_index != tuple(model_spec.layer_types):
+            raise RuntimeError(
+                "Constructed model layer types do not match the resolved model spec"
+            )
 
-        # ------------------------------- 预分配 Runtime 级 Continuous KV Pool -------------------------------
-
-        # Pool 容量同时覆盖最长 Committed Prefix 和最大 Micro Batch 的全部私有 Suffix。
-        continuous_kv_pool = build_qwen_full_attention_kv_block_pool(
-            # ------------------------------- 模型与 Block 布局 -------------------------------
-
-            # text_config 提供 Full Attention 的 Head 数、Head 维度等 KV 张量结构。
-            text_config=training_model.qwen.model.language_model.config,
-
-            # layer_types 标识每层 Attention 类型，Pool 只为 Full Attention 层分配 KV Storage。
-            layer_types=qwen_layer_types_by_index,
-
-            # block_size_tokens 是每个 KV Block 能保存的连续 Token 数。
-            block_size_tokens=continuous_cache_block_size_tokens,
-
-            # ------------------------------- 容量规划上限 -------------------------------
-
-            # max_context_tokens 是 Committed Prefix 允许增长到的最大完整上下文长度。
-            max_context_tokens=max_context_tokens,
-
-            # max_continuous_suffix_tokens 是单个样本可能产生的最大私有 Suffix 长度。
-            max_continuous_suffix_tokens=max_continuous_suffix_tokens,
-
-            # max_batch_size 决定同时执行的私有 Suffix 行数上限。
-            max_batch_size=max_batch_size,
-
-            # ------------------------------- Storage 精度与设备 -------------------------------
-
-            # dtype 是 Full Attention Key/Value Block 的元素精度。
-            dtype=dtype,
-
-            # device 是整个 Runtime 生命周期内固定 KV Storage 所在设备。
-            device=resolved_device,
+        # CPU is authoritative; only R layer-sized cache values/gradients
+        # reside on device. No all-layer KV pool, B-row working table or Smax.
+        from guipilot.training.qwen_streaming_cache import StreamingCacheRuntime
+        streaming_cache = StreamingCacheRuntime.for_runtime(
+            training_model, backbone_resident_manager, resolved_schedule, residency_layout,
+            max_tokens=max_context_tokens, device=resolved_device, dtype=dtype,
         )
-
-        # 构建后续资源失败时重置 Block 所有权；Storage 随局部引用释放，不进入训练首步懒分配。
-        register_cleanup("continuous_kv_pool", continuous_kv_pool.reset_allocator)
-
-        # ------------------------------- 预分配 Runtime 级 Linear Cache Pool -------------------------------
-
-        # 两套单行状态槽用于 Committed/Safe Commit 交替，最大 Batch 工作区用于 Suffix 前向。
-        continuous_linear_cache_pool = build_qwen_linear_attention_cache_pool(
-            text_config=training_model.qwen.model.language_model.config,
-            layer_types=qwen_layer_types_by_index,
-            max_batch_size=max_batch_size,
-            conv_dtype=dtype,
-            recurrent_dtype=torch.float32,
-            device=resolved_device,
+        register_cleanup("streaming_cache", streaming_cache.close, drains_gradient_arena=True)
+        if frozen_compute != "bf16":
+            from guipilot.training.frozen_compute import FrozenCompute
+            streaming_cache.frozen_compute = FrozenCompute(frozen_compute)
+            streaming_cache.frozen_compute.attach(
+                training_model, backbone_store=backbone_store,
+                vision_store=getattr(resident_parameter_load, "frozen_store", None),
+            )
+            LOG.info("训练计算模式 | %s | 文本全注意力 %s | LoRA 保持 BF16 | 冻结缩放缓存上限 %.0f MiB",
+                     frozen_compute,
+                     "MXFP8" if streaming_cache.frozen_compute.mx_attention and
+                     streaming_cache.shared_prefix_attention_enabled else "原始精度",
+                     streaming_cache.frozen_compute.cache.limit / 1024**2)
+        if resolved_device.type == "cuda":
+            from guipilot.training.activation_depot import ActivationDepot
+            from guipilot.training.vision_residency import VisionResidency
+            registered = getattr(frozen_host_registration_owner, "page_covered_bytes", 0)
+            remaining = max(0, pinned_frozen_parameter_bytes - registered)
+            streaming_cache.activation_depot = ActivationDepot(resolved_device, remaining)
+            if native_vision_checkpointing and getattr(training_model.qwen.model.visual, "uses_visual_lora", False):
+                streaming_cache.vision_residency = VisionResidency(
+                    training_model, resident_parameter_load.frozen_store, streaming_cache.activation_depot,
+                    device=resolved_device, dtype=dtype,
+                )
+                streaming_cache.vision_residency.register_within_budget(checkpoint_budget(pinned_frozen_parameter_bytes))
+                remaining = streaming_cache.activation_depot.limit_bytes
+                registered = pinned_frozen_parameter_bytes - remaining
+            LOG.info("共享锁页预算 | CPU 权重 %.2f GiB | 文本和视觉边界可用 %.2f GiB",
+                     registered / 1024**3, remaining / 1024**3)
+        continuous_kv_pool = None
+        continuous_linear_cache_pool = None
+        LOG.info(
+            "统一缓存 | CPU底稿 | GPU常驻层数：%d | 数值大池：%.3f MiB | 梯度大池：%.3f MiB | 检查点输入：%s",
+            resolved_schedule.max_resident_layers,
+            streaming_cache.arena.layout.arena_bytes / 1024 ** 2,
+            streaming_cache.arena.layout.arena_bytes / 1024 ** 2,
+            streaming_cache.checkpoint_activation_storage,
         )
-
-        # 构建失败回滚只需清零固定状态；Storage 随 Cleanup 栈退出释放。
-        register_cleanup("continuous_linear_cache_pool", continuous_linear_cache_pool.reset)
 
         # ------------------------------- 交付 Runtime 资源所有权 -------------------------------
         # 构造可跨 segment 复用的训练 runtime。
@@ -636,11 +1508,84 @@ def build_qwen_lora_resident_training_runtime(
             qwen_layer_types_by_index=qwen_layer_types_by_index,
             continuous_kv_pool=continuous_kv_pool,
             continuous_linear_cache_pool=continuous_linear_cache_pool,
+            streaming_cache=streaming_cache,
+            resident_gradient_arena=resident_gradient_arena,
+            frozen_host_registration_owner=frozen_host_registration_owner,
+            frozen_resident_store=getattr(resident_parameter_load, "frozen_store", None),
         )
 
         # runtime 已接管全部资源；退出 with 时不执行构建失败回调。
         build_cleanup.pop_all()
         return training_runtime
+
+
+def resident_parameter_gradient_arena_requested(environ: Mapping[str, str] | None = None) -> bool:
+    """Default CUDA backend; a process-local 0 preserves diagnostic fallback."""
+    value = (os.environ if environ is None else environ).get("GUIPILOT_RESIDENT_GRAD_ARENA")
+    if value not in (None, "0", "1"):
+        raise ValueError("GUIPILOT_RESIDENT_GRAD_ARENA must be exactly 0 or 1")
+    return value != "0"
+
+
+def build_resident_parameter_gradient_arena(model, *, device: torch.device, requested: bool):
+    """CUDA runtime gate; CPU callers keep their existing gradient behavior."""
+    device = torch.device(device)
+    if not requested or device.type != "cuda":
+        return None
+    devices = {parameter.device for _name, parameter in model.named_parameters() if parameter.requires_grad}
+    if (len(devices) != 1 or any(item.type != "cuda" for item in devices)
+            or (device.index is not None and next(iter(devices)).index != device.index)):
+        raise ValueError("常驻参数梯度连续区要求全部可训练参数已完整载入同一CUDA设备")
+    from guipilot.training.resident_gradient_arena import ResidentGradientArena
+    # A concrete index avoids accidental current-device resolution in tests
+    # and makes target-device selection explicit after materialization.
+    arena = ResidentGradientArena.from_model(model, device=next(iter(devices)), persistent=True)
+    if arena is None:
+        raise RuntimeError("已启用常驻参数梯度连续区，但没有可用的CUDA训练参数")
+    return arena
+
+
+def resident_parameter_gradient_arena_metrics(runtime) -> dict[str, int | bool]:
+    arena = getattr(runtime, "resident_gradient_arena", None)
+    if arena is not None and arena.closed:
+        raise RuntimeError("常驻参数梯度连续区已关闭，不能继续训练或复用")
+    return {
+        "resident_parameter_gradient_arena_enabled": arena is not None,
+        "resident_parameter_gradient_arena_bytes": 0 if arena is None else int(arena.allocated_bytes),
+        "resident_parameter_gradient_arena_logical_bytes": 0 if arena is None else int(arena.logical_bytes),
+        "resident_parameter_gradient_arena_storage_count": 0 if arena is None else int(arena.storage_count),
+        "resident_parameter_gradient_arena_parameter_count": 0 if arena is None else int(arena.parameter_count),
+        "resident_parameter_gradient_arena_persistent": bool(arena is not None and getattr(arena, "persistent", False)),
+        "resident_parameter_gradient_arena_touched_parameter_count": 0 if arena is None else int(getattr(arena, "touched_parameter_count", 0)),
+    }
+
+
+def resident_optimizer_has_gradient(optimizer, parameter: torch.nn.Parameter) -> bool:
+    """True backward participation, with compatibility for native/fake optimizers."""
+    predicate = getattr(optimizer, "has_gradient", None)
+    return bool(predicate(parameter)) if predicate is not None else parameter.grad is not None
+
+
+def wait_for_resident_parameter_gradient_arena_reuse(runtime) -> None:
+    """Fence every new accumulation window, not every microbatch.
+
+    The resident optimizer's D2H event is already synchronous. This extra
+    opt-in fence also covers other streams/diagnostic gradient consumers and
+    finishes weight reloads before prefill or any new fixed-slot zeroing.
+    A failed fence must not begin the next window or overwrite old slots.
+    """
+    arena = getattr(runtime, "resident_gradient_arena", None)
+    if arena is None:
+        return
+    if arena.closed:
+        raise RuntimeError("常驻参数梯度连续区已关闭，不能开始新累积窗口")
+    device = torch.device(runtime.resolved_device)
+    if device.type == "cuda":
+        try:
+            torch.cuda.synchronize(device)
+        except BaseException:
+            arena.quarantine()
+            raise
 
 
 def run_qwen_lora_resident_training_loop(
@@ -658,7 +1603,36 @@ def run_qwen_lora_resident_training_loop(
         profile_enabled: bool = False,
         profile_steps: int | None = 3,
         on_step_complete: Callable[[int, bool], None] | None = None,
+        fixed_step_save_interval_steps: int = 0,
+        fixed_save_interval_windows: int = 0,
+        on_accumulation_window_complete: Callable[[int, int, float], None] | None = None,
+        metrics_phase: dict[str, Any] | None = None,
+        initial_epoch_step: int = 0,
+        initial_dataset_start_global_step: int = 0,
 ) -> QwenLoraResidentTrainingLoopResult:
+    if type(initial_dataset_start_global_step) is not int or initial_dataset_start_global_step < 0:
+        raise ValueError("initial_dataset_start_global_step must be a nonnegative integer")
+    if type(fixed_save_interval_windows) is not int or fixed_save_interval_windows < 0:
+        raise ValueError("fixed_save_interval_windows must be a nonnegative integer")
+    if fixed_save_interval_windows and fixed_step_save_interval_steps:
+        raise ValueError("window-based and legacy microstep-based checkpoint intervals are mutually exclusive")
+    if getattr(runtime, "streaming_cache", None) is not None:
+        from guipilot.training.qwen_streaming_loop import run_streaming_training_loop
+        return run_streaming_training_loop(
+            runtime=runtime, steps=steps, text_pair_cycler=text_pair_cycler,
+            metrics_jsonl_path=metrics_jsonl_path, metrics_run_name=metrics_run_name,
+            metrics_append=metrics_append, metrics_step_offset=metrics_step_offset,
+            metrics_epoch_steps=metrics_epoch_steps, metrics_target_steps=metrics_target_steps,
+            profile_enabled=profile_enabled, profile_steps=profile_steps,
+            on_step_complete=on_step_complete,
+            fixed_step_save_interval_steps=fixed_step_save_interval_steps,
+            fixed_save_interval_windows=fixed_save_interval_windows,
+            on_accumulation_window_complete=on_accumulation_window_complete,
+            metrics_phase=metrics_phase, initial_epoch_step=initial_epoch_step,
+            initial_dataset_start_global_step=initial_dataset_start_global_step,
+        )
+    if initial_dataset_start_global_step != 0:
+        raise ValueError("data-phase coordinates require the streaming training runtime")
     # ------------------ 参数校验与入口配置 ------------------
 
     # steps 是 loop 总目标 step 数，必须为正。
@@ -755,13 +1729,14 @@ def run_qwen_lora_resident_training_loop(
     persistent_full_kv_pool = cast(FullAttentionKVBlockPool, runtime.continuous_kv_pool)
 
     # persistent_linear_cache_pool 同样在 Runtime 构造期完成分配，Step 内只切换和覆盖固定状态槽。
-    persistent_linear_cache_pool = cast(
-        QwenLinearAttentionCachePool,
-        runtime.continuous_linear_cache_pool,
-    )
+    persistent_linear_cache_pool = runtime.continuous_linear_cache_pool
 
     # accumulation_supervised_tokens 是当前梯度窗口的监督 token 总数，窗口起点由 cycler 一次预览得出。
     accumulation_supervised_tokens = 0
+    effective_loss_windows_completed = 0
+
+    # prefix_vjp_window 在同一参数版本的梯度累积窗口内保存 cache cotangent 与增量 replay 链。
+    prefix_vjp_window: QwenPrefixVJPWindow | None = None
 
     # metrics_writer 每个 step 写一条 JSONL，供 GUI/CLI 监控 loss、耗时、cache 和显存状态。
     metrics_writer = TrainingMetricsJsonlWriter(metrics_jsonl_path, append=metrics_append)
@@ -811,6 +1786,18 @@ def run_qwen_lora_resident_training_loop(
                 )
                 if accumulation_supervised_tokens < 0:
                     raise RuntimeError("gradient accumulation supervised token count cannot be negative")
+                prefix_vjp_window = QwenPrefixVJPWindow(
+                    parameter_version=accumulation_cycle_start,
+                )
+                # A reverse replay chain may not cross accumulation windows.
+                # Rebuild the first boundary so its exact token/history inputs
+                # are recorded under the current fixed parameter version.
+                if reusable_prefix_state is not None:
+                    release_qwen_reusable_prefix_state_blocks(
+                        reusable_prefix_state,
+                        full_kv_pool=persistent_full_kv_pool,
+                    )
+                    reusable_prefix_state = None
 
             # apply_resident_optimizer 只在累积窗口最后一步执行 D2H、CPU AdamW 和 H2D reload。
             apply_resident_optimizer = step_index + 1 >= accumulation_cycle_end
@@ -819,11 +1806,10 @@ def run_qwen_lora_resident_training_loop(
             if reset_resident_gradients:
                 actual_accumulation_supervised_tokens = 0
 
-            # 有监督梯度的累积窗口末步会更新参数；该步生成的 KV/linear state 随即失效，无需捕获 safe commit。
-            capture_safe_commit = not (
-                apply_resident_optimizer
-                and accumulation_supervised_tokens > 0
-            )
+            # Prefix-VJP replay chains never cross accumulation windows.  The
+            # final micro-step therefore never captures a state that would be
+            # invalidated/replayed immediately, even for an all-ignore window.
+            capture_safe_commit = not apply_resident_optimizer
 
             # ------------------------------- 获取当前训练 Batch -------------------------------
 
@@ -937,6 +1923,13 @@ def run_qwen_lora_resident_training_loop(
 
                 # cache_invalidated_after_parameter_update 表示参数更新后是否主动丢弃旧 Cache State。
                 "cache_invalidated_after_parameter_update": False,
+
+                # Prefix VJP 使用独立 cache cut-set leaves，并在累积窗口末尾统一反向重算。
+                "prefix_vjp_enabled": False,
+                "prefix_vjp_archived_boundaries": 0,
+                "prefix_vjp_recorded_transitions": 0,
+                "prefix_vjp_cotangent_cpu_bytes": 0,
+                "prefix_vjp_flushed_before_optimizer": False,
             }
             # cache prepare 返回后仍有元数据发布步骤；两者任一失败都必须立即释放 working KV block。
             try:
@@ -999,12 +1992,50 @@ def run_qwen_lora_resident_training_loop(
                 # safe_commit 描述本 step 后可提交到 reusable prefix 的边界。
                 safe_commit = prepared_cache_batch.safe_commit_boundary
 
+                prefix_boundary_leaf: QwenPrefixBoundary | None = None
+                base_boundary_identity: QwenPrefixBoundaryIdentity | None = None
+                if isinstance(cache_params, QwenContinuousCache):
+                    if prefix_vjp_window is None:
+                        raise RuntimeError("prefix VJP window was not initialized")
+
+                    if prepared_cache_batch.prefix_reused:
+                        if reusable_prefix_state is None or reusable_prefix_state.boundary_identity is None:
+                            raise RuntimeError("reused prefix cache is missing its VJP boundary identity")
+                        base_boundary_identity = reusable_prefix_state.boundary_identity
+                    else:
+                        base_boundary_identity = QwenPrefixBoundaryIdentity(
+                            segment_id=continuous_segment_id(batch),
+                            token_count=int(prepared_base_state.context_token_count),
+                            history_count=int(continuous_prefix_history_lengths(batch)[0]),
+                            parameter_version=prefix_vjp_window.parameter_version,
+                        )
+                        prefix_replay_batch = prepared_cache_batch.prefix_replay_batch
+                        if prefix_replay_batch is None:
+                            raise RuntimeError("cache miss is missing its initial prefix replay batch")
+                        prefix_vjp_window.record_transition(
+                            QwenPrefixReplayTransition(
+                                output_identity=base_boundary_identity,
+                                batch=prefix_replay_batch,
+                            )
+                        )
+
+                    # Suffix backward reads independent leaves instead of the
+                    # detached pool views.  The numerical boundary is archived on
+                    # CPU before a later safe commit can recycle its slots.
+                    prefix_boundary_leaf = prefix_vjp_window.leaf_for_cache(
+                        cache_params,
+                        base_boundary_identity,
+                        archive_for_transition=safe_commit is not None,
+                    )
+                    continuous_cache_metrics["prefix_vjp_enabled"] = True
+
                 # prefix 没复用时，需要用 replay 得到的 committed state 生成新的 reusable state。
                 if not prepared_cache_batch.prefix_reused:
                     # reusable_prefix_state 记录当前 batch prefix 的 committed cache。
                     reusable_prefix_state = make_reusable_prefix_state(
                         batch,
                         prepared_base_state,
+                        boundary_identity=base_boundary_identity,
                     )
 
                 # 更新 continuous cache metrics。
@@ -1037,8 +2068,8 @@ def run_qwen_lora_resident_training_loop(
                     }
                 )
                 if not capture_safe_commit:
-                    # 参数更新边界主动跳过 safe commit，避免把正常优化误判成 cache 捕获失败。
-                    continuous_cache_metrics["cache_skipped_reason"] = "parameter_update_boundary"
+                    # 累积窗口边界主动跳过 safe commit，避免把正常失效误判成捕获失败。
+                    continuous_cache_metrics["cache_skipped_reason"] = "accumulation_window_boundary"
             except BaseException:
                 # 先记录已发布 State，避免 Replay State 发布中途失败时重复释放同一张 Committed Block 表。
                 released_committed_state = (
@@ -1136,6 +2167,41 @@ def run_qwen_lora_resident_training_loop(
                     )
 
                 # 执行一次 Qwen 训练 step，阶段指标直接写入当前 Step 的统一 Profiler。
+                def apply_prefix_vjp_before_optimizer() -> None:
+                    if prefix_vjp_window is None:
+                        raise RuntimeError("prefix VJP window was not initialized")
+
+                    def recompute_transition(
+                            transition: QwenPrefixReplayTransition,
+                            base_boundary: QwenPrefixBoundary | None,
+                    ) -> QwenPrefixBoundary:
+                        # Each reverse transition owns a fresh frozen-parameter
+                        # schedule.  The preceding suffix/transition backward
+                        # has completed before this callback is invoked.
+                        manager.reset_execution_state()
+                        return recompute_qwen_prefix_transition(
+                            model=model,
+                            manager=manager,
+                            schedule=schedule,
+                            checkpoint_recompute_layers=checkpoint_recompute_layers,
+                            device=resolved_device,
+                            layer_types=all_layer_types,
+                            transition=transition,
+                            base_boundary=base_boundary,
+                            profiler=step_profile,
+                        )
+
+                    continuous_cache_metrics.update({
+                        "prefix_vjp_archived_boundaries": prefix_vjp_window.boundary_count,
+                        "prefix_vjp_recorded_transitions": prefix_vjp_window.transition_count,
+                        "prefix_vjp_cotangent_cpu_bytes": prefix_vjp_window.cotangents.total_bytes,
+                        "prefix_vjp_flushed_before_optimizer": True,
+                    })
+                    prefix_vjp_window.apply_reverse_vjp(
+                        recompute_transition,
+                        device=resolved_device,
+                    )
+
                 step = qwen_train_step_once(
                     # ------------------------------- 模型与主干驻留调度 -------------------------------
                     model=model,
@@ -1156,7 +2222,21 @@ def run_qwen_lora_resident_training_loop(
                     apply_resident_optimizer=apply_resident_optimizer,
                     gradient_accumulation_scale=accumulation_scale,
                     gradient_accumulation_supervised_tokens=accumulation_supervised_tokens,
+                    prefix_boundary=prefix_boundary_leaf,
+                    prefix_cotangent_accumulator=prefix_vjp_window.cotangents,
+                    before_resident_optimizer_step=(
+                        apply_prefix_vjp_before_optimizer
+                        if apply_resident_optimizer
+                        else None
+                    ),
                 )
+
+                if prefix_vjp_window is not None and not apply_resident_optimizer:
+                    continuous_cache_metrics.update({
+                        "prefix_vjp_archived_boundaries": prefix_vjp_window.boundary_count,
+                        "prefix_vjp_recorded_transitions": prefix_vjp_window.transition_count,
+                        "prefix_vjp_cotangent_cpu_bytes": prefix_vjp_window.cotangents.total_bytes,
+                    })
 
                 # 训练 step 成功后才提交实际消费量；异常重试不会把失败 batch 重复计入窗口。
                 actual_accumulation_supervised_tokens = next_actual_supervised_tokens
@@ -1185,6 +2265,29 @@ def run_qwen_lora_resident_training_loop(
                             # 这会破坏 reusable prefix cache 语义。
                             raise RuntimeError("safe commit result missing boundary metadata")
 
+                        committed_boundary_identity: QwenPrefixBoundaryIdentity | None = None
+                        if base_boundary_identity is not None:
+                            if prefix_vjp_window is None:
+                                raise RuntimeError("prefix VJP window was not initialized")
+                            committed_boundary_identity = QwenPrefixBoundaryIdentity(
+                                segment_id=base_boundary_identity.segment_id,
+                                token_count=int(safe_commit_boundary.total_token_count),
+                                history_count=int(safe_commit_boundary.history_count),
+                                parameter_version=prefix_vjp_window.parameter_version,
+                            )
+                            delta_replay_batch = build_qwen_safe_commit_delta_replay_batch(
+                                batch,
+                                boundary=safe_commit_boundary,
+                                base_identity=base_boundary_identity,
+                            )
+                            prefix_vjp_window.record_transition(
+                                QwenPrefixReplayTransition(
+                                    input_identity=base_boundary_identity,
+                                    output_identity=committed_boundary_identity,
+                                    batch=delta_replay_batch,
+                                )
+                            )
+
                         # 先完整构造下一版 reusable state；失败时 finally 仍会释放全部 working block。
                         next_reusable_prefix_state = make_reusable_prefix_state_at_boundary(
                             batch,
@@ -1192,6 +2295,7 @@ def run_qwen_lora_resident_training_loop(
                             history_count=int(safe_commit_boundary.history_count),
                             sample_index=int(safe_commit_boundary.sample_index),
                             base_reusable_prefix_state=reusable_prefix_state,
+                            boundary_identity=committed_boundary_identity,
                         )
 
                         # state 构造成功后再原子发布引用和保留集合，避免异常路径遗留无人持有的 KV block。
@@ -1305,12 +2409,33 @@ def run_qwen_lora_resident_training_loop(
             # ------------------------------- 写出 Metrics JSONL -------------------------------
             # metric_step 加上外部 offset，便于跨窗口/epoch 汇总。
             metric_step = metrics_step_offset + completed_step
+            window_weight_mass = getattr(step, "gradient_accumulation_weight_mass", None)
+            window_weight_mass = float(accumulation_supervised_tokens if window_weight_mass is None else window_weight_mass)
+            effective_window_closed = bool(apply_resident_optimizer and accumulation_supervised_tokens > 0
+                                           and window_weight_mass > 0)
+            if effective_window_closed:
+                effective_loss_windows_completed += 1
             # metric_payload 是 GUI/日志消费的指标字典。
             metric_payload: dict[str, Any] = {
                 "batch_source": "training_cycler",
-                "trainable_parameter_policy": "lora_qkv_plus_resident_non_backbone",
+                "effective_loss_window_closed": effective_window_closed,
+                "effective_loss_windows_completed": effective_loss_windows_completed,
+                "fixed_save_interval_windows": fixed_save_interval_windows,
+                "checkpoint_interval_unit": ("effective_loss_windows" if fixed_save_interval_windows
+                    else "legacy_microsteps" if fixed_step_save_interval_steps else "disabled"),
+                "periodic_window_checkpoint_due": bool(effective_window_closed and fixed_save_interval_windows
+                    and effective_loss_windows_completed % fixed_save_interval_windows == 0),
+                "trainable_parameter_policy": (
+                    "role_lora_plus_full_vision_partitioned_input"
+                ),
+                "output_head_kind": output_head_training_kind(runtime.model),
+                "input_embedding_initialization_kind": input_embedding_initialization_kind(runtime.model),
                 "frozen_backbone_layers": schedule.num_layers,
-                "resident_bucket_slots": schedule.resident_bucket_slots,
+                "max_resident_layers": schedule.max_resident_layers,
+                "checkpoint_recompute_layers": schedule.checkpoint_recompute_layers,
+                "frozen_parameter_allocated_bytes": sum(
+                    runtime.parameter_transfer_pool.slot_capacities_bytes
+                ),
                 "seq_len": step.seq_len,
                 "batch_size": step.batch_size,
                 "step_seconds": step_seconds,
@@ -1326,7 +2451,13 @@ def run_qwen_lora_resident_training_loop(
                 "gradient_accumulation_position": (step_index - accumulation_cycle_start) + 1,
                 "resident_optimizer_state_tensors": step.resident_optimizer_state_tensors,
                 "resident_optimizer_state_numel": step.resident_optimizer_state_numel,
-                "lora_rank": lora_summary.rank,
+                "lora_rank": int(
+                    getattr(
+                        lora_summary,
+                        "rank",
+                        getattr(getattr(lora_summary, "recipe", None), "attention_rank", 0),
+                    )
+                ),
                 "lora_parameter_count": lora_summary.parameter_count,
                 "trainable_parameter_count": trainability.trainable_params,
                 "trainable_lora_parameter_count": trainability.trainable_lora_params,
@@ -1349,6 +2480,10 @@ def run_qwen_lora_resident_training_loop(
                 ),
                 "loss_skipped": step.loss_skipped,
             }
+            if getattr(step, "gradient_probes", None) is not None:
+                metric_payload["gradient_probes"] = step.gradient_probes
+            if profile_metrics.get("cuda_host_allocator") is not None:
+                metric_payload["cuda_host_allocator"] = profile_metrics["cuda_host_allocator"]
             # 合并 cycler/session 指标。
             metric_payload.update(batch_metrics)
             # 合并 continuous cache 指标。
@@ -1385,6 +2520,8 @@ def run_qwen_lora_resident_training_loop(
 
             try:
                 # schedule 回调先提交 epoch/checkpoint 状态；失败时不得留下声称该 step 已持久化的 metrics 记录。
+                if apply_resident_optimizer and on_accumulation_window_complete is not None:
+                    on_accumulation_window_complete(metric_step, accumulation_supervised_tokens, window_weight_mass)
                 if on_step_complete is not None:
                     # metric_step 是绝对完成步；第二项表示本步结束完整或最终短 accumulation window。
                     on_step_complete(metric_step, bool(apply_resident_optimizer))
@@ -1402,14 +2539,17 @@ def run_qwen_lora_resident_training_loop(
 
             # CLI 演示需要看到训练持续推进；每 step 输出一条紧凑进度日志。
             loss_text = "跳过" if step.loss_skipped else f"{float(step.loss):.6f}"
-            # CLI 与 GUI 共用 Step Profile 采集的进程口径峰值；未启用 Profile 时显示 0。
-            peak_gib = (
-                    float(profile_metrics.get("cuda_process_peak_used_bytes", 0))
-                    / 1024 ** 3
+            # allocator峰值沿用现有训练启动后的累计值；不为显示新增reset。
+            allocator_peak_gib = float(metric_payload["cuda_peak_allocated_bytes"]) / 1024 ** 3
+            # 进程采样仅覆盖该步训练段；未开启或采样失败不等于实际显存为零。
+            process_peak_text = (
+                f"{float(profile_metrics.get('cuda_process_peak_used_bytes', 0)) / 1024 ** 3:.3f} GiB"
+                if int(profile_metrics.get("cuda_process_sample_count", 0)) > 0 else "未采样"
             )
             LOG.info(
                 "训练进度 | 步数：%d | 损失：%s | 总耗时：%.3f 秒 | 训练耗时：%.3f 秒 | "
-                "参数更新：%s | 批量：%d | 序列长度：%d | 峰值显存：%.3f GiB",
+                "参数更新：%s | 批量：%d | 序列长度：%d | PyTorch训练累计峰值：%.3f GiB | "
+                "该步训练段进程采样峰值：%s",
                 metric_step,
                 loss_text,
                 step_seconds,
@@ -1417,7 +2557,8 @@ def run_qwen_lora_resident_training_loop(
                 "是" if step.resident_optimizer_step_applied else "否",
                 step.batch_size,
                 step.seq_len,
-                peak_gib,
+                allocator_peak_gib,
+                process_peak_text,
             )
 
     # ------------------------------- 正常结束后的资源收尾 -------------------------------
@@ -1461,23 +2602,32 @@ def train_qwen_lora_resident_schedule(
         dtype: torch.dtype = torch.bfloat16,
         learning_rate: float = 1e-4,
         qat_routed_experts: bool = False,
-        max_resident_parameter_bytes: int,
         pinned_frozen_parameter_bytes: int = DEFAULT_PINNED_FROZEN_PARAMETER_BYTES,
         epoch_steps: int | None = None,
         initial_completed_epochs: int = 0,
         initial_epoch_step: int = 0,
+        initial_global_step: int | None = None,
+        initial_dataset_start_global_step: int = 0,
+        metrics_phase: dict[str, Any] | None = None,
         metrics_total_target_steps: int | None = None,
         on_epoch_complete: Callable[[int], None] | None = None,
         fixed_step_save_interval_steps: int = 0,
+        fixed_save_interval_windows: int = 0,
         on_fixed_step_complete: Callable[
                                     [int, int, int, CpuMasterParameterStore, CpuMasterParameterStore | None,
                                      CpuMasterParameterStore,
                                      CpuResidentOptimizer], None
                                 ] | None = None,
-        continuous_cache_block_size_tokens: int = 128,
         lora_rank: int = DEFAULT_QWEN36_QKV_LORA_RANK,
+        lora_recipe: LoRARecipe | None = None,
+        native_vision_checkpointing: bool = True,
+        frozen_compute: str = "bf16",
         profile_enabled: bool = False,
         profile_steps: int | None = 3,
+        training_mode: str | None = None,
+        action_representation: str | None = None,
+        reset_optimizer_on_mode_change: bool = False,
+        inherit_optimizer: bool = True,
 ) -> QwenLoraResidentTrainingLoopResult:
     """初始化一次生产 Runtime，并在单个连续 Loop 中完成训练、进度提交和 Checkpoint 回调。
 
@@ -1511,6 +2661,8 @@ def train_qwen_lora_resident_schedule(
     if text_pair_cycler is None:
         # 不允许回退 synthetic 数据。
         raise ValueError("train_qwen_lora_resident_schedule requires a text_pair_cycler")
+    if training_mode is not None and getattr(text_pair_cycler, "training_mode", training_mode) != training_mode:
+        raise ValueError("Training data and model training modes must agree")
 
     # LoRA resident schedule 必须写 metrics。
     if metrics_jsonl_path is None:
@@ -1540,7 +2692,7 @@ def train_qwen_lora_resident_schedule(
         raise ValueError("initial_epoch_step cannot be negative")
 
     # 如果给出 epoch_steps，当前 epoch 位置必须小于 epoch 长度。
-    if epoch_steps is not None and initial_epoch_step >= epoch_steps:
+    if initial_global_step is None and epoch_steps is not None and initial_epoch_step >= epoch_steps:
         # 等于或超过时应折算为 completed_epochs。
         raise ValueError("initial_epoch_step must be smaller than epoch_steps")
 
@@ -1555,11 +2707,10 @@ def train_qwen_lora_resident_schedule(
     if fixed_step_save_interval_steps < 0:
         # 负保存间隔没有语义。
         raise ValueError("fixed_step_save_interval_steps cannot be negative")
-
-    # continuous cache block 大小必须为正。
-    if continuous_cache_block_size_tokens <= 0:
-        # 0 token block 无法分配 KV cache。
-        raise ValueError("continuous_cache_block_size_tokens must be positive")
+    if type(fixed_save_interval_windows) is not int or fixed_save_interval_windows < 0:
+        raise ValueError("fixed_save_interval_windows must be a nonnegative integer")
+    if fixed_save_interval_windows and fixed_step_save_interval_steps:
+        raise ValueError("window-based and legacy microstep-based checkpoint intervals are mutually exclusive")
 
     # profile_steps 限制 debug profile 覆盖的前 N 个 step，None 表示不限步数。
     if profile_steps is not None and profile_steps < 0:
@@ -1602,6 +2753,18 @@ def train_qwen_lora_resident_schedule(
 
     # 加上当前 epoch 内已完成位置。
     metrics_absolute_step_offset += initial_epoch_step
+    progress = None
+    if type(initial_dataset_start_global_step) is not int or initial_dataset_start_global_step < 0:
+        raise ValueError("initial_dataset_start_global_step must be a nonnegative integer")
+    if initial_global_step is None and initial_dataset_start_global_step:
+        raise ValueError("data-phase coordinates require an explicit initial_global_step")
+    if initial_global_step is not None:
+        progress = SampleProgress(text_pair_cycler.sample_fingerprint, text_pair_cycler.sample_cursor,
+                                  text_pair_cycler.epoch_sample_count, initial_global_step, initial_epoch_step,
+                                  dataset_start_global_step=initial_dataset_start_global_step)
+        if progress.completed_epochs != initial_completed_epochs:
+            raise ValueError("initial sample cursor and completed epochs disagree")
+        metrics_absolute_step_offset = progress.global_step
 
     # metrics_target_steps 是 GUI 总目标步数。
     metrics_target_steps = (
@@ -1619,6 +2782,9 @@ def train_qwen_lora_resident_schedule(
     # current_run_completed_steps 是当前进程从启动或 resume 位置开始实际完成的训练 step 数。
     # 它同时用于校验回调顺序、计算固定保存边界和确认连续 loop 是否完整报告全部 step。
     current_run_completed_steps = 0
+    current_run_effective_loss_windows = 0
+    pending_window_event: tuple[int, int, float] | None = None
+    pending_window_checkpoint_step: int | None = None
 
     # ------------------------------- 构建唯一生产 Training Runtime -------------------------------
 
@@ -1628,6 +2794,10 @@ def train_qwen_lora_resident_schedule(
 
         # model_path 指向原生 Qwen 模型目录或经过校验的项目训练产物目录。
         model_path=model_path,
+        training_mode=training_mode,
+        **({"action_representation":action_representation} if action_representation is not None else {}),
+        reset_optimizer_on_mode_change=reset_optimizer_on_mode_change,
+        inherit_optimizer=inherit_optimizer,
 
         # device 是模型计算、参数 Bucket 和 Continuous KV Pool 所在设备。
         device=device,
@@ -1643,43 +2813,49 @@ def train_qwen_lora_resident_schedule(
         # learning_rate 是 Resident CPU AdamW 更新全部可训练参数时使用的学习率。
         learning_rate=learning_rate,
 
-        # lora_rank 决定 Qwen Q/K/V 投影中 LoRA Adapter 的低秩维度。
+        # lora_rank 是 attention role 的兼容值；其余角色由完整 recipe 决定。
         lora_rank=lora_rank,
+        lora_recipe=lora_recipe,
+        native_vision_checkpointing=native_vision_checkpointing,
+        frozen_compute=frozen_compute,
 
         # qat_routed_experts 控制 Routed Expert 参数加载后是否执行量化感知处理。
         qat_routed_experts=qat_routed_experts,
 
         # ------------------------------- 参数驻留与主机内存 -------------------------------
 
-        # max_resident_parameter_bytes 限制冻结主干参数在 GPU 固定 Slot Ring 中的总容量。
-        max_resident_parameter_bytes=max_resident_parameter_bytes,
 
         # pinned_frozen_parameter_bytes 限制冻结主干 CPU Store 可转换为锁页内存的容量。
         pinned_frozen_parameter_bytes=pinned_frozen_parameter_bytes,
 
-        # ------------------------------- Continuous KV Pool 容量 -------------------------------
-
-        # continuous_cache_block_size_tokens 是 Full-Attention KV Block 的 Token 粒度。
-        continuous_cache_block_size_tokens=continuous_cache_block_size_tokens,
-
-        # max_context_tokens 预留最长 Committed Prefix 所需的 KV Block 容量。
+        # The sole sequence limit includes history, current image and targets.
         max_context_tokens=int(text_pair_cycler.max_context_tokens),
-
-        # max_continuous_suffix_tokens 预留数据集中单行最大私有 Suffix 宽度。
-        max_continuous_suffix_tokens=int(text_pair_cycler.max_continuous_suffix_tokens),
-
-        # max_batch_size 让 KV Pool 同时覆盖真实分段计划中的最大 Batch 行数。
-        max_batch_size=int(text_pair_cycler.max_batch_size),
     )
 
     # ------------------------------- 定义逐 Step 进度提交回调 -------------------------------
+
+    def handle_accumulation_window_complete(absolute_step: int, supervised_tokens: int, weight_mass: float) -> None:
+        nonlocal current_run_effective_loss_windows, pending_window_event, pending_window_checkpoint_step
+        expected = metrics_absolute_step_offset + current_run_completed_steps + 1
+        if absolute_step != expected or pending_window_event is not None:
+            raise RuntimeError("accumulation-window event is duplicated or out of step order")
+        if (type(supervised_tokens) is not int or supervised_tokens < 0
+                or not math.isfinite(weight_mass) or weight_mass < 0
+                or (supervised_tokens == 0) != (weight_mass == 0)):
+            raise RuntimeError("accumulation-window event has invalid supervised token/weight mass")
+        pending_window_event = (absolute_step, supervised_tokens, weight_mass)
+        if supervised_tokens > 0 and weight_mass > 0:
+            current_run_effective_loss_windows += 1
+            if current_run_effective_loss_windows % fixed_save_interval_windows == 0:
+                pending_window_checkpoint_step = absolute_step
 
     def handle_schedule_step_complete(
             absolute_completed_step: int,
             accumulation_window_complete: bool,
     ) -> None:
         # 回调需要更新外层 epoch/checkpoint 状态。
-        nonlocal current_completed_epochs, current_epoch_step, current_run_completed_steps
+        nonlocal current_completed_epochs, current_epoch_step, current_run_completed_steps, progress
+        nonlocal pending_window_event, pending_window_checkpoint_step
 
         # --------------------------- 校验并提交绝对 Step 顺序 ---------------------------
 
@@ -1691,6 +2867,11 @@ def train_qwen_lora_resident_schedule(
                 "training step callback is out of order: "
                 f"expected={expected_step} actual={absolute_completed_step}"
             )
+        if fixed_save_interval_windows and on_fixed_step_complete is not None:
+            if accumulation_window_complete != (pending_window_event is not None):
+                raise RuntimeError("closed-window progress requires its explicit token/weight event before saving")
+            if pending_window_event is not None and pending_window_event[0] != absolute_completed_step:
+                raise RuntimeError("accumulation-window event does not match this step")
 
         # 先提交本次调用内完成步数，后续固定保存间隔以 resume 起点为基准。
         current_run_completed_steps += 1
@@ -1700,7 +2881,14 @@ def train_qwen_lora_resident_schedule(
         # reached_epoch_boundary 标记当前 step 是否恰好结束一个 epoch。
         reached_epoch_boundary = False
 
-        if epoch_steps is not None:
+        if progress is not None:
+            previous_epoch = progress.completed_epochs
+            progress = progress.advance(text_pair_cycler.sample_cursor)
+            if progress.global_step != absolute_completed_step:
+                raise RuntimeError("sample cursor and global microstep callback disagree")
+            current_completed_epochs, current_epoch_step = progress.completed_epochs, progress.current_epoch_step
+            reached_epoch_boundary = progress.completed_epochs > previous_epoch
+        elif epoch_steps is not None:
             # 每完成一个训练 step，当前 epoch 位置前进 1。
             current_epoch_step += 1
 
@@ -1716,7 +2904,7 @@ def train_qwen_lora_resident_schedule(
         reached_fixed_save_boundary = (
                 fixed_step_save_interval_steps > 0
                 and current_run_completed_steps % fixed_step_save_interval_steps == 0
-        )
+        ) or pending_window_checkpoint_step == absolute_completed_step
         # 训练终点也必须在 metrics 写入前保存，防止最终保存失败后 JSONL 进度领先于可恢复状态。
         reached_current_run_end = current_run_completed_steps == total_steps
 
@@ -1735,6 +2923,8 @@ def train_qwen_lora_resident_schedule(
                 schedule_runtime.resident_parameter_store,
                 schedule_runtime.resident_optimizer,
             )
+        pending_window_event = None
+        pending_window_checkpoint_step = None
 
         # --------------------------- 通知 Epoch 完成事件 ---------------------------
 
@@ -1789,9 +2979,6 @@ def train_qwen_lora_resident_schedule(
 
             # --------------------------- Continuous KV Cache ---------------------------
 
-            # continuous_cache_block_size_tokens 决定 KV Pool 的固定 Token Block 粒度。
-            continuous_cache_block_size_tokens=continuous_cache_block_size_tokens,
-
             # --------------------------- Profile 与逐 Step 回调 ---------------------------
 
             # profile_enabled 控制是否记录训练阶段耗时明细。
@@ -1802,6 +2989,15 @@ def train_qwen_lora_resident_schedule(
 
             # on_step_complete 推进 Epoch 坐标并触发固定间隔 Checkpoint；无需通知时为 None。
             on_step_complete=step_callback,
+            fixed_step_save_interval_steps=(
+                fixed_step_save_interval_steps if on_fixed_step_complete is not None else 0
+            ),
+            fixed_save_interval_windows=(fixed_save_interval_windows if on_fixed_step_complete is not None else 0),
+            on_accumulation_window_complete=(handle_accumulation_window_complete
+                if fixed_save_interval_windows and on_fixed_step_complete is not None else None),
+            metrics_phase=(metrics_phase if progress is None else (metrics_phase or {})),
+            initial_epoch_step=initial_epoch_step,
+            initial_dataset_start_global_step=initial_dataset_start_global_step,
         )
 
         # --------------------------- 校验逐 Step 回调完整性 ---------------------------
@@ -2211,6 +3407,10 @@ def load_frozen_backbone_store_from_source(
 
     # model_parameter_names 用于识别本地模型没有实例化、但完整导出仍必须保留的原生冻结权重。
     model_parameter_names = {name for name, _parameter in training_model.named_parameters()}
+    position_migration = prepare_history_position_migration(resolved_model_path)
+    removed_model_names = set(() if position_migration is None else position_migration.removed_model_names)
+    if removed_model_names & model_parameter_names:
+        raise ValueError('history position migration requires a model without the retired frame-index table')
 
     # 冻结主干只包含 base decoder layer 参数；LoRA 虽然在 layer 路径下，但属于 resident 训练参数。
     # entry.layer_index 来自 safetensors 参数名解析，非 None 表示该参数属于 language_model.layers.N。
@@ -2233,6 +3433,7 @@ def load_frozen_backbone_store_from_source(
         if (
                 entry.layer_index is None
                 and not is_lora_parameter_name(entry.name)
+                and entry.name not in removed_model_names
                 and DEFAULT_QWEN_WEIGHT_NAME_MAPPING.model_parameter_name(entry.name) not in model_parameter_names
                 and entry.name not in model_parameter_names
         )
@@ -2245,6 +3446,7 @@ def load_frozen_backbone_store_from_source(
         names=backbone_entry_names,
         dtype=dtype,
         model_name_prefix="qwen.",
+        bucket_by_layer=True,
     )
 
     # 未实例化的冻结权重使用独立连续 store，避免与最后一个 decoder layer 混入同一 H2D bucket。
@@ -2254,6 +3456,7 @@ def load_frozen_backbone_store_from_source(
             names=passthrough_entry_names,
             dtype=dtype,
             model_name_prefix="qwen.",
+            preserve_source_dtype=True,
         )
         if passthrough_entry_names
         else None
@@ -2301,173 +3504,27 @@ def load_frozen_backbone_store_from_source(
     )
 
 
-def derive_schedule_from_resident_parameter_budget(
+def derive_layer_resident_schedule(
         requested_schedule: TrainingScheduleConfig,
         backbone_store: CpuMasterParameterStore,
-        *,
-        max_resident_parameter_bytes: int,
 ) -> TrainingScheduleConfig:
-    """根据冻结主干真实 bucket 布局，把字节预算解析为最终 resident 调度。"""
+    """Validate the per-layer layout and resolve the single R control.
 
-    # ------------------------------- 统计冻结主干 Bucket 规模 -------------------------------
-
-    # 本函数只解析训练过程中滚动进入 GPU 的冻结 decoder 主干。
-    # LoRA、embedding、lm_head 和 GUI 模块由 resident optimizer 管理，不占用这里计算的 bucket slot。
-
-    # backbone_bucket_sizes_bytes 只统计冻结主干 bucket；resident 训练参数走独立常驻路径。
-    backbone_bucket_sizes_bytes = [
-        # bucket storage 使用 uint8，numel 直接等于该 bucket 的字节数。
-        backbone_store.bucket_storage(bucket.index).numel()
-        for bucket in backbone_store.bucket_layout.buckets
-        # 只有带 decoder layer 的 bucket 才会占用冻结主干 GPU slot。
-        if bucket.layer_indices
-    ]
-
-    # 没有主干 bucket 表示传入的 store 不包含任何可滚动执行的 decoder layer 参数。
-    if not backbone_bucket_sizes_bytes:
-        # 此时无法推导 slot 容量或 checkpoint 重算窗口，必须在 runtime 初始化阶段直接失败。
-        raise RuntimeError("Cannot derive training schedule: master store has no backbone parameter buckets")
-
-    # largest_bucket_bytes 是统一 GPU slot/staging slot 至少需要容纳的最大单 bucket 字节数。
-    # 所有 slot 使用统一容量，因此必须以最大 bucket 为基准，较小 bucket 会占用同样一个 slot 编号。
-    largest_bucket_bytes = max(backbone_bucket_sizes_bytes)
-
-    # largest_layer_bytes 是参数量最大的单个 decoder layer 的冻结参数总字节数。
-    # 该值按 layer 内真实 tensor view 累加，用于校验至少一个 layer 的物理参数体积。
-    largest_layer_bytes = max_backbone_layer_window_bytes(backbone_store, layer_count=1)
-
-    # ------------------------------- 校验常驻字节预算下限 -------------------------------
-
-    # 生产路径必须显式指定冻结主干最大常驻参数容量，不再允许 0/None 自动推导。
-    if max_resident_parameter_bytes <= 0:
-        # 非正预算无法映射成任何可执行的 GPU resident slot。
-        raise ValueError("max_resident_parameter_bytes must be positive")
-
-    # minimum_resident_window_bytes 同时覆盖“单个最大 bucket”和“单层真实参数体积”两个物理下限。
-    # 前者保证任意 bucket 能进入一个 slot，后者保证预算总字节数不小于最大 decoder layer。
-    minimum_resident_window_bytes = max(largest_bucket_bytes, largest_layer_bytes)
-
-    # 用户设置的最大常驻容量低于任一物理下限时，当前层无法形成有效 resident 执行窗口。
-    if max_resident_parameter_bytes < minimum_resident_window_bytes:
-        # 错误同时输出配置值和最低需求，便于直接调整 --max-resident-parameter-gb。
-        raise RuntimeError(
-            "max resident parameter budget is smaller than one resident parameter window: "
-            f"budget={max_resident_parameter_bytes} required={minimum_resident_window_bytes}"
-        )
-
-    # ------------------------------- 将字节预算换算为 Bucket Slot -------------------------------
-
-    # 用最大 bucket 做保守换算，保证任意 resident slot 组合不超过用户预算。
-    # 向下整除会舍弃不足一个最大 bucket 的尾部预算，避免实际 bucket 组合越过配置上限。
-    resident_bucket_slots = max(1, max_resident_parameter_bytes // largest_bucket_bytes)
-
-    # largest_layer_bucket_count 是任意单个 decoder layer 最多跨越的独立 bucket 数。
-    # 一个 layer 只有在其全部 bucket 都已进入 GPU slot 后才能执行该层 forward/backward。
-    largest_layer_bucket_count = max_backbone_layer_bucket_count(backbone_store)
-
-    # ------------------------------- 约束 Checkpoint 重算跨度 -------------------------------
-
-    # 当前 resident slot 数能够完整覆盖的最大重算层数。
-    # 使用最分散单层的 bucket 数做保守整除，避免 checkpoint 窗口要求同时驻留超过 slot 容量的参数。
-    max_checkpoint_layers_by_slots = max(1, resident_bucket_slots // largest_layer_bucket_count)
-
-    # 最终 checkpoint 层数不超过用户配置，也不超过 slot 能力。
-    # 外层 max(1, ...) 保证生产调度至少以一层为重算和释放单位。
-    resolved_checkpoint_recompute_layers = max(
-        1,
-        min(requested_schedule.checkpoint_recompute_layers, max_checkpoint_layers_by_slots),
-    )
-
-    # ------------------------------- 构造最终生产 Schedule -------------------------------
-
-    # 返回新的 schedule，保留 layer_types 和梯度累积配置。
-    # 只覆盖由真实 GPU 字节预算解析出的 resident_bucket_slots 和 checkpoint_recompute_layers。
-    return TrainingScheduleConfig(
-        # num_layers 保持模型原始 decoder 层数。
-        num_layers=requested_schedule.num_layers,
-        # resident_bucket_slots 是冻结主干 GPU 参数池最终分配的 slot 数。
-        resident_bucket_slots=int(resident_bucket_slots),
-        # checkpoint_recompute_layers 是预算约束后的连续重算层宽度。
-        checkpoint_recompute_layers=resolved_checkpoint_recompute_layers,
-        # gradient_accumulation_steps 与参数常驻预算无关，原样保留。
-        gradient_accumulation_steps=requested_schedule.gradient_accumulation_steps,
-        # layer_types 保留各 decoder layer 的 full/linear attention 执行类型。
-        layer_types=requested_schedule.layer_types,
+    No byte budget shrinks checkpoint width behind the user's back. If R is
+    larger than the model, only the useful model layers are allocated.
+    """
+    requested_schedule.validate()
+    effective_r = min(requested_schedule.max_resident_layers, requested_schedule.num_layers)
+    layout = plan_layer_residency(backbone_store, max_resident_layers=effective_r)
+    if len(layout.layer_to_bucket) != requested_schedule.num_layers:
+        raise ValueError("frozen parameter layout does not cover every decoder layer")
+    return replace(
+        requested_schedule,
+        max_resident_layers=effective_r,
+        resident_bucket_slots=effective_r,
     )
 
 
-def max_backbone_layer_window_bytes(
-        backbone_store: CpuMasterParameterStore,
-        *,
-        layer_count: int,
-) -> int:
-    # layer_count 是连续 layer window 宽度，当前生产执行为 1 层。
-    # 该函数用于估算“当前正在计算的连续若干层”最少需要同时驻留多少冻结参数。
-    if layer_count <= 0:
-        # 0 或负数窗口没有可执行含义，预算推导必须直接失败。
-        raise ValueError("layer_count must be positive")
-
-    # bytes_by_layer 汇总每层所有参数 bucket view 的字节数。
-    # 注意这里按参数 tensor view 统计，而不是按底层 bucket storage 统计；
-    # 目的是得到某个 layer 自身真实参数量，避免一个 bucket 跨层时把其它层也算进当前层。
-    bytes_by_layer: dict[int, int] = {}
-    for name in backbone_store.names:
-        # spec 保存参数的形状、dtype、numel 和从参数名解析出的 decoder layer 编号。
-        spec = backbone_store.spec(name)
-
-        if spec.layer_index is None:
-            # 非 layer 参数不属于冻结主干执行窗口，例如 embedding/lm_head/视觉模块。
-            continue
-
-        # tensor 是 CPU master store 中该参数的 typed view，可能指向连续 bucket storage 的一段。
-        tensor = backbone_store.tensor(name)
-
-        # layer_index 是该参数所属的 decoder layer 编号。
-        layer_index = int(spec.layer_index)
-
-        # tensor.numel() * tensor.element_size() 是该参数在当前 CPU store dtype 下的字节数。
-        # 同层多个参数累加，得到该层全部冻结参数体积。
-        bytes_by_layer[layer_index] = bytes_by_layer.get(layer_index, 0) + tensor.numel() * tensor.element_size()
-
-    # 没有层参数无法推导 resident 预算。
-    if not bytes_by_layer:
-        raise RuntimeError("Cannot derive resident parameter window bytes without backbone parameters")
-
-    # 遍历连续 layer window，取最大字节数作为安全上界。
-    # max_layer 是出现过的最大 decoder layer 编号；缺失层按 0 字节处理，避免测试小模型或稀疏 store 崩溃。
-    max_layer = max(bytes_by_layer)
-
-    # max_window_bytes 记录所有连续窗口中的最大参数体积。
-    max_window_bytes = 0
-    for start in range(0, max_layer + 1, layer_count):
-        # 当前窗口覆盖 [start, start + layer_count) 的连续 layer。
-        window_bytes = sum(bytes_by_layer.get(layer_index, 0)
-                           for layer_index in range(start, start + layer_count))
-
-        # resident 预算必须覆盖最胖的 layer/window，否则执行到该窗口时会缺少 GPU slot。
-        max_window_bytes = max(max_window_bytes, window_bytes)
-
-    # 返回冻结主干当前执行窗口的最坏字节数，供 resident bucket slot 推导使用。
-    return max_window_bytes
-
-
-def max_backbone_layer_bucket_count(backbone_store: CpuMasterParameterStore) -> int:
-    # buckets_by_layer 统计每层被拆成多少个连续参数 bucket。
-    buckets_by_layer: dict[int, int] = {}
-
-    # 每个连续 bucket 可能包含一个或多个 decoder layer 的参数 view。
-    for bucket in backbone_store.bucket_layout.buckets:
-        # bucket.layer_indices 已去重；同一 bucket 对每个覆盖层各计一个所需 slot。
-        for layer_index in bucket.layer_indices:
-            # 累加该层跨越的独立 bucket 数量。
-            buckets_by_layer[int(layer_index)] = buckets_by_layer.get(int(layer_index), 0) + 1
-
-    # 没有 bucket 说明 store 不是冻结主干 store。
-    if not buckets_by_layer:
-        raise RuntimeError("Cannot derive resident checkpoint span without backbone buckets")
-
-    # 返回最分散的单层 bucket 数，checkpoint 重算至少需要同时容纳这些 bucket。
-    return max(buckets_by_layer.values())
 
 
 def resolve_pinned_host_parameter_budget(
@@ -2475,23 +3532,26 @@ def resolve_pinned_host_parameter_budget(
         *,
         pinned_frozen_parameter_bytes: int,
 ) -> int:
-    """根据 CLI 配置和冻结主干真实体积，返回参数 bucket pinning 字节预算。"""
-
-    # loaded_backbone_bytes 是当前冻结主干 CPU bucket store 的总字节数。
-    loaded_backbone_bytes = sum(
-        backbone_store.tensor(name).numel() * backbone_store.tensor(name).element_size()
-        for name in backbone_store.names
-    )
+    """按可见完整 CPU bucket 存储容量限制预算，包含参数间对齐字节。"""
 
     # 用户配置的 pinned 冻结参数预算不能为负；0 表示不 pin 冻结主干参数。
     if pinned_frozen_parameter_bytes < 0:
         raise ValueError("pinned_frozen_parameter_bytes cannot be negative")
 
-    # pinned_backbone_budget_bytes 严格采用 CLI 预算，并且最多覆盖真实冻结参数体积。
+    # 与 plan_pinning_by_budget 使用同一整 bucket 成本口径。Subset 中多个
+    # 参数可共享一个底层 bucket；只计可见 bucket 一次，但不能只计参数 payload。
+    # 这是现有 CPU uint8 storage 容量，不是 CUDA host allocator 的二次幂取整。
+    loaded_backbone_bytes = sum(
+        backbone_store.bucket_storage(index).numel()
+        for index in backbone_store.visible_bucket_indices()
+    )
+
+    # pinned_backbone_budget_bytes 不得超过用户预算，也不超过可见 bucket 总容量。
     pinned_backbone_budget_bytes = min(loaded_backbone_bytes, int(pinned_frozen_parameter_bytes))
 
     LOG.info(
-        "冻结参数锁页预算 | 配置：%.3f GiB | 实际：%.3f GiB",
+        "冻结参数锁页预算 | 配置：%.3f GiB | 实际：%.3f GiB | "
+        "口径：可见CPU Bucket存储容量（含对齐，不含锁页分配器取整）",
         pinned_frozen_parameter_bytes / 1024 ** 3,
         pinned_backbone_budget_bytes / 1024 ** 3,
     )
@@ -2512,8 +3572,25 @@ def apply_pinned_host_parameter_plan(
     resolved_pinned_budget_bytes = int(pinned_backbone_budget_bytes)
 
     if resolved_pinned_budget_bytes <= 0:
-        # 0 预算表示冻结参数全部保持 pageable，但 transfer staging 仍由独立预算保证。
-        LOG.info("冻结参数锁页结果 | 已锁页：0.000 GiB（0 个张量）| 未锁页：0.000 GiB（0 个张量）")
+        # 0 预算不申请或解除锁页；已有 pinned 参数也必须如实报告。
+        # 逐参数统计实际 payload，而不是新增预算或可能含 padding 的 bucket 容量。
+        pinned_bytes = skipped_bytes = pinned_count = skipped_count = 0
+        for name in backbone_store.names:
+            tensor = backbone_store.tensor(name)
+            payload_bytes = tensor.numel() * tensor.element_size()
+            if tensor.is_pinned():
+                pinned_bytes += payload_bytes
+                pinned_count += 1
+            else:
+                skipped_bytes += payload_bytes
+                skipped_count += 1
+        LOG.info(
+            "冻结参数锁页结果 | 已锁页：%.3f GiB（%d 个张量）| 未锁页：%.3f GiB（%d 个张量）",
+            pinned_bytes / 1024 ** 3,
+            pinned_count,
+            skipped_bytes / 1024 ** 3,
+            skipped_count,
+        )
         return
 
     # pinned 优先级按 layer 顺序推进，匹配前向/反向执行顺序。
@@ -2541,6 +3618,52 @@ def apply_pinned_host_parameter_plan(
     )
 
 
+def register_frozen_host_parameter_plan(
+        backbone_store: CpuMasterParameterStore, *, resolved_schedule: TrainingScheduleConfig,
+        pinned_backbone_budget_bytes: int, device: torch.device,
+):
+    """Runtime-only in-place registration; never silently copies on failure."""
+    if pinned_backbone_budget_bytes <= 0:
+        # Compatibility utility's zero path is read-only and reports existing
+        # state. It does NOT allocate a pinned replacement or register pages.
+        apply_pinned_host_parameter_plan(backbone_store, resolved_schedule=resolved_schedule,
+                                        pinned_backbone_budget_bytes=0)
+        return None
+    from guipilot.training.host_registration import FrozenHostRegistrationOwner
+    plan = backbone_store.plan_pinning_by_budget(
+        int(pinned_backbone_budget_bytes),
+        preferred_layer_indices=tuple(range(int(resolved_schedule.num_layers))),
+    )
+    try:
+        owner = FrozenHostRegistrationOwner.from_store(backbone_store, plan=plan, device=device)
+    except Exception as error:
+        raise RuntimeError(
+            "Failed to register existing frozen CPU parameter storage in place; "
+            "no copying pin_memory fallback was used. Reduce --pinned-frozen-parameter-gb "
+            "or inspect CUDA registration support/lifetime diagnostics."
+        ) from error
+    pinned_bytes = sum(backbone_store.tensor(name).numel()*backbone_store.tensor(name).element_size()
+                       for name in backbone_store.names if backbone_store.tensor(name).is_pinned())
+    LOG.info(
+        "冻结CPU权重锁页 | 方式：原地注册（不复制）| 已锁页数据：%.3f GiB | 本次注册：%.3f GiB | 页覆盖：%.3f GiB | 注册块：%d",
+        pinned_bytes/1024**3, 0 if owner is None else owner.registered_payload_bytes/1024**3,
+        0 if owner is None else owner.page_covered_bytes/1024**3, 0 if owner is None else owner.region_count,
+    )
+    return owner
+
+
+def frozen_host_registration_metrics(runtime) -> dict[str, int | bool | str]:
+    owner = getattr(runtime, "frozen_host_registration_owner", None)
+    return {
+        "frozen_host_pinning_strategy": "in_place_host_register",
+        "frozen_host_registered_payload_bytes": 0 if owner is None else int(owner.registered_payload_bytes),
+        "frozen_host_registered_page_bytes": 0 if owner is None else int(owner.page_covered_bytes),
+        "frozen_host_registered_bucket_count": 0 if owner is None else int(owner.region_count),
+        "frozen_host_registration_quarantined": bool(owner is not None and owner.quarantined),
+        "frozen_host_registration_accounting": "external_registered_pages_not_in_torch_host_allocator",
+    }
+
+
 def build_shared_parameter_transfer_pool(
         training_model: torch.nn.Module,
         backbone_store: CpuMasterParameterStore,
@@ -2548,36 +3671,24 @@ def build_shared_parameter_transfer_pool(
         resolved_schedule: TrainingScheduleConfig,
         target_device: torch.device,
 ) -> LayerParameterTransferPool:
-    """按最终 resident slot 数构造固定 GPU 参数 slot ring 和 1:1 CPU staging ring。"""
+    """Allocate R independent layer-sized regions, never R uniform max buckets.
 
-    # largest_bucket_bytes 表示单个参数 bucket GPU slot/staging slot 必须容纳的最大字节数。
-    largest_bucket_bytes = max_parameter_bucket_bytes(backbone_store)
-
-    # 参数 store 必须包含主干层参数。
-    if largest_bucket_bytes <= 0:
-        # 没有层参数无法分配 transfer pool。
-        raise RuntimeError("Cannot build parameter transfer pool: parameter store has no backbone layer tensors")
-
-    # resident_bucket_slot_count 是冻结主干参数在 GPU 上允许同时常驻的最大 bucket slot 数。
-    resident_bucket_slot_count = estimate_resident_parameter_bucket_slots(resolved_schedule)
-
-    # 构造共享传输池，GPU resident slot 与 CPU H2D staging slot 统一使用同一 slot 数量。
+    Each checkpoint group assigns its largest layer to home 0, next to home 1,
+    etc. A home's capacity is the maximum real footprint assigned to it. Busy
+    homes defer prefetch rather than borrowing another layer's space.
+    """
+    layout = plan_layer_residency(
+        backbone_store, max_resident_layers=resolved_schedule.max_resident_layers,
+    )
     return LayerParameterTransferPool(
         training_model,
-        bucket_slot_count=resident_bucket_slot_count,
-        max_bucket_bytes=largest_bucket_bytes,
+        bucket_slot_count=len(layout.slot_capacities_bytes),
+        slot_capacities_bytes=layout.slot_capacities_bytes,
+        bucket_home_slots=layout.bucket_home_slots,
         device=target_device,
     )
 
 
-def max_parameter_bucket_bytes(backbone_store: CpuMasterParameterStore) -> int:
-    # 生产路径必须使用连续 bucket store，H2D slot 容量以 bucket storage 为单位。
-    if not backbone_store.bucket_storages:
-        # 没有 bucket storage 说明参数没有完成 Megatron 式连续分桶，不能继续训练。
-        raise RuntimeError("parameter transfer pool requires bucketed CPU parameter storage")
-
-    # bucket storage 是 uint8 flat storage，numel 即该 bucket 字节数。
-    return max((storage.numel() for storage in backbone_store.bucket_storages), default=0)
 
 
 class _CheckpointedQwenSegment:
@@ -2688,6 +3799,237 @@ class _CheckpointedQwenSegment:
             return output
 
 
+def _qwen_prefix_state_names_for_layers(
+        layer_types: Sequence[str],
+        layer_indices: Sequence[int],
+) -> tuple[str, ...]:
+    names: list[str] = []
+    for layer_index in layer_indices:
+        layer_type = str(layer_types[int(layer_index)])
+        if layer_type == "full_attention":
+            names.extend((
+                _qwen_prefix_cache_tensor_name(layer_index, "full_key"),
+                _qwen_prefix_cache_tensor_name(layer_index, "full_value"),
+            ))
+        elif layer_type == "linear_attention":
+            names.extend((
+                _qwen_prefix_cache_tensor_name(layer_index, "linear_conv"),
+                _qwen_prefix_cache_tensor_name(layer_index, "linear_recurrent"),
+            ))
+        else:
+            raise ValueError(f"unsupported Qwen layer type {layer_type!r}")
+    return tuple(names)
+
+
+class _CheckpointedQwenPrefixTransitionSegment:
+    def __init__(
+            self,
+            manager: ParameterBucketResidentManager,
+            text_model: GuiPilotQwen3_5MoeTextModel,
+            segment: LayerWindow,
+            attention_mask: torch.Tensor,
+            text_position_ids: torch.Tensor | None,
+            position_embeddings: tuple[torch.Tensor, torch.Tensor],
+            *,
+            layer_types: tuple[str, ...],
+            output_identity: QwenPrefixBoundaryIdentity,
+            base_boundary: QwenPrefixBoundary | None,
+            next_backward_layer_indices: tuple[int, ...],
+            attention_masks_by_layer_type: dict[str, torch.Tensor | None],
+            profiler: _TrainStepProfiler | None,
+    ) -> None:
+        self.manager = manager
+        self.text_model = text_model
+        self.segment = segment
+        self.attention_mask = attention_mask
+        self.text_position_ids = text_position_ids
+        self.position_embeddings = position_embeddings
+        self.layer_types = layer_types
+        self.output_identity = output_identity
+        self.base_boundary = base_boundary
+        self.next_backward_layer_indices = next_backward_layer_indices
+        self.attention_masks_by_layer_type = attention_masks_by_layer_type
+        self.profiler = profiler
+        self.state_names = _qwen_prefix_state_names_for_layers(
+            layer_types,
+            segment.layer_indices,
+        )
+
+    def __call__(
+            self,
+            hidden_states: torch.Tensor,
+            *base_state_tensors: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
+        if self.base_boundary is None:
+            if base_state_tensors:
+                raise ValueError("initial prefix transition cannot receive base cache tensors")
+            local_base = None
+        else:
+            if len(base_state_tensors) != len(self.state_names):
+                raise ValueError("prefix transition checkpoint received the wrong cache tensor count")
+            base_mapping = self.base_boundary.tensor_mapping()
+            base_mapping.update(zip(self.state_names, base_state_tensors, strict=True))
+            local_base = QwenPrefixBoundary.from_mapping(
+                self.base_boundary.identity,
+                base_mapping,
+            )
+
+        cache = _QwenDifferentiableTransitionCache(
+            layer_types=self.layer_types,
+            output_identity=self.output_identity,
+            base_boundary=local_base,
+        )
+        is_recompute = torch.is_grad_enabled()
+        parameter_runtime = (
+            self.manager.parameter_execution(
+                self.segment.layer_indices,
+                retain_for_backward=True,
+                prefetch_layer_indices=self.next_backward_layer_indices,
+            )
+            if is_recompute
+            else self.manager.current_execution()
+        )
+        if is_recompute:
+            with profile_stage(
+                    self.profiler,
+                    "train_step.prefix_vjp.layers.grad.materialize",
+            ):
+                parameter_runtime.__enter__()
+        try:
+            with profile_stage(
+                    self.profiler,
+                    f"train_step.prefix_vjp.layers.{'grad' if is_recompute else 'nograd'}.compute",
+            ):
+                output = run_qwen_window_layers(
+                    self.text_model,
+                    hidden_states,
+                    window=self.segment,
+                    attention_mask=self.attention_mask,
+                    text_position_ids=self.text_position_ids,
+                    position_embeddings=self.position_embeddings,
+                    cache_params=cache,
+                    attention_masks_by_layer_type=self.attention_masks_by_layer_type,
+                )
+                state_tensors = tuple(
+                    tensor for _name, tensor in cache.output_tensors_for_layers(
+                        self.segment.layer_indices
+                    )
+                )
+        except BaseException as primary_error:
+            if is_recompute:
+                abort_parameter_execution(
+                    parameter_runtime,
+                    primary_error,
+                    context="prefix_vjp.checkpoint_recompute",
+                )
+            raise
+        else:
+            if is_recompute:
+                parameter_runtime.close()
+            return (output, *state_tensors)
+
+
+def run_qwen_checkpointed_prefix_transition(
+        *,
+        manager: ParameterBucketResidentManager,
+        text_model: GuiPilotQwen3_5MoeTextModel,
+        hidden_states: torch.Tensor,
+        segments: tuple[LayerWindow, ...],
+        layer_types: tuple[str, ...],
+        attention_mask: torch.Tensor,
+        text_position_ids: torch.Tensor | None,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        output_identity: QwenPrefixBoundaryIdentity,
+        base_boundary: QwenPrefixBoundary | None,
+        profiler: _TrainStepProfiler | None = None,
+) -> QwenPrefixBoundary:
+    """Replay one prefix delta with segment checkpointing and explicit cache outputs."""
+
+    cache_for_masks = _QwenDifferentiableTransitionCache(
+        layer_types=layer_types,
+        output_identity=output_identity,
+        base_boundary=base_boundary,
+    )
+    attention_masks = qwen_attention_masks_by_layer_type(
+        text_model,
+        layer_types=layer_types,
+        hidden_states=hidden_states,
+        attention_mask=attention_mask,
+        past_key_values=cache_for_masks,
+    )
+    # Reentrant checkpoint needs a grad-enabled input even when this prefix is
+    # old frozen text only.  The zero anchor does not detach a real visual or
+    # partitioned-embedding graph when one exists.
+    anchor = hidden_states.new_zeros((), requires_grad=True)
+    output = hidden_states + anchor * 0
+    base_mapping = {} if base_boundary is None else base_boundary.tensor_mapping()
+    boundary_outputs: dict[str, torch.Tensor] = {}
+    initial_parameter_execution = manager.parameter_execution(
+        tuple(layer_index for segment in segments for layer_index in segment.layer_indices),
+        retain_for_backward=False,
+    )
+    initial_parameter_execution.__enter__()
+    try:
+        for segment_index, segment in enumerate(segments):
+            state_names = _qwen_prefix_state_names_for_layers(
+                layer_types,
+                segment.layer_indices,
+            )
+            state_inputs = (
+                ()
+                if base_boundary is None
+                else tuple(base_mapping[name] for name in state_names)
+            )
+            result = checkpoint(
+                _CheckpointedQwenPrefixTransitionSegment(
+                    manager,
+                    text_model,
+                    segment,
+                    attention_mask,
+                    text_position_ids,
+                    position_embeddings,
+                    layer_types=layer_types,
+                    output_identity=output_identity,
+                    base_boundary=base_boundary,
+                    next_backward_layer_indices=(
+                        segments[segment_index - 1].layer_indices
+                        if segment_index > 0
+                        else ()
+                    ),
+                    attention_masks_by_layer_type=attention_masks,
+                    profiler=profiler,
+                ),
+                output,
+                *state_inputs,
+                use_reentrant=True,
+            )
+            if not isinstance(result, tuple):
+                raise RuntimeError("prefix transition checkpoint must return hidden and cache tensors")
+            output = result[0]
+            state_outputs = result[1:]
+            if len(state_outputs) != len(state_names):
+                raise RuntimeError("prefix transition checkpoint returned the wrong cache tensor count")
+            boundary_outputs.update(zip(state_names, state_outputs, strict=True))
+    except BaseException as primary_error:
+        abort_parameter_execution(
+            initial_parameter_execution,
+            primary_error,
+            context="prefix_vjp.checkpoint_forward",
+        )
+        raise
+    else:
+        initial_parameter_execution.close()
+
+    ordered_names = _qwen_prefix_state_names_for_layers(
+        layer_types,
+        tuple(range(len(layer_types))),
+    )
+    return QwenPrefixBoundary(
+        identity=output_identity,
+        tensors=tuple((name, boundary_outputs[name]) for name in ordered_names),
+    )
+
+
 def snapshot_qwen_cache_layers_for_checkpoint(
         cache_params: QwenContinuousCache | QwenReadOnlyTrainingCache | None,
         layer_indices: Sequence[int],
@@ -2749,12 +4091,18 @@ class QwenReadOnlyTrainingCacheLayer:
     @property
     def conv_states(self) -> torch.Tensor:
         # 单 Token causal-conv Kernel 会原位滚动状态，因此只读路径必须返回私有副本。
-        return self._layer.conv_states.detach().clone()
+        return self._parent.linear_boundary_state(
+            self._layer,
+            state_name="linear_conv",
+        ).clone()
 
     @property
     def recurrent_states(self) -> torch.Tensor:
-        # Gated Delta Kernel 只读取 initial state 并返回新状态，可以直接复用 Committed View。
-        return self._layer.recurrent_states
+        # Gated Delta Kernel 只读取 initial state 并返回新状态；保留 boundary leaf 的梯度路径。
+        return self._parent.linear_boundary_state(
+            self._layer,
+            state_name="linear_recurrent",
+        )
 
     def update_full_attention(self, key_states: torch.Tensor, value_states: torch.Tensor) -> tuple[
         torch.Tensor, torch.Tensor]:
@@ -2792,12 +4140,17 @@ class QwenReadOnlyTrainingCacheLayer:
         base_values: torch.Tensor | None = None
         # 有 committed prefix 时，从 KV pool 读取 base key/value。
         if base_token_count > 0:
-            # base_keys/base_values 形状通常 [base_T, heads, head_dim]。
-            base_keys, base_values = pool.read_sequence(
-                layer_index=full_layer_index,
-                block_table=base_block_table,
-                token_count=base_token_count,
-            )
+            # 可微训练路径从独立 leaf 读取；普通路径仍从 Runtime KV pool 读取。
+            boundary_pair = self._parent.full_attention_boundary_state(self._layer)
+            if boundary_pair is None:
+                # base_keys/base_values 形状通常 [base_T, heads, head_dim]。
+                base_keys, base_values = pool.read_sequence(
+                    layer_index=full_layer_index,
+                    block_table=base_block_table,
+                    token_count=base_token_count,
+                )
+            else:
+                base_keys, base_values = boundary_pair
         # 逐样本构造 full attention 可见 KV。
         for batch_index in range(batch_size):
             # current_keys 是当前 suffix key，形状 [heads, suffix_T, head_dim] 或 Qwen 内部兼容形状。
@@ -2853,14 +4206,86 @@ class QwenReadOnlyTrainingCache:
     # read_only_training_cache=True 让 layer forward 选择只读 cache 路径。
     read_only_training_cache = True
 
-    def __init__(self, cache: QwenContinuousCache) -> None:
+    def __init__(
+            self,
+            cache: QwenContinuousCache,
+            *,
+            prefix_boundary: QwenPrefixBoundary | None = None,
+    ) -> None:
         # _cache 是原始 continuous cache。
         self._cache = cache
+        self.prefix_boundary = prefix_boundary
+        # A cache-boundary leaf needs a differentiable conv-state read even for
+        # a one-token suffix; the model keeps the in-place inference kernel for
+        # ordinary detached cache use.
+        self.differentiable_transition_cache = prefix_boundary is not None
+        self._prefix_boundary_tensors = (
+            {} if prefix_boundary is None else prefix_boundary.tensor_mapping()
+        )
+        if prefix_boundary is not None:
+            base_state = cache.base_state
+            if base_state is None:
+                raise ValueError("prefix boundary cannot be attached to a cache without base state")
+            if int(prefix_boundary.identity.token_count) != int(base_state.context_token_count):
+                raise ValueError("prefix boundary token count does not match read-only cache base")
         # layers 为每个原始 cache layer 包一层 read-only view。
         self.layers = [
             QwenReadOnlyTrainingCacheLayer(self, layer)
             for layer in cache.layers
         ]
+
+    def full_attention_boundary_state(
+            self,
+            layer: QwenContinuousCacheLayer,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        if self.prefix_boundary is None:
+            return None
+        model_layer_index = int(layer.model_layer_index)
+        key_name = _qwen_prefix_cache_tensor_name(model_layer_index, "full_key")
+        value_name = _qwen_prefix_cache_tensor_name(model_layer_index, "full_value")
+        try:
+            key_states = self._prefix_boundary_tensors[key_name]
+            value_states = self._prefix_boundary_tensors[value_name]
+        except KeyError as exc:
+            raise ValueError(
+                f"prefix boundary is missing full-attention state for layer {model_layer_index}"
+            ) from exc
+        return key_states, value_states
+
+    def linear_boundary_state(
+            self,
+            layer: QwenContinuousCacheLayer,
+            *,
+            state_name: str,
+    ) -> torch.Tensor:
+        if state_name not in {"linear_conv", "linear_recurrent"}:
+            raise ValueError(f"unsupported linear boundary state {state_name!r}")
+        if self.prefix_boundary is None:
+            return (
+                layer.conv_states
+                if state_name == "linear_conv"
+                else layer.recurrent_states
+            )
+        name = _qwen_prefix_cache_tensor_name(int(layer.model_layer_index), state_name)
+        try:
+            single_state = self._prefix_boundary_tensors[name]
+        except KeyError as exc:
+            raise ValueError(
+                f"prefix boundary is missing {state_name} for layer {layer.model_layer_index}"
+            ) from exc
+        batch_size = len(self._cache.full_kv_working_block_tables)
+        if int(single_state.shape[0]) != 1:
+            raise ValueError(f"committed {state_name} must have batch size 1")
+        if batch_size == 1:
+            return single_state
+        expanded = single_state.expand(batch_size, *single_state.shape[1:])
+        if state_name == "linear_conv":
+            # The caller clones conv state because single-token kernels may
+            # update it in place.
+            return expanded
+        # FLA recurrent initial-state kernels require a materialized contiguous
+        # batch; contiguous() keeps a differentiable copy back to the leaf.
+        return expanded.contiguous()
 
     def __len__(self) -> int:
         # 返回 cache layer 数。
@@ -3020,17 +4445,212 @@ class QwenReadOnlyTrainingCache:
 
 def read_only_qwen_training_cache(
         cache_params: QwenContinuousCache | QwenReadOnlyTrainingCache | None,
+        *,
+        prefix_boundary: QwenPrefixBoundary | None = None,
 ) -> QwenReadOnlyTrainingCache | None:
     # 没有 cache 时无需构造只读包装。
     if cache_params is None:
+        if prefix_boundary is not None:
+            raise ValueError("prefix boundary requires cache_params")
         return cache_params
 
     # 已经是只读训练 Cache 时直接复用。
     if isinstance(cache_params, QwenReadOnlyTrainingCache):
+        if prefix_boundary is not None and cache_params.prefix_boundary is not prefix_boundary:
+            raise ValueError("cannot replace the prefix boundary on an existing read-only cache")
         return cache_params
 
     # 包装成 read-only cache，避免训练 suffix forward 写回 committed state。
-    return QwenReadOnlyTrainingCache(cache_params)
+    return QwenReadOnlyTrainingCache(
+        cache_params,
+        prefix_boundary=prefix_boundary,
+    )
+
+
+class _QwenDifferentiableTransitionCacheLayer:
+    def __init__(
+            self,
+            parent: _QwenDifferentiableTransitionCache,
+            *,
+            model_layer_index: int,
+            layer_type: str,
+    ) -> None:
+        self.cache = parent
+        self.model_layer_index = int(model_layer_index)
+        self.layer_type = str(layer_type)
+        self._working_conv_state: torch.Tensor | None = None
+
+    @property
+    def has_previous_state(self) -> bool:
+        return self.layer_type == "linear_attention" and self.cache.base_boundary is not None
+
+    @property
+    def conv_states(self) -> torch.Tensor:
+        if self.layer_type != "linear_attention":
+            raise ValueError("conv_states is only available for linear_attention layers")
+        if self._working_conv_state is None:
+            base = self.cache.input_state(self.model_layer_index, "linear_conv")
+            # A private clone permits kernels that update their state argument;
+            # the clone remains connected to the boundary leaf.
+            self._working_conv_state = base.clone()
+        return self._working_conv_state
+
+    @property
+    def recurrent_states(self) -> torch.Tensor:
+        if self.layer_type != "linear_attention":
+            raise ValueError("recurrent_states is only available for linear_attention layers")
+        return self.cache.input_state(self.model_layer_index, "linear_recurrent")
+
+
+class _QwenDifferentiableTransitionCache:
+    """Functional cache used while replaying exactly one prefix transition.
+
+    It never writes the runtime KV/linear pools.  Its tensor outputs are
+    explicit autograd values, which lets a reverse transition VJP propagate a
+    cotangent into the preceding cache boundary.
+    """
+
+    checkpoint_safe = True
+    differentiable_transition_cache = True
+
+    def __init__(
+            self,
+            *,
+            layer_types: Sequence[str],
+            output_identity: QwenPrefixBoundaryIdentity,
+            base_boundary: QwenPrefixBoundary | None,
+    ) -> None:
+        self.layer_types = tuple(str(value) for value in layer_types)
+        self.output_identity = output_identity
+        self.base_boundary = base_boundary
+        self._input_states = (
+            {} if base_boundary is None else base_boundary.tensor_mapping()
+        )
+        self._output_states: dict[str, torch.Tensor] = {}
+        self.layers = [
+            _QwenDifferentiableTransitionCacheLayer(
+                self,
+                model_layer_index=index,
+                layer_type=layer_type,
+            )
+            for index, layer_type in enumerate(self.layer_types)
+        ]
+
+    @property
+    def base_token_count(self) -> int:
+        return 0 if self.base_boundary is None else int(self.base_boundary.identity.token_count)
+
+    def input_state(self, model_layer_index: int, state_name: str) -> torch.Tensor:
+        name = _qwen_prefix_cache_tensor_name(model_layer_index, state_name)
+        try:
+            return self._input_states[name]
+        except KeyError as exc:
+            raise ValueError(f"transition cache input is missing {name}") from exc
+
+    def update(
+            self,
+            key_states: torch.Tensor,
+            value_states: torch.Tensor,
+            layer_idx: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if int(key_states.shape[0]) != 1 or int(value_states.shape[0]) != 1:
+            raise ValueError("differentiable prefix replay requires batch size 1")
+        key_name = _qwen_prefix_cache_tensor_name(layer_idx, "full_key")
+        value_name = _qwen_prefix_cache_tensor_name(layer_idx, "full_value")
+        if self.base_boundary is None:
+            combined_keys = key_states
+            combined_values = value_states
+        else:
+            base_keys = self.input_state(layer_idx, "full_key").permute(1, 0, 2).unsqueeze(0)
+            base_values = self.input_state(layer_idx, "full_value").permute(1, 0, 2).unsqueeze(0)
+            combined_keys = torch.cat((base_keys, key_states), dim=2)
+            combined_values = torch.cat((base_values, value_states), dim=2)
+        # Boundary layout is the pool-native [tokens, kv_heads, head_dim].
+        self._output_states[key_name] = combined_keys[0].permute(1, 0, 2)
+        self._output_states[value_name] = combined_values[0].permute(1, 0, 2)
+        return combined_keys, combined_values
+
+    def update_conv_state(self, conv_states: torch.Tensor, layer_idx: int) -> torch.Tensor:
+        name = _qwen_prefix_cache_tensor_name(layer_idx, "linear_conv")
+        self._output_states[name] = conv_states
+        self.layers[int(layer_idx)]._working_conv_state = conv_states
+        return conv_states
+
+    def update_recurrent_state(self, recurrent_states: torch.Tensor, layer_idx: int) -> torch.Tensor:
+        name = _qwen_prefix_cache_tensor_name(layer_idx, "linear_recurrent")
+        self._output_states[name] = recurrent_states
+        return recurrent_states
+
+    def has_previous_state(self, layer_idx: int | None = None) -> bool:
+        if layer_idx is None:
+            return self.base_boundary is not None and any(
+                layer_type == "linear_attention" for layer_type in self.layer_types
+            )
+        return self.layers[int(layer_idx)].has_previous_state
+
+    def get_seq_length(self, layer_idx: int = 0) -> int:
+        del layer_idx
+        return self.base_token_count
+
+    def get_mask_sizes(self, query_length: int, layer_idx: int) -> tuple[int, int]:
+        del layer_idx
+        return self.base_token_count + int(query_length), 0
+
+    def output_boundary(self) -> QwenPrefixBoundary:
+        expected_names: list[str] = []
+        for layer_index, layer_type in enumerate(self.layer_types):
+            if layer_type == "full_attention":
+                expected_names.extend((
+                    _qwen_prefix_cache_tensor_name(layer_index, "full_key"),
+                    _qwen_prefix_cache_tensor_name(layer_index, "full_value"),
+                ))
+            elif layer_type == "linear_attention":
+                conv_name = _qwen_prefix_cache_tensor_name(layer_index, "linear_conv")
+                recurrent_name = _qwen_prefix_cache_tensor_name(layer_index, "linear_recurrent")
+                # The one-token inference kernel may update its private conv
+                # state in-place; publish that value if the model did not call
+                # update_conv_state explicitly.
+                if conv_name not in self._output_states:
+                    working = self.layers[layer_index]._working_conv_state
+                    if working is not None:
+                        self._output_states[conv_name] = working
+                expected_names.extend((conv_name, recurrent_name))
+            else:
+                raise ValueError(f"unsupported Qwen layer type {layer_type!r}")
+        missing = tuple(name for name in expected_names if name not in self._output_states)
+        if missing:
+            raise RuntimeError(f"prefix transition did not publish cache states: {missing}")
+        return QwenPrefixBoundary(
+            identity=self.output_identity,
+            tensors=tuple((name, self._output_states[name]) for name in expected_names),
+        )
+
+    def output_tensors_for_layers(
+            self,
+            layer_indices: Sequence[int],
+    ) -> tuple[tuple[str, torch.Tensor], ...]:
+        names: list[str] = []
+        for layer_index in layer_indices:
+            layer_type = self.layer_types[int(layer_index)]
+            if layer_type == "full_attention":
+                names.extend((
+                    _qwen_prefix_cache_tensor_name(layer_index, "full_key"),
+                    _qwen_prefix_cache_tensor_name(layer_index, "full_value"),
+                ))
+            else:
+                names.extend((
+                    _qwen_prefix_cache_tensor_name(layer_index, "linear_conv"),
+                    _qwen_prefix_cache_tensor_name(layer_index, "linear_recurrent"),
+                ))
+                conv_name = names[-2]
+                if conv_name not in self._output_states:
+                    working = self.layers[int(layer_index)]._working_conv_state
+                    if working is not None:
+                        self._output_states[conv_name] = working
+        missing = tuple(name for name in names if name not in self._output_states)
+        if missing:
+            raise RuntimeError(f"prefix transition segment did not publish cache states: {missing}")
+        return tuple((name, self._output_states[name]) for name in names)
 
 
 @dataclass(frozen=True, slots=True)
@@ -3057,6 +4677,43 @@ class _QwenTrainStepInternalResult:
     supervised_token_count: int = 0
     # gradient_accumulation_supervised_tokens 是整个累计窗口的有效监督 token 总数。
     gradient_accumulation_supervised_tokens: int = 0
+    # Optional bounded diagnostic samples; never a full-role gradient norm.
+    gradient_probes: dict[str, Any] | None = None
+    idle_cache_trims: dict[str, Any] | None = None
+    # Diagnostics use the same label mask but never change the weighted objective.
+    unweighted_loss: float | None = None
+    supervised_weight_mass: float | None = None
+    gradient_accumulation_weight_mass: float | None = None
+    resident_gradient_max_abs: float | None = None
+    history_only_no_visual_dependency: bool = False
+
+
+def release_idle_training_phase_cache(device: torch.device, *, minimum_idle_bytes: int = 256 * 1024**2) -> dict[str, Any]:
+    """Retire inactive allocator blocks only, never live graphs or arenas.
+
+    Vision and text use different temporary shapes. Keeping the vision cache
+    while text checkpoint inputs accumulate on CPU can exhaust WDDM commit
+    even though live device tensors fit. A reserved/allocated gap triggers a
+    request; split or event-pending blocks need not be releasable, so report
+    actual reserved bytes before/after instead of promising the entire gap.
+    """
+    if device.type != "cuda" or not torch.cuda.is_initialized():
+        return {}
+    with torch.cuda.device(device):
+        try:
+            capturing = torch.cuda.is_current_stream_capturing()
+        except RuntimeError:
+            return {"skipped_capture_query": True}
+        if capturing:
+            return {"skipped_cuda_graph": True}
+        before = int(torch.cuda.memory_reserved(device))
+        allocated = int(torch.cuda.memory_allocated(device))
+        applied = before - allocated >= minimum_idle_bytes
+        if applied:
+            torch.cuda.empty_cache()
+        after = int(torch.cuda.memory_reserved(device))
+    return {"reserved_before": before, "allocated_before": allocated,
+            "reserved_after": after, "released_bytes": max(0, before-after), "applied": applied}
 
 
 class _TrainStepProfiler:
@@ -3257,6 +4914,7 @@ class _TrainStepProfiler:
             "cuda_process_used_bytes": self.process_memory_end_used_bytes,
             "cuda_process_peak_used_bytes": self.process_memory_peak_used_bytes,
             "cuda_process_sample_count": self.process_memory_sample_count,
+            "cuda_host_allocator": cuda_host_allocator_stats(enabled=self.enabled, device=self.device),
         }
 
     def sync_cuda(self) -> None:
@@ -3387,6 +5045,10 @@ class _QwenPreparedContinuousCacheBatch:
     # prefix_reused 表示是否直接复用了 reusable prefix state。
     prefix_reused: bool
 
+    # 完整 cache miss 时保存唯一初始 replay；增量命中时为 None。
+    # Prefix-VJP 窗口只重算一次该初始前缀，后续逐条重算 delta transition。
+    prefix_replay_batch: GuiTextPairBatch | None = None
+
     # safe_commit_boundary 是训练后可提交的最远安全边界。
     safe_commit_boundary: _QwenContinuousSafeCommitBoundary | None = None
 
@@ -3399,6 +5061,8 @@ class _QwenReusableContinuousPrefixState:
     history_count: int
     # segment_id 标识该 cache 所属 session/compact 段，禁止相同长度的 cache 跨轨迹误复用。
     segment_id: int
+    # boundary_identity 绑定同参数版本下 Prefix-VJP transition；跨窗口 cache 会在更新时失效。
+    boundary_identity: QwenPrefixBoundaryIdentity | None = None
 
 
 def release_qwen_committed_cache_state_blocks(
@@ -3579,6 +5243,110 @@ def select_qwen_continuous_safe_commit_boundary(
     )
 
 
+def build_qwen_safe_commit_delta_replay_batch(
+        batch: GuiTextPairBatch,
+        *,
+        boundary: _QwenContinuousSafeCommitBoundary,
+        base_identity: QwenPrefixBoundaryIdentity,
+) -> GuiTextPairBatch:
+    """Own only the newly committed delta, not its parent batch's storage."""
+
+    row = int(boundary.sample_index)
+    omitted_tokens = batch_omitted_prefix_token_count(batch, row)
+    local_start = int(base_identity.token_count) - omitted_tokens
+    local_end = int(boundary.total_token_count) - omitted_tokens
+    if local_start < 0 or local_end <= local_start:
+        raise ValueError("safe-commit delta is outside the locally loaded token window")
+    if local_end > batch_non_padding_length(batch, row):
+        raise ValueError("safe-commit delta exceeds the locally loaded token window")
+    if int((batch.labels[row, local_start:local_end] != IGNORE_INDEX).sum().item()) != 0:
+        raise ValueError("safe-commit delta replay cannot include supervised targets")
+
+    mm_token_type_ids: torch.IntTensor | None = None
+    if batch.mm_token_type_ids is not None:
+        mm_token_type_ids = cast(
+            torch.IntTensor,
+            batch.mm_token_type_ids[row: row + 1, local_start:local_end].clone(memory_format=torch.contiguous_format),
+        )
+        if int((mm_token_type_ids == 1).sum().item()) != 0:
+            raise ValueError("safe-commit delta replay cannot include native image tokens")
+
+    history_delta = int(boundary.history_count) - int(base_identity.history_count)
+    if history_delta < 0:
+        raise ValueError("safe-commit history boundary cannot move backwards")
+    history_clips: torch.Tensor | None = None
+    frame_indices: torch.LongTensor | None = None
+    if history_delta > 0:
+        if batch.history_clips is None:
+            raise ValueError("safe-commit history delta requires loaded history clips")
+        loaded_start = (
+            int(batch.loaded_history_start_lengths[row])
+            if batch.loaded_history_start_lengths
+            else 0
+        )
+        relative_start = int(base_identity.history_count) - loaded_start
+        relative_end = relative_start + history_delta
+        if relative_start < 0 or relative_end > int(batch.history_clips.shape[1]):
+            raise ValueError("safe-commit history delta is outside the loaded slot window")
+        history_clips = batch.history_clips[
+            row: row + 1,
+            relative_start:relative_end,
+        ].clone(memory_format=torch.contiguous_format)
+        if batch.frame_indices is not None:
+            frame_indices = cast(
+                torch.LongTensor,
+                batch.frame_indices[
+                    row: row + 1,
+                    relative_start:relative_end,
+                ].clone(memory_format=torch.contiguous_format),
+            )
+
+    input_ids = cast(
+        torch.LongTensor,
+        batch.input_ids[row: row + 1, local_start:local_end].clone(memory_format=torch.contiguous_format),
+    )
+    delta_tokens = int(input_ids.shape[1])
+    if delta_tokens != int(boundary.suffix_token_count):
+        raise ValueError(
+            "safe-commit replay delta length does not match boundary metadata: "
+            f"batch={delta_tokens} boundary={boundary.suffix_token_count}"
+        )
+    labels = cast(torch.LongTensor, torch.full_like(input_ids, IGNORE_INDEX))
+    attention_mask = cast(
+        torch.LongTensor,
+        batch.attention_mask[row: row + 1, local_start:local_end].clone(memory_format=torch.contiguous_format),
+    )
+    if int(attention_mask.sum().item()) != delta_tokens:
+        raise ValueError("safe-commit replay delta cannot contain padding")
+
+    return GuiTextPairBatch(
+        input_ids=input_ids,
+        labels=labels,
+        attention_mask=attention_mask,
+        context_lengths=(delta_tokens,),
+        target_lengths=(0,),
+        target_chunk_starts=(0,),
+        history_clips=history_clips,
+        frame_indices=frame_indices,
+        history_memory_mask=(None if getattr(batch,'history_memory_mask',None) is None else
+            batch.history_memory_mask[row:row+1,local_start:local_end].clone(memory_format=torch.contiguous_format)),
+        pixel_values=None,
+        pixel_values_videos=None,
+        image_grid_thw=None,
+        video_grid_thw=None,
+        mm_token_type_ids=mm_token_type_ids,
+        continuous_prefix_lengths=(int(base_identity.token_count),),
+        continuous_suffix_lengths=(delta_tokens,),
+        current_context_suffix_lengths=(delta_tokens,),
+        continuous_prefix_history_lengths=(int(base_identity.history_count),),
+        continuous_suffix_history_lengths=(history_delta,),
+        continuous_safe_commit_lengths=(int(boundary.total_token_count),),
+        continuous_safe_commit_history_lengths=(int(boundary.history_count),),
+        loaded_history_start_lengths=(int(base_identity.history_count),),
+        continuous_segment_ids=(int(base_identity.segment_id),),
+    )
+
+
 def prepare_qwen_session_continuous_cache_training_batch(
         *,
         model: GuiVLAModel,
@@ -3587,7 +5355,7 @@ def prepare_qwen_session_continuous_cache_training_batch(
         max_context_tokens: int,
         max_continuous_suffix_tokens: int,
         persistent_full_kv_pool: FullAttentionKVBlockPool,
-        persistent_linear_cache_pool: QwenLinearAttentionCachePool,
+        persistent_linear_cache_pool: QwenLinearAttentionCachePool | None,
         state_id: str,
         device: torch.device,
         layer_types: Sequence[str],
@@ -3832,6 +5600,9 @@ def prepare_qwen_session_continuous_cache_training_batch(
             # prefix_reused=False 标记本轮执行了完整 Detached Replay。
             prefix_reused=False,
 
+            # 保存唯一的初始 replay 输入，供本累积窗口末尾重算 prefix VJP。
+            prefix_replay_batch=prefix_replay_batch,
+
             # safe_commit_boundary 描述 Suffix 前向后可发布的下一版 Prefix。
             safe_commit_boundary=safe_commit_boundary,
         )
@@ -3923,6 +5694,8 @@ def usable_reusable_prefix_state(
 def make_reusable_prefix_state(
         batch: GuiTextPairBatch,
         committed_state: QwenCommittedCacheState,
+        *,
+        boundary_identity: QwenPrefixBoundaryIdentity | None = None,
 ) -> _QwenReusableContinuousPrefixState:
 
     # prefix_len 是 committed_state 对应 token 数。
@@ -3946,6 +5719,7 @@ def make_reusable_prefix_state(
         committed_state=committed_state,
         history_count=history_count,
         segment_id=continuous_segment_id(batch),
+        boundary_identity=boundary_identity,
     )
 
 
@@ -3956,6 +5730,7 @@ def make_reusable_prefix_state_at_boundary(
         history_count: int,
         sample_index: int = 0,
         base_reusable_prefix_state: _QwenReusableContinuousPrefixState | None = None,
+        boundary_identity: QwenPrefixBoundaryIdentity | None = None,
 ) -> _QwenReusableContinuousPrefixState:
     # prefix_len 是 boundary committed state 的 token 数。
     prefix_len = int(committed_state.context_token_count)
@@ -4018,6 +5793,7 @@ def make_reusable_prefix_state_at_boundary(
         committed_state=committed_state,
         history_count=history_count,
         segment_id=segment_id,
+        boundary_identity=boundary_identity,
     )
 
 
@@ -4058,9 +5834,12 @@ def configure_qwen_safe_boundary_capture(
         raise RuntimeError("safe boundary capture requires a committed base state")
 
     # 选择当前 Base 状态槽之外的单行槽，避免捕获新边界时覆盖仍在读取的 Linear State。
-    cache.safe_commit_linear_cache_store = cache.linear_cache_pool.boundary_store(
-        cache.linear_cache_pool.state_store(cache.base_state.linear_cache_slot)
-    )
+    if cache.linear_cache_pool is not None:
+        if cache.base_state.linear_cache_slot is None:
+            raise RuntimeError("hybrid safe boundary is missing a linear cache slot")
+        cache.safe_commit_linear_cache_store = cache.linear_cache_pool.boundary_store(
+            cache.linear_cache_pool.state_store(cache.base_state.linear_cache_slot)
+        )
 
 
 def continuous_prefix_history_lengths(batch: GuiTextPairBatch) -> tuple[int, ...]:
@@ -4221,8 +6000,9 @@ def commit_qwen_safe_boundary_working_state(
         )
     # linear attention boundary store 必须存在。
     boundary_linear_cache_store = cache.safe_commit_linear_cache_store
-    # 没有 linear state 不能提交。
-    if boundary_linear_cache_store is None:
+    # Hybrid attention requires a captured linear state.  Full-only models do
+    # not allocate one and commit only their K/V boundary.
+    if cache.linear_cache_pool is not None and boundary_linear_cache_store is None:
         # linear attention recurrent state 会缺失。
         raise RuntimeError("safe commit boundary did not capture linear-attention state")
     # block_size 是 full KV block token 容量。
@@ -4264,7 +6044,7 @@ def run_qwen_detached_replay_to_cache(
         device: torch.device,
         layer_types: Sequence[str],
         persistent_full_kv_pool: FullAttentionKVBlockPool,
-        persistent_linear_cache_pool: QwenLinearAttentionCachePool,
+        persistent_linear_cache_pool: QwenLinearAttentionCachePool | None,
         profiler: _TrainStepProfiler | None = None,
 ) -> QwenCommittedCacheState:
     # ------------------------------- 校验 Detached Replay 输入 -------------------------------
@@ -4291,15 +6071,19 @@ def run_qwen_detached_replay_to_cache(
     replay_token_count = int(input_ids.shape[1])
 
     # hidden_states 形状为 [1, T, hidden]，position_ids 是 Qwen/MRoPE 位置。
-    hidden_states, position_ids = prepare_qwen_training_inputs(
-        model,
-        batch,
-        input_ids=input_ids,
-        attention_mask=attention_mask,
-        device=device,
-        cache_params=None,
-        position_offset=0,
-    )
+    # Detached replay is a numerical cache fill only.  Build visual/input
+    # embeddings under no_grad as well, otherwise the history/native towers
+    # allocate a large graph that is discarded before the backbone replay.
+    with torch.no_grad():
+        hidden_states, position_ids = prepare_qwen_training_inputs(
+            model,
+            batch,
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            device=device,
+            cache_params=None,
+            position_offset=0,
+        )
 
     # ------------------------------- 拆分 Replay 位置坐标 -------------------------------
 
@@ -4418,9 +6202,15 @@ class CpuResidentOptimizer:
             *,
             learning_rate: float,
             resident_parameter_store: CpuMasterParameterStore,
+            resident_gradient_arena: Any | None = None,
     ) -> None:
         # resident_modules 是常驻训练设备的 LoRA、Qwen 非主干模块和 GUI 自有模块集合。
         self.resident_modules = resident_modules
+        self.resident_gradient_arena = resident_gradient_arena
+        # Runtime 构造完成后填入，供不持有 live model 的 checkpoint callback 合并配置与冻结权重。
+        self.artifact_config_fragment: dict[str, Any] | None = None
+        self.frozen_resident_store: CpuMasterParameterStore | None = None
+        self.history_position_migration_receipts: tuple[dict[str, Any], ...] = ()
 
         # module_parameter_names 是 ModuleDict 内部参数名，可能与完整 GuiVLAModel 参数名不同。
         self.module_parameter_names = tuple(
@@ -4454,6 +6244,11 @@ class CpuResidentOptimizer:
             store_name: module_parameters[module_name]
             for store_name, module_name in self.module_name_by_store_name.items()
         }
+        if resident_gradient_arena is not None and any(
+            not resident_gradient_arena.owns_parameter(parameter)
+            for parameter in self.parameters_by_store_name.values()
+        ):
+            raise ValueError("Resident gradient arena must cover every optimizer parameter")
 
         # names 是 CPU master store 的参数名；CPU AdamW、gradient buffer 和 reload 都按该命名空间运行。
         self.names = tuple(self.store_name_by_module_name[name]
@@ -4515,6 +6310,11 @@ class CpuResidentOptimizer:
         return self.cpu_optimizer.state_numel
 
     def zero_grad(self, set_to_none: bool = True) -> None:
+        if self.persistent_gradients:
+            # A G-window reset, not a native zeroFalse optimizer semantic:
+            # unused prebound zeros are excluded by the arena's touched mask.
+            self.resident_gradient_arena.begin_window()
+            return
         # 遍历当前 optimizer 管理的全部可训练参数。
         for parameter in self.named_parameters().values():
             # 没有梯度则无需清理。
@@ -4527,6 +6327,15 @@ class CpuResidentOptimizer:
                 # set_to_none=False 保留 grad tensor 并原地清零。
                 parameter.grad.detach_()
                 parameter.grad.zero_()
+
+    @property
+    def persistent_gradients(self) -> bool:
+        return bool(self.resident_gradient_arena is not None and self.resident_gradient_arena.persistent)
+
+    def has_gradient(self, parameter: torch.nn.Parameter) -> bool:
+        if self.resident_gradient_arena is not None:
+            return self.resident_gradient_arena.has_gradient(parameter)
+        return parameter.grad is not None
 
     def close(self) -> None:
         # close 是幂等资源收尾；CPU master/moment 仍由 store 管理，但训练期 GPU/pinned 引用必须立即解除。
@@ -4545,7 +6354,10 @@ class CpuResidentOptimizer:
 
         try:
             # 释放设备梯度；异常退出时它们可能仍持有完整 resident 参数大小的 CUDA storage。
-            self.zero_grad(set_to_none=True)
+            # Persistent grad lifetime belongs to the separate arena owner;
+            # never zero/rebind while shutdown may still have unknown readers.
+            if not self.persistent_gradients:
+                self.zero_grad(set_to_none=True)
         except BaseException as error:
             cleanup_errors.append(error)
 
@@ -4580,7 +6392,13 @@ class CpuResidentOptimizer:
         # 返回现有 fp32 moment view；writer 按 shard 消费，不复制全量 optimizer 状态。
         return self.cpu_optimizer.state_tensor_views()
 
-    def load_checkpoint_from_model_dir(self, model_dir: str | Path) -> None:
+    def checkpoint_state_metadata(self) -> dict[str, Any]:
+        return {"optimizer_format": RESIDENT_OPTIMIZER_STATE_FORMAT,
+                "optimizer_version": RESIDENT_OPTIMIZER_STATE_VERSION,
+                "optimizer_step": self.checkpoint_step,
+                "parameter_steps": self.cpu_optimizer.parameter_steps}
+
+    def load_checkpoint_from_model_dir(self, model_dir: str | Path, *, compatible: bool = False) -> None:
         # resolved_model_dir 把 str | Path 统一为 checkpoint 目录对象。
         resolved_model_dir = Path(model_dir)
 
@@ -4589,7 +6407,19 @@ class CpuResidentOptimizer:
 
         if not index_path.exists():
             # 没有 optimizer index 是原生模型目录的正常从 0 训练路径。
+            self.optimizer_inheritance_summary = {"inherited": False, "reason": "source_has_no_optimizer",
+                "restored_parameters": 0, "new_parameters": len(self.names)}
             return
+        if compatible:
+            self._load_compatible_checkpoint(resolved_model_dir)
+            return
+
+        position_migration = prepare_history_position_migration(
+            resolved_model_dir, require_optimizer=True,
+        )
+        receipts = history_position_migration_receipts(resolved_model_dir)
+        if position_migration is not None and position_migration.receipt not in receipts:
+            receipts = (*receipts, position_migration.receipt)
 
         # 按现有 moment view 原位加载 checkpoint，避免额外构造完整 optimizer state_dict。
         metadata = load_named_tensor_state_hf_folder(
@@ -4600,10 +6430,25 @@ class CpuResidentOptimizer:
                 "optimizer_format": RESIDENT_OPTIMIZER_STATE_FORMAT,
                 "optimizer_version": RESIDENT_OPTIMIZER_STATE_VERSION,
             },
+            **({"history_position_migration": position_migration} if position_migration is not None else {}),
         )
 
         # 恢复 AdamW step，保证 bias correction 与保存前连续。
-        self.cpu_optimizer.restore_step(int(metadata.get("optimizer_step", -1)))
+        self.cpu_optimizer.restore_step(int(metadata.get("optimizer_step", -1)),
+            **({"parameter_steps":metadata["parameter_steps"]} if "parameter_steps" in metadata else {}))
+        self.optimizer_inheritance_summary = {"inherited": True, "compatible": False,
+            "restored_parameters": len(self.names), "new_parameters": 0,
+            "legacy_global_steps_assumed": "parameter_steps" not in metadata}
+        self.history_position_migration_receipts = receipts
+        if receipts and self.artifact_config_fragment is not None:
+            self.artifact_config_fragment['guipilot_training'][MIGRATION_FIELD] = list(receipts)
+        if position_migration is not None:
+            LOG.info(
+                "历史位置结构迁移 | 移除帧号参数：%s | 移除对应Adam状态：%s | "
+                "保留其余权重与动量、Adam步数：%d | 新位置机制：backbone_only",
+                position_migration.removed_model_names, position_migration.removed_optimizer_names,
+                self.cpu_optimizer.step,
+            )
 
         # last_update 只记录恢复后的 step，不伪造本进程尚未执行的参数更新数量。
         self.last_update = CpuAdamWUpdateSummary(
@@ -4611,6 +6456,62 @@ class CpuResidentOptimizer:
             updated_params=0,
             step=self.cpu_optimizer.step,
         )
+
+    def _load_compatible_checkpoint(self, model_dir: Path) -> None:
+        """Restore only name/shape-compatible active moments; new names stay zero."""
+        from safetensors import safe_open
+        payload = json.loads((model_dir/RESIDENT_OPTIMIZER_INDEX_FILENAME).read_text(encoding="utf-8"))
+        metadata, weight_map = payload.get("metadata", {}), payload.get("weight_map", {})
+        if (metadata.get("optimizer_format") != RESIDENT_OPTIMIZER_STATE_FORMAT
+                or metadata.get("optimizer_version") != RESIDENT_OPTIMIZER_STATE_VERSION
+                or not isinstance(weight_map, dict) or not weight_map):
+            raise ValueError("Unsupported compatible optimizer checkpoint")
+        step = metadata.get("optimizer_step")
+        if type(step) is not int or step < 0 or self.checkpoint_step != 0:
+            raise ValueError("Compatible Adam restore requires a fresh destination and a valid source step")
+        first = {name.removeprefix("exp_avg.") for name in weight_map if name.startswith("exp_avg.")}
+        second = {name.removeprefix("exp_avg_sq.") for name in weight_map if name.startswith("exp_avg_sq.")}
+        if first != second or len(weight_map) != 2*len(first):
+            raise ValueError("Optimizer checkpoint must contain exact named first/second moment pairs")
+        saved_steps = metadata.get("parameter_steps", {name:step for name in first})
+        if (not isinstance(saved_steps, dict) or set(saved_steps) != first
+                or any(type(value) is not int or not 0 <= value <= step for value in saved_steps.values())):
+            raise ValueError("Saved per-parameter Adam step metadata differs from named moment pairs")
+        targets = self.checkpoint_state_tensor_views()
+        restored, incompatible = [], []
+        with torch.no_grad():
+            for name in self.names:
+                if name not in first:
+                    continue
+                tensors = []
+                for prefix in ("exp_avg.", "exp_avg_sq."):
+                    key = prefix+name
+                    shard = (model_dir/weight_map[key]).resolve()
+                    if model_dir.resolve() not in shard.parents:
+                        raise ValueError("Optimizer shard escapes its checkpoint directory")
+                    with safe_open(shard, framework="pt", device="cpu") as handle:
+                        view = handle.get_slice(key)
+                        tensors.append((key, tuple(view.get_shape()), view.get_dtype(), shard))
+                if tensors[0][1] != tensors[1][1]:
+                    raise ValueError("Optimizer first/second moment shapes disagree")
+                if tensors[0][1] != tuple(targets[tensors[0][0]].shape):
+                    incompatible.append(name)
+                    continue
+                for key, _shape, dtype, shard in tensors:
+                    if dtype != "F32":
+                        raise ValueError("Compatible Adam moments must retain their saved FP32 precision")
+                    with safe_open(shard, framework="pt", device="cpu") as handle:
+                        targets[key].copy_(handle.get_tensor(key))
+                restored.append(name)
+        parameter_steps = {name:saved_steps[name] if name in restored else 0 for name in self.names}
+        self.cpu_optimizer.restore_step(step, parameter_steps=parameter_steps)
+        self.last_update = CpuAdamWUpdateSummary(updated_tensors=0, updated_params=0, step=step)
+        self.optimizer_inheritance_summary = {"inherited": True, "compatible": True,
+            "restored_parameters": len(restored), "new_parameters": len(self.names)-len(restored),
+            "shape_incompatible_parameters": incompatible,
+            "not_inherited_frozen_or_absent_parameters": len(first-set(self.names)),
+            "legacy_global_steps_assumed": "parameter_steps" not in metadata,
+            "new_parameter_bias_correction_step": 0}
 
     def step(
             self,
@@ -4839,7 +6740,7 @@ class CpuResidentOptimizer:
             params: dict[str, torch.nn.Parameter],
     ) -> dict[str, torch.Tensor]:
         # names_with_grad 保持参数遍历顺序，便于 foreach copy 与目标 buffer 对齐。
-        names_with_grad = tuple(name for name, parameter in params.items() if parameter.grad is not None)
+        names_with_grad = tuple(name for name, parameter in params.items() if self.has_gradient(parameter))
         # 没有梯度时返回空字典，CPU Adam 不推进 step。
         if not names_with_grad:
             return {}
@@ -4919,6 +6820,131 @@ class CpuResidentOptimizer:
             target_storage.copy_(staging_bytes, non_blocking=True)
 
 
+def history_only_batch_has_no_visual_dependency(model, batch) -> bool:
+    from guipilot.model_training_mode import HISTORY_ONLY
+    if getattr(getattr(model, "config", None), "training_mode", None) != HISTORY_ONLY:
+        return False
+    if any(int(value) > 0 for name in ("continuous_safe_commit_history_lengths",
+            "continuous_prefix_history_lengths") for value in (getattr(batch, name, ()) or ())):
+        return False
+    clips = getattr(batch, "history_clips", None)
+    return clips is None or clips.numel() == 0
+
+
+def finalize_qwen_resident_window(
+        *, model, resident_optimizer, profiler, apply_resident_optimizer: bool,
+        accumulation_supervised_tokens: int, before_resident_optimizer_step=None,
+        no_visual_dependency: bool = False,
+) -> dict[str, Any]:
+    """Finish existing gradients without requiring a current prediction forward."""
+    resident_update_params = 0
+    # optimizer_step_applied 表示本 step 是否真的执行了 D2H、CPU AdamW 和 H2D reload。
+    optimizer_step_applied = False
+    gradient_probe_metrics: dict[str, Any] | None = None
+    resident_gradient_max_abs = None
+    # 非窗口末步不扫描全部常驻参数梯度；此前 micro-batch 只负责继续累积。
+    if apply_resident_optimizer:
+        gradient_probe = make_gradient_probe(
+            model, enabled=bool(profiler.enabled and before_resident_optimizer_step is not None),
+            gradient_present=lambda parameter: resident_optimizer_has_gradient(resident_optimizer, parameter),
+        )
+        gradient_before = None if gradient_probe is None else gradient_probe.capture()
+        # 历史 Prefix VJP 必须在同一参数版本下、且在 finite-check/optimizer.step 之前并入 .grad。
+        if before_resident_optimizer_step is not None and not no_visual_dependency:
+            with profiler.stage("train_step.prefix_vjp"):
+                before_resident_optimizer_step()
+        if gradient_probe is not None:
+            gradient_probe_metrics = gradient_probe.compare(gradient_before, gradient_probe.capture())
+            del gradient_before
+            del gradient_probe
+        # 较早 micro-batch 可能已有梯度；窗口末尾一次性收集现存梯度供校验和更新判断复用。
+        resident_gradients = tuple(
+            parameter.grad
+            for group in resident_optimizer.param_groups
+            for parameter in group["params"]
+            if resident_optimizer_has_gradient(resident_optimizer, parameter)
+        )
+        # 存在任意累计梯度时执行一次参数更新。
+        if resident_gradients:
+            # 有限性校验在 GPU 上聚合完成，只在每个累积窗口末尾同步一次，避免坏梯度污染 CPU 主参数和检查点。
+            with profiler.stage("train_step.resident_gradient_finite_check"):
+                try:
+                    gradient_max = torch.nn.utils.get_total_norm(
+                        resident_gradients,
+                        norm_type=float("inf"),
+                        error_if_nonfinite=True,
+                        foreach=True,
+                    )
+                    resident_gradient_max_abs = float(gradient_max.detach().cpu())
+                except RuntimeError as error:
+                    raise RuntimeError(
+                        "Non-finite resident gradients detected before CPU AdamW update"
+                    ) from error
+
+            # resident_optimizer 阶段执行梯度 D2H、CPU AdamW 和 H2D reload。
+            with profiler.stage("train_step.resident_optimizer"):
+                resident_optimizer.step(
+                    profiler=profiler if profiler.enabled else None,
+                    # resident_gradient_finite_check 已在 D2H 前覆盖本窗口全部设备梯度。
+                    gradients_prevalidated=True,
+                )
+                # 标记本 step 已经完成一次参数更新。
+                optimizer_step_applied = True
+                # CPU AdamW 摘要已经精确记录本轮实际更新元素数，避免再次遍历全部常驻参数。
+                resident_update_params = int(resident_optimizer.last_update.updated_params)
+                # 更新后清空 resident 模块梯度。
+                if not getattr(resident_optimizer, "persistent_gradients", False):
+                    resident_optimizer.zero_grad(set_to_none=True)
+        else:
+            # 窗口声明存在监督 token 却没有梯度，说明计算图或训练参数绑定已经断裂，不能静默跳过更新。
+            if accumulation_supervised_tokens > 0 and not no_visual_dependency:
+                raise RuntimeError(
+                    "supervised gradient accumulation window produced no resident parameter gradients"
+                )
+
+            # 整个累积窗口确实没有监督 token 时不推进 Adam step，只清理窗口状态。
+            if not getattr(resident_optimizer, "persistent_gradients", False):
+                resident_optimizer.zero_grad(set_to_none=True)
+
+
+    return dict(resident_update_params=resident_update_params,
+        resident_optimizer_step_applied=optimizer_step_applied,
+        gradient_probes=gradient_probe_metrics, resident_gradient_max_abs=resident_gradient_max_abs)
+
+
+def qwen_skip_unsupervised_step(
+        *, model, manager, resident_optimizer, profiler, batch_size: int,
+        reset_resident_gradients: bool, apply_resident_optimizer: bool,
+        gradient_accumulation_scale: int, gradient_accumulation_supervised_tokens: int,
+        gradient_accumulation_weight_mass: float, before_resident_optimizer_step=None,
+        window_has_trainable_loss: bool = False,
+) -> _QwenTrainStepInternalResult:
+    """No private pixels, decoder suffix, logits or loss graph for an empty microbatch."""
+    if batch_size <= 0 or gradient_accumulation_scale <= 0:
+        raise ValueError("empty-supervision metadata requires positive batch/window sizes")
+    if reset_resident_gradients:
+        resident_optimizer.zero_grad(set_to_none=True)
+    from guipilot.model_training_mode import HISTORY_ONLY
+    no_visual_dependency = bool(gradient_accumulation_supervised_tokens and not window_has_trainable_loss
+        and getattr(getattr(model, "config", None), "training_mode", None) == HISTORY_ONLY)
+    update = finalize_qwen_resident_window(
+        model=model, resident_optimizer=resident_optimizer, profiler=profiler,
+        apply_resident_optimizer=apply_resident_optimizer,
+        accumulation_supervised_tokens=gradient_accumulation_supervised_tokens,
+        before_resident_optimizer_step=before_resident_optimizer_step,
+        no_visual_dependency=no_visual_dependency)
+    with profiler.stage("train_step.manager_reset"):
+        manager.reset_execution_state()
+    return _QwenTrainStepInternalResult(
+        loss=0.0, **update, resident_optimizer_state_tensors=optimizer_state_tensor_count(resident_optimizer),
+        resident_optimizer_state_numel=optimizer_state_numel(resident_optimizer), seq_len=0,
+        batch_size=batch_size, loss_skipped=True, gradient_accumulation_scale=gradient_accumulation_scale,
+        supervised_token_count=0, gradient_accumulation_supervised_tokens=gradient_accumulation_supervised_tokens,
+        unweighted_loss=0.0, supervised_weight_mass=0.0,
+        gradient_accumulation_weight_mass=gradient_accumulation_weight_mass,
+        history_only_no_visual_dependency=no_visual_dependency)
+
+
 def qwen_train_step_once(
         *,
         model: GuiVLAModel,
@@ -4935,6 +6961,11 @@ def qwen_train_step_once(
         apply_resident_optimizer: bool = True,
         gradient_accumulation_scale: int = 1,
         gradient_accumulation_supervised_tokens: int = 0,
+        gradient_accumulation_weight_mass: float | None = None,
+        prefix_boundary: QwenPrefixBoundary | None = None,
+        prefix_cotangent_accumulator: QwenPrefixCotangentAccumulator | None = None,
+        before_resident_optimizer_step: Callable[[], None] | None = None,
+        streaming_context: Any | None = None,
 ) -> _QwenTrainStepInternalResult:
     # ------------------------------- 校验 Step 与梯度累积状态 -------------------------------
 
@@ -4967,6 +6998,28 @@ def qwen_train_step_once(
     shifted_batch_labels = batch_labels[:, 1:]
     supervised_batch_labels = shifted_batch_labels[shifted_batch_labels != IGNORE_INDEX]
     supervised_token_count = int(supervised_batch_labels.numel())
+    batch_loss_weights = getattr(batch, "loss_weights", None)
+    supervised_weight_mass = float(supervised_token_count)
+    if batch_loss_weights is not None:
+        if (batch_loss_weights.shape != batch_labels.shape or not batch_loss_weights.is_floating_point()
+                or batch_loss_weights.requires_grad or batch_loss_weights.device.type != "cpu"):
+            raise ValueError("batch loss weights must be fixed CPU floating values matching labels")
+        if (not bool(torch.isfinite(batch_loss_weights).all())
+                or bool((batch_loss_weights[batch_labels == IGNORE_INDEX] != 0).any())):
+            raise ValueError("ignored/padded labels must have zero loss weight; all weights must be finite")
+        active_weights = batch_loss_weights[:, 1:][shifted_batch_labels != IGNORE_INDEX]
+        if active_weights.numel() and bool((active_weights <= 0).any()):
+            raise ValueError("supervised labels require positive loss weights")
+        supervised_weight_mass = float(active_weights.sum(dtype=torch.float64).item())
+        if gradient_accumulation_weight_mass is None:
+            raise ValueError("weighted batches require the complete accumulation-window weight mass")
+    accumulation_weight_mass = (float(accumulation_supervised_tokens) if gradient_accumulation_weight_mass is None
+                                else float(gradient_accumulation_weight_mass))
+    if not math.isfinite(accumulation_weight_mass) or accumulation_weight_mass < 0:
+        raise ValueError("gradient accumulation weight mass must be finite and nonnegative")
+    if (batch_loss_weights is not None or gradient_accumulation_weight_mass is not None) and supervised_weight_mass > accumulation_weight_mass and not math.isclose(
+            supervised_weight_mass, accumulation_weight_mass, rel_tol=1e-6, abs_tol=1e-6):
+        raise ValueError("batch loss weight mass exceeds the accumulation window")
     if supervised_token_count > 0:
         vocab_size = int(model.qwen.lm_head.weight.shape[0])
         min_label = int(supervised_batch_labels.amin().item())
@@ -5009,6 +7062,10 @@ def qwen_train_step_once(
             cache_params=cache_params,
             position_offset=cache_position_offset,
         )
+    idle_cache_trims: dict[str, Any] = {}
+    with profiler.stage("train_step.release_idle_after_visual_inputs"):
+        idle_cache_trims.update({f"visual_idle_trim_{key}": value
+                                for key, value in release_idle_training_phase_cache(device).items()})
     # position_embeddings 阶段生成每层复用的 RoPE 嵌入。
     with profiler.stage("train_step.position_embeddings"):
         # text_position_ids 形状为 [B, T]，rope_position_ids 是 Qwen MRoPE 需要的位置张量。
@@ -5026,7 +7083,7 @@ def qwen_train_step_once(
 
     # all_layer_types 由 runtime 初始化阶段缓存，训练热路径不再重复读取层配置。
     all_layer_types = tuple(str(layer_type) for layer_type in all_layer_types)
-    # checkpoint_recompute_layers 已在 Runtime 构建时按“每层最大 bucket 数 × segment 层数”收紧到 slot 容量。
+    # checkpoint 段宽始终等于 R，与逐层冻结参数空间采用同一分组。
     checkpoint_segment_layers = checkpoint_recompute_layers
     # backbone_segments 覆盖完整 Qwen 文本主干；base 参数冻结，LoRA 参数通过 autograd 训练。
     backbone_segments = layer_span_chunks(
@@ -5036,25 +7093,29 @@ def qwen_train_step_once(
         layer_types=all_layer_types,
     )
     # training_cache_params 是只读 committed prefix cache 包装器。
-    training_cache_params = read_only_qwen_training_cache(cache_params)
+    training_cache_params = (
+        streaming_context if streaming_context is not None
+        else read_only_qwen_training_cache(cache_params, prefix_boundary=prefix_boundary)
+    )
 
     # ------------------------------- 执行冻结主干与 LoRA 前向 -------------------------------
 
     # backbone_forward 阶段运行完整冻结主干，并让 LoRA/非主干保留梯度路径。
     with profiler.stage("train_step.backbone_forward"):
         # hidden_states 形状保持 [B, T, hidden]，主干 base 不更新但参与反向传播。
-        hidden_states = run_qwen_checkpointed_chunks(
-            manager=manager,
-            text_model=text_model,
-            hidden_states=hidden_states,
-            segments=backbone_segments,
-            attention_mask=attention_mask,
-            text_position_ids=text_position_ids,
-            position_embeddings=position_embeddings,
-            cache_params=training_cache_params,
-            profiler=profiler,
-            profile_scope="train_step.backbone",
-        )
+        if streaming_context is not None:
+            hidden_states = streaming_context.run_backbone(
+                hidden_states, attention_mask=attention_mask,
+                text_position_ids=text_position_ids, position_embeddings=position_embeddings,
+            )
+        else:
+            hidden_states = run_qwen_checkpointed_chunks(
+                manager=manager, text_model=text_model, hidden_states=hidden_states,
+                segments=backbone_segments, attention_mask=attention_mask,
+                text_position_ids=text_position_ids, position_embeddings=position_embeddings,
+                cache_params=training_cache_params, profiler=profiler,
+                profile_scope="train_step.backbone",
+            )
 
     # ------------------------------- 只在监督 Token 上计算 Loss -------------------------------
 
@@ -5067,40 +7128,60 @@ def qwen_train_step_once(
             # text_model.norm 输入输出都是 [B, T, hidden]。
             hidden_states = qwen_final_norm(text_model, hidden_states)
             # fused CE 只抽取 labels 有效的位置，避免构造完整 [B, T, vocab] logits。
-            loss = masked_causal_lm_loss_from_hidden(
-                hidden_states,
-                model.qwen.lm_head,
-                labels,
-                require_fused=device.type == "cuda",
-                prevalidated_supervised_token_count=supervised_token_count,
-            )
+            loss_kwargs = dict(require_fused=device.type == "cuda",
+                               prevalidated_supervised_token_count=supervised_token_count)
+            if batch_loss_weights is None:
+                loss = masked_causal_lm_loss_from_hidden(hidden_states, model.qwen.lm_head, labels, **loss_kwargs)
+                unweighted_loss_tensor = loss.detach()
+            else:
+                loss, unweighted_loss_tensor = masked_causal_lm_loss_from_hidden(
+                    hidden_states, model.qwen.lm_head, labels, **loss_kwargs,
+                    token_weights=batch_loss_weights.to(device=device), return_unweighted_loss=True,
+                )
         else:
             # 没有监督 token 时返回零 loss，并跳过 backward。
             loss = hidden_states.new_zeros(())
+            unweighted_loss_tensor = loss
 
     # loss_to_cpu 只同步一次：既用于更新前的有限性校验，也直接复用为 metrics 标量。
     with profiler.stage("train_step.loss_to_cpu"):
-        loss_value = float(loss.detach().cpu()) if has_supervised_labels else 0.0
+        if has_supervised_labels and batch_loss_weights is not None:
+            loss_value, unweighted_loss_value = map(float, torch.stack(
+                (loss.detach(), unweighted_loss_tensor.detach())).cpu().tolist())
+        else:
+            loss_value = float(loss.detach().cpu()) if has_supervised_labels else 0.0
+            unweighted_loss_value = loss_value
     if not (-float("inf") < loss_value < float("inf")):
         raise RuntimeError(f"Non-finite Qwen training loss: {loss_value}")
 
     # ------------------------------- 按 Token 权重执行反向传播 -------------------------------
 
     # 有监督 token 时才执行 backward 和优化器更新。
-    if has_supervised_labels:
+    no_visual_dependency = history_only_batch_has_no_visual_dependency(model, batch)
+    if has_supervised_labels and not no_visual_dependency:
+        with profiler.stage("train_step.release_idle_before_suffix_backward"):
+            idle_cache_trims.update({f"backward_idle_trim_{key}": value
+                                    for key, value in release_idle_training_phase_cache(device).items()})
         # backward 阶段从 loss 回传到训练窗口参数和可训练视觉模块。
         with profiler.stage("train_step.backward"):
             # 当前 loss 是本批监督 token 均值；乘以 token 占比后，多批累计严格等价于全窗口 token 均值。
-            if accumulation_supervised_tokens <= 0:
-                raise RuntimeError("supervised batch requires a positive accumulation token count")
+            if accumulation_supervised_tokens <= 0 or accumulation_weight_mass <= 0:
+                raise RuntimeError("supervised batch requires positive accumulation token count and weight mass")
 
             backward_loss = loss * (
-                float(supervised_token_count)
-                / float(accumulation_supervised_tokens)
+                supervised_weight_mass / accumulation_weight_mass
             )
             backward_loss.backward()
             # backward 已完成，立即解除缩放 loss 对 autograd 图的引用。
             del backward_loss
+
+            if prefix_boundary is not None:
+                if prefix_cotangent_accumulator is None:
+                    raise RuntimeError(
+                        "a differentiable prefix boundary requires a cotangent accumulator"
+                    )
+                # backward_loss 已包含窗口 token 归一化；这里只复制 leaf.grad，绝不能再次除以累积步数。
+                prefix_cotangent_accumulator.capture_leaf_grads(prefix_boundary)
 
     # anomaly 模式只在当前 step 开启，无论本批是否执行 backward 都在这里恢复。
     if anomaly_enabled:
@@ -5111,6 +7192,7 @@ def qwen_train_step_once(
     # backward 后立刻释放激活图和大张量引用，避免 CPU AdamW 执行期间继续占用整步激活显存。
     with profiler.stage("train_step.release_activations"):
         del loss
+        del unweighted_loss_tensor
         del hidden_states
         del position_embeddings
         del position_ids
@@ -5123,56 +7205,12 @@ def qwen_train_step_once(
     # ------------------------------- 在累积窗口末尾更新 Resident 参数 -------------------------------
 
     # resident_update_params 统计视觉/非主干模块更新参数数。
-    resident_update_params = 0
-    # optimizer_step_applied 表示本 step 是否真的执行了 D2H、CPU AdamW 和 H2D reload。
-    optimizer_step_applied = False
-    # 非窗口末步不扫描全部常驻参数梯度；此前 micro-batch 只负责继续累积。
-    if apply_resident_optimizer:
-        # 较早 micro-batch 可能已有梯度；窗口末尾一次性收集现存梯度供校验和更新判断复用。
-        resident_gradients = tuple(
-            parameter.grad
-            for group in resident_optimizer.param_groups
-            for parameter in group["params"]
-            if parameter.grad is not None
-        )
-        # 存在任意累计梯度时执行一次参数更新。
-        if resident_gradients:
-            # 有限性校验在 GPU 上聚合完成，只在每个累积窗口末尾同步一次，避免坏梯度污染 CPU 主参数和检查点。
-            with profiler.stage("train_step.resident_gradient_finite_check"):
-                try:
-                    torch.nn.utils.get_total_norm(
-                        resident_gradients,
-                        norm_type=float("inf"),
-                        error_if_nonfinite=True,
-                        foreach=True,
-                    )
-                except RuntimeError as error:
-                    raise RuntimeError(
-                        "Non-finite resident gradients detected before CPU AdamW update"
-                    ) from error
-
-            # resident_optimizer 阶段执行梯度 D2H、CPU AdamW 和 H2D reload。
-            with profiler.stage("train_step.resident_optimizer"):
-                resident_optimizer.step(
-                    profiler=profiler if profiler.enabled else None,
-                    # resident_gradient_finite_check 已在 D2H 前覆盖本窗口全部设备梯度。
-                    gradients_prevalidated=True,
-                )
-                # 标记本 step 已经完成一次参数更新。
-                optimizer_step_applied = True
-                # CPU AdamW 摘要已经精确记录本轮实际更新元素数，避免再次遍历全部常驻参数。
-                resident_update_params = int(resident_optimizer.last_update.updated_params)
-                # 更新后清空 resident 模块梯度。
-                resident_optimizer.zero_grad(set_to_none=True)
-        else:
-            # 窗口声明存在监督 token 却没有梯度，说明计算图或训练参数绑定已经断裂，不能静默跳过更新。
-            if accumulation_supervised_tokens > 0:
-                raise RuntimeError(
-                    "supervised gradient accumulation window produced no resident parameter gradients"
-                )
-
-            # 整个累积窗口确实没有监督 token 时不推进 Adam step，只清理窗口状态。
-            resident_optimizer.zero_grad(set_to_none=True)
+    update = finalize_qwen_resident_window(
+        model=model, resident_optimizer=resident_optimizer, profiler=profiler,
+        apply_resident_optimizer=apply_resident_optimizer,
+        accumulation_supervised_tokens=accumulation_supervised_tokens,
+        before_resident_optimizer_step=before_resident_optimizer_step,
+        no_visual_dependency=no_visual_dependency)
 
     # ------------------------------- 归还本 Step 参数 Slot 并返回指标 -------------------------------
 
@@ -5183,16 +7221,20 @@ def qwen_train_step_once(
     # 返回本 step 的 loss、更新统计和 batch 形状；Profile 由调用方持有的同一对象统一输出。
     return _QwenTrainStepInternalResult(
         loss=loss_value,
-        resident_update_params=resident_update_params,
+        **update,
         resident_optimizer_state_tensors=optimizer_state_tensor_count(resident_optimizer),
         resident_optimizer_state_numel=optimizer_state_numel(resident_optimizer),
         seq_len=seq_len,
         batch_size=batch_size,
         loss_skipped=not has_supervised_labels,
-        resident_optimizer_step_applied=optimizer_step_applied,
         gradient_accumulation_scale=accumulation_scale,
         supervised_token_count=supervised_token_count,
         gradient_accumulation_supervised_tokens=accumulation_supervised_tokens,
+        idle_cache_trims=idle_cache_trims,
+        unweighted_loss=unweighted_loss_value,
+        supervised_weight_mass=supervised_weight_mass,
+        gradient_accumulation_weight_mass=accumulation_weight_mass,
+        history_only_no_visual_dependency=no_visual_dependency,
     )
 
 
@@ -5215,8 +7257,9 @@ def prepare_qwen_training_inputs(
         frame_indices = None
 
     else:
-        # history_clips 形状为 [B, M, 12, H/2, W/2]，这里只搬到训练设备，不改变布局。
-        history_clips = batch.history_clips.to(device=device)
+        # Keep authoritative pixels on CPU. The history encoder uploads only
+        # its current checkpoint chunk, not the entire M-frame allocation.
+        history_clips = batch.history_clips
 
         # frame_indices 形状为 [B, M]，每个有效 slot 保存累计窗口末 turn 的录制 source_step。
         frame_indices = (
@@ -5282,6 +7325,8 @@ def prepare_qwen_training_inputs(
         # Openpilot 历史视觉输入，slot 维度 M 与 frame_indices 一一对应。
         history_clips=history_clips,
         frame_indices=frame_indices,
+        **({'history_memory_mask':batch.history_memory_mask.to(device=device)}
+           if getattr(batch,'history_memory_mask',None) is not None else {}),
 
         # Qwen 当前原生图像/视频特征已经搬到训练设备并转换为模型输入精度。
         pixel_values=pixel_values,
@@ -5294,6 +7339,107 @@ def prepare_qwen_training_inputs(
         # 多模态 Token 类型 ID 与 input_ids 使用相同的 [B, T] 坐标。
         mm_token_type_ids=mm_token_type_ids,
     )
+
+
+def recompute_qwen_prefix_transition(
+        *,
+        model: GuiVLAModel,
+        manager: ParameterBucketResidentManager,
+        schedule: TrainingScheduleConfig,
+        checkpoint_recompute_layers: int,
+        device: torch.device,
+        layer_types: Sequence[str],
+        transition: QwenPrefixReplayTransition,
+        base_boundary: QwenPrefixBoundary | None,
+        profiler: _TrainStepProfiler | None = None,
+) -> QwenPrefixBoundary:
+    """Recompute one recorded prefix transition for a deferred cache VJP."""
+
+    batch = transition.batch
+    input_ids = cast(torch.LongTensor, batch.input_ids.to(device=device))
+    attention_mask = batch.attention_mask.to(device=device)
+    if int(input_ids.shape[0]) != 1:
+        raise ValueError("prefix VJP transition recompute requires batch size 1")
+    position_offset = 0 if base_boundary is None else int(base_boundary.identity.token_count)
+    functional_cache = _QwenDifferentiableTransitionCache(
+        layer_types=layer_types,
+        output_identity=transition.output_identity,
+        base_boundary=base_boundary,
+    )
+    # Prefix transitions contain historical memory but never the current
+    # native image.  Checkpoint the whole embedding/vision preparation so the
+    # from-scratch history encoder is recomputed during VJP instead of keeping
+    # every visual activation live alongside the decoder replay.
+    input_checkpoint_anchor = torch.zeros(
+        (),
+        dtype=model.qwen.get_input_embeddings().weight.dtype,
+        device=device,
+        requires_grad=True,
+    )
+
+    def prepare_checkpointed_inputs(anchor: torch.Tensor) -> torch.Tensor:
+        prepared_hidden, prepared_position_ids = prepare_qwen_training_inputs(
+            model,
+            batch,
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            device=device,
+            cache_params=cast(Any, functional_cache),
+            position_offset=position_offset,
+        )
+        if prepared_position_ids is not None:
+            raise RuntimeError(
+                "prefix VJP replay unexpectedly contains native-image position IDs"
+            )
+        return prepared_hidden + anchor.to(dtype=prepared_hidden.dtype) * 0
+
+    hidden_states = checkpoint(
+        prepare_checkpointed_inputs,
+        input_checkpoint_anchor,
+        use_reentrant=True,
+    )
+    position_ids = None
+    text_position_ids, rope_position_ids = split_qwen_text_and_rope_position_ids(
+        position_ids=position_ids,
+        batch_size=1,
+        seq_len=int(input_ids.shape[1]),
+        device=device,
+        position_offset=position_offset,
+    )
+    text_model = model.qwen.model.language_model
+    position_embeddings = qwen_rotary_position_embeddings(
+        text_model,
+        hidden_states,
+        rope_position_ids,
+    )
+    resolved_layer_types = tuple(str(value) for value in layer_types)
+    segments = layer_span_chunks(
+        start=0,
+        end_exclusive=schedule.num_layers,
+        chunk_size=checkpoint_recompute_layers,
+        layer_types=resolved_layer_types,
+    )
+    boundary = run_qwen_checkpointed_prefix_transition(
+        manager=manager,
+        text_model=text_model,
+        hidden_states=hidden_states,
+        segments=segments,
+        layer_types=resolved_layer_types,
+        attention_mask=attention_mask,
+        text_position_ids=text_position_ids,
+        position_embeddings=position_embeddings,
+        output_identity=transition.output_identity,
+        base_boundary=base_boundary,
+        profiler=profiler,
+    )
+    for name, tensor in boundary.tensors:
+        if name.endswith((".full_key", ".full_value")):
+            if int(tensor.shape[0]) != int(transition.output_identity.token_count):
+                raise RuntimeError(
+                    f"recomputed prefix KV length mismatch for {name}: "
+                    f"actual={tensor.shape[0]} expected={transition.output_identity.token_count}"
+                )
+    return boundary
 
 
 def module_has_meta_parameters(module: torch.nn.Module) -> bool:
@@ -5412,19 +7558,16 @@ def collect_resident_qwen_text_modules(model: GuiVLAModel) -> tuple[tuple[str, t
     )
 
 
-class _ResidentLoRAParameters(torch.nn.Module):
-    """只暴露 LoRALinear 的可训练 Adapter 参数，不重复注册冻结 Base 参数。"""
+class _ResidentLoRAParameterBindings(torch.nn.Module):
+    """Register adapter Parameters without re-registering their frozen bases."""
 
-    def __init__(self, module: LoRALinear) -> None:
-        # Module 初始化必须先执行，随后注册的 lora_a/lora_b 才会进入 parameters/state_dict。
+    def __init__(self, bindings: Sequence[Any]) -> None:
         super().__init__()
-
-        # 只注册 LoRA adapter 参数，base weight/bias 继续由主干 resident manager 轮转。
-        # lora_a 与原 LoRALinear 共享同一个 Parameter 对象，不创建第二份参数存储。
-        self.lora_a = module.lora_a
-
-        # lora_b 与原 LoRALinear 共享同一个 Parameter 对象。
-        self.lora_b = module.lora_b
+        for binding in bindings:
+            encoded_name = str(binding.name).replace(".", "__")
+            if encoded_name in self._parameters:
+                raise RuntimeError(f"Duplicate resident LoRA binding: {binding.name}")
+            self.register_parameter(encoded_name, binding.parameter)
 
 
 def build_resident_trainable_modules(
@@ -5439,37 +7582,37 @@ def build_resident_trainable_modules(
     # 它们不在 decoder layer 轮转主干里，必须作为 resident 训练参数常驻。
     resident_modules.update(dict(collect_resident_qwen_text_modules(model)))
 
-    # Qwen 文本 LoRA adapter 虽然挂在主干层路径下，但属于 resident 训练参数。
-    lora_modules: dict[str, torch.nn.Module] = {}
-
-    # named_modules 允许根据 iter_lora_module_names 返回的完整路径快速取回 LoRALinear 模块对象。
-    named_modules = dict(model.named_modules())
-
-    # ------------------------------- 注册主干层内 LoRA Adapter -------------------------------
-
-    for module_name in iter_lora_module_names(model):
-        # ModuleDict key 不能包含点号，使用稳定替换保持 checkpoint 命名可恢复。
-        # value 只包装 lora_a/lora_b，base weight/bias 仍由冻结主干参数 bucket 管理。
-        lora_modules[module_name.replace(".", "__")] = _ResidentLoRAParameters(
-            named_modules[module_name]
-        )
-
-    if lora_modules:
-        # qwen_text_lora 下保存全部 LoRA 参数，不进入主干 safetensors store。
-        # 外层 key 固定，内层 key 由原 module path 转换而来，便于保存和恢复 resident checkpoint。
-        resident_modules["qwen_text_lora"] = torch.nn.ModuleDict(lora_modules)
-
     # ------------------------------- 注册 GUI 与 Qwen 视觉模块 -------------------------------
 
     # openpilot_like 历史视觉编码器和 bridge 默认参与生产训练。
     # memory_encoder 把历史帧压缩为 memory 向量，属于 GUI VLA 自有视觉参数。
-    resident_modules["memory_encoder"] = model.memory_encoder
+    if getattr(model, "memory_encoder", None) is not None:
+        resident_modules["memory_encoder"] = model.memory_encoder
 
     # memory_bridge 把 openpilot_like memory 投影到 Qwen hidden token 空间，也属于必训 resident 参数。
-    resident_modules["memory_bridge"] = model.memory_bridge
+    if getattr(model, "memory_bridge", None) is not None:
+        resident_modules["memory_bridge"] = model.memory_bridge
 
     # qwen_visual 是原生视觉 tower；真实 Qwen-VL 模型存在时默认参与生产训练。
     resident_modules["qwen_visual"] = model.qwen.model.visual
+
+    # Head adapters and trainable embedding rows are already reachable through
+    # the direct resident modules above.  Register only the remaining decoder
+    # and raw stacked-expert adapter Parameters by identity.
+    directly_registered_parameter_ids = {
+        id(parameter)
+        for module in resident_modules.values()
+        for parameter in module.parameters()
+    }
+    remaining_lora_bindings = tuple(
+        binding
+        for binding in iter_lora_parameter_bindings(model)
+        if id(binding.parameter) not in directly_registered_parameter_ids
+    )
+    if remaining_lora_bindings:
+        resident_modules["qwen_lora_parameters"] = _ResidentLoRAParameterBindings(
+            remaining_lora_bindings
+        )
 
     # 至少需要一个模块，否则配置无效。
     if not resident_modules:
@@ -5513,6 +7656,10 @@ def resident_module_parameter_store_name(module_parameter_name: str) -> str:
         # 双下划线恢复为模型参数路径中的点号，得到 CPU master store 使用的完整名称。
         return f"{encoded_module_name.replace('__', '.')}.{parameter_leaf}"
 
+    if module_parameter_name.startswith("qwen_lora_parameters."):
+        encoded_name = module_parameter_name.removeprefix("qwen_lora_parameters.")
+        return encoded_name.replace("__", ".")
+
     # memory_encoder/memory_bridge 等 GUI 自有模块在 ModuleDict 和完整模型中使用同一参数名前缀。
     return module_parameter_name
 
@@ -5524,6 +7671,7 @@ def prepare_resident_training(
         dtype: torch.dtype,
         learning_rate: float,
         resident_parameter_store: CpuMasterParameterStore,
+        resident_gradient_arena: Any | None = None,
 ) -> tuple[torch.nn.ModuleDict, CpuResidentOptimizer]:
     """校验常驻参数已加载，并构造共享 CPU master store 的训练模块集合与 optimizer。"""
 
@@ -5543,8 +7691,8 @@ def prepare_resident_training(
 
     # openpilot_like 视觉模块属于常驻非主干训练集合，必须已经 materialize。
     if (
-            module_has_meta_parameters(model.memory_encoder)
-            or module_has_meta_parameters(model.memory_bridge)
+            (getattr(model, "memory_encoder", None) is not None and module_has_meta_parameters(model.memory_encoder))
+            or (getattr(model, "memory_bridge", None) is not None and module_has_meta_parameters(model.memory_bridge))
     ):
         raise RuntimeError("GUI visual modules must be materialized before resident training")
 
@@ -5554,18 +7702,11 @@ def prepare_resident_training(
     if module_has_meta_parameters(qwen_visual):
         raise RuntimeError("Qwen native visual module must be materialized before resident training")
 
-    # modules_by_name 只构建一次完整模块索引，避免逐 LoRA layer 重扫整个大模型模块树。
-    modules_by_name = dict(model.named_modules())
-
-    # LoRA adapter 参数必须是已 materialize 的 resident 参数，不能留在 meta。
-    for module_name in iter_lora_module_names(model):
-        # module 是当前完整路径对应的 LoRALinear 包装层。
-        module = modules_by_name[module_name]
-
-        # lora_a/lora_b 任一仍为 meta 都无法参与 forward 或由 optimizer 更新。
-        if module.lora_a.is_meta or module.lora_b.is_meta:
+    # Every adapter kind, including raw 3D expert Parameters, must be resident.
+    for binding in iter_lora_parameter_bindings(model):
+        if binding.parameter.is_meta:
             raise RuntimeError(
-                f"Qwen LoRA module must be materialized before resident training: {module_name}"
+                f"Qwen LoRA parameter must be materialized before training: {binding.name}"
             )
 
     # ------------------------------- 构造 Resident 训练模块集合 -------------------------------
@@ -5588,12 +7729,16 @@ def prepare_resident_training(
     # resident loader 已按目标设备 materialize 全部参数；这里统一确认 ModuleDict 的 device/dtype，通常是 no-op。
     resident_trainable_modules.to(device=device, dtype=dtype)
 
-    # requires_grad 应由 set_trainability_for_lora_resident_training 和参数构造阶段提前确定。
-    # 这里只校验，不再次覆盖，避免隐藏训练参数分组错误。
-    for name, parameter in resident_trainable_modules.named_parameters():
-        # 任一 resident 参数被意外冻结都会造成优化器更新集合与 CPU master store 不一致。
-        if not parameter.requires_grad:
-            raise RuntimeError(f"Resident training parameter is frozen unexpectedly: {name}")
+    # Resident modules may deliberately contain frozen base weights (old input
+    # rows and lm_head base).  Only the explicit trainable subset enters the
+    # optimizer; no later step is allowed to turn frozen bases back on.
+    trainable_resident_names = tuple(
+        name
+        for name, parameter in resident_trainable_modules.named_parameters()
+        if parameter.requires_grad
+    )
+    if not trainable_resident_names:
+        raise RuntimeError("Resident training recipe selected no trainable parameters")
 
     # ------------------------------- 构建 Resident CPU AdamW -------------------------------
 
@@ -5602,6 +7747,7 @@ def prepare_resident_training(
         resident_trainable_modules,
         learning_rate=learning_rate,
         resident_parameter_store=resident_parameter_store,
+        resident_gradient_arena=resident_gradient_arena,
     )
 
     # 初始化后清空梯度。
@@ -5672,6 +7818,217 @@ def optimizer_state_numel(optimizer: CpuResidentOptimizer) -> int:
     return int(optimizer.state_numel)
 
 
+class _ChunkedLoRALinearCrossEntropy(torch.autograd.Function):
+    """Exact linear cross entropy for a frozen base plus LoRA head.
+
+    Vocabulary chunks bound the temporary logits memory in both passes.  The
+    backward recomputes probabilities from the saved row log-sum-exp instead
+    of retaining every chunk's logits graph from the forward pass.
+    """
+
+    @staticmethod
+    def forward(
+            ctx: Any,
+            weight: torch.Tensor,
+            lora_a: torch.Tensor,
+            lora_b: torch.Tensor,
+            hidden_states: torch.Tensor,
+            labels: torch.Tensor,
+            scaling: float,
+            chunk_size: int,
+            token_weights: torch.Tensor | None,
+            normalization_mass: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        accumulation_dtype = (
+            torch.float64
+            if hidden_states.dtype == torch.float64
+            else torch.float32
+        )
+        hidden = hidden_states.to(dtype=accumulation_dtype)
+        a = lora_a.to(dtype=accumulation_dtype)
+        low_rank_hidden = hidden @ a.T
+        token_count = int(hidden.shape[0])
+        vocab_size = int(weight.shape[0])
+
+        row_max = torch.full(
+            (token_count,),
+            -torch.inf,
+            dtype=accumulation_dtype,
+            device=hidden.device,
+        )
+        row_sum = torch.zeros_like(row_max)
+        for start in range(0, vocab_size, int(chunk_size)):
+            end = min(start + int(chunk_size), vocab_size)
+            logits = (
+                hidden @ weight[start:end].to(dtype=accumulation_dtype).T
+                + float(scaling)
+                * (low_rank_hidden @ lora_b[start:end].to(dtype=accumulation_dtype).T)
+            )
+            chunk_max = logits.amax(dim=-1)
+            next_max = torch.maximum(row_max, chunk_max)
+            row_sum = (
+                row_sum * torch.exp(row_max - next_max)
+                + torch.exp(logits - next_max[:, None]).sum(dim=-1)
+            )
+            row_max = next_max
+
+        logsumexp = row_max + torch.log(row_sum)
+        selected_weight = weight.index_select(0, labels).to(dtype=accumulation_dtype)
+        selected_lora_b = lora_b.index_select(0, labels).to(dtype=accumulation_dtype)
+        target_logits = (
+            (hidden * selected_weight).sum(dim=-1)
+            + float(scaling) * (low_rank_hidden * selected_lora_b).sum(dim=-1)
+        )
+        row_losses = logsumexp - target_logits
+        unweighted_loss = row_losses.mean()
+        row_weights = (torch.ones_like(row_losses) if token_weights is None
+                       else token_weights.to(device=hidden.device, dtype=accumulation_dtype))
+        loss = (unweighted_loss if token_weights is None else
+                (row_weights * row_losses).sum() / float(normalization_mass))
+        # A second scalar reports ordinary CE without retaining a second graph.
+        diagnostic = unweighted_loss.detach()
+        ctx.mark_non_differentiable(diagnostic)
+
+        ctx.save_for_backward(
+            weight,
+            lora_a,
+            lora_b,
+            hidden_states,
+            labels,
+            logsumexp,
+            row_weights,
+        )
+        ctx.scaling = float(scaling)
+        ctx.chunk_size = int(chunk_size)
+        ctx.accumulation_dtype = accumulation_dtype
+        ctx.normalization_mass = float(normalization_mass)
+        return loss, diagnostic
+
+    @staticmethod
+    def backward(ctx: Any, grad_output: torch.Tensor, _diagnostic_gradient: torch.Tensor | None):
+        weight, lora_a, lora_b, hidden_states, labels, logsumexp, row_weights = ctx.saved_tensors
+        accumulation_dtype = ctx.accumulation_dtype
+        hidden = hidden_states.to(dtype=accumulation_dtype)
+        a = lora_a.to(dtype=accumulation_dtype)
+        b = lora_b.to(dtype=accumulation_dtype)
+        low_rank_hidden = hidden @ a.T
+        vocab_size = int(weight.shape[0])
+        grad_scale = grad_output.to(dtype=accumulation_dtype) * row_weights / ctx.normalization_mass
+
+        grad_hidden = torch.zeros_like(hidden)
+        grad_low_rank_hidden = torch.zeros_like(low_rank_hidden)
+        grad_lora_b = torch.empty_like(b)
+        for start in range(0, vocab_size, int(ctx.chunk_size)):
+            end = min(start + int(ctx.chunk_size), vocab_size)
+            weight_chunk = weight[start:end].to(dtype=accumulation_dtype)
+            b_chunk = b[start:end]
+            logits = (
+                hidden @ weight_chunk.T
+                + ctx.scaling * (low_rank_hidden @ b_chunk.T)
+            )
+            grad_logits = torch.exp(logits - logsumexp[:, None]) * grad_scale[:, None]
+            selected_rows = (
+                (labels >= start) & (labels < end)
+            ).nonzero(as_tuple=False).flatten()
+            if selected_rows.numel() > 0:
+                selected_columns = labels.index_select(0, selected_rows) - start
+                grad_logits[selected_rows, selected_columns] -= grad_scale.index_select(0, selected_rows)
+
+            grad_hidden.add_(grad_logits @ weight_chunk)
+            grad_low_rank_hidden.add_(
+                grad_logits @ b_chunk,
+                alpha=ctx.scaling,
+            )
+            grad_lora_b[start:end].copy_(
+                ctx.scaling * (grad_logits.T @ low_rank_hidden)
+            )
+
+        grad_lora_a = grad_low_rank_hidden.T @ hidden
+        grad_hidden.add_(grad_low_rank_hidden @ a)
+        return (
+            None,
+            grad_lora_a.to(dtype=lora_a.dtype),
+            grad_lora_b.to(dtype=lora_b.dtype),
+            grad_hidden.to(dtype=hidden_states.dtype),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
+def chunked_lora_linear_cross_entropy(
+        weight: torch.Tensor,
+        lora_a: torch.Tensor,
+        lora_b: torch.Tensor,
+        hidden_states: torch.Tensor,
+        labels: torch.Tensor,
+        *,
+        scaling: float,
+        chunk_size: int | None = None,
+        token_weights: torch.Tensor | None = None,
+        return_unweighted_loss: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Compute exact frozen-base + LoRA head CE with bounded logits memory."""
+
+    if weight.requires_grad:
+        raise ValueError("LoRA lm_head base weight must be frozen")
+    if hidden_states.ndim != 2 or weight.ndim != 2:
+        raise ValueError("hidden_states and lm_head weight must be matrices")
+    if lora_a.ndim != 2 or lora_b.ndim != 2:
+        raise ValueError("lm_head LoRA A/B must be matrices")
+    if tuple(lora_a.shape[1:]) != (int(weight.shape[1]),):
+        raise ValueError("lm_head LoRA A input width does not match base weight")
+    if tuple(lora_b.shape) != (int(weight.shape[0]), int(lora_a.shape[0])):
+        raise ValueError("lm_head LoRA B shape does not match base weight and rank")
+    if labels.ndim != 1 or int(labels.shape[0]) != int(hidden_states.shape[0]):
+        raise ValueError("lm_head labels must have one entry per hidden state")
+    if labels.numel() <= 0:
+        raise ValueError("lm_head LoRA loss requires at least one target")
+    if int(labels.amin().item()) < 0 or int(labels.amax().item()) >= int(weight.shape[0]):
+        raise ValueError("lm_head target is outside the vocabulary")
+    resolved_chunk_size = int(
+        chunk_size
+        if chunk_size is not None
+        else os.environ.get("GUIPILOT_HEAD_LORA_VOCAB_CHUNK", "4096")
+    )
+    if resolved_chunk_size <= 0:
+        raise ValueError("lm_head vocabulary chunk size must be positive")
+    normalized_weights, mass = _validated_loss_weights(token_weights, labels, hidden_states)
+    weighted, unweighted = _ChunkedLoRALinearCrossEntropy.apply(
+        weight,
+        lora_a,
+        lora_b,
+        hidden_states,
+        labels,
+        float(scaling),
+        resolved_chunk_size,
+        normalized_weights,
+        mass,
+    )
+    return (weighted, unweighted) if return_unweighted_loss else weighted
+
+
+def _validated_loss_weights(
+        token_weights: torch.Tensor | None, labels: torch.Tensor, hidden_states: torch.Tensor,
+) -> tuple[torch.Tensor | None, float]:
+    """Fixed target-position weights only; no predicted-token or group weighting."""
+    if token_weights is None:
+        return None, float(labels.numel())
+    if (token_weights.shape != labels.shape or not token_weights.is_floating_point()
+            or token_weights.requires_grad):
+        raise ValueError("loss weights must be fixed floating values with one entry per target")
+    weights = token_weights.detach().to(device=hidden_states.device)
+    if not bool(torch.isfinite(weights).all().item()) or bool((weights <= 0).any().item()):
+        raise ValueError("every supervised target must have a finite positive loss weight")
+    # Float64 sums of the frozen FP32 lookup values match CPU preview masses.
+    mass = float(weights.sum(dtype=torch.float64).item())
+    if not math.isfinite(mass) or mass <= 0:
+        raise ValueError("supervised loss weight mass must be finite and positive")
+    return weights, mass
+
+
 def masked_causal_lm_loss_from_hidden(
         hidden_states: torch.Tensor,
         lm_head: torch.nn.Module,
@@ -5680,7 +8037,9 @@ def masked_causal_lm_loss_from_hidden(
         ignore_index: int = -100,
         require_fused: bool = False,
         prevalidated_supervised_token_count: int | None = None,
-) -> torch.Tensor:
+        token_weights: torch.Tensor | None = None,
+        return_unweighted_loss: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     # ------------------------------- 校验 Hidden 与 Label 布局 -------------------------------
 
     # hidden_states 必须是 [B, T, hidden]。
@@ -5717,6 +8076,12 @@ def masked_causal_lm_loss_from_hidden(
     supervised_hidden = shifted_hidden[supervised_mask].contiguous()
     # supervised_labels 形状为 [N]。
     supervised_labels = shifted_labels[supervised_mask].contiguous()
+    supervised_weights = None
+    if token_weights is not None:
+        if token_weights.shape != labels.shape:
+            raise ValueError("loss weights must have the same shape as labels")
+        supervised_weights = token_weights[:, 1:].to(device=labels.device)[supervised_mask].contiguous()
+        supervised_weights, _ = _validated_loss_weights(supervised_weights, supervised_labels, supervised_hidden)
     # CPU 预统计值必须与设备侧 mask 完全一致，否则 batch 在迁移前后已经错位。
     if int(supervised_labels.numel()) != supervised_token_count:
         raise RuntimeError(
@@ -5744,23 +8109,69 @@ def masked_causal_lm_loss_from_hidden(
     if bias is not None:
         raise RuntimeError("Fused linear cross entropy path requires a bias-free lm_head")
 
+    # Both output recipes need their effective weights, not just the frozen
+    # .weight snapshot. Never send a partitioned head to base-only fused CE.
+    if getattr(lm_head,'native_frozen_vocab',False):
+        from guipilot.training.frozen_head_loss import chunked_frozen_linear_cross_entropy
+        return chunked_frozen_linear_cross_entropy(weight,supervised_hidden,supervised_labels,
+            token_weights=supervised_weights,return_unweighted_loss=return_unweighted_loss)
+    partitioned_components = getattr(lm_head, "partitioned_loss_components", None)
+    if callable(partitioned_components):
+        from guipilot.training.partitioned_head_loss import chunked_partitioned_linear_cross_entropy
+        base_weight, trainable_rows, boundary = partitioned_components()
+        if base_weight is not weight:
+            raise RuntimeError("Partitioned head components returned a different base weight")
+        return chunked_partitioned_linear_cross_entropy(
+            base_weight, trainable_rows, supervised_hidden, supervised_labels,
+            base_vocab_size=boundary, token_weights=supervised_weights,
+            return_unweighted_loss=return_unweighted_loss,
+        )
+
+    # ------------------------------- 选择 Head LoRA 分块路径 -------------------------------
+
+    # Head LoRA 不能走只读取 base weight 的旧 Liger 接口，否则 adapter 会完全没有梯度。
+    lora_loss_components = getattr(lm_head, "lora_loss_components", None)
+    if callable(lora_loss_components):
+        base_weight, lora_a, lora_b, scaling = lora_loss_components()
+        if base_weight is not weight:
+            raise RuntimeError("lm_head LoRA components returned a different base weight")
+        return chunked_lora_linear_cross_entropy(
+            base_weight,
+            lora_a,
+            lora_b,
+            supervised_hidden,
+            supervised_labels,
+            scaling=float(scaling),
+            token_weights=supervised_weights,
+            return_unweighted_loss=return_unweighted_loss,
+        )
+
     # ------------------------------- 选择 CUDA Fused 或 CPU 测试路径 -------------------------------
 
     # CUDA 训练强制使用 Liger fused linear CE，避免完整 logits 峰值显存。
     if supervised_hidden.device.type == "cuda":
-        return liger_fused_linear_cross_entropy(
+        if supervised_weights is not None:
+            raise RuntimeError("Weighted CUDA loss requires a chunked output head; full logits fallback is forbidden")
+        loss = liger_fused_linear_cross_entropy(
             weight,
             supervised_hidden,
             supervised_labels,
             ignore_index=ignore_index,
         )
+        return (loss, loss.detach()) if return_unweighted_loss else loss
     # 调用方要求 fused 时，CPU fallback 不允许静默发生。
     if require_fused:
         raise RuntimeError("Fused linear cross entropy requires CUDA tensors")
     # CPU 测试路径构造 logits，形状为 [N, vocab]。
     logits = lm_head(supervised_hidden)
-    # 返回监督 token 平均交叉熵。
-    return F.cross_entropy(logits, supervised_labels, ignore_index=ignore_index)
+    row_losses = F.cross_entropy(logits, supervised_labels, ignore_index=ignore_index, reduction="none")
+    raw_loss = row_losses.mean()
+    if supervised_weights is None:
+        loss = raw_loss
+    else:
+        mass = float(supervised_weights.sum(dtype=torch.float64).item())
+        loss = (row_losses * supervised_weights).sum() / mass
+    return (loss, raw_loss.detach()) if return_unweighted_loss else loss
 
 
 def liger_fused_linear_cross_entropy(

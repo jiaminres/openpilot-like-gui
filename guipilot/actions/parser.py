@@ -35,7 +35,7 @@ class GuiActionParseError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class GuiActionStep:
-  # dt_ms 是本 step 与前一状态之间的时间间隔；None 表示 token 中未显式给出。
+  # dt_ms 是应用本 step 目标状态后保持的时间；None 表示 token 未显式给出。
   dt_ms: int | None = None
 
   # mode 是动作空间语义，例如 absolute_pointer、relative_mouse 或 wheel。

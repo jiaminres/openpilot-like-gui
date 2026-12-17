@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from guipilot.actions.control import GuiControl
+from guipilot.executor.plan import validate_control_plan
 
 
 class DryRunKeyboardMouseExecutor:
@@ -17,6 +18,7 @@ class DryRunKeyboardMouseExecutor:
   def execute(self, control: GuiControl) -> None:
     # safety_stop 表示上层要求立即停止，不再执行后续动作字段。
     if control.safety_stop:
+      self._release_all()
       self.events.append("STOP")
       return
 
@@ -63,6 +65,26 @@ class DryRunKeyboardMouseExecutor:
     # drain 返回当前事件并清空缓存，模拟真实 executor 的事件消费语义。
     events, self.events = self.events, []
     return events
+
+  def validate_plan(self, controls) -> tuple[GuiControl, ...]:
+    return validate_control_plan(controls)
+
+  def release_all(self) -> None:
+    self._release_all()
+
+  def release_all_best_effort(self) -> None:
+    if self.keys_down or self.mouse_buttons_down:
+      self._release_all()
+
+  def close(self) -> None:
+    self.release_all_best_effort()
+
+  def __enter__(self):
+    return self
+
+  def __exit__(self, exc_type, exc, traceback) -> None:
+    del exc_type, exc, traceback
+    self.close()
 
   def _sync_keys(self, desired_keys: list[str]) -> None:
     # desired 是本次控制希望最终保持按下的键集合。

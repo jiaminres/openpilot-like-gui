@@ -62,6 +62,19 @@ def test_require_eval_report_gate_raises_on_failure(tmp_path):
     require_eval_report_gate(report_path, config=EvalReportGateConfig(min_control_exact_accuracy=1.0))
 
 
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -0.1, 1.1])
+def test_eval_report_gate_rejects_nonfinite_or_out_of_range_accuracy(value):
+  payload = _payload(control_exact_accuracy=value)
+  payload["token_exact_accuracy"] = value
+
+  result = validate_eval_report_payload(
+    payload,
+    config=EvalReportGateConfig(min_control_exact_accuracy=0.0),
+  )
+
+  assert result.passed is False
+
+
 def test_build_eval_report_payload_adds_schema_and_gate():
   class Report:
     def to_json_dict(self):

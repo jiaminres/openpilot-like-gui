@@ -12,8 +12,8 @@ from torch.utils.checkpoint import checkpoint
 @dataclass(frozen=True, slots=True)
 class OpenpilotLikeVisionConfig:
     # 该配置描述“第二视觉编码器”：它只处理历史帧压缩 memory，不处理当前高保真 Qwen 原生图像。
-    # input_channels=12 表示历史视觉压缩输入按 12 通道 clip 组织，而不是 RGB 3 通道单帧。
-    input_channels: int = 12
+    # One action-source RGB picture becomes six YUV420 planes; never a two-picture pair.
+    input_channels: int = 6
 
     # image_height/image_width 是 openpilot_like 历史视觉编码器固定训练分辨率。
     image_height: int = 384
@@ -45,7 +45,7 @@ class OpenpilotLikeVisionConfig:
     # encoder_mlp_dim 是最终池化向量进入输出 MLP 的中间维度。
     encoder_mlp_dim: int = 8192
 
-    # training_clip_chunk_size>0 时才在训练中限制每次编码的 clip 数；0 表示整批编码。
+    # 保留既有配置字段名；>0 同时限制训练/推理每次编码的 clip 数，0 表示整批编码。
     training_clip_chunk_size: int = 4
 
 
@@ -58,8 +58,13 @@ class VisualMemoryBridgeConfig:
     qwen_hidden_dim: int = 2048
     # bridge_hidden_dim 是 memory -> Qwen hidden 两层投影之间的中间维度。
     bridge_hidden_dim: int = 4096
-    # max_memory_slots 是 frame_index_embedding 可表达的最大历史 memory slot 数。
-    max_memory_slots: int = 4096
+    # 历史 token 的序列位置由主干处理；bridge 不再建立独立的帧号查表参数。
+    # 该标记写入模型配置，使结构变化可被 checkpoint 迁移和恢复显式识别。
+    history_position_encoding: str = "backbone_only"
+
+    def __post_init__(self) -> None:
+        if self.history_position_encoding != "backbone_only":
+            raise ValueError("history_position_encoding must be backbone_only")
 
 
 class LayerNorm2d(nn.Module):
@@ -331,7 +336,7 @@ class OpenpilotLikeVisionEncoder(nn.Module):
         if self.stem.weight.is_meta:
             raise RuntimeError("OpenpilotLikeVisionEncoder.forward called before parameters are materialized")
 
-        # ------------------------------- 决定训练分块策略 -------------------------------
+        # ------------------------------- 决定历史视觉分块策略 -------------------------------
 
         # 历史视觉输入统一转换到编码器权重 dtype，避免混用 uint8/float32/bf16 造成隐式转换。
         compute_dtype = self.stem.weight.dtype
@@ -341,7 +346,16 @@ class OpenpilotLikeVisionEncoder(nn.Module):
         if configured_chunk_size < 0:
             raise ValueError("training_clip_chunk_size must be non-negative")
 
-        chunk_size = configured_chunk_size if self.training and configured_chunk_size > 0 else int(x.shape[0])
+        # Eval must retain this cap as well: a long recorded history is not a
+        # single current image, and flattening all of its clips into one conv
+        # batch can exceed VRAM before text prefill starts. Layers here have
+        # only per-clip/channel/token normalization (no batch statistics), so
+        # chunking does not mix or discard observations. _forward_flat keeps
+        # CPU pixel inputs on the host until their own chunk needs uploading;
+        # callers must not eagerly upload the complete history beforehand.
+        # Only training+grad enables activation checkpointing below; eval mode
+        # is never changed to train in order to obtain this memory bound.
+        chunk_size = configured_chunk_size if configured_chunk_size > 0 else int(x.shape[0])
 
         if int(x.shape[0]) > chunk_size:
             # 每个 chunk 输入 [chunk, C, H, W]，输出 [chunk, D_mem]，最后拼回 [B*M, D_mem]。
@@ -364,10 +378,15 @@ class OpenpilotLikeVisionEncoder(nn.Module):
     def _forward_flat_checkpointed(self, x: torch.Tensor, *, compute_dtype: torch.dtype) -> torch.Tensor:
         # checkpoint 只包住单个 flat chunk 的视觉编码，反向时重算该 chunk 以减少激活显存。
         if self.training and torch.is_grad_enabled():
-            def run(chunk: torch.Tensor) -> torch.Tensor:
+            def run(chunk: torch.Tensor, device_anchor: torch.Tensor) -> torch.Tensor:
+                del device_anchor
                 return self._forward_flat(chunk, compute_dtype=compute_dtype)
 
-            return checkpoint(run, x, use_reentrant=False)
+            # The saved pixel input stays on CPU. A zero-length target-device
+            # argument preserves CUDA RNG/device bookkeeping when run uploads
+            # that chunk; it owns no image-sized GPU storage.
+            anchor = torch.empty(0, device=self.stem.weight.device, dtype=compute_dtype)
+            return checkpoint(run, x, anchor, use_reentrant=False)
 
         return self._forward_flat(x, compute_dtype=compute_dtype)
 
@@ -378,10 +397,10 @@ class OpenpilotLikeVisionEncoder(nn.Module):
         # 整数输入通常来自 uint8 截图/帧缓存，数值范围是 [0, 255]。
         if not torch.is_floating_point(x):
             # uint8/整数帧归一化到 [-1, 1]，形状不变。
-            x = x.to(dtype=compute_dtype).div(127.5).sub(1.0)
+            x = x.to(device=self.stem.weight.device, dtype=compute_dtype).div(127.5).sub(1.0)
         else:
             # 浮点输入视为上游已经完成归一化，这里只对齐到编码器参数 dtype。
-            x = x.to(dtype=compute_dtype)
+            x = x.to(device=self.stem.weight.device, dtype=compute_dtype)
 
         # ------------------------------- 卷积 Stem 与低分辨率混合 -------------------------------
 
@@ -447,7 +466,7 @@ class OpenpilotLikeVisionEncoder(nn.Module):
         x = self.out_mlp(self.out_norm(x))
 
         # L2 normalize 不改变形状，输出 [N, D_mem]。
-        # 归一化让不同历史 clip 的 memory 向量尺度稳定，便于后续 bridge 与位置/时间 embedding 相加。
+        # 归一化让不同历史 clip 的 memory 向量尺度稳定，便于后续 bridge 投影与类型提示相加。
         x = F.normalize(x, p=2, dim=-1)
         return x
 
@@ -461,7 +480,7 @@ class OpenpilotLikeVisionEncoder(nn.Module):
 class VisualMemoryBridge(nn.Module):
     def __init__(self, config: VisualMemoryBridgeConfig = VisualMemoryBridgeConfig()):
         super().__init__()
-        # config 保存 bridge 的输入/输出 hidden 宽度、最大 memory slot 和 dt bucket 数。
+        # config 保存 bridge 的输入/输出 hidden 宽度与主干位置编码约定。
         self.config = config
 
         # norm/proj1/proj2 把 openpilot_like memory 向量投影到 Qwen hidden 维度。
@@ -479,12 +498,9 @@ class VisualMemoryBridge(nn.Module):
         # type_embedding 标识“这是压缩历史视觉 token”，区别于普通文本 embedding。
         self.type_embedding = nn.Parameter(torch.zeros(config.qwen_hidden_dim))
 
-        # frame_index_embedding 编码历史槽位/帧序号。
-        self.frame_index_embedding = nn.Embedding(config.max_memory_slots, config.qwen_hidden_dim)
-
     def reset_parameters(self) -> None:
         # type_embedding 是 bridge 自己持有的裸 Parameter，初始为 0 表示不扰动投影输出。
-        # 其它 Linear/Embedding/Norm 子模块由各自 reset_parameters 初始化。
+        # 其它 Linear/Norm 子模块由各自 reset_parameters 初始化。
         nn.init.zeros_(self.type_embedding)
 
     def forward(
@@ -501,16 +517,16 @@ class VisualMemoryBridge(nn.Module):
         # batch=B，memory=M，最后一维必须是 D_mem。
         batch, memory, _ = visual_memory_raw.shape
 
-        # 后续默认索引张量和 embedding 查表都跟随 visual_memory_raw 所在设备。
+        # 类型提示跟随视觉内容所在设备。
         device = visual_memory_raw.device
 
-        if frame_indices is None:
-            # 默认 frame_indices=[0,1,...,M-1]，表示仅按当前 memory 槽位顺序编码位置。
-            # arange 得到 [M]；unsqueeze(0) 变成 [1, M]；expand 复用同一行视图得到 [B, M]。
-            frame_indices = torch.arange(memory, device=device).unsqueeze(0).expand(batch, memory)
-
-        if frame_indices.shape != (batch, memory):
-            raise ValueError(f"frame_indices shape {tuple(frame_indices.shape)} != {(batch, memory)}")
+        # frame_indices 仍是调用方用于关联录制来源的元数据，不再参与视觉向量计算。
+        # 只检查布局和索引类型；无需生成默认帧号、上传元数据或读取其数值。
+        if frame_indices is not None:
+            if frame_indices.shape != (batch, memory):
+                raise ValueError(f"frame_indices shape {tuple(frame_indices.shape)} != {(batch, memory)}")
+            if frame_indices.dtype not in (torch.int32, torch.int64):
+                raise ValueError("frame_indices must use an integer index dtype")
 
         # ------------------------------- 投影到 Qwen Hidden 空间 -------------------------------
 
@@ -527,16 +543,11 @@ class VisualMemoryBridge(nn.Module):
         # out_norm 保持 [B, M, D_qwen]。
         v = self.out_norm(v)
 
-        # ------------------------------- 注入 Memory 类型与帧位置 -------------------------------
+        # ------------------------------- 注入 Memory 类型 -------------------------------
 
-        # type/frame embedding 都 broadcast 到 [B, M, D_qwen] 后相加。
         # type_embedding 原始形状 [D_qwen]，会沿 B/M 两维自动 broadcast。
+        # 每个 memory token 在主干中的位置仍由其真实序列位置决定。
         v = v + self.type_embedding.to(device=device, dtype=v.dtype)
-
-        # frame_indices 先 clamp 到 embedding 表范围，再查表得到 [B, M, D_qwen]。
-        v = v + self.frame_index_embedding(
-            frame_indices.clamp(0, self.config.max_memory_slots - 1)
-        ).to(dtype=v.dtype)
 
         # 输出 [B, M, D_qwen]，可直接写入 GUI memory pad token 的 embedding 位置。
         return v

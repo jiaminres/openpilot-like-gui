@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import threading
+from collections import deque
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from queue import Empty, Queue
+from types import MappingProxyType
 
 import torch
 from torch import nn
@@ -12,6 +15,10 @@ from guipilot.training.parameter_store import (
     CpuMasterParameterStore,
     ParameterBucketTensorSpec,
 )
+
+
+class ParameterStagingBackpressure(RuntimeError):
+    """Retry after a required parameter home or staging DMA becomes reusable."""
 
 
 class LayerSlotStatus(str, Enum):
@@ -130,7 +137,7 @@ class LayerParameterSlotPool:
         # ------------------------------- 校验 Slot 容量 -------------------------------
 
         # bucket_slot_count 是 GPU 参数 bucket slot ring 容量，单位为 slot。
-        if bucket_slot_count < 1:
+        if isinstance(bucket_slot_count, bool) or not isinstance(bucket_slot_count, int) or bucket_slot_count < 1:
             # 至少需要一个 bucket slot。
             raise ValueError("bucket_slot_count must be positive")
 
@@ -149,50 +156,60 @@ class LayerParameterSlotPool:
             for slot_id in range(self.bucket_slot_count)
         }
 
-        # _empty_slots 是可被 H2D acquire 的 slot 队列。
-        self._empty_slots: Queue[int] = Queue(maxsize=self.bucket_slot_count)
-
-        # 初始化时所有 slot 都可用。
-        for slot_id in range(self.bucket_slot_count):
-            # 将空 slot 放入可用队列。
-            self._empty_slots.put(slot_id)
+        # Home acquisition must remove one specific free slot atomically.
+        self._empty_slots: deque[int] = deque(range(self.bucket_slot_count))
 
         # _lock 保护 _slots 状态转换。
         self._lock = threading.Lock()
+        self._condition = threading.Condition(self._lock)
 
     @property
     def free_slots(self) -> int:
         # 返回当前可 acquire 的 slot 数。
-        return self._empty_slots.qsize()
+        with self._lock:
+            return len(self._empty_slots)
 
     def acquire_for_h2d(
             self,
             *,
             bucket_index: int,
-            block: bool = True
+            block: bool = True,
+            slot_id: int | None = None,
     ) -> LayerParameterSlot:
         # ------------------------------- 取得空闲 Slot -------------------------------
 
-        # 从可用队列拿一个 slot；队列为空时根据 block 决定等待或抛错。
-        try:
-            # slot_id 是即将接收 layer 参数的槽位。
-            slot_id = self._empty_slots.get(block=block)
-        except Empty as exc:
-            # 非阻塞且无 slot 时 Queue 抛 Empty。
-            # 转成 RuntimeError，说明 H2D ring 已满。
-            raise RuntimeError("No reusable parameter bucket slots available") from exc
+        if slot_id is not None and (
+                isinstance(slot_id, bool) or not isinstance(slot_id, int)
+                or not 0 <= slot_id < self.bucket_slot_count
+        ):
+            raise ValueError("parameter home slot is outside the pool")
 
         # ------------------------------- 提交 H2D_PENDING 状态 -------------------------------
 
         # 状态检查和写入需要持锁。
-        with self._lock:
+        with self._condition:
+            if slot_id is not None:
+                # Never borrow a different home or wait while its current
+                # owner may need this same scheduler thread to finish.
+                if slot_id not in self._empty_slots:
+                    raise ParameterStagingBackpressure(
+                        f"Parameter home slot {slot_id} is busy for bucket {bucket_index}"
+                    )
+                self._empty_slots.remove(slot_id)
+            else:
+                while not self._empty_slots:
+                    if not block:
+                        raise RuntimeError("No reusable parameter bucket slots available")
+                    self._condition.wait()
+                slot_id = self._empty_slots.popleft()
             # current 是该 slot 的当前状态。
             current = self._slots[slot_id]
 
             # 只有 EMPTY/REUSABLE 可重新用于 H2D。
             if current.status not in (LayerSlotStatus.EMPTY, LayerSlotStatus.REUSABLE):
                 # 状态不符时归还队列，避免吞掉 slot。
-                self._empty_slots.put(slot_id)
+                self._empty_slots.append(slot_id)
+                self._condition.notify_all()
 
                 # 抛出非法复用错误。
                 raise RuntimeError(
@@ -216,7 +233,7 @@ class LayerParameterSlotPool:
         # ------------------------------- 提交 READY 状态 -------------------------------
 
         # H2D 和 ReadyEvent 提交后，只允许把 Slot 从 H2D_PENDING 转为 READY。
-        with self._lock:
+        with self._condition:
             # current 是指定 Slot 当前的状态快照。
             current = self._slots[slot_id]
 
@@ -280,11 +297,8 @@ class LayerParameterSlotPool:
 
             # 写入状态表。
             self._slots[slot_id] = slot
-
-        # ------------------------------- 归还空闲队列 -------------------------------
-
-        # 将 slot_id 放回空闲队列。
-        self._empty_slots.put(slot_id)
+            self._empty_slots.append(slot_id)
+            self._condition.notify_all()
 
         # 返回新状态。
         return slot
@@ -339,7 +353,9 @@ class LayerParameterTransferPool:
             model: nn.Module,
             *,
             bucket_slot_count: int,
-            max_bucket_bytes: int,
+            max_bucket_bytes: int | None = None,
+            slot_capacities_bytes: Sequence[int] | None = None,
+            bucket_home_slots: Mapping[int, int] | None = None,
             device: torch.device | str = "cuda",
     ) -> None:
         # ------------------------------- 校验 Slot 几何与目标设备 -------------------------------
@@ -350,14 +366,43 @@ class LayerParameterTransferPool:
         # 两侧 slot 数量和单槽字节宽度一致；一次传输可占用不同编号的 CPU/GPU Slot。
 
         # max_bucket_bytes 是单个参数 bucket slot 的最大字节容量。
-        if max_bucket_bytes <= 0:
+        if max_bucket_bytes is not None and (
+                isinstance(max_bucket_bytes, bool)
+                or not isinstance(max_bucket_bytes, int) or max_bucket_bytes <= 0
+        ):
             # 非正容量无法分配 slot storage。
             raise ValueError("max_bucket_bytes must be positive")
 
         # bucket_slot_count 是 GPU 参数 Slot Ring 的固定槽位数。
-        if bucket_slot_count <= 0:
+        if isinstance(bucket_slot_count, bool) or not isinstance(bucket_slot_count, int) or bucket_slot_count <= 0:
             # 空 Ring 无法承载任何参数 Bucket。
             raise ValueError("bucket_slot_count must be positive")
+
+        if slot_capacities_bytes is None:
+            if max_bucket_bytes is None:
+                raise ValueError("max_bucket_bytes or slot_capacities_bytes is required")
+            capacities = (max_bucket_bytes,) * bucket_slot_count
+        else:
+            capacities = tuple(slot_capacities_bytes)
+            if len(capacities) != bucket_slot_count or any(
+                    isinstance(value, bool) or not isinstance(value, int) or value <= 0
+                    for value in capacities
+            ):
+                raise ValueError("slot_capacities_bytes must contain one positive integer per slot")
+            if max_bucket_bytes is not None and max_bucket_bytes != max(capacities):
+                raise ValueError("max_bucket_bytes must equal the largest explicit slot capacity")
+        homes = None if bucket_home_slots is None else dict(bucket_home_slots)
+        if homes is not None and any(
+                isinstance(bucket, bool) or not isinstance(bucket, int) or bucket < 0
+                or isinstance(home, bool) or not isinstance(home, int)
+                or not 0 <= home < bucket_slot_count
+                for bucket, home in homes.items()
+        ):
+            raise ValueError("bucket_home_slots must map nonnegative buckets to valid slot IDs")
+        self.slot_capacities_bytes = capacities
+        self.bucket_home_slots = None if homes is None else MappingProxyType(homes)
+        self._variable_slot_capacities = slot_capacities_bytes is not None
+        self._staging_offsets = tuple(sum(capacities[:index]) for index in range(bucket_slot_count))
 
         # 保存被替换参数 view 的模型对象。
         self.model = model
@@ -373,8 +418,8 @@ class LayerParameterTransferPool:
         # ------------------------------- 初始化 Bucket Slot 调度状态 -------------------------------
 
         # 保存单 bucket slot 字节容量。
-        # 所有 slot 统一采用最大 bucket 宽度，小 bucket 只使用 view 的前 bytes_used 字节。
-        self.max_bucket_bytes = int(max_bucket_bytes)
+        # Kept as a compatibility summary, not a per-slot allocation request.
+        self.max_bucket_bytes = max(capacities)
 
         # slot_pool 管理参数 bucket slot 生命周期。
         # 生命周期状态覆盖 EMPTY、H2D_PENDING、READY 和 REUSABLE，避免在途或在用 Slot 被提前覆盖。
@@ -390,10 +435,11 @@ class LayerParameterTransferPool:
         # ------------------------------- 分配 CPU Pinned Staging Ring -------------------------------
 
         # CUDA 路径固定创建与 GPU bucket slot 1:1 的 CPU pinned staging ring。
-        # staging_buffer 是一整块连续 uint8 storage，总容量为单槽宽度乘 slot 数，后续按 slot_id 切片复用。
+        # Staging is one CPU allocation; prefix-sum offsets reserve exactly
+        # each GPU home's capacity, not R times the largest layer's size.
         self.staging_buffer: PinnedTensorStagingBuffer | None = (
             PinnedTensorStagingBuffer(
-                self.max_bucket_bytes * self.bucket_slot_count,
+                sum(self.slot_capacities_bytes),
             )
             if self.device.type == "cuda"
             else None
@@ -423,6 +469,13 @@ class LayerParameterTransferPool:
             for staging_slot_id in range(self.bucket_slot_count):
                 # 放入可用队列。
                 self._empty_staging_slots.put(staging_slot_id)
+        # Variable-size staging is tied to the GPU home of the same size.
+        # Its leases remain busy until DMA completion, independently of the
+        # parameter lease's lifetime. No larger/smaller staging slot is borrowed.
+        self._fixed_staging_slot_pool = (
+            LayerParameterSlotPool(bucket_slot_count)
+            if self._variable_slot_capacities else None
+        )
 
         # _active_staging_transfers 按提交顺序保存仍被异步 H2D Event 占用的 Staging Slot。
         # value 保留 Event 引用，使后续 acquire 可以先非阻塞回收已完成 Slot；只有 Ring 用尽时才等待最早 Event。
@@ -444,6 +497,10 @@ class LayerParameterTransferPool:
         # _slot_reuse_lock 保护 reuse event 表。
         # 参数调度线程和计算完成回调都可能更新该表。
         self._slot_reuse_lock = threading.Lock()
+        # A failed synchronization leaves DMA ownership unknown. Such a home
+        # cannot be released/reloaded by normal manager cleanup; only a later
+        # successful close synchronization can retire it.
+        self._quarantined_parameter_slots: set[int] = set()
 
         # ------------------------------- 分配固定 GPU Parameter Slot Ring -------------------------------
 
@@ -451,11 +508,11 @@ class LayerParameterTransferPool:
         # Slot 不能是同一 Base Tensor 的切片，否则覆盖空闲 Slot 会提升其他活跃参数的 autograd 版本号。
         self._slot_storage: tuple[torch.Tensor, ...] = tuple(
             torch.empty(
-                self.max_bucket_bytes,
+                capacity,
                 dtype=torch.uint8,
                 device=self.device,
             )
-            for _slot_id in range(self.bucket_slot_count)
+            for capacity in self.slot_capacities_bytes
         )
 
         # ------------------------------- 初始化 Slot 元数据与关闭状态 -------------------------------
@@ -472,6 +529,20 @@ class LayerParameterTransferPool:
     def free_parameter_slots(self) -> int:
         # 返回可用于新 H2D 的参数 slot 数。
         return self.slot_pool.free_slots
+
+    def home_slot_for_bucket(self, bucket_index: int) -> int | None:
+        if self.bucket_home_slots is None:
+            return None
+        try:
+            return self.bucket_home_slots[bucket_index]
+        except KeyError as exc:
+            raise ValueError(f"No parameter home configured for bucket {bucket_index}") from exc
+
+    def is_bucket_home_available(self, bucket_index: int) -> bool:
+        home = self.home_slot_for_bucket(bucket_index)
+        if home is None:
+            return self.free_parameter_slots > 0
+        return self.slot_pool.slot(home).status in (LayerSlotStatus.EMPTY, LayerSlotStatus.REUSABLE)
 
     def load_bucket(
             self,
@@ -498,12 +569,16 @@ class LayerParameterTransferPool:
             (spec.offset_bytes + spec.num_bytes for spec in specs), default=0
         )
 
-        # bucket 不能超过单个 GPU slot 容量。
-        if bytes_used > self.max_bucket_bytes:
+        home = self.home_slot_for_bucket(bucket_index)
+        if self._variable_slot_capacities and home is None:
+            raise ValueError("Variable-capacity parameter slots require a bucket home mapping")
+        capacity = self.max_bucket_bytes if home is None else self.slot_capacities_bytes[home]
+        # Validate against this bucket's home, never the largest other slot.
+        if bytes_used > capacity:
             # 这说明 resident 参数预算推导出的 bucket slot 太小。
             raise RuntimeError(
                 "Parameter bucket slot capacity exceeded: "
-                f"bucket={bucket_index} needed={bytes_used} capacity={self.max_bucket_bytes}"
+                f"bucket={bucket_index} needed={bytes_used} capacity={capacity}"
             )
 
         # ------------------------------- 取得 Parameter Slot -------------------------------
@@ -512,6 +587,7 @@ class LayerParameterTransferPool:
         slot = self.slot_pool.acquire_for_h2d(
             bucket_index=bucket_index,
             block=block,
+            slot_id=home,
         )
 
         # ready_event 在 Copy 成功提交后保存完成事件；此前保持 None。
@@ -587,14 +663,21 @@ class LayerParameterTransferPool:
             self._slot_specs.pop(slot.slot_id, None)
 
             # 传输已经停稳时，允许把仍标记 H2D_PENDING 的 Slot 一并归还。
+            slot_recovered = False
             if transfer_quiesced:
                 try:
                     self.release_loaded_slot(slot.slot_id, allow_h2d_pending=True)
+                    slot_recovered = True
                 except BaseException as cleanup_error:
                     # Slot 释放失败同样附加到原始异常。
                     primary_error.add_note(
                         f"parameter slot release also failed: {cleanup_error}"
                     )
+
+            # 可延后的背压必须保证尚未提交的 GPU Slot 已完整归还；清理失败是
+            # 真正的状态机错误，不能仍以“稍后重试”交给上层吞掉。
+            if isinstance(primary_error, ParameterStagingBackpressure) and not slot_recovered:
+                raise RuntimeError("Failed to recover parameter slot after staging backpressure") from primary_error
 
             # 继续抛出最初的传输或模型绑定异常。
             raise
@@ -666,6 +749,12 @@ class LayerParameterTransferPool:
             reuse_ready_event: ReadyEvent | None = None,
     ) -> LayerParameterSlot:
         # ------------------------------- 清除 Slot 布局绑定 -------------------------------
+
+        with self._slot_reuse_lock:
+            if slot_id in self._quarantined_parameter_slots:
+                raise RuntimeError(
+                    f"Parameter home slot {slot_id} is quarantined until close synchronizes H2D"
+                )
 
         # 删除该 bucket slot 的参数布局记录。
         self._slot_specs.pop(slot_id, None)
@@ -762,6 +851,8 @@ class LayerParameterTransferPool:
         if source_storage.device.type != "cpu":
             # CPU master bucket 不能来自 GPU。
             raise RuntimeError("Parameter bucket source storage must be on CPU")
+        if bytes_used < 0 or bytes_used > storage.numel() or bytes_used > source_storage.numel():
+            raise RuntimeError("Parameter bucket exceeds source or destination storage capacity")
 
         # 只搬运有效字节前缀。
         source_slice = source_storage[:bytes_used]
@@ -783,7 +874,10 @@ class LayerParameterTransferPool:
 
         # Pageable 源取得一个 Pinned Staging Slot；Direct 路径保持 None。
         staging_slot_id: int | None = (
-            self._acquire_staging_slot(block=block) if needs_staging else None
+            self._acquire_staging_slot(
+                block=block,
+                slot_id=(slot_id if self._variable_slot_capacities else None),
+            ) if needs_staging else None
         )
 
         # ------------------------------- CUDA 异步传输路径 -------------------------------
@@ -808,17 +902,20 @@ class LayerParameterTransferPool:
                             raise RuntimeError("H2D staging buffer is not configured")
 
                         # staging_offset 是当前 Staging Slot 在连续 Pinned Ring 中的起始字节。
-                        staging_offset = staging_slot_id * self.max_bucket_bytes
+                        staging_offset = self._staging_offsets[staging_slot_id]
 
                         # staging_end 是本 Bucket 实际使用区间的右开边界。
                         staging_end = staging_offset + bytes_used
 
                         # 当前 Bucket 的有效字节区间不能越过整个 Pinned Ring。
-                        if staging_end > staging_buffer.capacity_bytes:
+                        if (
+                                bytes_used > self.slot_capacities_bytes[staging_slot_id]
+                                or staging_end > staging_buffer.capacity_bytes
+                        ):
                             # staging ring 容量不足。
                             raise RuntimeError(
                                 "Parameter bucket exceeds H2D staging slot capacity: "
-                                f"needed={bytes_used} capacity={self.max_bucket_bytes}"
+                                f"needed={bytes_used} capacity={self.slot_capacities_bytes[staging_slot_id]}"
                             )
 
                         # staging_slice 是当前 Slot 对应的连续 Pinned CPU 字节 View。
@@ -860,6 +957,8 @@ class LayerParameterTransferPool:
                     # 只有同步成功才能安全归还 Staging Slot。
                     stream_quiesced = True
                 except BaseException as cleanup_error:
+                    with self._slot_reuse_lock:
+                        self._quarantined_parameter_slots.add(slot_id)
                     # 同步失败作为附加诊断，不覆盖最初的 Copy 错误。
                     primary_error.add_note(
                         f"H2D stream cleanup also failed: {cleanup_error}"
@@ -887,11 +986,13 @@ class LayerParameterTransferPool:
         # CPU Copy 返回时已经完成，因此使用已置位事件。
         return CpuReadyEvent(), None
 
-    def _acquire_staging_slot(self, *, block: bool) -> int:
+    def _acquire_staging_slot(self, *, block: bool, slot_id: int | None = None) -> int:
         # ------------------------------- 校验 Staging Ring -------------------------------
 
         # staging_buffer 和队列必须存在。
-        if self.staging_buffer is None or self._empty_staging_slots is None:
+        if self.staging_buffer is None or (
+                self._empty_staging_slots is None and self._fixed_staging_slot_pool is None
+        ):
             # 调用方要求 staging 但未配置 buffer。
             raise RuntimeError("H2D staging buffer is not configured")
 
@@ -899,6 +1000,34 @@ class LayerParameterTransferPool:
 
         # 先通过 CUDA Event query 非阻塞回收所有已完成 DMA 的 Slot。
         self._reclaim_completed_staging_slots()
+
+        if self._fixed_staging_slot_pool is not None:
+            if slot_id is None:
+                raise ValueError("Variable-capacity staging requires its parameter home slot")
+            while True:
+                try:
+                    acquired = self._fixed_staging_slot_pool.acquire_for_h2d(
+                        bucket_index=slot_id, slot_id=slot_id, block=False,
+                    )
+                    return acquired.slot_id
+                except ParameterStagingBackpressure as exc:
+                    if not block:
+                        raise ParameterStagingBackpressure(
+                            f"No reusable H2D staging home slot {slot_id} available"
+                        ) from exc
+                # A parameter home cannot be acquired concurrently by another
+                # transfer, so an earlier staging lease at this same home has
+                # already registered its DMA before the parameter was released.
+                with self._staging_lock:
+                    pending = next((
+                        (key, event) for key, event in self._active_staging_transfers.items()
+                        if key[1] == slot_id
+                    ), None)
+                if pending is None:
+                    raise RuntimeError("H2D staging home is busy without an active transfer")
+                key, event = pending
+                event.wait()
+                self._release_registered_staging_transfer(key)
 
         # ------------------------------- 取得空闲 Staging Slot -------------------------------
 
@@ -908,7 +1037,7 @@ class LayerParameterTransferPool:
                 return self._empty_staging_slots.get_nowait()
             except Empty as exc:
                 if not block:
-                    raise RuntimeError(
+                    raise ParameterStagingBackpressure(
                         "No reusable H2D staging slots available"
                     ) from exc
 
@@ -1009,12 +1138,22 @@ class LayerParameterTransferPool:
 
         # copy 尚未成功返回时，底层函数负责归还自己取得的 staging slot。
         if ready_event is None:
+            with self._slot_reuse_lock:
+                if slot_id in self._quarantined_parameter_slots:
+                    raise RuntimeError(
+                        f"Parameter home slot {slot_id} has an unquiesced H2D transfer"
+                    )
             return
 
         # ------------------------------- 停稳传输并归还 Staging -------------------------------
 
         # 已提交异步 copy 时先等待完成，随后才能复用 GPU 参数 slot 和 CPU staging slot。
-        ready_event.wait()
+        try:
+            ready_event.wait()
+        except BaseException:
+            with self._slot_reuse_lock:
+                self._quarantined_parameter_slots.add(slot_id)
+            raise
 
         # 只有 Pageable 源路径持有 Staging Slot。
         if staging_slot_id is not None:
@@ -1022,6 +1161,9 @@ class LayerParameterTransferPool:
             self._release_registered_staging_slot(slot_id, staging_slot_id, ready_event)
 
     def _release_staging_slot(self, staging_slot_id: int) -> None:
+        if self._fixed_staging_slot_pool is not None:
+            self._fixed_staging_slot_pool.release(staging_slot_id, allow_h2d_pending=True)
+            return
         # 没有 staging 队列时无需处理。
         if self._empty_staging_slots is None:
             # CPU direct 或无 staging 模式。
@@ -1080,11 +1222,16 @@ class LayerParameterTransferPool:
         # ------------------------------- 校验 Parameter Slot 已全部归还 -------------------------------
 
         # manager.close() 必须先归还所有参数 slot；否则模型仍可能引用 ring 内参数。
+        with self._slot_reuse_lock:
+            quarantined = frozenset(self._quarantined_parameter_slots)
+        if quarantined and self.h2d_stream is None:
+            raise RuntimeError("Cannot retire quarantined parameter homes without an H2D stream synchronization")
         busy_slots = tuple(
             slot_id
             for slot_id in range(self.bucket_slot_count)
             if self.slot_pool.slot(slot_id).status
             not in (LayerSlotStatus.EMPTY, LayerSlotStatus.REUSABLE)
+            and slot_id not in quarantined
         )
 
         # 活跃 Slot 存在时不能释放其底层 Storage。
@@ -1092,6 +1239,14 @@ class LayerParameterTransferPool:
             raise RuntimeError(
                 f"Cannot close parameter transfer pool with active bucket slots: {busy_slots}"
             )
+
+        # H2D and all compute reuse dependencies have now synchronized. Failed
+        # transfers were never published, so their quarantined homes can be
+        # retired safely as part of closing, not returned to a running pool.
+        for slot_id in quarantined:
+            self.slot_pool.release(slot_id, allow_h2d_pending=True)
+        with self._slot_reuse_lock:
+            self._quarantined_parameter_slots.clear()
 
         # ------------------------------- 解除全部 Storage 强引用 -------------------------------
 

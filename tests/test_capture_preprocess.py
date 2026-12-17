@@ -37,7 +37,7 @@ def test_rgb_pair_to_yuv420_12ch_concatenates_previous_and_current():
   np.testing.assert_array_equal(clip[6:, 0, 0], np.array([20, 20, 20, 20, 128, 128], dtype=np.uint8))
 
 
-def test_rgb_frames_to_yuv420_history_clips_pairs_each_frame_with_previous():
+def test_rgb_frames_to_yuv420_history_clips_encodes_each_single_image_without_duplication():
   frames = [
     np.full((2, 2, 3), 10, dtype=np.uint8),
     np.full((2, 2, 3), 20, dtype=np.uint8),
@@ -46,12 +46,9 @@ def test_rgb_frames_to_yuv420_history_clips_pairs_each_frame_with_previous():
 
   clips = rgb_frames_to_yuv420_history_clips(frames)
 
-  assert clips.shape == (3, 12, 1, 1)
-  np.testing.assert_array_equal(clips[0, :6, 0, 0], clips[0, 6:, 0, 0])
-  np.testing.assert_array_equal(clips[1, :6, 0, 0], np.array([10, 10, 10, 10, 128, 128], dtype=np.uint8))
-  np.testing.assert_array_equal(clips[1, 6:, 0, 0], np.array([20, 20, 20, 20, 128, 128], dtype=np.uint8))
-  np.testing.assert_array_equal(clips[2, :6, 0, 0], np.array([20, 20, 20, 20, 128, 128], dtype=np.uint8))
-  np.testing.assert_array_equal(clips[2, 6:, 0, 0], np.array([30, 30, 30, 30, 128, 128], dtype=np.uint8))
+  assert clips.shape == (3, 6, 1, 1)
+  for index, value in enumerate((10, 20, 30)):
+    np.testing.assert_array_equal(clips[index, :, 0, 0], np.array([value]*4+[128,128], dtype=np.uint8))
 
 
 def test_rgb_to_yuv420_6ch_rejects_bad_shapes():

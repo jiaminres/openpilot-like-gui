@@ -6,6 +6,8 @@ import sys
 import tkinter as tk
 from typing import TYPE_CHECKING, Callable, Sequence
 
+from .theme import ACCENT, FIELD_EDGE, FONT, INK, SURFACE
+
 if TYPE_CHECKING:
     from .desktop_controller import GuiRecorderDesktopApp
 
@@ -224,11 +226,11 @@ class DesktopRegionSelector:
             # window 是控制条所在的透明视觉顶层。
             self.window,
             # background 是控制条白色底色。
-            background="#FFFFFF",
+            background=SURFACE,
             # highlightthickness 是控制条边框宽度。
             highlightthickness=1,
             # highlightbackground 是控制条浅色边框颜色。
-            highlightbackground="#CBD5E1",
+            highlightbackground=FIELD_EDGE,
             # padx 是控制条内容的水平内边距。
             padx=10,
             # pady 是控制条内容的垂直内边距。
@@ -242,11 +244,11 @@ class DesktopRegionSelector:
             # textvariable 绑定实时更新的选区坐标摘要。
             textvariable=self.coordinate_text,
             # background 与控制条白色底色保持一致。
-            background="#FFFFFF",
+            background=SURFACE,
             # foreground 是坐标摘要的主文字颜色。
-            foreground="#0F172A",
+            foreground=INK,
             # font 指定摘要文字字体和字号。
-            font=("Microsoft YaHei UI", 10),
+            font=(FONT, 10),
         )
 
         # 坐标摘要靠左显示，并与命令按钮保持间距。
@@ -782,7 +784,7 @@ class DesktopRegionSelector:
 
         # 选区内部保持颜色键透明；四个外围矩形使用稀疏遮罩区分非录制区域。
         mask_options = {
-            "fill": "#0F172A",
+            "fill": INK,
             "outline": "",
             "stipple": "gray25",
             "tags": "selector",
@@ -855,7 +857,7 @@ class DesktopRegionSelector:
             # y2=bottom 是选区下边缘的 Canvas 局部坐标。
             bottom,
             # outline 是深色背景上仍清晰可见的白色外描边。
-            outline="#FFFFFF",
+            outline=SURFACE,
             # width=4 让外描边比内描边宽一圈。
             width=4,
             # tags 便于下一次重绘统一删除选区图元。
@@ -871,7 +873,7 @@ class DesktopRegionSelector:
             # y2=bottom 是实际捕获区域下边缘。
             bottom,
             # outline 是表示最终捕获边界的主蓝色。
-            outline="#2176D2",
+            outline=ACCENT,
             # width=2 保持边界清晰且不遮挡过多桌面内容。
             width=2,
             # tags 便于下一次重绘统一删除选区图元。
@@ -948,9 +950,9 @@ class DesktopRegionSelector:
                 # y2 是以手柄中心向下扩展 5 像素。
                 local_y + 5,
                 # fill 使用白色以便在任意桌面背景上识别。
-                fill="#FFFFFF",
+                fill=SURFACE,
                 # outline 使用深色勾勒手柄边界。
-                outline="#0F172A",
+                outline=ACCENT,
                 # width=1 保持手柄尺寸精确。
                 width=1,
                 # tags 便于下一次重绘统一删除手柄。

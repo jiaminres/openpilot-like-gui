@@ -5,7 +5,7 @@ import json
 # contextmanager 用于临时切换 PyTorch 默认 dtype。
 from contextlib import contextmanager
 # dataclass 用于定义不可变的模型包装配置。
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 # Path 用于统一处理本地 Qwen 权重目录。
 from pathlib import Path
 # SimpleNamespace 用于返回近似 HuggingFace output 的轻量对象。
@@ -19,10 +19,16 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 from transformers.cache_utils import DynamicCache
+from guipilot.config_defaults import TRAINING_DEFAULTS
+from guipilot.model_training_mode import (
+    ACTION_ONLY, JOINT, history_images_enabled, normalize_training_mode, resolve_saved_training_mode,
+)
+from guipilot.action_representation import (GUI_TOKENS_V1,NATIVE_TEXT_V1,NATIVE_HISTORY_PAD_ID,
+    normalize_action_representation,saved_action_representation)
 
 # FINAL_VOCAB_SIZE 是加入 GUI 特殊 token 后的最终词表大小。
 # GUI_FRAME_MEMORY_PAD_ID 是文本序列中等待替换为历史视觉 memory embedding 的占位 token。
-from guipilot.models.gui_tokens import FINAL_VOCAB_SIZE, GUI_FRAME_MEMORY_PAD_ID
+from guipilot.models.gui_tokens import FINAL_VOCAB_SIZE, GUI_BASE_TOKEN_ID, GUI_FRAME_MEMORY_PAD_ID
 # openpilot_like_vision 提供第二视觉编码器和把历史视觉特征映射到 Qwen hidden 维度的 bridge。
 from guipilot.models.openpilot_like_vision import (
     OpenpilotLikeVisionConfig,
@@ -56,13 +62,23 @@ if TYPE_CHECKING:
     from guipilot.training.resident_window import LayerWindowResidentManager
 
 # 默认路径指向人工下载的 Qwen3.6-35B-A3B 本地模型目录，避免训练时依赖网络。
-DEFAULT_QWEN36_LOCAL_PATH = Path.home() / ".cache" / "huggingface" / "manual_models" / "Qwen3.6-35B-A3B"
+DEFAULT_QWEN36_LOCAL_PATH = TRAINING_DEFAULTS.model_path
 
 
 @dataclass(frozen=True, slots=True)
 class GuiVLAModelConfig:
     # qwen_model_path 记录 Qwen 原生模型目录，供加载权重和恢复配置使用。
     qwen_model_path: str | Path = DEFAULT_QWEN36_LOCAL_PATH
+    training_mode: str = ACTION_ONLY
+    # Direct low-level constructors retain legacy defaults. Actual raw-base
+    # factories explicitly choose native text and original vocabulary shapes.
+    action_representation: str = GUI_TOKENS_V1
+    gui_base_vocab_size: int = GUI_BASE_TOKEN_ID
+    # Fresh models train only the new output rows; old artifacts retain LoRA.
+    output_head_kind: str = "partitioned"
+    # Fresh GUI key/button rows receive native semantic seeds once. Saved
+    # suffix parameters are restored verbatim, never initialized again.
+    input_embedding_initialization_kind: str = "semantic_mean_norm_noise_v1"
 
     # final_vocab_size 是 Qwen embedding/lm_head 需要扩展到的最终词表行数。
     final_vocab_size: int = FINAL_VOCAB_SIZE
@@ -78,6 +94,141 @@ class GuiVLAModelConfig:
 
     # bridge 是历史视觉特征到 Qwen hidden 维度的映射配置。
     bridge: VisualMemoryBridgeConfig = VisualMemoryBridgeConfig()
+    # Model layout, not a user-facing rank or a training-mode switch.
+    native_vision_lora: bool = True
+
+    def __post_init__(self) -> None:
+        normalize_training_mode(self.training_mode)
+        normalize_action_representation(self.action_representation)
+        if self.action_representation==NATIVE_TEXT_V1:
+            object.__setattr__(self,'output_head_kind','native_frozen')
+            object.__setattr__(self,'input_embedding_initialization_kind','native_frozen')
+            if self.gui_frame_memory_pad_id==GUI_FRAME_MEMORY_PAD_ID:
+                object.__setattr__(self,'gui_frame_memory_pad_id',NATIVE_HISTORY_PAD_ID)
+            if self.final_vocab_size!=self.gui_base_vocab_size:
+                raise ValueError('Native text cannot add or remove vocabulary rows')
+        if self.output_head_kind not in ("partitioned", "lora", "native_frozen"):
+            raise ValueError(f"Unsupported output head kind: {self.output_head_kind}")
+        if self.input_embedding_initialization_kind not in ("qwen_normal", "semantic_mean_norm_noise_v1","native_frozen"):
+            raise ValueError("Unsupported input embedding initialization kind")
+
+    @classmethod
+    def from_model_path(cls, model_path: str | Path, *, action_representation: str | None = None) -> "GuiVLAModelConfig":
+        from guipilot.models.backbone import ModelSpec
+        from guipilot.training.history_position_migration import prepare_history_position_migration
+
+        spec = ModelSpec.from_model_path(model_path)
+        with (Path(model_path)/"config.json").open(encoding="utf-8") as stream:
+            payload = json.load(stream)
+        # 只有经过来源配置、唯一旧参数及其 safetensors 头部验证的迁移计划
+        # 才能移除旧帧号表配置；不改写源文件，也不放宽严格的通用 payload 解析。
+        migration = prepare_history_position_migration(model_path, payload=payload)
+        if migration is not None:
+            payload = migration.canonical_payload
+        if "guipilot_history_initialization" in payload and not payload.get("guipilot_training"):
+            from guipilot.training.history_initialization import verify_history_initialization_files
+            verify_history_initialization_files(model_path, payload=payload)
+        return cls.from_backbone_payload(model_path, spec.hidden_size, payload,action_representation=action_representation)
+
+    @classmethod
+    def from_backbone_payload(cls, model_path: str | Path, hidden_size: int,
+                              payload: dict | None = None, *, action_representation: str | None = None) -> "GuiVLAModelConfig":
+        payload = payload or {}
+        saved = payload.get("guipilot_training", {})
+        if not isinstance(saved, dict):
+            raise ValueError("guipilot_training must be a configuration object")
+        gui = saved.get("gui_config", {})
+        if not isinstance(gui, dict):
+            raise ValueError("gui_config must be an object")
+        training_mode = resolve_saved_training_mode(payload)
+        representation=saved_action_representation(saved) if saved else NATIVE_TEXT_V1
+        if action_representation is not None:
+            requested=normalize_action_representation(action_representation)
+            if saved and requested!=representation:
+                raise ValueError('Saved action representation cannot be silently changed')
+            representation=requested
+        if 'action_representation' in gui and gui['action_representation']!=representation:
+            raise ValueError('Saved GUI/model action representation declarations disagree')
+        if not saved and representation==NATIVE_TEXT_V1:
+            training_mode=JOINT
+        if "training_mode" in gui and gui["training_mode"] != training_mode:
+            raise ValueError("Saved training mode declarations disagree")
+        if "guipilot_history_initialization" in payload:
+            from guipilot.training.history_initialization import history_initialization_gui_config
+            seed_gui = history_initialization_gui_config(payload)
+            # A seed base initializes only encoder/bridge. A later full main
+            # artifact restores its own trained configuration and parameters.
+            if not saved:
+                gui = seed_gui
+            elif any(gui.get(name) != seed_gui.get(name) for name in ("vision", "bridge")):
+                raise ValueError("Saved history configuration contradicts seed provenance")
+        vision = OpenpilotLikeVisionConfig(**gui.get("vision", {}))
+        if vision.input_channels != 6:
+            raise ValueError("Historical pair C12 models require an explicit new single-frame C6 base; no silent migration")
+        bridge_payload = dict(gui.get("bridge", {}))
+        if "max_memory_slots" in bridge_payload:
+            raise ValueError("Legacy frame-index embedding configuration requires explicit checkpoint migration")
+        bridge_payload.setdefault("qwen_hidden_dim", int(hidden_size))
+        bridge_payload.setdefault("memory_hidden_dim", vision.output_hidden_dim)
+        bridge = VisualMemoryBridgeConfig(**bridge_payload)
+        if bridge.qwen_hidden_dim != hidden_size or bridge.memory_hidden_dim != vision.output_hidden_dim:
+            raise ValueError("Saved historical bridge does not match encoder/backbone dimensions")
+        if representation==NATIVE_TEXT_V1:
+            text=payload.get('text_config',payload)
+            native_rows=int(saved.get('native_vocab_size',text.get('vocab_size',0)))
+            if native_rows<=0 or int(text.get('vocab_size',native_rows))!=native_rows:
+                raise ValueError('Native text vocabulary must match the unextended backbone configuration')
+            if saved.get('output_head',{}).get('kind','native_frozen')!='native_frozen':
+                raise ValueError('Native text requires the unchanged frozen output head')
+            if saved and saved.get('input_embedding',{}).get('kind')!='native_frozen':
+                raise ValueError('Native text requires the unchanged frozen input embedding')
+            if saved and (saved['input_embedding'].get('base_vocab_size')!=native_rows
+                    or saved['input_embedding'].get('initialization')!={'kind':'native_frozen','vocab_size':native_rows}
+                    or saved['output_head'].get('vocab_size')!=native_rows):
+                raise ValueError('Native frozen vocabulary declarations disagree')
+            visual_kind = saved.get("native_vision_kind", "full" if saved else "lora")
+            if visual_kind not in ("full", "lora"):
+                raise ValueError("Unknown native vision adapter layout")
+            return cls(qwen_model_path=model_path,training_mode=training_mode,action_representation=representation,
+                native_vision_lora=visual_kind == "lora",
+                gui_base_vocab_size=native_rows,final_vocab_size=native_rows,vision=vision,bridge=bridge,
+                gui_frame_memory_pad_id=int(gui.get('history_memory_pad_id',NATIVE_HISTORY_PAD_ID)))
+        partition = saved.get("input_embedding", {})
+        if not isinstance(partition, dict):
+            raise ValueError("input_embedding must be a configuration object")
+        base_rows = int(partition.get("base_vocab_size", GUI_BASE_TOKEN_ID))
+        initialization = partition.get("initialization")
+        if initialization is not None and not isinstance(initialization, dict):
+            raise ValueError("input_embedding initialization must be a descriptor object")
+        default_initialization = "qwen_normal" if saved else "semantic_mean_norm_noise_v1"
+        initialization_kind = (initialization.get("kind") if initialization is not None else
+            partition.get("initialization_kind", gui.get("input_embedding_initialization_kind", default_initialization)))
+        declarations = (partition.get("initialization_kind"), gui.get("input_embedding_initialization_kind"))
+        if any(value is not None and value != initialization_kind for value in declarations):
+            raise ValueError("Saved input embedding initialization declarations disagree")
+        output = saved.get("output_head", {})
+        if not isinstance(output, dict):
+            raise ValueError("output_head must be a configuration object")
+        # An older self-describing artifact must not silently become a new
+        # parameterization merely because its metadata predates this field.
+        default_kind = "lora" if saved else "partitioned"
+        output_kind = output.get("kind", gui.get("output_head_kind", default_kind))
+        if output_kind not in ("partitioned", "lora"):
+            raise ValueError(f"Unsupported saved output head kind: {output_kind}")
+        if "output_head_kind" in gui and gui["output_head_kind"] != output_kind:
+            raise ValueError("Saved output head kind declarations disagree")
+        if output_kind == "partitioned" and int(output.get("base_vocab_size", base_rows)) != base_rows:
+            raise ValueError("Input/output saved vocabulary boundaries disagree")
+        token_schema = saved.get("token_schema", {})
+        final_rows = int(token_schema.get("final_vocab_size", FINAL_VOCAB_SIZE))
+        memory_pad = int(token_schema.get("memory_pad_id", GUI_FRAME_MEMORY_PAD_ID))
+        return cls(qwen_model_path=model_path, gui_base_vocab_size=base_rows,
+                   training_mode=training_mode,
+                   action_representation=representation,
+                   output_head_kind=output_kind,
+                   input_embedding_initialization_kind=initialization_kind,
+                   final_vocab_size=final_rows, gui_frame_memory_pad_id=memory_pad,
+                   vision=vision, bridge=bridge)
 
 
 class GuiVLAModel(nn.Module):
@@ -99,13 +250,28 @@ class GuiVLAModel(nn.Module):
         self.qwen: GuiPilotQwen3_5MoeForConditionalGeneration = qwen
 
         # memory_encoder 编码历史帧压缩片段，输入通常是 [B, M, C, H, W]。
-        self.memory_encoder = memory_encoder or OpenpilotLikeVisionEncoder(config.vision)
-
-        # memory_bridge 把 openpilot_like 历史视觉特征从自身维度投影到 Qwen hidden 维度。
-        self.memory_bridge = memory_bridge or VisualMemoryBridge(config.bridge)
+        if history_images_enabled(config.training_mode):
+            self.memory_encoder = memory_encoder or OpenpilotLikeVisionEncoder(config.vision)
+            self.memory_bridge = memory_bridge or VisualMemoryBridge(config.bridge)
+        else:
+            if memory_encoder is not None or memory_bridge is not None:
+                raise ValueError("action_only must not construct or attach historical image modules")
+            self.memory_encoder = None
+            self.memory_bridge = None
 
         # 生产路径需要 Qwen 词表包含 GUI action/intention/memory 等额外特殊 token。
-        if resize_qwen_vocab:
+        if config.action_representation==NATIVE_TEXT_V1:
+            embedding=self.qwen.get_input_embeddings()
+            head=self.qwen.lm_head
+            if (embedding.weight.shape[0]!=config.final_vocab_size or head.weight.shape!=embedding.weight.shape
+                    or callable(getattr(head,'lora_loss_components',None))
+                    or callable(getattr(head,'partitioned_loss_components',None))
+                    or hasattr(embedding,'trainable_rows')):
+                raise ValueError('Native text requires original full embedding/head shapes without GUI adapters')
+            embedding.requires_grad_(False)
+            head.requires_grad_(False)
+            head.native_frozen_vocab=True
+        elif resize_qwen_vocab:
             self.resize_qwen_token_embeddings(config.final_vocab_size)
 
     @classmethod
@@ -116,6 +282,8 @@ class GuiVLAModel(nn.Module):
             torch_dtype: str | torch.dtype = "auto",
             device_map: str | dict[str, Any] | None = None,
             local_files_only: bool = True,
+            training_mode: str | None = None,
+            action_representation: str | None = None,
             **kwargs: Any,
     ) -> "GuiVLAModel":
         # ------------------------------- 校验本地加载入口参数 -------------------------------
@@ -150,7 +318,13 @@ class GuiVLAModel(nn.Module):
             qwen.to(device=target_device)
 
         # 将 Qwen 主干和 GUI 历史视觉模块组合成统一的 VLA 模型，并在加载 base 权重后扩展 GUI 词表。
-        return cls(qwen=qwen, config=GuiVLAModelConfig(qwen_model_path=model_path), resize_qwen_vocab=True)
+        gui_config = GuiVLAModelConfig.from_model_path(model_path,**(
+            {'action_representation':action_representation} if action_representation is not None else {}))
+        if training_mode is not None:
+            gui_config = replace(gui_config, training_mode=normalize_training_mode(training_mode))
+        if gui_config.bridge.qwen_hidden_dim != int(qwen.get_input_embeddings().embedding_dim):
+            raise ValueError("Historical bridge configuration does not match Qwen embedding width")
+        return cls(qwen=qwen, config=gui_config, resize_qwen_vocab=True)
 
     @classmethod
     def from_config_on_meta(
@@ -158,6 +332,8 @@ class GuiVLAModel(nn.Module):
             model_path: str | Path = DEFAULT_QWEN36_LOCAL_PATH,
             *,
             local_files_only: bool = True,
+            training_mode: str | None = None,
+            action_representation: str | None = None,
     ) -> "GuiVLAModel":
         """在 meta 设备上构造完整模块图，避免初始化阶段直接占满内存。"""
 
@@ -208,8 +384,7 @@ class GuiVLAModel(nn.Module):
         # │   └── out_norm / out_mlp
         # └── memory_bridge
         #     ├── norm / proj1 / proj2 / out_norm
-        #     ├── type_embedding
-        #     └── frame_index_embedding
+        #     └── type_embedding（历史 token 的位置交给 Qwen 主干）
         # LoRA
         # ├── qwen.model.language_model.layers.<层号>.self_attn.<q/k/v_proj>.lora_a / lora_b
         # └── qwen.model.language_model.layers.<层号>.linear_attn.in_proj_qkv.lora_a / lora_b
@@ -220,11 +395,20 @@ class GuiVLAModel(nn.Module):
                 local_files_only=local_files_only,
             )
 
+            gui_config = GuiVLAModelConfig.from_model_path(model_path,**(
+                {'action_representation':action_representation} if action_representation is not None else {}))
+            if training_mode is not None:
+                gui_config = replace(gui_config, training_mode=normalize_training_mode(training_mode))
+            if gui_config.bridge.qwen_hidden_dim != int(qwen.get_input_embeddings().embedding_dim):
+                raise ValueError("Historical bridge configuration does not match Qwen embedding width")
+
             # memory_encoder 在 meta 上注册结构，后续加载/驻留流程会和整体模型一起 materialize。
-            memory_encoder = OpenpilotLikeVisionEncoder(gui_config.vision)
+            memory_encoder = (OpenpilotLikeVisionEncoder(gui_config.vision)
+                              if history_images_enabled(gui_config.training_mode) else None)
 
             # memory_bridge 同样保持 meta 参数，避免构图阶段提前占用真实内存。
-            memory_bridge = VisualMemoryBridge(gui_config.bridge)
+            memory_bridge = (VisualMemoryBridge(gui_config.bridge)
+                             if history_images_enabled(gui_config.training_mode) else None)
 
         # 返回统一包装模型，并在构造阶段完成 GUI 词表扩展。
         return cls(
@@ -238,6 +422,8 @@ class GuiVLAModel(nn.Module):
     def resize_qwen_token_embeddings(self, final_vocab_size: int) -> None:
         # current 是当前 Qwen 输入 embedding 的词表行数。
         current = self.qwen.get_input_embeddings().num_embeddings
+        if self.config.action_representation==NATIVE_TEXT_V1 and final_vocab_size!=current:
+            raise ValueError('Native text vocabulary is fixed; resizing original word matrices is forbidden')
 
         # 词表已经满足 GUI token 需求时不做任何重建，避免破坏已加载权重。
         if current == final_vocab_size:
@@ -255,9 +441,12 @@ class GuiVLAModel(nn.Module):
             input_ids: torch.LongTensor,
             history_clips: torch.Tensor | None = None,
             frame_indices: torch.LongTensor | None = None,
+            history_memory_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # ------------------------------- 构造文本 Token Embedding -------------------------------
 
+        if history_clips is not None and not history_images_enabled(self.config.training_mode):
+            raise ValueError("action_only does not accept historical image tensors")
         # input_ids: [B, T]，先走 Qwen 原生 token embedding 得到 [B, T, D_qwen]。
         inputs_embeds = self.qwen.get_input_embeddings()(input_ids)
 
@@ -265,7 +454,11 @@ class GuiVLAModel(nn.Module):
 
         # 没有历史视觉压缩时，直接返回纯文本/特殊 token embedding。
         if history_clips is None:
+            if history_memory_mask is not None and bool(history_memory_mask.any()):
+                raise ValueError('History slots require their matching image tensors')
             return inputs_embeds
+        if self.memory_encoder is None or self.memory_bridge is None:
+            raise RuntimeError("Historical image mode requires an encoder and bridge")
 
         # history_clips 通常为 [B, M, C, H, W]；memory_encoder 输出 [B, M, D_mem] 或 [B, D_mem]。
         visual_memory_raw = self.memory_encoder(history_clips)
@@ -280,17 +473,19 @@ class GuiVLAModel(nn.Module):
 
         # ------------------------------- 投影并注入历史视觉 Token -------------------------------
 
-        # visual_memory_tokens: [B, M, D_qwen]，frame_indices 给 bridge 提供历史帧位置语义。
+        # visual_memory_tokens: [B, M, D_qwen]；frame_indices 只关联录制来源。
+        # 历史 token 的位置仍由它在主干真实输入序列中的位置决定。
         visual_memory_tokens = self.memory_bridge(visual_memory_raw, frame_indices=frame_indices)
 
         # 把文本序列中的 GUI_FRAME_MEMORY_PAD_ID 位置替换成对应历史视觉 token。
-        return self._inject_visual_memory_tokens(input_ids, inputs_embeds, visual_memory_tokens)
+        return self._inject_visual_memory_tokens(input_ids, inputs_embeds, visual_memory_tokens,history_memory_mask)
 
     def _inject_visual_memory_tokens(
             self,
             input_ids: torch.LongTensor,
             inputs_embeds: torch.Tensor,
             visual_memory_tokens: torch.Tensor,
+            history_memory_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # ------------------------------- 校验 Token 与视觉 Memory 形状 -------------------------------
 
@@ -310,13 +505,22 @@ class GuiVLAModel(nn.Module):
 
         # pad_id 是文本序列中声明“这里放历史视觉 memory”的特殊 token id。
         pad_id = self.config.gui_frame_memory_pad_id
+        if history_memory_mask is not None:
+            if history_memory_mask.dtype!=torch.bool or history_memory_mask.shape!=input_ids.shape:
+                raise ValueError('history_memory_mask must be an explicit boolean [B,T] slot map')
+            history_memory_mask=history_memory_mask.to(device=input_ids.device)
+            if bool((input_ids[history_memory_mask]!=pad_id).any()):
+                raise ValueError('History slot mask points at a non-history placeholder token')
+        elif self.config.action_representation==NATIVE_TEXT_V1:
+            raise ValueError('Native text history requires explicit slot positions, not token-ID scanning')
 
         # ------------------------------- 逐行替换 Memory Pad Embedding -------------------------------
 
         # 按 batch 行逐一处理，避免不同样本的 memory slot 互相串位。
         for batch_index in range(batch):
             # positions: [K]，K 是当前样本中需要替换的 memory pad token 个数。
-            positions = (input_ids[batch_index] == pad_id).nonzero(as_tuple=False).flatten()
+            positions = ((input_ids[batch_index] == pad_id) if history_memory_mask is None else
+                         history_memory_mask[batch_index]).nonzero(as_tuple=False).flatten()
 
             # token 序列请求的 memory slot 数不能超过 memory_encoder 实际提供的 M。
             if positions.numel() > memory:
@@ -345,6 +549,7 @@ class GuiVLAModel(nn.Module):
             labels: torch.LongTensor | None = None,
             history_clips: torch.Tensor | None = None,
             frame_indices: torch.LongTensor | None = None,
+            history_memory_mask: torch.Tensor | None = None,
             position_ids: torch.LongTensor | None = None,
             past_key_values: (
                 DynamicCache
@@ -392,6 +597,7 @@ class GuiVLAModel(nn.Module):
             past_key_values=past_key_values,
             history_clips=history_clips,
             frame_indices=frame_indices,
+            history_memory_mask=history_memory_mask,
             pixel_values=pixel_values,
             pixel_values_videos=pixel_values_videos,
             image_grid_thw=image_grid_thw,
@@ -532,6 +738,7 @@ def prepare_gui_vla_inputs_embeds(
         ) = None,
         history_clips: torch.Tensor | None = None,
         frame_indices: torch.LongTensor | None = None,
+        history_memory_mask: torch.Tensor | None = None,
         pixel_values: torch.Tensor | None = None,
         pixel_values_videos: torch.Tensor | None = None,
         image_grid_thw: torch.LongTensor | None = None,
@@ -553,6 +760,7 @@ def prepare_gui_vla_inputs_embeds(
 
         # frame_indices 形状 [B, M]，与历史视觉 slot 一一对应。
         frame_indices=frame_indices,
+        **({'history_memory_mask':history_memory_mask} if history_memory_mask is not None else {}),
     )
 
     # qwen_model 是 Qwen wrapper 内部模型，提供 placeholder mask 和 3D position。

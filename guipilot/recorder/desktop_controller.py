@@ -12,13 +12,17 @@ from typing import TYPE_CHECKING, Any, Callable
 
 import tkinter as tk
 from tkinter import messagebox, ttk
+from PIL import ImageTk
+
+from .theme import ACCENT, ACCENT_HOVER, BORDER, CANVAS, FIELD_EDGE, FONT, INK, MUTED, SUBTLE, SURFACE, TEXT, TINT, glyph
 
 if TYPE_CHECKING:
-    from PIL import Image, ImageTk
+    from PIL import Image
 
     from .live_annotation import LiveRecordingOverlay
 
 from guipilot.capture import configure_windows_dpi_awareness
+from guipilot.config_defaults import TRAINING_DEFAULTS, training_form_defaults
 
 from .constants import (
     RECORDER_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS,
@@ -27,9 +31,14 @@ from .constants import (
 from .desktop_geometry import desktop_monitor_rectangles
 from .desktop_selector import DesktopRegionSelector
 from .desktop_widgets import DesktopUiMixin
+from .aurora import MIDNIGHT, PAGE_COLORS, pill, silk
 from .live_annotation_state import load_live_annotation_preferences
 from .processes import terminate_process_tree, write_recorder_control_command
 from .recording_page import RecordingPageMixin
+from .recording_config import (
+    DEFAULT_CAPTURE_MAX_BUFFER_MIB,
+    DEFAULT_CONTINUOUS_CAPTURE_FPS,
+)
 from .review_steps import (
     DesktopReviewState,
     clear_image_reference_collections,
@@ -43,12 +52,14 @@ from .review_loading import ReviewLoadingMixin
 from .review_page import ReviewPageMixin
 from .review_player import ReviewPlayerMixin
 from .training_page import TrainingPageMixin
-from .training_ui import default_training_output_dir
+from .training_ui import default_training_output_dir, training_loss_weighting_label_for_value, TRAINING_MODE_LABELS
+from .execution_page import ExecutionPageMixin
 
 
 class GuiRecorderDesktopApp(
     DesktopUiMixin,
     TrainingPageMixin,
+    ExecutionPageMixin,
     RecordingPageMixin,
     ReviewPageMixin,
     ReviewLoadingMixin,
@@ -64,7 +75,7 @@ class GuiRecorderDesktopApp(
         self.root = root
 
         # title 设置系统标题栏和任务栏显示的应用名称。
-        self.root.title("数智员工录制与训练工作台")
+        self.root.title("数智员工工作台")
 
         # geometry 格式为“宽度x高度+左边距+上边距”，这里初始为 1420x880，并放在桌面坐标 (40, 40)。
         self.root.geometry("1420x880+40+40")
@@ -73,7 +84,7 @@ class GuiRecorderDesktopApp(
         self.root.minsize(1180, 760)
 
         # configure 设置根窗口底色，显示在页面容器之间以及尚未被子控件覆盖的区域。
-        self.root.configure(background="#F4F7FB")
+        self.root.configure(background=CANVAS)
 
         # show_in_screenshots=True 时不为录制控制浮层设置 Windows 截图排除，便于界面问题反馈。
         # 主工作台在录制期间仍会隐藏，防止其进入真实训练截图。
@@ -91,6 +102,10 @@ class GuiRecorderDesktopApp(
         # recording_process/training_process 只在 Tk 主线程创建和清空，避免双击启动竞态。
         self.recording_process: subprocess.Popen | None = None
         self.training_process: subprocess.Popen | None = None
+        self.training_launch_preflight_process: subprocess.Popen | None = None
+        self.training_launch_preflight_thread: threading.Thread | None = None
+        self.training_launch_preflight_pending = False
+        self._training_launch_preflight_generation = 0
 
         # worker 引用用于关闭时短暂 join，避免 daemon 线程继续访问已销毁窗口。
         self.recording_worker_thread: threading.Thread | None = None
@@ -402,8 +417,29 @@ class GuiRecorderDesktopApp(
             value="overwrite" if args.overwrite else "continue"
         )
 
-        # 未通过 CLI 预填时，续录已有目录会把会话当前 System Prompt 显示到录制页供用户修改。
-        self._prefill_existing_system_prompt(Path(args.output_dir))
+        from guipilot.window_policy import DEFAULT_PREDICTION_WINDOW_MS
+
+        self.recording_prediction_window_ms = tk.StringVar(
+            value=str(getattr(args, "recording_prediction_window_ms", DEFAULT_PREDICTION_WINDOW_MS))
+        )
+        self.recording_continuous_capture_fps = tk.StringVar(
+            value=str(
+                getattr(
+                    args,
+                    "recording_continuous_capture_fps",
+                    DEFAULT_CONTINUOUS_CAPTURE_FPS,
+                )
+            )
+        )
+        self.recording_capture_max_buffer_mib = tk.StringVar(
+            value=str(
+                getattr(
+                    args,
+                    "recording_capture_max_buffer_mib",
+                    DEFAULT_CAPTURE_MAX_BUFFER_MIB,
+                )
+            )
+        )
 
         # status 是三个工作页共用的底部状态栏文本。
         self.status = tk.StringVar(value="就绪")
@@ -430,14 +466,9 @@ class GuiRecorderDesktopApp(
         )
 
         # training_model_path 是生产训练加载的本地 Qwen 模型目录。
+        form_defaults = training_form_defaults(args)
         self.training_model_path = tk.StringVar(
-            value=str(
-                Path.home()
-                / ".cache"
-                / "huggingface"
-                / "manual_models"
-                / "Qwen3.6-35B-A3B"
-            )
+            value=str(form_defaults["model_path"])
         )
 
         # 未显式指定训练输出目录时，为本次启动生成新的默认目录。
@@ -451,16 +482,16 @@ class GuiRecorderDesktopApp(
             value=str(
                 args.training_target_epochs
                 if args.training_target_epochs is not None
-                else 5
+                else TRAINING_DEFAULTS.target_epochs
             )
         )
 
         # training_max_context_tokens 限制单条训练样本的完整上下文长度。
-        self.training_max_context_tokens = tk.StringVar(value="32768")
+        self.training_max_context_tokens = tk.StringVar(value=str(form_defaults["max_context_tokens"]))
 
-        # training_max_resident_parameter_gb 限制冻结主干同时常驻 GPU 的参数容量。
-        self.training_max_resident_parameter_gb = tk.StringVar(
-            value=str(args.training_max_resident_parameter_gb)
+        # R 是常驻层数与重算段宽共同使用的唯一配置。
+        self.training_max_resident_layers = tk.StringVar(
+            value=str(form_defaults["max_resident_layers"])
         )
 
         # training_pinned_frozen_parameter_gb 限制冻结参数可使用的 CPU 锁页内存。
@@ -468,27 +499,17 @@ class GuiRecorderDesktopApp(
             value=str(args.training_pinned_frozen_parameter_gb)
         )
 
-        # training_full_save_interval_steps 控制完整可恢复检查点的保存步数间隔。
-        self.training_full_save_interval_steps = tk.StringVar(
-            value=str(
-                args.training_full_save_interval_steps
-                if args.training_full_save_interval_steps is not None
-                else 100
-            )
-        )
+        self.training_full_save_interval_windows = tk.StringVar(value=str(form_defaults["full_save_interval_windows"]))
 
         # training_learning_rate 是 CPU AdamW 更新 LoRA 和常驻参数时使用的学习率。
-        self.training_learning_rate = tk.StringVar(value="0.00001")
-
-        # training_continuous_cache_block_size 是 Full Attention KV Pool 的 Token 块大小。
-        self.training_continuous_cache_block_size = tk.StringVar(value="128")
+        self.training_learning_rate = tk.StringVar(value=str(form_defaults["learning_rate"]))
 
         # training_micro_batch_size 是每个真实训练 Batch 的最大样本行数。
         self.training_micro_batch_size = tk.StringVar(
             value=str(
                 args.training_micro_batch_size
                 if args.training_micro_batch_size is not None
-                else 4
+                else TRAINING_DEFAULTS.micro_batch_size
             )
         )
 
@@ -497,30 +518,37 @@ class GuiRecorderDesktopApp(
             value=str(
                 args.training_gradient_accumulation_steps
                 if args.training_gradient_accumulation_steps is not None
-                else 1
-            )
-        )
-
-        # training_checkpoint_recompute_layers 控制每个激活重算区间覆盖的 Decoder Layer 数。
-        self.training_checkpoint_recompute_layers = tk.StringVar(
-            value=str(
-                args.training_checkpoint_recompute_layers
-                if args.training_checkpoint_recompute_layers is not None
-                else 4
+                else TRAINING_DEFAULTS.gradient_accumulation_steps
             )
         )
 
         # training_lora_rank 是 Qwen QKV LoRA Adapter 的秩。
         self.training_lora_rank = tk.StringVar(
             value=str(
-                args.training_lora_rank if args.training_lora_rank is not None else 2816
+                args.training_lora_rank if args.training_lora_rank is not None else TRAINING_DEFAULTS.lora_rank
             )
         )
 
-        # training_supervision_policy 决定全部样本或仅关键帧样本参与监督。
-        self.training_supervision_policy = tk.StringVar(
-            value=str(args.training_supervision_policy)
-        )
+        self.training_max_steps = tk.StringVar(value=str(form_defaults["max_steps"]))
+        self.training_shared_mlp_lora_rank = tk.StringVar(value=str(form_defaults["shared_mlp_lora_rank"]))
+        self.training_expert_lora_rank = tk.StringVar(value=str(form_defaults["expert_lora_rank"]))
+        self.training_dense_mlp_lora_rank = tk.StringVar(value=str(form_defaults["dense_mlp_lora_rank"]))
+        self.training_head_lora_rank = tk.StringVar(value=str(form_defaults["head_lora_rank"]))
+        self.training_native_vision_checkpointing = tk.BooleanVar(value=form_defaults["native_vision_checkpointing"])
+        self.training_train_start_tokens = tk.BooleanVar(value=form_defaults["train_start_tokens"])
+        # A user/app choice must survive Continue; untouched forms may inherit
+        # the checkpoint's saved loss policy without importing the trainer.
+        self.training_train_start_tokens_explicit = getattr(args, "training_train_start_tokens", None) is not None
+        self.training_loss_weighting = tk.StringVar(value=form_defaults["loss_weighting"])
+        self.training_loss_weighting_label = tk.StringVar(value=training_loss_weighting_label_for_value(
+            form_defaults["loss_weighting"]))
+        self.training_loss_weighting_explicit = getattr(args, "training_loss_weighting", None) is not None
+        self.training_training_mode = tk.StringVar(value=form_defaults["training_mode"])
+        self.training_training_mode_label = tk.StringVar(value=TRAINING_MODE_LABELS[form_defaults["training_mode"]])
+        self.training_training_mode_explicit = getattr(args, "training_training_mode", None) is not None
+        self.training_inherit_optimizer = tk.BooleanVar(value=form_defaults["inherit_optimizer"])
+        self.training_start_new_data_phase = tk.BooleanVar(
+            value=bool(getattr(args, "training_start_new_data_phase", False)))
 
         # training_debug_profile 控制训练步骤耗时与显存采样是否启用。
         self.training_debug_profile = tk.BooleanVar(
@@ -532,7 +560,7 @@ class GuiRecorderDesktopApp(
             value=str(
                 args.training_profile_steps
                 if args.training_profile_steps is not None
-                else 3
+                else TRAINING_DEFAULTS.profile_steps
             )
         )
 
@@ -618,7 +646,9 @@ class GuiRecorderDesktopApp(
         # ------------------------------- 构建界面并启动回调泵 -------------------------------
 
         # 所有状态字段就绪后一次性构建三个工作页及其控件。
+        self._init_execution_state(args)
         self._build_ui()
+        self._init_recording_directory(args)
 
         # 启动 Tk 主线程回调泵；后台线程不再直接调用 root.after。
         self.ui_callback_after_id = self.root.after(25, self._drain_ui_callbacks)
@@ -637,7 +667,7 @@ class GuiRecorderDesktopApp(
         self.root.after(0, lambda page=initial_page: self.switch_page(page))
 
     def _build_ui(self) -> None:
-        """构造全局导航、三个工作页、状态栏和应用级事件绑定。"""
+        """构造全局导航、四个工作页、状态栏和应用级事件绑定。"""
 
         # ------------------------------- 配置统一主题 -------------------------------
 
@@ -646,81 +676,39 @@ class GuiRecorderDesktopApp(
 
         # ------------------------------- 顶部导航与页面容器 -------------------------------
 
-        # nav_items 保存标签和选中下划线，switch_page 只更新这两个轻量控件。
-        self.nav_items: dict[str, tuple[Any, Any]] = {}
-
-        # page_frames 保存三个完整工作页，任一时刻只有一个页面处于 pack 状态。
-        self.page_frames: dict[str, Any] = {}
-
-        # header 固定高度，窗口缩放不会使导航垂直跳动。
-        header = tk.Frame(
-            # 顶层父容器。
-            self.root,
-            # 导航栏使用纯白背景。
-            background="#FFFFFF",
-            # 固定高度。
-            height=58,
-            # 底部边界使用浅灰描边。
-            highlightbackground="#D6DEE9",
-            # 单像素描边。
-            highlightthickness=1,
-        )
-
-        # 导航栏横向填满窗口。
+        self.nav_items = {}
+        self.page_frames = {}
+        self._brand_image = ImageTk.PhotoImage(glyph("brand", SURFACE, 43), master=self.root)
+        self.root.iconphoto(True, self._brand_image)
+        header = tk.Canvas(self.root, height=66, background=MIDNIGHT, highlightthickness=0, bd=0)
         header.pack(fill="x")
-
-        # 子控件不会反向改变导航栏固定高度。
         header.pack_propagate(False)
+        def header_resize(event):
+            if event.width < 4 or event.height < 4:
+                return
+            header.delete("art")
+            header.ribbon = ImageTk.PhotoImage(silk(event.width, event.height, "header"), master=header)
+            header.create_image(0, 0, anchor="nw", image=header.ribbon, tags="art")
+            header.tag_lower("art")
 
-        # 应用名称是首视区左侧固定品牌标识。
-        title_label = tk.Label(
-            # 标题位于 header 内。
-            header,
-            # 产品名称。
-            text="数智员工录制与训练工作台",
-            # 与导航栏同色。
-            background="#FFFFFF",
-            # 主文本色。
-            foreground="#0F172A",
-            # 12pt 中文 UI 字体。
-            font=("Microsoft YaHei UI", 12),
-        )
-
-        # 标题靠左，并与导航项保留固定间距。
-        title_label.pack(side="left", padx=(22, 42))
-
-        # nav 承载三个页面入口。
-        nav = tk.Frame(header, background="#FFFFFF")
-
-        # 导航项横向从标题右侧开始排列。
-        nav.pack(side="left", fill="y")
-
-        # 只展示已经具备完整工作流的页面；回放控制已集成在标注页。
-        for key, label in (
-            ("record", "录制"),
-            ("review", "标注"),
-            ("training", "训练"),
-        ):
-            # 每个入口保存文字和选中下划线引用。
+        header.bind("<Configure>", header_resize)
+        header.create_image(43, 33, image=self._brand_image)
+        header.create_text(76, 32, text="GuiPilot", fill="#F7F8FF", font=("Segoe UI", -25, "bold"), anchor="w")
+        header.create_line(203, 18, 203, 48, fill="#384267")
+        nav = tk.Frame(header, background=MIDNIGHT)
+        header.create_window(224, 33, window=nav, anchor="w")
+        for key, label in (("record", "录制"), ("review", "标注"),
+                           ("training", "训练"), ("execution", "执行")):
             self._make_nav_item(nav, key, label)
-
-        # ------------------------------- 三个页面根容器 -------------------------------
-
-        # content_root 填充导航栏和底部状态栏之间的工作区。
-        self.content_root = tk.Frame(self.root, background="#F4F7FB")
+        self.content_root = tk.Frame(self.root, background=CANVAS)
         self.content_root.pack(fill="both", expand=True)
-
-        # 三个页面一次构造，切页只改变 pack 可见性。
-        self.record_tab = tk.Frame(self.content_root, background="#F4F7FB")
-        self.review_tab = tk.Frame(self.content_root, background="#F4F7FB")
-        self.training_tab = tk.Frame(self.content_root, background="#F4F7FB")
-
-        # page_frames 是页面协议名到根 Frame 的唯一映射。
-        self.page_frames = {
-            "record": self.record_tab,
-            "review": self.review_tab,
-            "training": self.training_tab,
-        }
+        self.page_frames = {key: tk.Frame(self.content_root, background=CANVAS) for key in PAGE_COLORS}
+        for key, page in self.page_frames.items():
+            page.workbench_page = key
+        self.record_tab = self.page_frames["record"]
+        self.review_tab = self.page_frames["review"]
+        self.training_tab = self.page_frames["training"]
+        self.execution_tab = self.page_frames["execution"]
 
         # ------------------------------- 一次构造完整工作区 -------------------------------
 
@@ -732,28 +720,24 @@ class GuiRecorderDesktopApp(
 
         # 构造训练配置、指标图表和进程状态栏。
         self._build_training_tab()
+        self._build_execution_tab()
 
         # __init__ 会根据 CLI start_tab 再切换；这里先建立稳定初始页。
         self.switch_page("record")
 
         # ------------------------------- 底部全局状态栏 -------------------------------
 
-        # status 是录制、保存和后台任务共用的底部状态栏。
-        status_label = ttk.Label(
-            # 状态栏属于根窗口，不随页面切换隐藏。
-            self.root,
-            # StringVar 由各业务模块更新。
-            textvariable=self.status,
-            # 长文本从左侧开始显示。
-            anchor="w",
-            # 保留紧凑内边距。
-            padding=(10, 5),
-            # 使用统一状态栏样式。
-            style="Status.TLabel",
-        )
-
-        # 状态栏横向填满窗口底部。
-        status_label.pack(fill="x")
+        footer = tk.Frame(self.root, background=SURFACE)
+        footer.pack(fill="x")
+        tk.Frame(footer, height=1, background=BORDER).pack(fill="x")
+        self._page_indicator = tk.Canvas(footer, width=10, height=10,
+                                         background=SURFACE, bd=0, highlightthickness=0)
+        self._page_indicator.pack(side="left", padx=(21, 0))
+        self._page_indicator.create_oval(1, 1, 9, 9, fill=PAGE_COLORS[self.current_page][1],
+                                         outline="", tags="page")
+        self.page_status_label = ttk.Label(footer, textvariable=self.status, anchor="w",
+                                          padding=(8, 5, 20, 5), style="Status.TLabel")
+        self.page_status_label.pack(side="left", fill="x", expand=True)
 
         # ------------------------------- 应用级键盘导航 -------------------------------
 
@@ -821,226 +805,82 @@ class GuiRecorderDesktopApp(
     def _setup_style(self) -> None:
         """配置工作台使用的 ttk 主题、文字、按钮和输入控件样式。"""
 
-        # ------------------------------- 选择可控主题 -------------------------------
-
-        # clam 允许稳定配置颜色和边框，不受 Windows 当前主题影响。
-        style = ttk.Style()
+        style = ttk.Style(self.root)
         style.theme_use("clam")
+        style.configure(".", font=(FONT, 9), foreground=TEXT, background=SURFACE)
+        style.configure("App.TFrame", background=CANVAS)
+        for name in ("Rail.TFrame", "Panel.TFrame", "TNotebook"):
+            style.configure(name, background=SURFACE, borderwidth=0)
+        for name in ("Muted.TLabel", "RailMuted.TLabel", "Status.TLabel"):
+            style.configure(name, foreground=MUTED, background=SURFACE)
+        style.configure("PanelTitle.TLabel", foreground=INK, font=(FONT, 11, "bold"))
+        for name, primary in (("TButton", False), ("Compact.TButton", False), ("Primary.TButton", True)):
+            face = ACCENT if primary else SURFACE
+            fg = SURFACE if primary else TEXT
+            style.configure(name, background=face, foreground=fg, bordercolor=ACCENT if primary else FIELD_EDGE,
+                            lightcolor=face, darkcolor=face, relief="flat", padding=(10, 6), focuscolor=ACCENT)
+            style.map(name, background=[("disabled", SUBTLE), ("pressed", ACCENT_HOVER if primary else TINT),
+                                        ("active", ACCENT_HOVER if primary else SUBTLE)],
+                      foreground=[("disabled", MUTED), ("active", fg)])
+        for name in ("TEntry", "TCombobox"):
+            style.configure(name, fieldbackground=SURFACE, foreground=INK, background=SURFACE,
+                            bordercolor=FIELD_EDGE, lightcolor=SURFACE, darkcolor=SURFACE, padding=(7, 5))
+            style.map(name, bordercolor=[("focus", ACCENT)], fieldbackground=[("readonly", SURFACE)])
+        style.configure("TLabelframe", background=SURFACE, bordercolor=BORDER)
+        style.configure("TLabelframe.Label", foreground=MUTED, background=SURFACE)
+        for name in ("TRadiobutton", "TCheckbutton"):
+            style.configure(name, foreground=TEXT, background=SURFACE, indicatorcolor=SURFACE)
+            style.map(name, background=[("active", SURFACE)], indicatorcolor=[("selected", ACCENT)])
+        for orient in ("Vertical", "Horizontal"):
+            name = orient + ".TScrollbar"
+            style.configure(name, gripcount=0, arrowsize=10, troughcolor=SUBTLE,
+                            bordercolor=SUBTLE, arrowcolor=MUTED, background=FIELD_EDGE,
+                            lightcolor=FIELD_EDGE, darkcolor=FIELD_EDGE)
+            style.map(name, background=[("pressed", MUTED), ("active", "#ACBCD1")])
 
-        # ------------------------------- 基础容器与文字 -------------------------------
+    def _make_nav_item(self, parent: tk.Misc, key: str, label: str) -> None:
+        """A fixed hit area keeps the tab in place when its font weight changes."""
+        width, height = 105, 42
+        glow, _, _ = PAGE_COLORS[key]
+        tab = tk.Canvas(parent, width=width, height=height, bd=0, background=MIDNIGHT,
+                        cursor="hand2", takefocus=1, highlightthickness=0)
+        tab.pack(side="left", padx=3)
+        images = {color: ImageTk.PhotoImage(glyph(key, color, 20), master=tab)
+                  for color in ("#ADB9DE", glow)}
+        hovered = False
 
-        # 全局 ttk 默认字体。
-        style.configure(".", font=("Microsoft YaHei UI", 9))
+        def draw(_event=None):
+            active = self.current_page == key
+            focus = tab.focus_get() == tab
+            tab.delete("all")
+            if active or hovered or focus:
+                face = pill(width, height, "#34406E" if active else "#212947",
+                            "#252956" if active else "#212947", radius=12,
+                            edge=glow if focus else "#555B8D" if active else None)
+                tab.face = ImageTk.PhotoImage(face, master=tab)
+                tab.create_image(0, 0, anchor="nw", image=tab.face)
+            tab.create_image(29, height//2, image=images[glow if active or hovered else "#ADB9DE"])
+            tab.create_text(48, height//2, anchor="w", text=label, fill=SURFACE if active or hovered else "#D2DAF3",
+                            font=(FONT, -16, "bold" if active else "normal"))
+            if active:
+                tab.create_line(37, height-2, 68, height-2, width=3, capstyle="round", fill=glow)
 
-        # Notebook 目前不直接展示，但保留白底兼容旧布局控件。
-        style.configure("TNotebook", background="#FFFFFF", borderwidth=0)
+        def hover(value):
+            nonlocal hovered
+            hovered = value
+            draw()
 
-        # Notebook Tab 使用中性未选中样式。
-        style.configure(
-            # "TNotebook.Tab" 是本组配置绑定的 ttk 样式名。
-            "TNotebook.Tab",
-            # background 是未选中标签页的背景色。
-            background="#FFFFFF",
-            # foreground 是未选中标签文字颜色。
-            foreground="#64748B",
-            # padding 控制标签文字左右和上下内边距。
-            padding=(22, 10),
-            # borderwidth=0 去掉主题自带的标签边框。
-            borderwidth=0,
-        )
-        style.map(
-            "TNotebook.Tab",
-            background=[("selected", "#FFFFFF")],
-            foreground=[("selected", "#111827")],
-        )
-
-        # 页面、侧栏和面板容器色。
-        style.configure("App.TFrame", background="#F4F7FB")
-        style.configure("Rail.TFrame", background="#FFFFFF")
-        style.configure("Panel.TFrame", background="#FFFFFF")
-
-        # 底部状态栏文字。
-        style.configure("Status.TLabel", background="#F8FAFC", foreground="#4B5563")
-
-        # 普通弱化标签。
-        style.configure("Muted.TLabel", background="#FFFFFF", foreground="#64748B")
-
-        # 左栏弱化标签。
-        style.configure("RailMuted.TLabel", background="#FFFFFF", foreground="#64748B")
-
-        # 面板标题。
-        style.configure(
-            # "PanelTitle.TLabel" 是面板标题标签使用的 ttk 样式名。
-            "PanelTitle.TLabel",
-            # background 与面板白色背景保持一致。
-            background="#FFFFFF",
-            # foreground 是面板标题的主文字颜色。
-            foreground="#111827",
-            # font 指定微软雅黑 UI、11 磅和粗体。
-            font=("Microsoft YaHei UI", 11, "bold"),
-        )
-
-        # ------------------------------- 命令按钮 -------------------------------
-
-        # 主按钮常态。
-        style.configure(
-            # "Primary.TButton" 是主要命令按钮使用的 ttk 样式名。
-            "Primary.TButton",
-            # background 是按钮常态填充色。
-            background="#2176D2",
-            # foreground 是按钮文字颜色。
-            foreground="#FFFFFF",
-            # bordercolor 让边框与常态填充色一致。
-            bordercolor="#2176D2",
-            # focusthickness=0 隐藏主题自带的粗焦点边框。
-            focusthickness=0,
-            # padding 控制按钮文字左右和上下内边距。
-            padding=(12, 9),
-        )
-
-        # 主按钮悬停、按下和禁用状态。
-        style.map(
-            "Primary.TButton",
-            background=[("active", "#1D67B8"), ("pressed", "#185AA4")],
-            foreground=[("disabled", "#CBD5E1")],
-        )
-
-        # 次级紧凑按钮常态。
-        style.configure(
-            # "Compact.TButton" 是次级紧凑命令按钮使用的 ttk 样式名。
-            "Compact.TButton",
-            # background 是按钮常态白色填充。
-            background="#FFFFFF",
-            # foreground 是按钮文字颜色。
-            foreground="#111827",
-            # bordercolor 是次级按钮的浅色边框。
-            bordercolor="#CBD5E1",
-            # focusthickness=0 隐藏主题自带的粗焦点边框。
-            focusthickness=0,
-            # padding 控制紧凑按钮的左右和上下内边距。
-            padding=(9, 6),
-        )
-
-        # 次级按钮交互状态。
-        style.map(
-            "Compact.TButton",
-            background=[("active", "#F2F6FB"), ("pressed", "#E8EEF7")],
-        )
-
-        # ------------------------------- 输入与选择控件 -------------------------------
-
-        # 单行输入框统一白底、浅边框和内边距。
-        style.configure(
-            # "TEntry" 是所有 ttk 单行输入框使用的基础样式名。
-            "TEntry",
-            # fieldbackground 是可编辑文本区域的背景色。
-            fieldbackground="#FFFFFF",
-            # bordercolor 是输入框常态边框色。
-            bordercolor="#CBD5E1",
-            # lightcolor 是 clam 主题亮侧边框色。
-            lightcolor="#CBD5E1",
-            # darkcolor 是 clam 主题暗侧边框色。
-            darkcolor="#CBD5E1",
-            # padding 控制输入文字与边框之间的内边距。
-            padding=(6, 4),
-        )
-
-        # 分组框边框和标题颜色。
-        style.configure("TLabelframe", background="#FFFFFF", bordercolor="#D6DEE9")
-        style.configure("TLabelframe.Label", background="#FFFFFF", foreground="#64748B")
-
-        # 单选按钮与白色表单背景一致。
-        style.configure("TRadiobutton", background="#FFFFFF", foreground="#111827")
-
-    def _make_nav_item(
-        self,
-        parent: tk.Misc,
-        key: str,
-        label: str,
-    ) -> None:
-        """创建一个可由鼠标、回车和空格激活的顶部导航项。"""
-
-        # ------------------------------- 创建固定宽度外壳 -------------------------------
-
-        # wrapper 固定宽度，中文标签不会因选中颜色变化挤压邻项。
-        wrapper = tk.Frame(parent, background="#FFFFFF", width=70)
-
-        # 导航项横向排列并填满标题栏高度。
-        wrapper.pack(side="left", fill="y", padx=(0, 2))
-
-        # 禁止文字宽度反向改变导航项固定宽度。
-        wrapper.pack_propagate(False)
-
-        # ------------------------------- 创建导航文字 -------------------------------
-
-        # text 同时承担显示、键盘焦点和主要点击命中区域。
-        text = tk.Label(
-            # wrapper 是导航项固定宽度外壳。
-            wrapper,
-            # text 是当前页面的中文导航名称。
-            text=label,
-            # background 与顶部标题栏背景保持一致。
-            background="#FFFFFF",
-            # foreground 是未选中导航项的文字颜色。
-            foreground="#64748B",
-            # font 指定导航文字字体与字号。
-            font=("Microsoft YaHei UI", 10),
-            # cursor 在鼠标悬停时显示可点击手势。
-            cursor="hand2",
-            # takefocus=True 允许键盘 Tab 聚焦导航项。
-            takefocus=True,
-            # highlightthickness 是键盘焦点边框宽度。
-            highlightthickness=1,
-            # highlightbackground 是未聚焦时的边框颜色。
-            highlightbackground="#FFFFFF",
-            # highlightcolor 是聚焦时的边框颜色。
-            highlightcolor="#0B5CAD",
-        )
-
-        # 文字控件占满下划线之外的可用区域。
-        text.pack(fill="both", expand=True)
-
-        # ------------------------------- 创建选中下划线 -------------------------------
-
-        # underline 是当前页的唯一高亮标记。
-        underline = tk.Frame(wrapper, background="#FFFFFF", height=3)
-
-        # 下划线横向缩进，并与标题栏底部保留 10 像素。
-        underline.pack(fill="x", padx=13, pady=(0, 10))
-
-        # ------------------------------- 定义统一激活回调 -------------------------------
-
-        def activate(
-            _event: tk.Event | None = None,
-            *,
-            page: str = key,
-        ) -> str:
-            # ------------------------------- 切换目标页面 -------------------------------
-
-            # 鼠标、回车和空格统一切换到绑定页面，并停止事件继续传播到全局标注快捷键。
-            self.switch_page(page)
-
-            # ------------------------------- 截断当前事件 -------------------------------
-
-            # 阻止键盘事件继续传入当前页面。
+        def activate(_event):
+            self.switch_page(key)
             return "break"
 
-        # ------------------------------- 绑定事件并发布引用 -------------------------------
-
-        # 文字区域支持鼠标激活。
-        text.bind("<Button-1>", activate)
-
-        # 聚焦后可用回车激活。
-        text.bind("<Return>", activate)
-
-        # 聚焦后可用空格激活。
-        text.bind("<space>", activate)
-
-        # 下划线周围的外壳空白区域同样支持点击。
-        wrapper.bind("<Button-1>", activate)
-
-        # 保存控件引用供页面切换时更新样式。
-        self.nav_items[key] = (text, underline)
+        for action in ("<Button-1>", "<Return>", "<space>"):
+            tab.bind(action, activate)
+        tab.bind("<Enter>", lambda _e: hover(True))
+        tab.bind("<Leave>", lambda _e: hover(False))
+        tab.bind("<FocusIn>", draw)
+        tab.bind("<FocusOut>", draw)
+        self.nav_items[key] = draw
 
     def switch_page(self, key: str) -> None:
         """切换唯一可见工作页，并暂停或恢复对应后台展示任务。"""
@@ -1075,16 +915,11 @@ class GuiRecorderDesktopApp(
 
         # ------------------------------- 同步导航视觉状态 -------------------------------
 
-        # 导航文字和下划线与当前页面同步。
-        for item_key, (label, underline) in self.nav_items.items():
-            # active 表示当前导航项对应目标页面。
-            active = item_key == key
-
-            # 当前页使用深色文字，其余页面使用次级文字。
-            label.configure(foreground="#111827" if active else "#64748B")
-
-            # 当前页显示品牌蓝下划线，其余下划线与背景同色。
-            underline.configure(background="#2176D2" if active else "#FFFFFF")
+        for draw in self.nav_items.values():
+            draw()
+        if hasattr(self, "_page_indicator"):
+            self._page_indicator.itemconfigure("page", fill=PAGE_COLORS[key][1])
+        self._bind_page_status()
 
         # ------------------------------- 激活训练页 -------------------------------
 
@@ -1107,6 +942,9 @@ class GuiRecorderDesktopApp(
 
         # 标注页重新显示时提交后台画廊的最新状态；隐藏期间不做无效 Canvas 重绘。
         elif key == "review":
+            if getattr(getattr(self, "window_review", None), "active", False):
+                self.window_review.activate()
+                return
             # 尚未载入审核数据时按需触发首次 CLI 会话目录载入。
             if self.review_state is None:
                 # CLI 显式 session-dir 仅在用户真正进入标注页时自动载入一次。
@@ -1141,10 +979,13 @@ class GuiRecorderDesktopApp(
                     else ""
                 )
 
-                # 状态栏汇总会话路径、步骤数和恢复状态。
+                # 正常界面只汇总canonical决策，不暴露原始轮询时间轴。
                 self.status.set(
-                    f"录制已载入 | 目录：{self.review_state.session_dir} | "
-                    f"帧数：{self.review_state.stats['step_count']}{recovery_text}"
+                    f"决策视图已载入 | 目录：{self.review_state.session_dir} | "
+                    f"决策：{len(self.review_state.decision_by_source)} | "
+                    f"关键画面：{len(self.review_state.navigation_steps)}"
+                    + (" | 素材正在使用，只读浏览" if self.review_state.read_only else "")
+                    + recovery_text
                 )
 
             # 审核数据仍在内存，但离页时已经释放展示图片资源。
@@ -1169,6 +1010,16 @@ class GuiRecorderDesktopApp(
                 # 非空消息同步到底部状态栏。
                 if gallery_message:
                     self.status.set(gallery_message)
+
+    def _bind_page_status(self):
+        if not hasattr(self, "page_status_label"):
+            return
+        status = self.status
+        if self.current_page == "training":
+            status = self.training_status_text
+        elif self.current_page == "review" and self.window_review.active:
+            status = self.window_review.notice
+        self.page_status_label.configure(textvariable=status)
 
     def suspend_review_visual_work(self) -> None:
         """离开标注页时停止纯展示任务并释放所有 Tk/Pillow 图片引用。"""
@@ -1256,9 +1107,14 @@ class GuiRecorderDesktopApp(
         # close 幂等；第一次进入后暂停主线程回调泵，后台线程只可把完成状态留在安全队列中。
         if self._closing:
             return
+        if not ExecutionPageMixin._execution_close_gate(self):
+            return
 
         # 后续回调入口据此拒绝创建新视觉资源或任务。
         self._closing = True
+        if (getattr(self, "training_launch_preflight_pending", False)
+                or getattr(self, "training_launch_preflight_process", None) is not None):
+            TrainingPageMixin._cancel_training_launch_preflight(self)
 
         # ------------------------------- 取消 Tk 定时任务 -------------------------------
 
@@ -1281,6 +1137,8 @@ class GuiRecorderDesktopApp(
             "gallery_cache_restart_after_id",
             "speed_overlay_after_id",
             "training_page_render_after_id",
+            "_training_resource_after",
+            "execution_poll_after_id",
             "review_load_restart_after_id",
         ):
             # 读取属性中保存的 Tk after ID。
@@ -1492,6 +1350,9 @@ class GuiRecorderDesktopApp(
 
         # 列表收集无法确认退出的录制或训练进程。
         process_shutdown_failures: list[str] = []
+        preflight_error = TrainingPageMixin._close_training_launch_preflight(self)
+        if preflight_error:
+            process_shutdown_failures.append(preflight_error)
 
         # ------------------------------- 停止录制进程 -------------------------------
 
@@ -1599,7 +1460,10 @@ class GuiRecorderDesktopApp(
         background_threads = (
             self.recording_worker_thread,
             self.training_worker_thread,
+            getattr(self, "training_launch_preflight_thread", None),
             self.training_stop_thread,
+            getattr(self, "execution_worker_thread", None),
+            getattr(self, "execution_stop_thread", None),
             self.steps_write_thread,
             *self.review_load_threads,
             *self.gallery_cache_threads,

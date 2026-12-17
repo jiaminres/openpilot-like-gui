@@ -40,7 +40,7 @@ def test_windows_executor_sends_stateful_keyboard_mouse_events():
     ("mouse_up", "left"),
   ]
   assert executor.drain() == [
-    "MOVE dx=80 dy=-80 duration=250ms",
+    "MOVE dx=80 dy=-80 duration=500ms",
     "SCROLL x=0 y=8",
     "KEY_DOWN gui_key_007",
     "MOUSE_DOWN left",

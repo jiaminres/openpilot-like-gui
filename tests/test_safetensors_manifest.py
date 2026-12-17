@@ -126,6 +126,53 @@ def test_manifest_selects_entries_by_layer_and_shard(tmp_path):
   assert list(grouped) == ["model-00001-of-00002.safetensors"]
 
 
+def test_dense_mlp_manifest_and_cpu_buckets_follow_gate_up_down_execution(tmp_path):
+  ordered = tuple("model.language_model.layers.0.mlp." + name + ".weight"
+                  for name in ("gate_proj", "up_proj", "down_proj"))
+  tensors = {name: torch.ones(4, 4) for name in reversed(ordered)}
+  save_file(tensors, tmp_path / "model.safetensors")
+  (tmp_path / "model.safetensors.index.json").write_text(json.dumps({
+    "weight_map": {name: "model.safetensors" for name in tensors},
+  }), encoding="utf-8")
+  manifest = build_safetensors_manifest(tmp_path)
+  assert manifest.names == ordered
+  loaded = load_cpu_master_store_from_safetensors(
+    manifest, dtype=torch.float32, model_name_prefix="qwen.")
+  from guipilot.training import CpuMasterParameterStore
+  store = CpuMasterParameterStore(
+    {name: loaded.tensor(name) for name in loaded.names},
+    {name: loaded.spec(name) for name in loaded.names}, bucket_max_bytes=64)
+  expected = tuple("qwen." + name for name in ordered)
+  assert store.names == expected
+  assert tuple(store.bucket_names(i) for i in range(3)) == tuple((name,) for name in expected)
+
+  from torch import nn
+  from guipilot.models.qwen3_5_moe_local import LocalQwen3_5MoeTextConfig, GuiPilotQwen3_5MoeMLP
+  from guipilot.training import LayerParameterTransferPool, ParameterBucketResidentManager, TrainingScheduleConfig
+  target = nn.Module()
+  target.qwen = nn.Module()
+  target.qwen.model = nn.Module()
+  target.qwen.model.language_model = nn.Module()
+  target.qwen.model.language_model.layers = nn.ModuleList([nn.Module()])
+  with torch.device('meta'):
+    target.qwen.model.language_model.layers[0].mlp = GuiPilotQwen3_5MoeMLP(
+      LocalQwen3_5MoeTextConfig({'hidden_size': 4, 'hidden_act': 'silu'}), 4)
+  target.requires_grad_(False)
+  pool = LayerParameterTransferPool(target, bucket_slot_count=1, max_bucket_bytes=64, device='cpu')
+  manager = ParameterBucketResidentManager(target, TrainingScheduleConfig(
+    num_layers=1, layer_types=('full_attention',), resident_bucket_slots=1),
+    store, device='cpu', parameter_transfer_pool=pool)
+  try:
+    with torch.no_grad(), manager.parameter_execution((0,), retain_for_backward=False):
+      actual = target.qwen.model.language_model.layers[0].mlp(torch.eye(4))
+    expected_value = torch.nn.functional.silu(torch.ones(4, 4)) @ torch.ones(4, 4)
+    torch.testing.assert_close(actual, expected_value)
+    assert pool.free_parameter_slots == 1
+    assert all(p.is_meta for p in target.parameters())
+  finally:
+    manager.close()
+
+
 def test_manifest_load_plan_for_layers(tmp_path):
   manifest = build_safetensors_manifest(write_fake_sharded_model(tmp_path))
 

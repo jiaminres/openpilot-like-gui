@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 from pathlib import Path
 
 from guipilot.models.qwen_gui_vla import GuiVLAModel
-from guipilot.models.qwen_lora import DEFAULT_QWEN36_QKV_LORA_RANK, attach_qwen_text_qkv_lora
+from guipilot.models.qwen_lora import configure_gui_training_modules
+from guipilot.models.backbone import ModelSpec
 from guipilot.quant import summarize_qat_parameters
 from guipilot.training import (
   TrainingScheduleConfig,
@@ -26,13 +28,14 @@ def main(argv: list[str] | None = None) -> int:
   model_path = args.model_path or model.config.qwen_model_path
   manifest = build_safetensors_manifest(model_path)
   manifest_summary = manifest.summary()
-  schedule = TrainingScheduleConfig()
+  spec = ModelSpec.from_model_path(model_path)
+  schedule = replace(TrainingScheduleConfig(), num_layers=spec.num_layers, layer_types=spec.layer_types)
   windows = schedule.windows()
   if args.window_index < 0 or args.window_index >= len(windows):
     raise SystemExit(f"window-index must be in [0, {len(windows) - 1}]")
 
   qat_summary = summarize_qat_parameters(model)
-  attach_qwen_text_qkv_lora(model.qwen, rank=DEFAULT_QWEN36_QKV_LORA_RANK)
+  configure_gui_training_modules(model)
   train_summary = set_trainability_for_lora_resident_training(model)
 
   qwen_params = sum(parameter.numel() for parameter in model.qwen.parameters())

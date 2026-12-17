@@ -43,7 +43,7 @@ where = ["."]
 include = ["guipilot*"]
 
 [tool.setuptools.package-data]
-guipilot = ["training/csrc/*.cpp"]
+guipilot = ["training/csrc/*.cpp", "capture/csrc/*.cpp"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

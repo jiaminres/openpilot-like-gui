@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 
-from setuptools import setup
+from setuptools import Extension, setup
 
 
 def optional_cpu_adamw_extension():
@@ -23,4 +23,13 @@ def optional_cpu_adamw_extension():
 
 
 ext_modules, cmdclass = optional_cpu_adamw_extension()
+if os.name == "nt" and os.environ.get("GUIPILOT_BUILD_DXGI") != "0":
+  # Wheels can still be installed without MSVC. Explicit builds must fail loudly.
+  ext_modules.append(Extension(
+    "guipilot._desktop_dxgi",
+    sources=["guipilot/capture/csrc/desktop_dxgi.cpp"],
+    libraries=["d3d11", "dxgi", "user32"],
+    extra_compile_args=["/O2", "/std:c++17", "/EHsc"],
+    optional=os.environ.get("GUIPILOT_BUILD_DXGI") != "1",
+  ))
 setup(ext_modules=ext_modules, cmdclass=cmdclass)

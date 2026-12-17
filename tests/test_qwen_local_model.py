@@ -23,7 +23,8 @@ from guipilot.models.qwen3_5_moe_local import (
   _qwen_vision_cu_seqlens,
   _qwen_vision_position_ids,
 )
-from guipilot.models.qwen_gui_vla import GuiVLAModel
+from guipilot.models.qwen_gui_vla import GuiVLAModel, GuiVLAModelConfig
+from guipilot.models.openpilot_like_vision import VisualMemoryBridgeConfig
 from guipilot.models.qwen_vision_ops import (
   apply_flash_attn_vision_rotary,
   qwen_vision_position_embedding,
@@ -619,6 +620,10 @@ def test_local_qwen_native_visual_metadata_cache_reuses_same_grid(monkeypatch, t
 
 def test_gui_vla_from_config_on_meta_uses_project_local_qwen_builder(monkeypatch, tmp_path: Path) -> None:
   captured: dict[str, object] = {}
+  # This is a builder-isolation fixture, not a file-backed source migration.
+  monkeypatch.setattr(GuiVLAModelConfig, "from_model_path", classmethod(
+    lambda cls, path: GuiVLAModelConfig(qwen_model_path=path,
+      bridge=VisualMemoryBridgeConfig(qwen_hidden_dim=2))))
 
   def fake_build_local_qwen(model_path, *, local_files_only):
     captured["model_path"] = model_path
@@ -641,6 +646,9 @@ def test_gui_vla_from_config_on_meta_uses_project_local_qwen_builder(monkeypatch
 
 
 def test_gui_vla_from_pretrained_uses_local_builder_and_safetensors(monkeypatch, tmp_path: Path) -> None:
+  monkeypatch.setattr(GuiVLAModelConfig, "from_model_path", classmethod(
+    lambda cls, path: GuiVLAModelConfig(qwen_model_path=path,
+      bridge=VisualMemoryBridgeConfig(qwen_hidden_dim=2))))
   source = _FakeLocalQwenForTest(vocab_size=8, hidden_size=2, num_layers=1)
   with torch.no_grad():
     source.embed_tokens.weight.fill_(1.25)

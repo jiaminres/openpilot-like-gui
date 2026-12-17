@@ -12,12 +12,16 @@ from guipilot.models.qwen3_5_moe_local import (
   GuiPilotQwen3_5MoeGatedDeltaNet,
   qwen_boundary_gated_delta_state,
 )
+from guipilot.models.qwen_gui_vla import GuiVLAModelConfig
+from guipilot.models.qwen_lora import LoRARecipe, configure_gui_training_modules
 from guipilot.training.metrics import load_training_metrics_jsonl
 from guipilot.training.losses import qwen_causal_lm_loss
 from guipilot.training.continuous_batch import (
   FullAttentionKVBlockPool,
   FullAttentionKVCacheSpec,
   QwenLinearAttentionCachePool,
+  build_qwen_full_attention_kv_block_pool,
+  build_qwen_linear_attention_cache_pool,
 )
 from guipilot.training.parameter_store import CpuMasterParameterStore
 from guipilot.training.production_checkpoint import save_parameter_store_hf_folder
@@ -108,6 +112,282 @@ class FakeRuntimeKVPool:
     self.reset_calls += 1
 
 
+class _TinyCachedAttentionBlock(torch.nn.Module):
+  def __init__(self, hidden_size: int) -> None:
+    super().__init__()
+    self.q_proj = torch.nn.Linear(hidden_size, hidden_size, bias=False)
+    self.k_proj = torch.nn.Linear(hidden_size, hidden_size, bias=False)
+    self.v_proj = torch.nn.Linear(hidden_size, hidden_size, bias=False)
+    self.out_proj = torch.nn.Linear(hidden_size, hidden_size, bias=False)
+    self.mlp = torch.nn.Linear(hidden_size, hidden_size, bias=False)
+
+  def advance(self, hidden, cache):
+    query = self.q_proj(hidden)
+    current_key = self.k_proj(hidden)
+    current_value = self.v_proj(hidden)
+    if cache is None:
+      keys, values = current_key, current_value
+    else:
+      keys = torch.cat((cache[0], current_key), dim=0)
+      values = torch.cat((cache[1], current_value), dim=0)
+    weights = torch.softmax(query @ keys.T / hidden.shape[-1] ** 0.5, dim=-1)
+    attended = weights @ values
+    output = hidden + self.out_proj(attended)
+    return output + torch.tanh(self.mlp(output)), (keys, values)
+
+  def read(self, hidden, cache):
+    query = self.q_proj(hidden)
+    weights = torch.softmax(query @ cache[0].T / hidden.shape[-1] ** 0.5, dim=-1)
+    output = hidden + self.out_proj(weights @ cache[1])
+    return output + torch.tanh(self.mlp(output))
+
+
+class _TinyEvolvingPrefixModel(torch.nn.Module):
+  def __init__(self) -> None:
+    super().__init__()
+    self.encoder = torch.nn.Linear(3, 4, bias=False)
+    self.blocks = torch.nn.ModuleList(
+      (_TinyCachedAttentionBlock(4), _TinyCachedAttentionBlock(4))
+    )
+    self.readout = torch.nn.Linear(4, 3, bias=False)
+
+  def advance(self, raw_token, cache=None):
+    hidden = torch.tanh(self.encoder(raw_token))
+    next_cache = []
+    for layer_index, block in enumerate(self.blocks):
+      layer_cache = None if cache is None else cache[layer_index]
+      hidden, layer_cache = block.advance(hidden, layer_cache)
+      next_cache.append(layer_cache)
+    return tuple(next_cache)
+
+  def read_loss(self, raw_query, cache, target):
+    hidden = torch.tanh(self.encoder(raw_query))
+    for block, layer_cache in zip(self.blocks, cache, strict=True):
+      hidden = block.read(hidden, layer_cache)
+    prediction = self.readout(hidden)
+    return (prediction - target).square().mean()
+
+
+def _tiny_prefix_boundary(identity, cache):
+  tensors = {}
+  for layer_index, (keys, values) in enumerate(cache):
+    # The names intentionally cover both full-KV and linear-state terminology;
+    # the accumulator itself treats them as one architecture-defined cut-set.
+    prefix = "full" if layer_index == 0 else "linear"
+    first_name = "key" if layer_index == 0 else "conv"
+    second_name = "value" if layer_index == 0 else "recurrent"
+    tensors[f"{prefix}.{layer_index}.{first_name}"] = keys
+    tensors[f"{prefix}.{layer_index}.{second_name}"] = values
+  return training_mod.QwenPrefixBoundary.from_mapping(identity, tensors)
+
+
+def _tiny_cache_from_boundary(boundary):
+  tensors = boundary.tensor_mapping()
+  return (
+    (tensors["full.0.key"], tensors["full.0.value"]),
+    (tensors["linear.1.conv"], tensors["linear.1.recurrent"]),
+  )
+
+
+def test_deferred_prefix_vjp_matches_connected_evolving_cache_graph():
+  torch.manual_seed(20261110)
+  model = _TinyEvolvingPrefixModel().to(dtype=torch.float64)
+  prefix_tokens = tuple(torch.randn((1, 3), dtype=torch.float64) for _ in range(4))
+  queries = tuple(torch.randn((1, 3), dtype=torch.float64) for _ in range(3))
+  targets = tuple(torch.randn((1, 3), dtype=torch.float64) for _ in range(3))
+  loss_weights = (0.2, 0.3, 0.5)
+  identities = tuple(
+    training_mod.QwenPrefixBoundaryIdentity(
+      segment_id=7,
+      token_count=token_count,
+      history_count=token_count - 1,
+      parameter_version=3,
+    )
+    for token_count in (2, 3, 4)
+  )
+
+  def build_evolving_boundaries():
+    cache = None
+    boundaries = []
+    for token_index, token in enumerate(prefix_tokens):
+      cache = model.advance(token, cache)
+      if token_index >= 1:
+        boundaries.append(_tiny_prefix_boundary(identities[token_index - 1], cache))
+    return tuple(boundaries)
+
+  # Reference: one connected graph from the first prefix token through every
+  # evolving cache boundary and all token-normalized suffix losses.
+  reference_boundaries = build_evolving_boundaries()
+  reference_loss = sum(
+    weight * model.read_loss(query, _tiny_cache_from_boundary(boundary), target)
+    for weight, query, boundary, target in zip(
+      loss_weights,
+      queries,
+      reference_boundaries,
+      targets,
+      strict=True,
+    )
+  )
+  reference_loss.backward()
+  reference_grads = {
+    name: parameter.grad.detach().clone()
+    for name, parameter in model.named_parameters()
+  }
+
+  # Deferred path: suffix losses see immutable cache leaves.  Their direct
+  # parameter gradients accumulate immediately, while cache cotangents are
+  # cloned before the simulated persistent cache storage is reused.
+  model.zero_grad(set_to_none=True)
+  with torch.no_grad():
+    detached_boundaries = build_evolving_boundaries()
+  accumulator = training_mod.QwenPrefixCotangentAccumulator()
+  for weight, query, boundary, target in zip(
+      loss_weights,
+      queries,
+      detached_boundaries,
+      targets,
+      strict=True,
+  ):
+    leaf_boundary = boundary.detached_leaf_copy()
+    weighted_loss = weight * model.read_loss(
+      query,
+      _tiny_cache_from_boundary(leaf_boundary),
+      target,
+    )
+    weighted_loss.backward()
+    accumulator.capture_leaf_grads(leaf_boundary)
+
+  assert accumulator.boundary_count == 3
+  assert accumulator.total_bytes > 0
+
+  # Recompute one connected prefix chain, not one full prefix per suffix, and
+  # apply every boundary cotangent in a single tuple VJP.
+  recomputed_boundaries = build_evolving_boundaries()
+  accumulator.apply_recomputed_vjp(recomputed_boundaries)
+
+  assert accumulator.boundary_count == 0
+  for name, parameter in model.named_parameters():
+    assert parameter.grad is not None
+    torch.testing.assert_close(
+      parameter.grad,
+      reference_grads[name],
+      rtol=1e-11,
+      atol=1e-12,
+    )
+
+
+def test_reverse_transition_vjp_matches_full_graph_without_replaying_full_history_per_loss():
+  torch.manual_seed(20261111)
+  model = _TinyEvolvingPrefixModel().to(dtype=torch.float64)
+  prefix_tokens = tuple(torch.randn((1, 3), dtype=torch.float64) for _ in range(4))
+  queries = tuple(torch.randn((1, 3), dtype=torch.float64) for _ in range(3))
+  targets = tuple(torch.randn((1, 3), dtype=torch.float64) for _ in range(3))
+  weights = (0.25, 0.35, 0.40)
+  identities = tuple(
+    training_mod.QwenPrefixBoundaryIdentity(
+      segment_id=9,
+      token_count=token_count,
+      history_count=token_count - 1,
+      parameter_version=5,
+    )
+    for token_count in (2, 3, 4)
+  )
+
+  cache = None
+  reference_boundaries = []
+  for token_index, token in enumerate(prefix_tokens):
+    cache = model.advance(token, cache)
+    if token_index >= 1:
+      reference_boundaries.append(_tiny_prefix_boundary(identities[token_index - 1], cache))
+  reference_loss = sum(
+    weight * model.read_loss(query, _tiny_cache_from_boundary(boundary), target)
+    for weight, query, boundary, target in zip(
+      weights, queries, reference_boundaries, targets, strict=True,
+    )
+  )
+  reference_loss.backward()
+  expected = {
+    name: parameter.grad.detach().clone()
+    for name, parameter in model.named_parameters()
+  }
+
+  def replay_batch(token_count):
+    return GuiTextPairBatch(
+      input_ids=torch.arange(token_count, dtype=torch.long).unsqueeze(0),
+      labels=torch.full((1, token_count), IGNORE_INDEX, dtype=torch.long),
+      attention_mask=torch.ones((1, token_count), dtype=torch.long),
+      context_lengths=(token_count,),
+      target_lengths=(0,),
+      target_chunk_starts=(0,),
+    )
+
+  model.zero_grad(set_to_none=True)
+  with torch.no_grad():
+    cache = None
+    numerical_boundaries = []
+    for token_index, token in enumerate(prefix_tokens):
+      cache = model.advance(token, cache)
+      if token_index >= 1:
+        numerical_boundaries.append(_tiny_prefix_boundary(identities[token_index - 1], cache))
+
+  window = training_mod.QwenPrefixVJPWindow(parameter_version=5)
+  window.record_transition(training_mod.QwenPrefixReplayTransition(
+    output_identity=identities[0],
+    batch=replay_batch(2),
+  ))
+  window.record_transition(training_mod.QwenPrefixReplayTransition(
+    input_identity=identities[0],
+    output_identity=identities[1],
+    batch=replay_batch(1),
+  ))
+  window.record_transition(training_mod.QwenPrefixReplayTransition(
+    input_identity=identities[1],
+    output_identity=identities[2],
+    batch=replay_batch(1),
+  ))
+  for weight, query, numerical, target in zip(
+      weights, queries, numerical_boundaries, targets, strict=True,
+  ):
+    leaf = window.leaf_for_boundary(numerical)
+    (weight * model.read_loss(query, _tiny_cache_from_boundary(leaf), target)).backward()
+    window.capture_leaf_grads(leaf)
+
+  replay_counts = []
+
+  def recompute(transition, base_boundary):
+    replay_counts.append(int(transition.batch.attention_mask.sum().item()))
+    if base_boundary is None:
+      recomputed_cache = None
+      tokens = prefix_tokens[:2]
+    else:
+      recomputed_cache = _tiny_cache_from_boundary(base_boundary)
+      tokens = (prefix_tokens[transition.output_identity.token_count - 1],)
+    for token in tokens:
+      recomputed_cache = model.advance(token, recomputed_cache)
+    return _tiny_prefix_boundary(transition.output_identity, recomputed_cache)
+
+  window.apply_reverse_vjp(recompute, device="cpu")
+
+  assert replay_counts == [1, 1, 2]
+  for name, parameter in model.named_parameters():
+    torch.testing.assert_close(parameter.grad, expected[name], rtol=1e-11, atol=1e-12)
+
+
+def test_prefix_vjp_fails_if_attention_kernel_drops_a_cutset_gradient():
+  identity = training_mod.QwenPrefixBoundaryIdentity(1, 2, 0, 0)
+  used = torch.ones(1, requires_grad=True)
+  dropped = torch.ones(1, requires_grad=True)
+  boundary = training_mod.QwenPrefixBoundary.from_mapping(
+    identity,
+    {"used": used, "dropped": dropped},
+  )
+  used.sum().backward()
+  accumulator = training_mod.QwenPrefixCotangentAccumulator(require_all_grads=True)
+  with pytest.raises(RuntimeError, match="cannot support exact deferred VJP.*dropped"):
+    accumulator.capture_leaf_grads(boundary)
+
+
+
 def make_full_kv_pool(
     text_config,
     *,
@@ -117,7 +397,7 @@ def make_full_kv_pool(
     max_batch_size: int = 1,
     dtype: torch.dtype = torch.float32,
 ):
-  return training_mod.build_qwen_full_attention_kv_block_pool(
+  return build_qwen_full_attention_kv_block_pool(
     text_config=text_config,
     layer_types=("full_attention", "linear_attention"),
     block_size_tokens=block_size_tokens,
@@ -145,13 +425,73 @@ def make_linear_cache_pool(
       linear_conv_kernel_dim=4,
     )
 
-  return training_mod.build_qwen_linear_attention_cache_pool(
+  return build_qwen_linear_attention_cache_pool(
     text_config=text_config,
     layer_types=layer_types,
     max_batch_size=max_batch_size,
     conv_dtype=dtype,
     recurrent_dtype=torch.float32,
     device="cpu",
+  )
+
+
+def test_prefix_boundary_leaf_broadcast_accumulates_multi_sample_full_kv_cotangent():
+  config = SimpleNamespace(num_key_value_heads=1, head_dim=1)
+  pool = make_full_kv_pool(
+    config,
+    block_size_tokens=2,
+    max_context_tokens=2,
+    max_continuous_suffix_tokens=1,
+    max_batch_size=2,
+    dtype=torch.float64,
+  )
+  base_blocks = pool.allocate(1)
+  pool.write_sequence(
+    layer_index=0,
+    block_table=base_blocks,
+    key_states=torch.tensor([[[2.0]]], dtype=torch.float64),
+    value_states=torch.tensor([[[3.0]]], dtype=torch.float64),
+  )
+  state = training_mod.QwenCommittedCacheState(
+    state_id="multi-sample-base",
+    context_token_count=1,
+    linear_cache_slot=None,
+    full_kv_block_table=base_blocks,
+  )
+  cache = training_mod.build_qwen_continuous_cache_from_committed_state(
+    committed_state=state,
+    layer_types=("full_attention",),
+    suffix_token_count=1,
+    full_kv_pool=pool,
+    linear_cache_pool=None,
+    batch_size=2,
+  )
+  identity = training_mod.QwenPrefixBoundaryIdentity(2, 1, 0, 0)
+  numerical = training_mod.extract_qwen_prefix_boundary(cache, identity)
+  leaf = training_mod.QwenPrefixBoundary(
+    identity=identity,
+    tensors=tuple(
+      (name, tensor.requires_grad_(True)) for name, tensor in numerical.tensors
+    ),
+  )
+  read_only = training_mod.QwenReadOnlyTrainingCache(cache, prefix_boundary=leaf)
+  current = torch.ones((2, 1, 1, 1), dtype=torch.float64, requires_grad=True)
+  keys, values = read_only.update(current, current, 0)
+  (keys.sum() + values.sum()).backward()
+
+  mapping = leaf.tensor_mapping()
+  torch.testing.assert_close(
+    mapping["layers.0.full_key"].grad,
+    torch.full((1, 1, 1), 2.0, dtype=torch.float64),
+  )
+  torch.testing.assert_close(
+    mapping["layers.0.full_value"].grad,
+    torch.full((1, 1, 1), 2.0, dtype=torch.float64),
+  )
+  training_mod.release_qwen_suffix_working_blocks(cache)
+  training_mod.release_qwen_committed_cache_state_blocks(
+    state,
+    full_kv_pool=pool,
   )
 
 
@@ -204,7 +544,7 @@ def build_test_qwen_continuous_cache(
     )
 
   if linear_cache_pool is None:
-    linear_cache_pool = training_mod.build_qwen_linear_attention_cache_pool(
+    linear_cache_pool = build_qwen_linear_attention_cache_pool(
       text_config=text_config,
       layer_types=resolved_layer_types,
       max_batch_size=(
@@ -247,6 +587,19 @@ def build_test_qwen_continuous_cache(
 
 def patch_fake_continuous_cache_prepare(monkeypatch, *, cache=None, captured=None):
 
+  def fake_leaf_for_cache(self, owner_cache, identity):
+    del owner_cache
+    value = torch.zeros(1, dtype=torch.float32, requires_grad=True)
+    boundary = training_mod.QwenPrefixBoundary.from_mapping(identity, {"fake.state": value})
+    self._archived_boundaries.setdefault(identity, boundary.detached_cpu_copy())
+    return boundary
+
+  monkeypatch.setattr(
+    training_mod.QwenPrefixVJPWindow,
+    "leaf_for_cache",
+    fake_leaf_for_cache,
+  )
+
   def fake_prepare(**kwargs):
     if captured is not None:
       captured.update(kwargs)
@@ -262,12 +615,18 @@ def patch_fake_continuous_cache_prepare(monkeypatch, *, cache=None, captured=Non
       full_kv_block_table=(),
     )
     fake_cache.base_state = committed_prefix_state
+    prefix_reused = kwargs["reusable_prefix_state"] is not None
     return SimpleNamespace(
       suffix_batch=batch,
       suffix_cache=fake_cache,
       prefix_token_count=int(batch.continuous_prefix_lengths[0]),
       delta_token_count=0,
-      prefix_reused=True,
+      prefix_reused=prefix_reused,
+      prefix_replay_batch=(
+        None
+        if prefix_reused
+        else training_mod.build_continuous_prefix_replay_batch(batch)
+      ),
       safe_commit_boundary=None,
     )
 
@@ -341,30 +700,45 @@ def build_fake_qwen_lora_runtime(
   dtype: torch.dtype = torch.float32,
   learning_rate: float = 1e-4,
   qat_routed_experts: bool = False,
-  max_resident_parameter_bytes: int = 1024,
   gradient_accumulation_steps: int = 1,
+  legacy_cache_loop: bool = False,
 ):
   schedule = TrainingScheduleConfig(
     num_layers=4,
     resident_bucket_slots=2,
-    checkpoint_recompute_layers=1,
+    max_resident_layers=1,
     gradient_accumulation_steps=gradient_accumulation_steps,
     layer_types=("linear_attention", "linear_attention", "linear_attention", "full_attention"),
   )
-  return training_mod.build_qwen_lora_resident_training_runtime(
+  runtime = training_mod.build_qwen_lora_resident_training_runtime(
     model_path=model_path,
     requested_schedule=schedule,
     device=device,
     dtype=dtype,
     learning_rate=learning_rate,
     qat_routed_experts=qat_routed_experts,
-    max_resident_parameter_bytes=max_resident_parameter_bytes,
-    continuous_cache_block_size_tokens=128,
     max_context_tokens=32,
-    max_continuous_suffix_tokens=8,
-    max_batch_size=1,
     lora_rank=4,
   )
+  if legacy_cache_loop:
+    # These callers test the explicitly retained generic/legacy loop, not
+    # production dispatch. Build the real new runtime first, then install the
+    # old tiny cache fixture only for those tests. No production factory is
+    # patched to re-enable a global KV pool.
+    runtime.streaming_cache.close()
+    runtime.streaming_cache = None
+    text_config = runtime.model.qwen.model.language_model.config
+    runtime.continuous_kv_pool = build_qwen_full_attention_kv_block_pool(
+      text_config=text_config, layer_types=runtime.qwen_layer_types_by_index,
+      block_size_tokens=128, max_context_tokens=32,
+      max_continuous_suffix_tokens=8, max_batch_size=1,
+      dtype=dtype, device=device,
+    )
+    runtime.continuous_linear_cache_pool = build_qwen_linear_attention_cache_pool(
+      text_config=text_config, layer_types=runtime.qwen_layer_types_by_index,
+      max_batch_size=1, conv_dtype=dtype, recurrent_dtype=torch.float32, device=device,
+    )
+  return runtime
 
 
 def patch_fake_backbone_loader(monkeypatch, master_store: CpuMasterParameterStore) -> None:
@@ -387,6 +761,49 @@ def patch_fake_backbone_loader(monkeypatch, master_store: CpuMasterParameterStor
     return master_store, None, stats
 
   monkeypatch.setattr(training_mod, "load_frozen_backbone_store_from_source", fake_load_frozen_backbone_store)
+
+
+def test_new_runtime_defaults_to_streaming_cache_and_dispatches_production_loop(monkeypatch, tmp_path):
+  """Legacy cache fixtures must not silently become the production default."""
+  from guipilot.training import qwen_streaming_loop
+
+  model = FakeGuiVLAForResidentCheckpoint()
+  master_store = CpuMasterParameterStore.from_model(
+    FakeBackboneParameterRoot(), dtype=torch.float32, bucket_by_layer=True)
+  monkeypatch.setattr(training_mod.GuiVLAModel, "from_config_on_meta", staticmethod(lambda **kwargs: model))
+  patch_fake_lora_attachment(monkeypatch)
+  monkeypatch.setattr(training_mod, "load_qwen_resident_parameters",
+                      lambda owner, *args, **kwargs: fake_resident_parameter_store(owner))
+  patch_fake_backbone_loader(monkeypatch, master_store)
+  monkeypatch.setattr(training_mod, "build_qwen_parameter_bucket_resident_manager",
+                      lambda *args, **kwargs: FakeClosableManager())
+  calls = []
+
+  def streaming_loop(**kwargs):
+    calls.append(kwargs)
+    return fake_training_loop_result(tmp_path/'metrics.jsonl', steps=2, losses=(1.0, .5))
+
+  monkeypatch.setattr(qwen_streaming_loop, "run_streaming_training_loop", streaming_loop)
+  monkeypatch.setattr(training_mod, "prepare_qwen_session_continuous_cache_training_batch",
+                      lambda **kwargs: pytest.fail("production must not enter the legacy global pool path"))
+  runtime = build_fake_qwen_lora_runtime()
+  try:
+    assert runtime.streaming_cache is not None
+    assert runtime.continuous_kv_pool is None
+    assert runtime.continuous_linear_cache_pool is None
+    assert runtime.streaming_cache.bank.max_tokens == 32
+    assert runtime.streaming_cache.arena.layout.slot_count == runtime.schedule.max_resident_layers == 1
+    assert runtime.streaming_cache.arena.allocated_bytes == 2*runtime.streaming_cache.arena.layout.arena_bytes
+    result = run_qwen_lora_resident_training_loop(
+      runtime=runtime, steps=2, text_pair_cycler=StaticBatchCycler(),
+      metrics_jsonl_path=tmp_path/'metrics.jsonl', fixed_step_save_interval_steps=2,
+    )
+    assert result.losses == (1.0, .5)
+    assert len(calls) == 1 and calls[0]['runtime'] is runtime
+    assert calls[0]['fixed_step_save_interval_steps'] == 2
+    assert 'continuous_cache_block_size_tokens' not in calls[0]
+  finally:
+    runtime.close()
 
 
 def test_frozen_backbone_loader_separates_uninstantiated_qwen_weights(tmp_path):
@@ -484,6 +901,175 @@ def test_resident_optimizer_reuses_provided_cpu_master_store():
   optimizer.cpu_optimizer.close()
 
 
+@pytest.mark.parametrize("head_kind", ["partitioned", "lora"])
+def test_recipe_resident_optimizer_excludes_frozen_embedding_and_head_bases(head_kind):
+  class TinyBackbone(torch.nn.Module):
+    def __init__(self):
+      super().__init__()
+      self.model = torch.nn.Module()
+      self.model.language_model = torch.nn.Module()
+      self.model.language_model.embed_tokens = torch.nn.Embedding(12, 4)
+      self.model.language_model.norm = torch.nn.LayerNorm(4)
+      layer = torch.nn.Module()
+      layer.layer_type = "full_attention"
+      layer.self_attn = torch.nn.Module()
+      for name in ("q_proj", "k_proj", "v_proj", "o_proj"):
+        setattr(layer.self_attn, name, torch.nn.Linear(4, 4, bias=False))
+      layer.mlp = torch.nn.Module()
+      for name in ("gate_proj", "up_proj", "down_proj"):
+        setattr(layer.mlp, name, torch.nn.Linear(4, 4, bias=False))
+      self.model.language_model.layers = torch.nn.ModuleList((layer,))
+      self.model.visual = torch.nn.Linear(4, 4, bias=False)
+      self.lm_head = torch.nn.Linear(4, 12, bias=False)
+
+    def get_input_embeddings(self):
+      return self.model.language_model.embed_tokens
+
+    def set_input_embeddings(self, embedding):
+      self.model.language_model.embed_tokens = embedding
+
+  model = torch.nn.Module()
+  model.qwen = TinyBackbone()
+  model.memory_encoder = torch.nn.Linear(4, 4, bias=False)
+  model.memory_bridge = torch.nn.Linear(4, 4, bias=False)
+  model.config = SimpleNamespace(gui_base_vocab_size=9)
+  configure_gui_training_modules(
+    model,
+    LoRARecipe(
+      attention_rank=2,
+      shared_mlp_rank=2,
+      expert_rank=2,
+      dense_mlp_rank=2,
+      head_rank=2,
+    ),
+    output_head_kind=head_kind,
+  )
+  experts = torch.nn.Module()
+  experts.adapter_role = "routed_expert"
+  experts.gate_up_lora_a = torch.nn.Parameter(torch.randn(3, 2, 4))
+  experts.gate_up_lora_b = torch.nn.Parameter(torch.randn(3, 8, 2))
+  experts.down_lora_a = torch.nn.Parameter(torch.randn(3, 2, 4))
+  experts.down_lora_b = torch.nn.Parameter(torch.randn(3, 4, 2))
+  model.qwen.model.language_model.layers[0].mlp.experts = experts
+  summary = training_mod.set_trainability_for_lora_resident_training(model)
+  parameters = dict(model.named_parameters())
+
+  assert parameters["qwen.model.language_model.embed_tokens.weight"].requires_grad is False
+  assert parameters["qwen.model.language_model.embed_tokens.trainable_rows"].requires_grad is True
+  assert parameters["qwen.lm_head.weight"].requires_grad is False
+  if head_kind == "partitioned":
+    assert parameters["qwen.lm_head.trainable_rows"].requires_grad is True
+    assert not any(name.startswith("qwen.lm_head.lora_") for name in parameters)
+  else:
+    assert parameters["qwen.lm_head.lora_a"].requires_grad is True
+    assert parameters["qwen.lm_head.lora_b"].requires_grad is True
+  assert parameters["qwen.model.visual.weight"].requires_grad is True
+  assert parameters["memory_encoder.weight"].requires_grad is True
+  assert parameters["memory_bridge.weight"].requires_grad is True
+  assert parameters[
+    "qwen.model.language_model.layers.0.mlp.experts.gate_up_lora_a"
+  ].requires_grad is True
+  assert summary.trainable_lora_params > 0
+
+  resident_modules = training_mod.build_resident_trainable_modules(model)
+  mapped_trainable_names = {
+    training_mod.resident_module_parameter_store_name(name)
+    for name, parameter in resident_modules.named_parameters()
+    if parameter.requires_grad
+  }
+  model_trainable_names = {
+    name for name, parameter in model.named_parameters() if parameter.requires_grad
+  }
+  assert mapped_trainable_names == model_trainable_names
+
+  store = CpuMasterParameterStore.from_model(
+    model,
+    dtype=torch.float32,
+    names=model_trainable_names,
+  )
+  _resident, optimizer = prepare_resident_training(
+    model,
+    device=torch.device("cpu"),
+    dtype=torch.float32,
+    learning_rate=1e-3,
+    resident_parameter_store=store,
+  )
+  assert set(optimizer.names) == model_trainable_names
+  assert "qwen.lm_head.weight" not in optimizer.names
+  assert "qwen.model.language_model.embed_tokens.weight" not in optimizer.names
+  assert "qwen.model.language_model.layers.0.mlp.experts.gate_up_lora_a" in optimizer.names
+  assert "qwen.model.language_model.layers.0.mlp.experts.down_lora_b" in optimizer.names
+  optimizer.close()
+
+
+@pytest.mark.parametrize("head_kind", ["partitioned", "lora"])
+def test_training_artifact_config_records_recipe_partition_and_source_architecture(head_kind):
+  model = torch.nn.Module()
+  model.qwen = torch.nn.Module()
+  model.qwen.model = torch.nn.Module()
+  model.qwen.model.visual = torch.nn.Module()
+  model.qwen.model.visual.gradient_checkpointing = True
+  embedding = SimpleNamespace(base_vocab_size=9)
+  model.qwen.get_input_embeddings = lambda: embedding
+  from guipilot.models.trainable_embeddings import PartitionedOutputHead
+  from guipilot.models.qwen_lora import LoRALinear
+  plain_head = torch.nn.Linear(4, 12, bias=False)
+  model.qwen.lm_head = (PartitionedOutputHead(plain_head.weight, base_vocab_size=9)
+                        if head_kind == "partitioned" else LoRALinear(plain_head, rank=6))
+  model.config = GuiVLAModelConfig(gui_base_vocab_size=9, output_head_kind=head_kind)
+  recipe = LoRARecipe(
+    attention_rank=4,
+    shared_mlp_rank=3,
+    expert_rank=2,
+    dense_mlp_rank=5,
+    head_rank=6,
+  )
+  model.lora_manifest = {
+    "version": 1,
+    "recipe": recipe.to_dict(),
+    "module_ranks": {"qwen.lm_head": 6},
+    "parameter_count": 123,
+  }
+  model_spec = SimpleNamespace(
+    manifest=lambda: {
+      "adapter_id": "qwen-hybrid-dense-v1",
+      "model_type": "qwen3_5",
+      "feed_forward_kind": "dense",
+    }
+  )
+
+  payload = training_mod.build_guipilot_training_artifact_config(
+    model,
+    lora_recipe=recipe,
+    model_spec=model_spec,
+  )["guipilot_training"]
+
+  assert payload["version"] == 1
+  assert payload["lora_recipe"] == recipe.to_dict()
+  assert payload["lora_manifest"]["module_ranks"] == {"qwen.lm_head": 6}
+  assert payload["input_embedding"]["kind"] == "partitioned"
+  assert payload["input_embedding"]["base_vocab_size"] == 9
+  assert payload["input_embedding"]["base_rows"] == "frozen"
+  assert payload["input_embedding"]["gui_rows"] == "trainable"
+  assert payload["token_schema"]["base_token_id"] == 248_320
+  expected_output = ({
+    "kind": "partitioned", "base_vocab_size": 9, "base_rows": "frozen",
+    "gui_rows": "trainable", "initialization": "copy_input_gui_rows_once",
+    "shared_input_output_parameters": False,
+  } if head_kind == "partitioned" else {
+    "kind": "lora",
+    "base_weight": "frozen",
+    "rank": 6,
+  })
+  assert payload["output_head"] == expected_output
+  assert payload["architecture"]["model_type"] == "qwen3_5"
+  assert payload["gui_config"]["bridge"]["qwen_hidden_dim"] == 2048
+  assert payload["training_options"] == {
+    "native_vision_checkpointing": True,
+    "prefix_vjp": "deferred_transition_v1",
+  }
+
+
 def test_resident_optimizer_close_releases_parameter_and_pinned_buffer_references():
   root = torch.nn.Module()
   root.qwen = torch.nn.Module()
@@ -552,6 +1138,7 @@ def test_resident_optimizer_close_releases_large_references_when_cpu_close_fails
 
 def test_resident_optimizer_rejects_mixed_gradient_devices_before_copy():
   optimizer = object.__new__(CpuResidentOptimizer)
+  optimizer.resident_gradient_arena = None
   optimizer.gradient_buffers = {
     "cpu": torch.empty(1),
     "meta": torch.empty(1),
@@ -577,10 +1164,45 @@ def test_resident_optimizer_rejects_mixed_reload_devices_before_copy():
 
 
 def patch_fake_lora_attachment(monkeypatch) -> None:
+  def fake_configure(model, recipe):
+    model.config = GuiVLAModelConfig(gui_base_vocab_size=4)
+    model.lora_manifest = {
+      "version": 1,
+      "recipe": recipe.to_dict(),
+      "module_ranks": {},
+      "parameter_count": 0,
+    }
+    return SimpleNamespace(
+      rank=recipe.attention_rank,
+      recipe=recipe,
+      module_names=(),
+      parameter_count=0,
+    )
+
+  monkeypatch.setattr(training_mod, "configure_gui_training_modules", fake_configure)
   monkeypatch.setattr(
-    training_mod,
-    "attach_qwen_text_qkv_lora",
-    lambda model, rank: SimpleNamespace(rank=rank, module_names=(), parameter_count=0),
+    training_mod.ModelSpec,
+    "from_model_path",
+    classmethod(
+      lambda cls, path: SimpleNamespace(
+        num_layers=2,
+        layer_types=(
+          "full_attention",
+          "linear_attention",
+        ),
+        adapter=SimpleNamespace(feed_forward_kind="moe"),
+        manifest=lambda: {
+          "adapter_id": "fake-qwen-v1",
+          "adapter_version": 1,
+          "model_type": "qwen3_5_moe",
+          "feed_forward_kind": "moe",
+          "hidden_size": 2,
+          "num_layers": 2,
+          "layer_types": ["full_attention", "linear_attention"],
+          "capabilities": ["full_attention", "linear_attention"],
+        },
+      )
+    ),
   )
 
 
@@ -740,6 +1362,63 @@ def test_masked_causal_lm_loss_from_hidden_matches_shifted_logits_on_cpu():
   expected = qwen_causal_lm_loss(lm_head(hidden_states), labels)
 
   assert torch.allclose(loss, expected)
+
+
+def test_masked_causal_lm_loss_head_lora_matches_dense_logits_and_gradients(monkeypatch):
+  class TinyLoRAHead(torch.nn.Module):
+    def __init__(self):
+      super().__init__()
+      self.weight = torch.nn.Parameter(
+        torch.randn((7, 3), dtype=torch.float64),
+        requires_grad=False,
+      )
+      self.lora_a = torch.nn.Parameter(torch.randn((2, 3), dtype=torch.float64))
+      # Nonzero B is required to exercise the A and hidden-state delta paths.
+      self.lora_b = torch.nn.Parameter(torch.randn((7, 2), dtype=torch.float64))
+      self.scaling = 0.375
+      self.bias = None
+
+    def forward(self, hidden):
+      return (
+        F.linear(hidden, self.weight)
+        + self.scaling * F.linear(F.linear(hidden, self.lora_a), self.lora_b)
+      )
+
+    def lora_loss_components(self):
+      return self.weight, self.lora_a, self.lora_b, self.scaling
+
+  monkeypatch.setenv("GUIPILOT_HEAD_LORA_VOCAB_CHUNK", "3")
+  torch.manual_seed(91)
+  head = TinyLoRAHead()
+  labels = torch.tensor([[-100, 2, -100, 5, 1]], dtype=torch.long)
+  reference_hidden = torch.randn((1, 5, 3), dtype=torch.float64, requires_grad=True)
+  reference_mask = labels[:, 1:] != IGNORE_INDEX
+  reference_loss = F.cross_entropy(
+    head(reference_hidden[:, :-1][reference_mask]),
+    labels[:, 1:][reference_mask],
+  )
+  reference_loss.backward()
+  reference_hidden_grad = reference_hidden.grad.detach().clone()
+  reference_a_grad = head.lora_a.grad.detach().clone()
+  reference_b_grad = head.lora_b.grad.detach().clone()
+
+  head.lora_a.grad = None
+  head.lora_b.grad = None
+  actual_hidden = reference_hidden.detach().clone().requires_grad_(True)
+  actual_loss = masked_causal_lm_loss_from_hidden(
+    actual_hidden,
+    head,
+    labels,
+  )
+  actual_loss.backward()
+
+  torch.testing.assert_close(actual_loss, reference_loss, rtol=1e-12, atol=1e-12)
+  torch.testing.assert_close(actual_hidden.grad, reference_hidden_grad, rtol=1e-11, atol=1e-12)
+  torch.testing.assert_close(head.lora_a.grad, reference_a_grad, rtol=1e-11, atol=1e-12)
+  torch.testing.assert_close(head.lora_b.grad, reference_b_grad, rtol=1e-11, atol=1e-12)
+  assert head.weight.grad is None
+  assert torch.count_nonzero(head.lora_a.grad).item() > 0
+  assert torch.count_nonzero(head.lora_b.grad).item() > 0
 
 
 def test_masked_causal_lm_loss_from_hidden_requires_cuda_when_fused_is_forced():
@@ -983,6 +1662,172 @@ def test_no_grad_backbone_uses_one_full_parameter_execution():
   assert ("bucket_close", False, (0,)) in manager.events
 
 
+def test_checkpointed_prefix_transition_returns_explicit_kv_cutset_and_base_grad(monkeypatch):
+  class ToyFullLayer(torch.nn.Module):
+    def __init__(self):
+      super().__init__()
+      self.layer_type = "full_attention"
+      self.scale = torch.nn.Parameter(torch.tensor(1.25, dtype=torch.float64))
+
+    def forward(
+        self,
+        hidden_states,
+        *,
+        position_embeddings,
+        attention_mask,
+        position_ids,
+        past_key_values,
+    ):
+      del position_embeddings, attention_mask, position_ids
+      projected = hidden_states * self.scale
+      keys = projected.unsqueeze(1)
+      values = projected.mul(2.0).unsqueeze(1)
+      past_key_values.update(keys, values, 0)
+      return projected
+
+  text_model = torch.nn.Module()
+  text_model.layers = torch.nn.ModuleList((ToyFullLayer(),))
+  text_model.config = SimpleNamespace()
+  manager = FakeParameterBucketResidentManager()
+  monkeypatch.setattr(
+    training_mod,
+    "qwen_attention_masks_by_layer_type",
+    lambda *args, **kwargs: {"full_attention": None},
+  )
+  layer_types = ("full_attention",)
+  segments = layer_span_chunks(
+    start=0,
+    end_exclusive=1,
+    chunk_size=1,
+    layer_types=layer_types,
+  )
+  base_identity = training_mod.QwenPrefixBoundaryIdentity(3, 2, 0, 0)
+  output_identity = training_mod.QwenPrefixBoundaryIdentity(3, 3, 0, 0)
+  base_key = torch.randn((2, 1, 1), dtype=torch.float64, requires_grad=True)
+  base_value = torch.randn((2, 1, 1), dtype=torch.float64, requires_grad=True)
+  base = training_mod.QwenPrefixBoundary.from_mapping(
+    base_identity,
+    {
+      "layers.0.full_key": base_key,
+      "layers.0.full_value": base_value,
+    },
+  )
+  hidden = torch.randn((1, 1, 1), dtype=torch.float64, requires_grad=True)
+
+  output = training_mod.run_qwen_checkpointed_prefix_transition(
+    manager=manager,
+    text_model=text_model,
+    hidden_states=hidden,
+    segments=segments,
+    layer_types=layer_types,
+    attention_mask=torch.ones((1, 1), dtype=torch.long),
+    text_position_ids=torch.tensor([[2]], dtype=torch.long),
+    position_embeddings=(hidden, hidden),
+    output_identity=output_identity,
+    base_boundary=base,
+  )
+  tensors = output.tensor_mapping()
+  assert tensors["layers.0.full_key"].shape == (3, 1, 1)
+  assert tensors["layers.0.full_value"].shape == (3, 1, 1)
+  torch.autograd.backward(
+    tuple(tensors.values()),
+    grad_tensors=tuple(torch.ones_like(value) for value in tensors.values()),
+  )
+
+  assert base_key.grad is not None and torch.count_nonzero(base_key.grad) > 0
+  assert base_value.grad is not None and torch.count_nonzero(base_value.grad) > 0
+  assert text_model.layers[0].scale.grad is not None
+  assert torch.count_nonzero(text_model.layers[0].scale.grad) > 0
+
+
+def test_production_prefix_recompute_checkpoints_input_encoder_and_restores_its_gradient(monkeypatch):
+  class ToyFullLayer(torch.nn.Module):
+    def __init__(self):
+      super().__init__()
+      self.layer_type = "full_attention"
+      self.scale = torch.nn.Parameter(torch.tensor(1.0, dtype=torch.float64))
+
+    def forward(self, hidden_states, **kwargs):
+      cache = kwargs["past_key_values"]
+      projected = hidden_states * self.scale
+      cache.update(projected.unsqueeze(1), projected.mul(2).unsqueeze(1), 0)
+      return projected
+
+  text_model = torch.nn.Module()
+  text_model.layers = torch.nn.ModuleList((ToyFullLayer(),))
+  text_model.config = SimpleNamespace()
+  qwen = torch.nn.Module()
+  qwen.model = torch.nn.Module()
+  qwen.model.language_model = text_model
+  qwen.embedding = torch.nn.Embedding(32, 1, dtype=torch.float64)
+  qwen.get_input_embeddings = lambda: qwen.embedding
+  model = torch.nn.Module()
+  model.qwen = qwen
+  model.memory_encoder = torch.nn.Linear(1, 1, bias=False, dtype=torch.float64)
+  grad_modes = []
+
+  def fake_prepare(owner_model, batch, **kwargs):
+    del kwargs
+    grad_modes.append(torch.is_grad_enabled())
+    values = batch.input_ids.to(dtype=torch.float64).unsqueeze(-1)
+    return owner_model.memory_encoder(values), None
+
+  monkeypatch.setattr(training_mod, "prepare_qwen_training_inputs", fake_prepare)
+  monkeypatch.setattr(
+    training_mod,
+    "split_qwen_text_and_rope_position_ids",
+    lambda **kwargs: (
+      torch.arange(kwargs["seq_len"]).unsqueeze(0),
+      torch.arange(kwargs["seq_len"]).unsqueeze(0),
+    ),
+  )
+  monkeypatch.setattr(
+    training_mod,
+    "qwen_rotary_position_embeddings",
+    lambda text, hidden, positions: (hidden, hidden),
+  )
+  monkeypatch.setattr(
+    training_mod,
+    "qwen_attention_masks_by_layer_type",
+    lambda *args, **kwargs: {"full_attention": None},
+  )
+  identity = training_mod.QwenPrefixBoundaryIdentity(4, 2, 0, 0)
+  batch = GuiTextPairBatch(
+    input_ids=torch.tensor([[2, 3]], dtype=torch.long),
+    labels=torch.full((1, 2), IGNORE_INDEX, dtype=torch.long),
+    attention_mask=torch.ones((1, 2), dtype=torch.long),
+    context_lengths=(2,), target_lengths=(0,), target_chunk_starts=(0,),
+  )
+  transition = training_mod.QwenPrefixReplayTransition(
+    output_identity=identity,
+    batch=batch,
+  )
+
+  boundary = training_mod.recompute_qwen_prefix_transition(
+    model=model,
+    manager=FakeParameterBucketResidentManager(),
+    schedule=TrainingScheduleConfig(
+      num_layers=1,
+      resident_bucket_slots=1,
+      checkpoint_recompute_layers=1,
+      layer_types=("full_attention",),
+    ),
+    checkpoint_recompute_layers=1,
+    device=torch.device("cpu"),
+    layer_types=("full_attention",),
+    transition=transition,
+    base_boundary=None,
+  )
+  torch.autograd.backward(
+    tuple(tensor for _name, tensor in boundary.tensors),
+    grad_tensors=tuple(torch.ones_like(tensor) for _name, tensor in boundary.tensors),
+  )
+
+  assert grad_modes == [False, True]
+  assert model.memory_encoder.weight.grad is not None
+  assert torch.count_nonzero(model.memory_encoder.weight.grad) > 0
+
+
 @pytest.mark.parametrize("checkpointed", [False, True])
 def test_qwen_chunk_runner_preserves_compute_error_when_parameter_cleanup_fails(monkeypatch, checkpointed):
   class FailingRuntime(FakeParameterBucketRuntime):
@@ -1078,6 +1923,7 @@ def test_detached_replay_to_cache_commits_cache_working_state(monkeypatch):
 
   def fake_prepare(*args, **kwargs):
     del args, kwargs
+    captured["prepare_grad_enabled"] = torch.is_grad_enabled()
     return torch.zeros((1, 3, 3), dtype=torch.float32), None
 
   def fake_run_no_grad_backbone(**kwargs):
@@ -1110,6 +1956,7 @@ def test_detached_replay_to_cache_commits_cache_working_state(monkeypatch):
   assert result.state_id == "base-1"
   assert result.context_token_count == 3
   assert full_kv_pool.free_block_count == 1
+  assert captured["prepare_grad_enabled"] is False
 
 
 def test_detached_replay_to_cache_releases_working_blocks_on_forward_failure(monkeypatch):
@@ -1818,6 +2665,86 @@ def test_read_only_single_token_conv_does_not_mutate_committed_state():
   assert recurrent_initial_states == [committed_recurrent_state]
 
 
+def test_functional_single_token_linear_transition_exposes_conv_and_recurrent_state_gradients():
+  class IdentityGate(torch.nn.Module):
+    def forward(self, values, gate):
+      del gate
+      return values
+
+  class FakeChunkConv(torch.nn.Module):
+    def __init__(self):
+      super().__init__()
+      self.weight = torch.nn.Parameter(torch.ones((3, 1, 2), dtype=torch.float64))
+      self.bias = None
+
+    def forward(self, values, *, state=None):
+      assert state is None
+      # Preserve sequence width and a differentiable dependence on every
+      # element in the concatenated base-conv + one-token delta window.
+      return values * self.weight[:, :, 0].unsqueeze(0)
+
+  linear_attn = torch.nn.Module()
+  linear_attn.layer_idx = 0
+  linear_attn.key_dim = 1
+  linear_attn.value_dim = 1
+  linear_attn.head_k_dim = 1
+  linear_attn.head_v_dim = 1
+  linear_attn.num_k_heads = 1
+  linear_attn.num_v_heads = 1
+  linear_attn.conv_kernel_size = 2
+  linear_attn.activation = "silu"
+  linear_attn.in_proj_qkv = torch.nn.Linear(1, 3, bias=False, dtype=torch.float64)
+  linear_attn.in_proj_z = torch.nn.Linear(1, 1, bias=False, dtype=torch.float64)
+  linear_attn.in_proj_b = torch.nn.Linear(1, 1, bias=False, dtype=torch.float64)
+  linear_attn.in_proj_a = torch.nn.Linear(1, 1, bias=False, dtype=torch.float64)
+  linear_attn.conv1d = FakeChunkConv()
+  linear_attn.A_log = torch.nn.Parameter(torch.zeros(1, dtype=torch.float64))
+  linear_attn.dt_bias = torch.nn.Parameter(torch.zeros(1, dtype=torch.float64))
+  linear_attn.norm = IdentityGate()
+  linear_attn.out_proj = torch.nn.Linear(1, 1, bias=False, dtype=torch.float64)
+
+  def fake_chunk_rule(query, key, value, **kwargs):
+    del query, key
+    initial = kwargs["initial_state"]
+    assert kwargs["output_final_state"] is True
+    state_delta = value.sum(dim=1).unsqueeze(-2)
+    final = initial + state_delta
+    return value + initial.flatten(2).mean(dim=-1).unsqueeze(1).unsqueeze(-1), final
+
+  linear_attn.chunk_gated_delta_rule = fake_chunk_rule
+  base_identity = training_mod.QwenPrefixBoundaryIdentity(1, 1, 0, 0)
+  output_identity = training_mod.QwenPrefixBoundaryIdentity(1, 2, 0, 0)
+  base_conv = torch.randn((1, 3, 2), dtype=torch.float64, requires_grad=True)
+  base_recurrent = torch.randn((1, 1, 1, 1), dtype=torch.float64, requires_grad=True)
+  base_boundary = training_mod.QwenPrefixBoundary.from_mapping(
+    base_identity,
+    {
+      "layers.0.linear_conv": base_conv,
+      "layers.0.linear_recurrent": base_recurrent,
+    },
+  )
+  cache = training_mod._QwenDifferentiableTransitionCache(
+    layer_types=("linear_attention",),
+    output_identity=output_identity,
+    base_boundary=base_boundary,
+  )
+
+  output = GuiPilotQwen3_5MoeGatedDeltaNet.forward(
+    linear_attn,
+    torch.ones((1, 1, 1), dtype=torch.float64),
+    cache_params=cache,
+    attention_mask=torch.ones((1, 1), dtype=torch.long),
+  )
+  boundary = cache.output_boundary()
+  loss = output.sum() + sum(tensor.sum() for _name, tensor in boundary.tensors)
+  loss.backward()
+
+  assert base_conv.grad is not None and torch.count_nonzero(base_conv.grad) > 0
+  assert base_recurrent.grad is not None and torch.count_nonzero(base_recurrent.grad) > 0
+  assert boundary.tensor_mapping()["layers.0.linear_conv"].shape == (1, 3, 2)
+  assert boundary.tensor_mapping()["layers.0.linear_recurrent"].shape == (1, 1, 1, 1)
+
+
 def test_prepare_session_continuous_cache_training_batch_reuses_prebuilt_delta_with_history(monkeypatch):
   model = FakeGuiVLAForResidentCheckpoint()
   text_model = model.qwen.model.language_model
@@ -1961,7 +2888,7 @@ def test_read_only_qwen_training_cache_captures_full_attention_boundary_per_samp
     linear_value_head_dim=7,
     linear_conv_kernel_dim=4,
   )
-  linear_cache_pool = training_mod.build_qwen_linear_attention_cache_pool(
+  linear_cache_pool = build_qwen_linear_attention_cache_pool(
     text_config=text_config,
     layer_types=("full_attention", "linear_attention"),
     max_batch_size=2,
@@ -2258,7 +3185,6 @@ def test_qwen_schedule_runs_one_segment_without_train_windows(monkeypatch, tmp_p
     text_pair_cycler=StaticBatchCycler(),
     metrics_jsonl_path=tmp_path / "metrics.jsonl",
     device="cpu",
-    max_resident_parameter_bytes=1024,
   )
 
   assert len(calls) == 1
@@ -2269,7 +3195,6 @@ def test_qwen_schedule_runs_one_segment_without_train_windows(monkeypatch, tmp_p
   assert calls[0]["metrics_target_steps"] == 8
   assert calls[0]["runtime"] is runtime
   assert len(builds) == 1
-  assert builds[0]["max_resident_parameter_bytes"] == 1024
   assert runtime.closed is True
   assert result.steps == 8
 
@@ -2309,7 +3234,6 @@ def test_qwen_schedule_samples_allocator_after_runtime_close(monkeypatch, tmp_pa
     text_pair_cycler=StaticBatchCycler(),
     metrics_jsonl_path=tmp_path / "metrics.jsonl",
     device="cpu",
-    max_resident_parameter_bytes=1024,
   )
 
   assert allocator_samples == [True]
@@ -2345,7 +3269,6 @@ def test_qwen_schedule_saves_final_checkpoint_before_loop_returns(monkeypatch, t
     text_pair_cycler=StaticBatchCycler(),
     metrics_jsonl_path=tmp_path / "metrics.jsonl",
     device="cpu",
-    max_resident_parameter_bytes=1024,
     on_fixed_step_complete=lambda *_args: events.append("checkpoint"),
   )
 
@@ -2392,7 +3315,6 @@ def test_qwen_schedule_keeps_one_loop_across_epoch_and_fixed_save_boundaries(mon
     epoch_steps=5,
     initial_completed_epochs=1,
     initial_epoch_step=2,
-    max_resident_parameter_bytes=1024,
     on_epoch_complete=completed_epochs.append,
     fixed_step_save_interval_steps=3,
     on_fixed_step_complete=lambda epoch, epoch_step, global_step, backbone_store, passthrough_store,
@@ -2461,7 +3383,6 @@ def test_qwen_schedule_does_not_split_at_epoch_without_epoch_callback(monkeypatc
     metrics_jsonl_path=tmp_path / "metrics.jsonl",
     device="cpu",
     epoch_steps=1,
-    max_resident_parameter_bytes=1024,
     on_epoch_complete=None,
   )
 
@@ -2505,7 +3426,9 @@ def test_runtime_build_failure_releases_owned_resources_without_masking_original
 
   resident_store = FakeResidentStore()
   resident_optimizer = FakeResidentOptimizer()
-  backbone_store = SimpleNamespace(name="backbone")
+  backbone_store = CpuMasterParameterStore.from_model(
+    FakeBackboneParameterRoot(), dtype=torch.float32, bucket_by_layer=True,
+  )
 
   monkeypatch.setattr(
     training_mod.GuiVLAModel,
@@ -2516,7 +3439,7 @@ def test_runtime_build_failure_releases_owned_resources_without_masking_original
   monkeypatch.setattr(
     training_mod,
     "set_trainability_for_lora_resident_training",
-    lambda owner_model: SimpleNamespace(model=owner_model),
+    lambda owner_model, **kwargs: SimpleNamespace(model=owner_model),
   )
   monkeypatch.setattr(
     training_mod,
@@ -2539,7 +3462,7 @@ def test_runtime_build_failure_releases_owned_resources_without_masking_original
   )
   monkeypatch.setattr(
     training_mod,
-    "derive_schedule_from_resident_parameter_budget",
+    "derive_layer_resident_schedule",
     lambda requested_schedule, *args, **kwargs: requested_schedule,
   )
   monkeypatch.setattr(
@@ -2571,11 +3494,7 @@ def test_runtime_build_failure_releases_owned_resources_without_masking_original
       dtype=torch.float32,
       learning_rate=1e-4,
       qat_routed_experts=False,
-      max_resident_parameter_bytes=1024,
-      continuous_cache_block_size_tokens=128,
       max_context_tokens=32,
-      max_continuous_suffix_tokens=8,
-      max_batch_size=1,
       lora_rank=4,
     )
 
@@ -2649,7 +3568,7 @@ def test_training_runtime_close_can_retry_failed_cleanup():
 
 
 def test_qwen_train_loop_uses_shared_master_store_for_manager_and_optimizer(monkeypatch, tmp_path):
-  master_store = CpuMasterParameterStore.from_model(FakeBackboneParameterRoot(), dtype=torch.float32)
+  master_store = CpuMasterParameterStore.from_model(FakeBackboneParameterRoot(), dtype=torch.float32, bucket_by_layer=True)
   layer0_name = "qwen.model.language_model.layers.0.weight"
   before = master_store.tensor(layer0_name).detach().clone()
   captured = {}
@@ -2688,7 +3607,7 @@ def test_qwen_train_loop_uses_shared_master_store_for_manager_and_optimizer(monk
   monkeypatch.setattr(training_mod, "qwen_train_step_once", fake_train_step)
   patch_fake_continuous_cache_prepare(monkeypatch)
 
-  runtime = build_fake_qwen_lora_runtime(gradient_accumulation_steps=3)
+  runtime = build_fake_qwen_lora_runtime(gradient_accumulation_steps=3, legacy_cache_loop=True)
 
   def handle_step_complete(step, accumulation_complete):
     completed_steps.append((step, accumulation_complete))
@@ -2711,16 +3630,14 @@ def test_qwen_train_loop_uses_shared_master_store_for_manager_and_optimizer(monk
 
 
 def test_qwen_train_loop_can_pass_continuous_cache_to_train_step(monkeypatch, tmp_path):
-  master_store = CpuMasterParameterStore.from_model(FakeBackboneParameterRoot(), dtype=torch.float32)
+  master_store = CpuMasterParameterStore.from_model(FakeBackboneParameterRoot(), dtype=torch.float32, bucket_by_layer=True)
   captured = {}
   fake_cache = SimpleNamespace(get_seq_length=lambda layer_idx=0: 1)
 
   def fake_from_config_on_meta(**kwargs):
     model = FakeGuiVLAForResidentCheckpoint()
-    model.qwen.model.language_model.config = SimpleNamespace(
-      num_key_value_heads=1,
-      head_dim=1,
-    )
+    model.qwen.model.language_model.config.num_key_value_heads = 1
+    model.qwen.model.language_model.config.head_dim = 1
     return model
 
   def fake_load_non_backbone(model, *args, **kwargs):
@@ -2749,7 +3666,7 @@ def test_qwen_train_loop_can_pass_continuous_cache_to_train_step(monkeypatch, tm
   monkeypatch.setattr(training_mod, "qwen_train_step_once", fake_train_step)
   patch_fake_continuous_cache_prepare(monkeypatch, cache=fake_cache, captured=captured)
 
-  runtime = build_fake_qwen_lora_runtime()
+  runtime = build_fake_qwen_lora_runtime(legacy_cache_loop=True)
   run_qwen_lora_resident_training_loop(
     runtime=runtime,
     steps=1,
@@ -2881,7 +3798,7 @@ def test_cycler_batch_replays_full_prefix_when_delta_exceeds_working_pool():
 
 def test_qwen_train_loop_cleanup_failure_does_not_mask_training_error(monkeypatch, tmp_path, caplog):
   events = []
-  master_store = CpuMasterParameterStore.from_model(FakeBackboneParameterRoot(), dtype=torch.float32)
+  master_store = CpuMasterParameterStore.from_model(FakeBackboneParameterRoot(), dtype=torch.float32, bucket_by_layer=True)
 
   monkeypatch.setattr(
     training_mod.GuiVLAModel,
@@ -2921,7 +3838,7 @@ def test_qwen_train_loop_cleanup_failure_does_not_mask_training_error(monkeypatc
 
   with caplog.at_level("ERROR"), pytest.raises(RuntimeError, match="primary training failure"):
     run_qwen_lora_resident_training_loop(
-      runtime=build_fake_qwen_lora_runtime(),
+      runtime=build_fake_qwen_lora_runtime(legacy_cache_loop=True),
       steps=1,
       text_pair_cycler=StaticBatchCycler(),
       metrics_jsonl_path=tmp_path / "metrics.jsonl",
@@ -2954,6 +3871,7 @@ def test_qwen_train_loop_rejects_supervised_token_preview_mismatch(monkeypatch, 
     resident_parameter_load_stats=SimpleNamespace(),
     resident_optimizer=SimpleNamespace(),
     backbone_store_stats=SimpleNamespace(),
+    parameter_transfer_pool=SimpleNamespace(slot_capacities_bytes=(16,)),
     qat_post_materialize_hook=None,
     backbone_resident_manager=FakeClosableManager(),
     qwen_layer_types_by_index=("linear_attention",),
@@ -3047,6 +3965,7 @@ def test_qwen_train_loop_releases_previous_batch_before_loading_next(monkeypatch
       state_numel=0,
     ),
     backbone_store_stats=SimpleNamespace(),
+    parameter_transfer_pool=SimpleNamespace(slot_capacities_bytes=(16,)),
     qat_post_materialize_hook=None,
     backbone_resident_manager=FakeClosableManager(),
     qwen_layer_types_by_index=("linear_attention",),
@@ -3234,8 +4153,381 @@ def test_qwen_train_step_rejects_nonfinite_resident_gradients_before_optimizer(m
     )
 
 
+def test_qwen_train_step_flushes_prefix_vjp_before_optimizer(monkeypatch):
+  events = []
+
+  class FakeOptimizer:
+    def __init__(self):
+      self.parameter = torch.nn.Parameter(torch.tensor([1.5], dtype=torch.float64))
+      self.param_groups = [{"params": [self.parameter]}]
+      self.last_update = SimpleNamespace(updated_params=1)
+      self.state_tensor_count = 0
+      self.state_numel = 0
+
+    def zero_grad(self, *, set_to_none):
+      assert set_to_none is True
+      self.parameter.grad = None
+
+    def step(self, *, profiler, gradients_prevalidated=False):
+      del profiler
+      assert gradients_prevalidated is True
+      assert self.parameter.grad is not None
+      assert torch.count_nonzero(self.parameter.grad) > 0
+      events.append("optimizer")
+
+  optimizer = FakeOptimizer()
+  model = SimpleNamespace(
+    qwen=SimpleNamespace(
+      lm_head=torch.nn.Linear(1, 32, bias=False, dtype=torch.float64),
+      model=SimpleNamespace(language_model=SimpleNamespace()),
+    )
+  )
+  hidden = torch.ones((1, 2, 1), dtype=torch.float64, requires_grad=True)
+  hidden.register_hook(lambda gradient: events.append("backward") or gradient)
+  batch = GuiTextPairBatch(
+    input_ids=torch.tensor([[10, 11]], dtype=torch.long),
+    labels=torch.tensor([[-100, 11]], dtype=torch.long),
+    attention_mask=torch.ones((1, 2), dtype=torch.long),
+    context_lengths=(1,), target_lengths=(1,), target_chunk_starts=(0,),
+  )
+  identity = training_mod.QwenPrefixBoundaryIdentity(1, 1, 0, 0)
+  prefix_leaf = training_mod.QwenPrefixBoundary.from_mapping(
+    identity,
+    {"cache.state": torch.tensor([2.0], dtype=torch.float64, requires_grad=True)},
+  )
+  accumulator = training_mod.QwenPrefixCotangentAccumulator(require_all_grads=True)
+  cache = SimpleNamespace(get_seq_length=lambda layer_idx=0: 1)
+
+  def prepare(*args, **kwargs):
+    events.append("inputs")
+    return hidden, torch.arange(2).unsqueeze(0)
+  def trim(_device):
+    events.append("phase_trim")
+    return {"reserved_before": 30, "reserved_after": 16, "allocated_before": 15, "applied": True}
+  monkeypatch.setattr(training_mod, "prepare_qwen_training_inputs", prepare)
+  monkeypatch.setattr(training_mod, "release_idle_training_phase_cache", trim)
+  monkeypatch.setattr(
+    training_mod,
+    "split_qwen_text_and_rope_position_ids",
+    lambda **kwargs: (torch.arange(2).unsqueeze(0), torch.arange(2).unsqueeze(0)),
+  )
+  monkeypatch.setattr(training_mod, "qwen_rotary_position_embeddings", lambda *args: (None, None))
+  monkeypatch.setattr(
+    training_mod,
+    "read_only_qwen_training_cache",
+    lambda cache_params, **kwargs: kwargs["prefix_boundary"],
+  )
+  def backbone(**kwargs):
+    events.append("backbone")
+    return kwargs["hidden_states"] + prefix_leaf.tensor_mapping()["cache.state"]
+  monkeypatch.setattr(training_mod, "run_qwen_checkpointed_chunks", backbone)
+  monkeypatch.setattr(training_mod, "qwen_final_norm", lambda text_model, states: states)
+  def loss(states, *args, **kwargs):
+    events.append("loss")
+    return states.sum()
+  monkeypatch.setattr(training_mod, "masked_causal_lm_loss_from_hidden", loss)
+
+  def flush_prefix_vjp():
+    assert optimizer.parameter.grad is None
+    events.append("prefix_vjp")
+    accumulator.apply_recomputed_vjp((
+      training_mod.QwenPrefixBoundary.from_mapping(
+        identity,
+        {"cache.state": optimizer.parameter * 3.0},
+      ),
+    ))
+
+  result = training_mod.qwen_train_step_once(
+    model=model,
+    manager=FakeClosableManager(),
+    schedule=TrainingScheduleConfig(
+      num_layers=1,
+      resident_bucket_slots=1,
+      checkpoint_recompute_layers=1,
+      layer_types=("full_attention",),
+    ),
+    checkpoint_recompute_layers=1,
+    device=torch.device("cpu"),
+    batch=batch,
+    resident_optimizer=optimizer,
+    all_layer_types=("full_attention",),
+    profiler=training_mod._TrainStepProfiler(enabled=False, device=torch.device("cpu")),
+    cache_params=cache,
+    gradient_accumulation_supervised_tokens=1,
+    prefix_boundary=prefix_leaf,
+    prefix_cotangent_accumulator=accumulator,
+    before_resident_optimizer_step=flush_prefix_vjp,
+  )
+
+  assert events == ["inputs", "phase_trim", "backbone", "loss", "phase_trim", "backward", "prefix_vjp", "optimizer"]
+  assert result.idle_cache_trims["visual_idle_trim_reserved_after"] == 16
+  assert result.idle_cache_trims["backward_idle_trim_reserved_after"] == 16
+  assert result.resident_optimizer_step_applied is True
+
+
+@pytest.mark.parametrize(
+  ("prefix_values", "segment_ids", "accumulation_steps", "expected_replays"),
+  (
+    ((1,), (10,), 1, 1),
+    ((1, 1), (10, 10), 2, 1),
+    ((1, 1, 4), (10, 10, 11), 2, 2),
+    ((1, 4), (10, 11), 2, 2),
+  ),
+)
+def test_run_loop_prefix_vjp_oracle_covers_accumulation_tail_and_compact_segments(
+    monkeypatch,
+    tmp_path,
+    prefix_values,
+    segment_ids,
+    accumulation_steps,
+    expected_replays,
+):
+  model = torch.nn.Module()
+  model.memory_encoder = torch.nn.Linear(1, 1, bias=False, dtype=torch.float64)
+  with torch.no_grad():
+    model.memory_encoder.weight.fill_(1.5)
+
+  class FakeOptimizer:
+    def __init__(self):
+      self.param_groups = [{"params": [model.memory_encoder.weight]}]
+      self.last_update = SimpleNamespace(updated_params=0)
+      self.state_tensor_count = 0
+      self.state_numel = 0
+
+    def zero_grad(self, *, set_to_none):
+      assert set_to_none is True
+      model.memory_encoder.weight.grad = None
+
+  optimizer = FakeOptimizer()
+  pool = FullAttentionKVBlockPool(
+    FullAttentionKVCacheSpec(
+      layer_count=1,
+      block_count=16,
+      block_size_tokens=2,
+      kv_heads=1,
+      head_dim=1,
+      dtype=torch.float64,
+      device="cpu",
+    )
+  )
+  batches = []
+  for prefix_value, segment_id in zip(prefix_values, segment_ids, strict=True):
+    batches.append(GuiTextPairBatch(
+      input_ids=torch.tensor([[prefix_value, 20, 21]], dtype=torch.long),
+      labels=torch.tensor([[IGNORE_INDEX, IGNORE_INDEX, 21]], dtype=torch.long),
+      attention_mask=torch.ones((1, 3), dtype=torch.long),
+      context_lengths=(2,),
+      target_lengths=(1,),
+      target_chunk_starts=(0,),
+      continuous_prefix_lengths=(1,),
+      continuous_suffix_lengths=(2,),
+      current_context_suffix_lengths=(1,),
+      continuous_prefix_history_lengths=(0,),
+      continuous_suffix_history_lengths=(0,),
+      continuous_safe_commit_lengths=(1,),
+      continuous_safe_commit_history_lengths=(0,),
+      loaded_history_start_lengths=(0,),
+      continuous_segment_ids=(segment_id,),
+    ))
+
+  class Cycler:
+    max_context_tokens = 3
+    max_continuous_suffix_tokens = 2
+    max_batch_size = 1
+
+    def __init__(self):
+      self.index = 0
+
+    def supervised_token_count_for_next_batches(self, batch_count):
+      return int(batch_count)
+
+    def batch_for_step(self):
+      result = batches[self.index]
+      self.index += 1
+      return result
+
+    def metrics_for_last_batch(self):
+      return {}
+
+  cycler = Cycler()
+
+  def fake_cycler_batch(owner, *, reusable_prefix_state):
+    batch = owner.batch_for_step()
+    if (
+        reusable_prefix_state is not None
+        and reusable_prefix_state.segment_id == batch.continuous_segment_ids[0]
+    ):
+      return batch, reusable_prefix_state
+    return batch, None
+
+  def prefix_states(batch):
+    replay = training_mod.build_continuous_prefix_replay_batch(batch)
+    values = model.memory_encoder(
+      replay.input_ids.to(dtype=torch.float64).unsqueeze(-1)
+    )[0]
+    keys = values.unsqueeze(1)
+    return replay, keys, keys * 2.0
+
+  def fake_prepare(**kwargs):
+    batch = kwargs["batch"]
+    reusable = kwargs["reusable_prefix_state"]
+    full_pool = kwargs["persistent_full_kv_pool"]
+    if reusable is None:
+      replay, keys, values = prefix_states(batch)
+      blocks = full_pool.allocate(1)
+      with torch.no_grad():
+        full_pool.write_sequence(
+          layer_index=0,
+          block_table=blocks,
+          key_states=keys.detach(),
+          value_states=values.detach(),
+        )
+      state = training_mod.QwenCommittedCacheState(
+        state_id=kwargs["state_id"],
+        context_token_count=1,
+        linear_cache_slot=None,
+        full_kv_block_table=blocks,
+      )
+      prefix_reused = False
+      replay_batch = replay
+    else:
+      state = reusable.committed_state
+      prefix_reused = True
+      replay_batch = None
+    suffix_batch = training_mod.build_continuous_suffix_batch(batch)
+    suffix_cache = training_mod.build_qwen_continuous_cache_from_committed_state(
+      committed_state=state,
+      layer_types=("full_attention",),
+      suffix_token_count=2,
+      full_kv_pool=full_pool,
+      linear_cache_pool=None,
+      batch_size=1,
+      zero_initialize_working_blocks=False,
+    )
+    return training_mod._QwenPreparedContinuousCacheBatch(
+      suffix_batch=suffix_batch,
+      suffix_cache=suffix_cache,
+      prefix_token_count=1,
+      delta_token_count=0 if prefix_reused else 1,
+      prefix_reused=prefix_reused,
+      prefix_replay_batch=replay_batch,
+      safe_commit_boundary=None,
+    )
+
+  replayed_transitions = []
+
+  def fake_recompute(**kwargs):
+    transition = kwargs["transition"]
+    assert kwargs["base_boundary"] is None
+    replayed_transitions.append(transition.output_identity)
+    replay = transition.batch
+    values = model.memory_encoder(
+      replay.input_ids.to(dtype=torch.float64).unsqueeze(-1)
+    )[0]
+    keys = values.unsqueeze(1)
+    return training_mod.QwenPrefixBoundary.from_mapping(
+      transition.output_identity,
+      {
+        "layers.0.full_key": keys,
+        "layers.0.full_value": keys * 2.0,
+      },
+    )
+
+  update_gradients = []
+  event_order = []
+
+  def fake_train_step(**kwargs):
+    if kwargs["reset_resident_gradients"]:
+      optimizer.zero_grad(set_to_none=True)
+    boundary = kwargs["prefix_boundary"]
+    assert boundary is not None
+    states = boundary.tensor_mapping()
+    scalar = states["layers.0.full_key"].sum() + states["layers.0.full_value"].sum()
+    supervised = int((kwargs["batch"].labels[:, 1:] != IGNORE_INDEX).sum().item())
+    loss = scalar.square() * (
+      float(supervised) / float(kwargs["gradient_accumulation_supervised_tokens"])
+    )
+    loss.backward()
+    kwargs["prefix_cotangent_accumulator"].capture_leaf_grads(boundary)
+    applied = bool(kwargs["apply_resident_optimizer"])
+    if applied:
+      assert model.memory_encoder.weight.grad is None
+      event_order.append("flush")
+      kwargs["before_resident_optimizer_step"]()
+      assert model.memory_encoder.weight.grad is not None
+      update_gradients.append(float(model.memory_encoder.weight.grad.item()))
+      event_order.append("optimizer")
+      optimizer.last_update = SimpleNamespace(updated_params=1)
+      optimizer.zero_grad(set_to_none=True)
+    return _QwenTrainStepInternalResult(
+      loss=float(loss.detach()),
+      resident_update_params=1 if applied else 0,
+      resident_optimizer_state_tensors=0,
+      resident_optimizer_state_numel=0,
+      seq_len=2,
+      batch_size=1,
+      resident_optimizer_step_applied=applied,
+      gradient_accumulation_scale=kwargs["gradient_accumulation_scale"],
+      supervised_token_count=supervised,
+      gradient_accumulation_supervised_tokens=kwargs["gradient_accumulation_supervised_tokens"],
+    )
+
+  monkeypatch.setattr(training_mod, "cycler_batch_for_training_step", fake_cycler_batch)
+  monkeypatch.setattr(training_mod, "prepare_qwen_session_continuous_cache_training_batch", fake_prepare)
+  monkeypatch.setattr(training_mod, "recompute_qwen_prefix_transition", fake_recompute)
+  monkeypatch.setattr(training_mod, "qwen_train_step_once", fake_train_step)
+
+  runtime = SimpleNamespace(
+    model_path=Path("tiny-prefix-oracle"),
+    resolved_device=torch.device("cpu"),
+    dtype=torch.float64,
+    schedule=TrainingScheduleConfig(
+      num_layers=1,
+      resident_bucket_slots=1,
+      checkpoint_recompute_layers=1,
+      gradient_accumulation_steps=accumulation_steps,
+      layer_types=("full_attention",),
+    ),
+    model=model,
+    lora_summary=SimpleNamespace(rank=1, parameter_count=0),
+    trainability=SimpleNamespace(trainable_params=1, trainable_lora_params=0),
+    resident_parameter_load_stats=SimpleNamespace(),
+    resident_optimizer=optimizer,
+    backbone_store_stats=SimpleNamespace(),
+    parameter_transfer_pool=SimpleNamespace(slot_capacities_bytes=(16,)),
+    qat_post_materialize_hook=None,
+    backbone_resident_manager=FakeClosableManager(),
+    qwen_layer_types_by_index=("full_attention",),
+    continuous_kv_pool=pool,
+    continuous_linear_cache_pool=None,
+  )
+
+  result = run_qwen_lora_resident_training_loop(
+    runtime=runtime,
+    steps=len(batches),
+    text_pair_cycler=cycler,
+    metrics_jsonl_path=tmp_path / "metrics.jsonl",
+    continuous_cache_block_size_tokens=2,
+  )
+
+  expected_updates = (len(batches) + accumulation_steps - 1) // accumulation_steps
+  assert result.steps == len(batches)
+  assert len(update_gradients) == expected_updates
+  assert len(replayed_transitions) == expected_replays
+  assert event_order == [item for _ in range(expected_updates) for item in ("flush", "optimizer")]
+  # d/dw [(3*w*x)^2] = 18*w*x^2, averaged within each accumulation window.
+  expected_gradients = []
+  for start in range(0, len(prefix_values), accumulation_steps):
+    values = prefix_values[start:start + accumulation_steps]
+    expected_gradients.append(18.0 * 1.5 * sum(value * value for value in values) / len(values))
+  torch.testing.assert_close(
+    torch.tensor(update_gradients, dtype=torch.float64),
+    torch.tensor(expected_gradients, dtype=torch.float64),
+  )
+
+
 def test_qwen_train_loop_always_trains_resident_non_backbone_without_history(monkeypatch, tmp_path):
-  master_store = CpuMasterParameterStore.from_model(FakeBackboneParameterRoot(), dtype=torch.float32)
+  master_store = CpuMasterParameterStore.from_model(FakeBackboneParameterRoot(), dtype=torch.float32, bucket_by_layer=True)
   captured = {}
 
   def fake_from_config_on_meta(**kwargs):
@@ -3265,7 +4557,7 @@ def test_qwen_train_loop_always_trains_resident_non_backbone_without_history(mon
   monkeypatch.setattr(training_mod, "qwen_train_step_once", fake_train_step)
   patch_fake_continuous_cache_prepare(monkeypatch)
 
-  runtime = build_fake_qwen_lora_runtime()
+  runtime = build_fake_qwen_lora_runtime(legacy_cache_loop=True)
   run_qwen_lora_resident_training_loop(
     runtime=runtime,
     steps=1,
@@ -3278,15 +4570,13 @@ def test_qwen_train_loop_always_trains_resident_non_backbone_without_history(mon
 
 
 def test_qwen_train_loop_prepares_nonzero_session_prefix_before_cache_train_step(monkeypatch, tmp_path):
-  master_store = CpuMasterParameterStore.from_model(FakeBackboneParameterRoot(), dtype=torch.float32)
+  master_store = CpuMasterParameterStore.from_model(FakeBackboneParameterRoot(), dtype=torch.float32, bucket_by_layer=True)
   captured = {}
 
   def fake_from_config_on_meta(**kwargs):
     model = FakeGuiVLAForResidentCheckpoint()
-    model.qwen.model.language_model.config = SimpleNamespace(
-      num_key_value_heads=1,
-      head_dim=1,
-    )
+    model.qwen.model.language_model.config.num_key_value_heads = 1
+    model.qwen.model.language_model.config.head_dim = 1
     return model
 
   def fake_load_non_backbone(model, *args, **kwargs):
@@ -3373,7 +4663,7 @@ def test_qwen_train_loop_prepares_nonzero_session_prefix_before_cache_train_step
   monkeypatch.setattr(training_mod, "prepare_qwen_session_continuous_cache_training_batch", fake_prepare_cache_batch)
   monkeypatch.setattr(training_mod, "qwen_train_step_once", fake_train_step)
 
-  runtime = build_fake_qwen_lora_runtime()
+  runtime = build_fake_qwen_lora_runtime(legacy_cache_loop=True)
   result = run_qwen_lora_resident_training_loop(
     runtime=runtime,
     steps=1,
@@ -3413,7 +4703,7 @@ def test_qwen_train_loop_prepares_nonzero_session_prefix_before_cache_train_step
 
 
 def test_qwen_train_loop_releases_candidate_safe_commit_blocks_when_state_publish_fails(monkeypatch, tmp_path):
-  master_store = CpuMasterParameterStore.from_model(FakeBackboneParameterRoot(), dtype=torch.float32)
+  master_store = CpuMasterParameterStore.from_model(FakeBackboneParameterRoot(), dtype=torch.float32, bucket_by_layer=True)
   released_keep_blocks = []
 
   monkeypatch.setattr(
@@ -3491,7 +4781,7 @@ def test_qwen_train_loop_releases_candidate_safe_commit_blocks_when_state_publis
     lambda build, *, keep_blocks=(): released_keep_blocks.append(tuple(keep_blocks)),
   )
 
-  runtime = build_fake_qwen_lora_runtime(gradient_accumulation_steps=2)
+  runtime = build_fake_qwen_lora_runtime(gradient_accumulation_steps=2, legacy_cache_loop=True)
   with pytest.raises(RuntimeError, match="state publish failed"):
     run_qwen_lora_resident_training_loop(
       runtime=runtime,
@@ -3530,6 +4820,7 @@ def test_qwen_train_loop_releases_prepared_cache_when_initial_state_publish_fail
     resident_parameter_load_stats=SimpleNamespace(),
     resident_optimizer=SimpleNamespace(last_update=SimpleNamespace(updated_params=0)),
     backbone_store_stats=SimpleNamespace(),
+    parameter_transfer_pool=SimpleNamespace(slot_capacities_bytes=(16,)),
     qat_post_materialize_hook=None,
     backbone_resident_manager=manager,
     qwen_layer_types_by_index=("linear_attention",),
@@ -3588,7 +4879,7 @@ def test_qwen_train_loop_passes_qat_post_materialize_hook(monkeypatch, tmp_path)
     return fake_resident_parameter_store(model)
 
   def fake_load_frozen_backbone_store(*args, **kwargs):
-    store = CpuMasterParameterStore.from_model(FakeBackboneParameterRoot(), dtype=torch.float32)
+    store = CpuMasterParameterStore.from_model(FakeBackboneParameterRoot(), dtype=torch.float32, bucket_by_layer=True)
     stats = SimpleNamespace(total_params=store.summary().total_params, tensor_count=len(store.names), layer_indices=(0, 1))
     return store, None, stats
 
@@ -3615,7 +4906,7 @@ def test_qwen_train_loop_passes_qat_post_materialize_hook(monkeypatch, tmp_path)
   monkeypatch.setattr(training_mod, "qwen_train_step_once", fake_train_step)
   patch_fake_continuous_cache_prepare(monkeypatch)
 
-  runtime = build_fake_qwen_lora_runtime(qat_routed_experts=True)
+  runtime = build_fake_qwen_lora_runtime(qat_routed_experts=True, legacy_cache_loop=True)
   run_qwen_lora_resident_training_loop(
     runtime=runtime,
     steps=1,
@@ -3626,8 +4917,10 @@ def test_qwen_train_loop_passes_qat_post_materialize_hook(monkeypatch, tmp_path)
   assert captured["post_materialize_hook"] is not None
 
 
-def test_qwen_train_loop_writes_profile_metrics_when_enabled(monkeypatch, tmp_path):
+def test_qwen_train_loop_writes_profile_metrics_when_enabled(monkeypatch, tmp_path, caplog):
   profile_enabled_values = []
+  step_profilers = []
+  gib = 1024**3
 
   def fake_from_config_on_meta(**kwargs):
     return FakeGuiVLAForResidentCheckpoint()
@@ -3637,7 +4930,7 @@ def test_qwen_train_loop_writes_profile_metrics_when_enabled(monkeypatch, tmp_pa
     return fake_resident_parameter_store(model)
 
   def fake_load_frozen_backbone_store(*args, **kwargs):
-    store = CpuMasterParameterStore.from_model(FakeBackboneParameterRoot(), dtype=torch.float32)
+    store = CpuMasterParameterStore.from_model(FakeBackboneParameterRoot(), dtype=torch.float32, bucket_by_layer=True)
     stats = SimpleNamespace(total_params=store.summary().total_params, tensor_count=len(store.names), layer_indices=(0, 1))
     return store, None, stats
 
@@ -3646,8 +4939,14 @@ def test_qwen_train_loop_writes_profile_metrics_when_enabled(monkeypatch, tmp_pa
     profiler = kwargs["profiler"]
     profile_enabled = bool(profiler.enabled)
     profile_enabled_values.append(profile_enabled)
+    step_profilers.append(profiler)
+    assert profiler.process_memory_peak_used_bytes == 0
     if profile_enabled:
       profiler.stage_seconds["train_step.fake_compute"] = 1.25
+      # A CPU fixture supplies the values a successful per-step process sampler
+      # would report. No CUDA/NVML call or sampling thread is started here.
+      profiler.process_memory_peak_used_bytes = 3*gib
+      profiler.process_memory_sample_count = 2
     return _QwenTrainStepInternalResult(
       loss=1.0,
       resident_update_params=0,
@@ -3663,23 +4962,43 @@ def test_qwen_train_loop_writes_profile_metrics_when_enabled(monkeypatch, tmp_pa
   monkeypatch.setattr(training_mod, "load_frozen_backbone_store_from_source", fake_load_frozen_backbone_store)
   monkeypatch.setattr(training_mod, "build_qwen_parameter_bucket_resident_manager", lambda *args, **kwargs: FakeClosableManager())
   monkeypatch.setattr(training_mod, "qwen_train_step_once", fake_train_step)
+  monkeypatch.setattr(training_mod, "cuda_peak_allocated_bytes", lambda device: 4*gib)
   patch_fake_continuous_cache_prepare(monkeypatch)
 
-  runtime = build_fake_qwen_lora_runtime()
-  run_qwen_lora_resident_training_loop(
-    runtime=runtime,
-    steps=2,
-    text_pair_cycler=StaticBatchCycler(),
-    metrics_jsonl_path=tmp_path / "metrics.jsonl",
-    profile_enabled=True,
-    profile_steps=1,
-  )
+  runtime = build_fake_qwen_lora_runtime(legacy_cache_loop=True)
+  with caplog.at_level("INFO", logger=training_mod.LOG.name):
+    run_qwen_lora_resident_training_loop(
+      runtime=runtime,
+      steps=2,
+      text_pair_cycler=StaticBatchCycler(),
+      metrics_jsonl_path=tmp_path / "metrics.jsonl",
+      profile_enabled=True,
+      profile_steps=1,
+    )
 
   records = load_training_metrics_jsonl(tmp_path / "metrics.jsonl")
   assert profile_enabled_values == [True, False]
   assert records[0]["metrics"]["profile"]["enabled"] is True
   assert records[0]["metrics"]["profile"]["stage_seconds"]["train_step.fake_compute"] == 1.25
   assert "profile" not in records[1]["metrics"]
+  assert step_profilers[0] is not step_profilers[1]
+  assert [r["metrics"]["cuda_peak_allocated_bytes"] for r in records] == [4*gib, 4*gib]
+  assert [r["metrics"]["cuda_process_peak_used_bytes"] for r in records] == [3*gib, 0]
+  assert [r["metrics"]["cuda_process_sample_count"] for r in records] == [2, 0]
+  progress = [record.getMessage() for record in caplog.records if record.getMessage().startswith("训练进度 |")]
+  assert len(progress) == 2
+  assert all("PyTorch训练累计峰值：4.000 GiB" in line for line in progress)
+  assert "该步训练段进程采样峰值：3.000 GiB" in progress[0]
+  assert "该步训练段进程采样峰值：未采样" in progress[1]
+  assert "峰值显存：0.000 GiB" not in "\n".join(progress)
+
+
+def test_train_loop_display_does_not_reset_cumulative_cuda_peak():
+  import ast
+  import inspect
+  tree = ast.parse(inspect.getsource(training_mod.run_qwen_lora_resident_training_loop))
+  assert not any(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                 and node.func.attr == "reset_peak_memory_stats" for node in ast.walk(tree))
 
 
 class FakeQwenLayer(torch.nn.Module):
@@ -3796,7 +5115,7 @@ class FakeBackboneParameterRoot(torch.nn.Module):
     self.qwen.model = torch.nn.Module()
     self.qwen.model.language_model = torch.nn.Module()
     self.qwen.model.language_model.layers = torch.nn.ModuleList(
-      torch.nn.Linear(2, 2, bias=False) for _ in range(4)
+      torch.nn.Linear(2, 2, bias=False) for _ in range(2)
     )
 
 

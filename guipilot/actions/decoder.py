@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
-from math import inf
+from dataclasses import dataclass, replace
+from math import inf, isfinite
 from typing import Any
 
 from guipilot.actions.adapter import GuiActionTokenController
@@ -23,6 +23,7 @@ from guipilot.models.gui_tokens import (
   KEY_START,
   MODE_BY_ID,
   MOUSE_BUTTON_BY_ID,
+  QWEN_IM_END_TOKEN_ID,
   WHEEL_X_END,
   WHEEL_X_START,
   WHEEL_Y_END,
@@ -41,6 +42,8 @@ GuiActionLogitsProvider = Callable[["GuiActionLogitsRequest"], LogitLike]
 class GuiActionDecodeConfig:
   # max_steps 限制一次 assistant 输出最多包含多少个 GUI action step。
   max_steps: int = 1
+  # Production plans stop at im_end; max_steps is a cap, not a fixed count.
+  stop_at_message_end: bool = False
 
   # max_keys_per_step 限制单个 step 最多采样多少个键盘按键 token。
   max_keys_per_step: int = 4
@@ -55,6 +58,8 @@ class GuiActionDecodeConfig:
     # 至少要允许一个 step，否则无法生成可执行 action。
     if self.max_steps <= 0:
       raise ValueError("max_steps must be positive")
+    if type(self.stop_at_message_end) is not bool:
+      raise TypeError("stop_at_message_end must be a boolean")
 
     # 键盘和鼠标按钮上限可以为 0，表示禁止生成该类状态 token。
     if self.max_keys_per_step < 0:
@@ -155,10 +160,11 @@ class GuiActionConstrainedDecoder:
 
     # 按 step 逐段受限解码。
     traces: list[GuiActionDecodeTrace] = []
+    next_begin_trace = None
     for step_index in range(self.config.max_steps):
       # 每个 step 以 step_begin 强制开始。
       token_ids.append(GUI_ACTION_STEP_BEGIN)
-      traces.append(_forced_trace(f"step_{step_index}.begin", GUI_ACTION_STEP_BEGIN))
+      traces.append(next_begin_trace or _forced_trace(f"step_{step_index}.begin", GUI_ACTION_STEP_BEGIN))
 
       # 第一个可选位置是 dt bucket。
       dt_token = cursor.pick(f"step_{step_index}.dt", DT_MS_BY_ID)
@@ -167,9 +173,23 @@ class GuiActionConstrainedDecoder:
 
       # step 内部稀疏生成：模型直接选择 mode/key/mouse button/step_end。
       _decode_sparse_step_items(cursor, token_ids, traces, self.config, step_index)
+      if self.config.stop_at_message_end:
+        continuation = cursor.pick(
+          f"step_{step_index}.continuation", (GUI_ACTION_STEP_BEGIN, QWEN_IM_END_TOKEN_ID),
+        )
+        if continuation.selected_token_id == QWEN_IM_END_TOKEN_ID:
+          traces.append(continuation)
+          token_ids.append(QWEN_IM_END_TOKEN_ID)
+          break
+        if step_index + 1 >= self.config.max_steps:
+          raise ValueError("Action trajectory exceeded max_steps before message end")
+        next_begin_trace = replace(continuation, state=f"step_{step_index + 1}.begin")
 
     # 控制器只解析 step-only action 片段；DecodeResult 不继续传播仅供解析调试使用的 Plan。
-    control_plan = self.controller.plan_tokens(tuple(token_ids[action_start:]), strict=True)
+    action_ids = tuple(token_ids[action_start:])
+    if action_ids and action_ids[-1] == QWEN_IM_END_TOKEN_ID:
+      action_ids = action_ids[:-1]
+    control_plan = self.controller.plan_tokens(action_ids, strict=True)
 
     # 返回完整 token、trace 和可执行控制序列。
     return GuiActionDecodeResult(
@@ -220,7 +240,7 @@ class _LogitCursor:
       raise ValueError(f"{state}: allowed token set is empty")
 
     # 在合法 token 集中按 score 取最大值。
-    selected = max(allowed, key=lambda token_id: _score_token(logits, token_id))
+    selected = _select_finite_allowed_token(logits, allowed, state)
     return GuiActionDecodeTrace(
       state=state,
       selected_token_id=selected,
@@ -253,7 +273,7 @@ class _ProviderLogitCursor:
     )
 
     # 只在 allowed token 中选择最大 logits。
-    selected = max(allowed, key=lambda token_id: _score_token(logits, token_id))
+    selected = _select_finite_allowed_token(logits, allowed, state)
     return GuiActionDecodeTrace(
       state=state,
       selected_token_id=selected,
@@ -387,6 +407,14 @@ def _score_token(logits: LogitLike, token_id: int) -> float:
   if hasattr(value, "item"):
     value = value.item()
   return float(value)
+
+
+def _select_finite_allowed_token(logits: LogitLike, allowed: tuple[int, ...], state: str) -> int:
+  scored = tuple((token_id, _score_token(logits, token_id)) for token_id in allowed)
+  finite = tuple(item for item in scored if isfinite(item[1]))
+  if not finite:
+    raise ValueError(f"{state}: logits contain no finite allowed token score")
+  return max(finite, key=lambda item: item[1])[0]
 
 
 def _pre_action_token_ids(config: GuiActionDecodeConfig) -> list[int]:

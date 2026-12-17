@@ -214,6 +214,8 @@ def qwen_ensure_native_visual_device(
     # visual 是 Qwen native visual tower。
     visual = qwen.model.visual
     # visual 参数不能仍在 meta 设备。
+    if getattr(visual, "phase_residency", None) is not None:
+        return  # get_image_features owns the whole-tower lease.
     if any(parameter.is_meta for parameter in visual.parameters()):
         raise RuntimeError("Qwen native visual parameters are still on meta device")
     # 如果 visual 参数或 buffer 不在目标设备，则整体迁移。

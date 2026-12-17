@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Mapping, cast
 
 from guipilot.capture import load_recording_session
+from guipilot.capture.session_recording import TASK_PRESET_COUNT, normalize_task_presets
 
 from .constants import DEFAULT_RECORDER_ANNOTATION_HOTKEY
 from .recording_config import normalize_recorder_annotation_hotkey
@@ -54,7 +55,7 @@ class LiveRecordingSnapshot:
     # task_segments 保留 session.json 中的真实区间，不自动填充未标注空洞。
     task_segments: tuple[LiveTaskSegment, ...]
 
-    # intent_text_presets 是圆盘优先展示的会话级常用意图。
+    # 保留客户端字段名；值为录制页任务槽，不是标注页的逐帧意图列表。
     intent_text_presets: tuple[str, ...]
 
     # session_updated_at 用于诊断界面是否已经观察到最近一次元数据提交。
@@ -388,12 +389,16 @@ def parse_live_task_segments(
 def parse_live_intent_presets(
     session: Mapping[str, object],
 ) -> tuple[str, ...]:
-    """按用户保存顺序读取实时覆盖层使用的四个常用意图。"""
+    """按固定槽位读取快捷任务；仅旧素材缺少独立槽时回读前四个意图。"""
 
     # ------------------------------- 读取显式预设 -------------------------------
 
     annotation = session.get("annotation", {})
     annotation_mapping = annotation if isinstance(annotation, Mapping) else {}
+    if "task_presets" in annotation_mapping:
+        return normalize_task_presets(annotation_mapping["task_presets"])
+
+    # 旧会话的兼容读取不回写原数据，且不将旧任务历史当成预设。
     raw_presets = annotation_mapping.get("intent_text_presets", [])
 
     # output/seen 保留用户顺序并稳定去重。
@@ -410,7 +415,7 @@ def parse_live_intent_presets(
                 output.append(value)
 
     # 圆盘和左侧快捷栏固定显示四个槽；历史任务不会悄悄改写用户维护的快捷列表。
-    return tuple(output[:4])
+    return tuple(output[:TASK_PRESET_COUNT])
 
 
 def task_boundary_timestamp_ms(

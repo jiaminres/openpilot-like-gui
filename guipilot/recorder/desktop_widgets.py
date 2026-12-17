@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import tkinter as tk
 from collections.abc import Callable
-from tkinter import ttk
+from tkinter import ttk, font as tkfont
+from .aurora import PAGE_COLORS, panel_edges, pill
+from .theme import glyph, ACCENT, ACCENT_HOVER, BORDER, CANVAS, FIELD_EDGE, FONT, INK, MUTED, SUBTLE, SURFACE, TEXT, TINT
 from typing import TYPE_CHECKING, Any, Sequence
 
 from PIL import Image, ImageDraw, ImageTk
@@ -360,25 +362,17 @@ class RoundedButton(tk.Canvas):
         # _text 是 configure/cget 和重绘共同读取的按钮标题。
         self._text = text
 
-        # ------------------------------- 初始化按钮配色 -------------------------------
-
-        # normal/active/pressed 分别对应静止、悬停和按下背景色。
-        self._normal_fill = "#2176D2" if primary else "#FFFFFF"
-
-        # active_fill 是指针悬停时使用的背景色。
-        self._active_fill = "#1D67B8" if primary else "#F2F6FB"
-
-        # pressed_fill 是鼠标或空格保持按下时使用的背景色。
-        self._pressed_fill = "#185AA4" if primary else "#E8EEF7"
-
-        # active_text_fill 允许调用方像标准 Tk Button 一样单独设置悬停文字色。
-        self._text_fill = "#FFFFFF" if primary else "#0F172A"
-
-        # 默认悬停文字色与静止文字色一致，configure 可单独覆盖。
-        self._active_text_fill = self._text_fill
-
-        # 主按钮使用品牌蓝描边，次按钮使用中性灰描边。
-        self._outline = "#2176D2" if primary else "#CBD5E1"
+        current = parent
+        while current is not None and not hasattr(current, "workbench_page"):
+            current = current.master
+        self._page = getattr(current, "workbench_page", "")
+        self._primary = bool(primary)
+        self._normal_fill = ACCENT if primary else SURFACE
+        self._active_fill = ACCENT_HOVER if primary else SUBTLE
+        self._text_fill = SURFACE if primary else TEXT
+        self._active_text_fill = SURFACE if primary else ACCENT
+        self._outline = ACCENT if primary else FIELD_EDGE
+        self._focused = False
 
         # ------------------------------- 初始化交互状态 -------------------------------
 
@@ -399,36 +393,10 @@ class RoundedButton(tk.Canvas):
         # Canvas 背景跟随父容器，按钮圆角之外不会出现异色矩形。
         bg = widget_background(parent)
 
-        # 初始宽度根据标题长度估算，并限制在稳定的按钮宽度范围内。
-        width = max(72, min(240, len(text) * 14 + 34))
-
-        # 底层 Canvas 只负责焦点、事件和矢量绘制，不使用原生 Button 外观。
-        super().__init__(
-            # parent 是按钮所在的 Tk 容器。
-            parent,
-            # width 是根据按钮标题估算并限制后的初始宽度。
-            width=width,
-            # height 固定为录制器命令按钮高度。
-            height=32,
-            # background 填充圆角之外的 Canvas 区域。
-            background=bg,
-            # Canvas 自定义按钮仍参与标准 Tab 焦点链，并使用系统焦点框提供可见反馈。
-            takefocus=1,
-            # highlightthickness 是键盘焦点框宽度。
-            highlightthickness=2,
-            # highlightbackground 是未聚焦时与父容器一致的边框色。
-            highlightbackground=bg,
-            # highlightcolor 是键盘聚焦时的高对比边框色。
-            highlightcolor="#0B5CAD",
-            # bd=0 去掉 Canvas 自身的系统边框。
-            bd=0,
-            # cursor 表明该控件可以点击执行命令。
-            cursor="hand2",
-        )
-
-        # ------------------------------- 绑定鼠标与键盘事件 -------------------------------
-
-        # 尺寸变化时按新的内部绘制范围重画按钮。
+        width = max(72, min(310, tkfont.Font(root=parent, font=(FONT, 10)).measure(text) + 26))
+        super().__init__(parent, width=width, height=34, background=bg, takefocus=1,
+                         highlightthickness=0, bd=0, cursor="hand2")
+        self.bind("<FocusIn>", lambda _e: self._set_focus(True))
         self.bind("<Configure>", lambda _event: self._redraw())
 
         # 指针进入和离开分别维护 hover 状态。
@@ -556,81 +524,61 @@ class RoundedButton(tk.Canvas):
         # 其它配置直接查询底层 Canvas。
         return super().cget(key)
 
+    def _set_focus(self, focused):
+        self._focused = focused
+        self._redraw()
+
     def _current_fill(self) -> str:
-        # ------------------------------- 解析当前背景色 -------------------------------
-
-        # 状态优先级为 disabled > pressed > hovered > normal，与标准桌面按钮一致。
         if self._state == "disabled":
-            return "#E5EAF1"
-
-        # 可用按钮按下时优先显示 pressed 配色。
+            return "#EEF2F7"
         if self._pressed:
-            return self._pressed_fill
-
-        # 未按下但指针位于按钮内时显示 hover 配色。
-        if self._hovered:
-            return self._active_fill
-
-        # 其余情况使用静止背景色。
-        return self._normal_fill
+            if self._normal_fill == SURFACE:
+                return TINT
+            return "#193F8C" if self._normal_fill == ACCENT else self._active_fill
+        return self._active_fill if self._hovered else self._normal_fill
 
     def _redraw(self) -> None:
-        # ------------------------------- 清理旧绘制项 -------------------------------
-
-        # 每次状态或尺寸改变都完整重绘少量矢量项，避免维护易错的 Canvas item 分支。
         self.delete("all")
-
-        # width/height 已扣除焦点描边和 Canvas 边框。
         width, height = canvas_drawable_size(self)
-
-        # ------------------------------- 解析当前文字与轮廓颜色 -------------------------------
-
-        # 禁用态优先使用固定灰色；可用按钮悬停/按下时使用 activeforeground。
-        if self._state == "disabled":
-            text_fill = "#94A3B8"
-        elif self._hovered or self._pressed:
-            text_fill = self._active_text_fill
+        if min(width, height) < 5:
+            return
+        disabled = self._state == "disabled"
+        text_fill = "#8291A6" if disabled else (
+            self._active_text_fill if self._hovered or self._pressed else self._text_fill)
+        outline = BORDER if disabled else self._outline
+        if not disabled and self._focused:
+            outline = "#153F92" if self._normal_fill == ACCENT else ACCENT
+        elif not disabled and self._hovered and outline == FIELD_EDGE:
+            outline = "#A0B6D4"
+        has_gradient = (self._primary and self._normal_fill == ACCENT and self._page in PAGE_COLORS
+                        and not disabled and not self._pressed)
+        if has_gradient:
+            _, start, end = PAGE_COLORS[self._page]
+            if self._hovered:
+                start, end = end, start
+            face = pill(width-2, height-2, start, end, radius=10,
+                        edge="#282562" if self._focused else None)
+            self._shape_photo = ImageTk.PhotoImage(face, master=self)
         else:
-            text_fill = self._text_fill
-
-        # 禁用态使用中性轮廓，其余状态保留调用方配置。
-        outline = "#CBD5E1" if self._state == "disabled" else self._outline
-
-        # ------------------------------- 绘制按钮背景与标题 -------------------------------
-
-        # 按钮背景先在四倍分辨率绘制再缩小，圆角和一像素轮廓不会出现 Canvas 阶梯边缘。
-        self._shape_photo = antialiased_rounded_rectangle_photo(
-            self,
-            width=width,
-            height=height,
-            radius=8,
-            fill=self._current_fill(),
-            outline=outline,
-            background=str(self.cget("background")),
-        )
-        self.create_image(
-            0,
-            0,
-            image=self._shape_photo,
-            anchor="nw",
-            tags="button",
-        )
-
-        # 标题在按钮中心绘制，过长文本按可用宽度自动换行。
-        self.create_text(
-            # x 位于按钮内部绘制宽度中心。
-            width // 2,
-            # y 位于按钮内部绘制高度中心。
-            height // 2,
-            # text 是按钮当前显示标题。
-            text=self._text,
-            # fill 是当前交互状态下的文字颜色。
-            fill=text_fill,
-            # font 指定录制器按钮统一字体和字号。
-            font=("Microsoft YaHei UI", 10),
-            # width 限制文字布局宽度，并为左右边界保留空间。
-            width=max(20, width - 14),
-        )
+            self._shape_photo = antialiased_rounded_rectangle_photo(
+                self, width=width, height=height, radius=9, fill=self._current_fill(),
+                outline=outline, outline_width=2 if self._focused and not disabled else 1,
+                background=str(self.cget("background")))
+        self.create_image(width//2, height//2, image=self._shape_photo, tags="button")
+        shift = 0
+        if self._primary and width >= 170 and self._page and len(self._text) <= 8:
+            estimated = self.tk.call("font", "measure", (FONT, 10, "bold"), self._text)
+            if int(estimated) + 46 < width:
+                shift = 12
+                self._symbol = ImageTk.PhotoImage(glyph(self._page, text_fill, 16), master=self)
+                self.create_image((width-int(estimated))//2-12, height//2, image=self._symbol, tags="button")
+        caption = self.create_text(width // 2 + shift, height // 2 + int(self._pressed), text=self._text,
+                                   fill=text_fill, font=(FONT, 10, "bold" if has_gradient else "normal"))
+        for point_size in (9, 8):
+            bounds = self.bbox(caption)
+            if bounds is None or bounds[2]-bounds[0] <= width-10:
+                break
+            self.itemconfigure(caption, font=(FONT, point_size))
 
     def _on_enter(self, _event) -> None:
         # ------------------------------- 进入按钮 -------------------------------
@@ -731,18 +679,14 @@ class RoundedButton(tk.Canvas):
         return "break"
 
     def _on_focus_out(self, _event) -> None:
-        # ------------------------------- 焦点移出 -------------------------------
-
-        # 使用键盘按住空格后切走焦点时取消 pressed，不能在下次聚焦时误触发。
-        if self._pressed:
-            self._pressed = False
-            self._redraw()
+        self._pressed = False
+        self._set_focus(False)
 
 
 class RoundedEntry(tk.Canvas):
     """以 Canvas 绘制圆角边框、以内嵌原生 Entry 负责文本输入。"""
 
-    def __init__(self, parent: tk.Misc, var: tk.Variable) -> None:
+    def __init__(self, parent: tk.Misc, var: tk.Variable, *, path_field=False) -> None:
         # ------------------------------- 创建外层 Canvas -------------------------------
 
         # Canvas 负责圆角边框，内部原生 Entry 负责文本编辑、选择和输入法行为。
@@ -764,11 +708,7 @@ class RoundedEntry(tk.Canvas):
 
         # ------------------------------- 初始化边框状态 -------------------------------
 
-        # outline 根据内部 Entry 焦点状态切换。
-        self._outline = "#CBD5E1"
-
-        # 实际布局高度统一为 32 像素，与录制页按钮高度一致。
-        self.configure(height=32)
+        self._outline = FIELD_EDGE
 
         # ------------------------------- 创建原生文本输入框 -------------------------------
 
@@ -787,11 +727,9 @@ class RoundedEntry(tk.Canvas):
             # background 是输入区域底色。
             background="#FFFFFF",
             # foreground 是已输入文字颜色。
-            foreground="#0F172A",
-            # insertbackground 是文本插入光标颜色。
-            insertbackground="#0F172A",
-            # font 指定录制器输入框统一字体和字号。
-            font=("Microsoft YaHei UI", 10),
+            foreground=INK, insertbackground=ACCENT,
+            disabledbackground=SURFACE, disabledforeground=MUTED,
+            selectbackground=TINT, selectforeground=INK, font=(FONT, 10),
         )
 
         # ------------------------------- 嵌入并绑定输入框 -------------------------------
@@ -809,14 +747,52 @@ class RoundedEntry(tk.Canvas):
         self.entry.bind("<FocusIn>", lambda _event: self._set_focus(True))
         self.entry.bind("<FocusOut>", lambda _event: self._set_focus(False))
 
+        self._path_field = path_field
+        if path_field:
+            # Elision is display-only: editing/copying always sees the original path.
+            self._path_font = tkfont.Font(root=self, font=self.entry.cget("font"))
+            self._path_var = var
+            self._path_trace = var.trace_add("write", self._schedule_path_display)
+            self._path_job = None
+            self.entry.bind("<Map>", self._schedule_path_display, add="+")
+            self.entry.bind("<Configure>", self._schedule_path_display, add="+")
+
         # 构造结束后立即绘制首次边框。
         self._redraw()
+
+    def _schedule_path_display(self, *_args):
+        if self._path_job is None:
+            self._path_job = self.after_idle(self._place_entry)
+
+    def _place_entry(self):
+        if self._path_field and self._path_job is not None:
+            self.after_cancel(self._path_job)
+            self._path_job = None
+        width, height = self.winfo_width(), self.winfo_height()
+        super().delete("path_prefix")
+        blurred = self._path_field and self.entry.focus_get() != self.entry
+        clipped = blurred and self._path_font.measure(self.entry.get()) > width - 22
+        inset = 28 if clipped else 11
+        if clipped:
+            self.create_text(10, height//2, anchor="w", text="…", fill=MUTED,
+                             font=(FONT, 10), tags="path_prefix")
+        self.coords(self._window, inset, 6)
+        self.itemconfigure(self._window, width=max(1, width-inset-11), height=max(1, height-12))
+        if blurred:
+            self.entry.xview_moveto(1.0 if clipped else 0.0)
+
+    def destroy(self):
+        if self._path_field:
+            if self._path_job is not None:
+                self.after_cancel(self._path_job)
+            self._path_var.trace_remove("write", self._path_trace)
+        super().destroy()
 
     def _set_focus(self, focused: bool) -> None:
         # ------------------------------- 更新焦点外观 -------------------------------
 
         # 聚焦时使用浅蓝描边，离焦恢复中性边框。
-        self._outline = "#7BA7D9" if focused else "#CBD5E1"
+        self._outline = ACCENT if focused else FIELD_EDGE
 
         # 只重绘边框和内嵌窗口尺寸，不重建文本控件。
         self._redraw()
@@ -833,35 +809,16 @@ class RoundedEntry(tk.Canvas):
 
         # ------------------------------- 重绘边框并调整输入区 -------------------------------
 
-        # 新背景降到内嵌 Entry 下方，再按最终尺寸更新可编辑区域。
-        draw_round_rect(
-            # self 是 RoundedEntry 外层 Canvas。
-            self,
-            # x1=1 为左侧边界保留一个像素。
-            1,
-            # y1=1 为顶部边界保留一个像素。
-            1,
-            # x2=width-1 为右侧边界保留一个像素。
-            width - 1,
-            # y2=height-1 为底部边界保留一个像素。
-            height - 1,
-            # radius=8 与录制页按钮圆角保持一致。
-            8,
-            # fill 是输入框白色背景。
-            fill="#FFFFFF",
-            # outline 根据内部 Entry 是否聚焦切换颜色。
-            outline=self._outline,
-            # tags 只标记可重绘背景，不包含内嵌 Entry window item。
-            tags="entry_bg",
-        )
+        if min(width, height) < 5:
+            return
+        self._shape_photo = antialiased_rounded_rectangle_photo(
+            self, width=width, height=height, radius=8, fill=SURFACE, outline=self._outline)
+        self.create_image(0, 0, image=self._shape_photo, anchor="nw", tags="entry_bg")
 
         # 背景必须位于内嵌 Entry 窗口之下。
         self.tag_lower("entry_bg")
 
-        # 左右各保留 11 像素，垂直各保留 6 像素。
-        self.itemconfigure(
-            self._window, width=max(1, width - 22), height=max(1, height - 12)
-        )
+        self._place_entry()
 
     def get(self) -> str:
         # ------------------------------- 兼容 Entry 读取接口 -------------------------------
@@ -906,11 +863,15 @@ class RoundedDropdown(tk.Canvas):
 
         # _hovered 控制边框与背景的轻量悬停反馈。
         self._hovered = False
+        self._focused = False
+        self._font = tkfont.Font(root=parent, font=(FONT, 10))
 
         # ------------------------------- 创建原生菜单 -------------------------------
 
         # Menu 作为父容器子资源创建，主窗口销毁时由 Tk 一并回收。
-        self._menu = tk.Menu(parent, tearoff=0, borderwidth=0, activeborderwidth=0)
+        self._menu = tk.Menu(parent, tearoff=0, borderwidth=0, activeborderwidth=0,
+                             font=(FONT, 10), foreground=TEXT, background=SURFACE,
+                             activeforeground=ACCENT, activebackground=TINT)
 
         # 每个候选值对应一个原生菜单命令。
         for choice in self._choices:
@@ -931,13 +892,13 @@ class RoundedDropdown(tk.Canvas):
             # width 是下拉框默认像素宽度。
             width=74,
             # height 与录制页按钮和输入框保持一致。
-            height=32,
+            height=34,
             # background 填充圆角之外的 Canvas 区域。
             background=bg,
             # 自定义下拉框保留原外观，同时加入标准键盘焦点链。
             takefocus=1,
             # highlightthickness 是键盘焦点框宽度。
-            highlightthickness=2,
+            highlightthickness=0,
             # highlightbackground 是未聚焦时与父容器一致的焦点框颜色。
             highlightbackground=bg,
             # highlightcolor 是键盘聚焦时的高对比边框色。
@@ -954,6 +915,8 @@ class RoundedDropdown(tk.Canvas):
         self.bind("<Configure>", lambda _event: self._redraw())
 
         # 指针进入和离开维护悬停外观。
+        self.bind("<FocusIn>", lambda _e: self._set_focus(True))
+        self.bind("<FocusOut>", lambda _e: self._set_focus(False))
         self.bind("<Enter>", self._on_enter)
         self.bind("<Leave>", self._on_leave)
 
@@ -965,17 +928,17 @@ class RoundedDropdown(tk.Canvas):
         self.bind("<space>", self._show_menu)
         self.bind("<Down>", self._show_menu)
 
-        # ------------------------------- 监听外部变量变化 -------------------------------
-
-        try:
-            # 外部直接修改 StringVar 时同步重绘当前文本。
-            self._var.trace_add("write", lambda *_args: self._redraw())
-        except Exception:
-            # 极旧 Tk 不支持 trace_add 时，菜单选择路径仍会主动重绘。
-            pass
-
-        # 构造结束后立即绘制当前选项。
+        # Updating an execution target replaces the dropdown but reuses the variable.
+        self._trace = self._var.trace_add("write", lambda *_args: self._redraw())
         self._redraw()
+
+    def destroy(self) -> None:
+        if self._trace is not None:
+            self._var.trace_remove("write", self._trace)
+            self._trace = None
+        if self._menu.winfo_exists():
+            self._menu.destroy()
+        super().destroy()
 
     def _select(self, value: str) -> None:
         # ------------------------------- 提交菜单选择 -------------------------------
@@ -1025,86 +988,35 @@ class RoundedDropdown(tk.Canvas):
         # 立即绘制静止外观。
         self._redraw()
 
+    def _set_focus(self, value: bool) -> None:
+        self._focused = value
+        self._redraw()
+
     def _redraw(self) -> None:
-        # ------------------------------- 清理旧绘制项 -------------------------------
-
-        # 下拉框只有背景、当前文本和箭头三个视觉组成，状态变化时完整重绘成本固定。
         self.delete("all")
-
-        # width/height 已扣除焦点描边和 Canvas 边框。
         width, height = canvas_drawable_size(self)
-
-        # ------------------------------- 解析当前配色 -------------------------------
-
-        # 悬停时使用更明显的蓝灰轮廓。
-        outline = "#9DB5D3" if self._hovered else "#CBD5E1"
-
-        # 悬停时使用轻微浅蓝底色。
-        fill = "#F7FAFE" if self._hovered else "#FFFFFF"
-
-        # ------------------------------- 绘制背景、文本与箭头 -------------------------------
-
-        # 圆角背景占满内部绘制区域。
-        draw_round_rect(
-            # self 是下拉框自身的 Canvas。
-            self,
-            # x1=1 为左侧焦点框保留一个像素。
-            1,
-            # y1=1 为顶部焦点框保留一个像素。
-            1,
-            # x2=width-1 为右侧焦点框保留一个像素。
-            width - 1,
-            # y2=height-1 为底部焦点框保留一个像素。
-            height - 1,
-            # radius=8 是录制器紧凑控件统一圆角。
-            8,
-            # fill 根据鼠标是否悬停切换底色。
-            fill=fill,
-            # outline 根据鼠标是否悬停切换边框色。
-            outline=outline,
-            # tags 便于统一识别下拉框背景图元。
-            tags="dropdown",
-        )
-
-        # 当前选项左对齐显示，并为右侧箭头保留空间。
-        self.create_text(
-            # x=13 是当前选项的左侧文本基线。
-            13,
-            # y 位于下拉框内部高度中心。
-            height // 2,
-            # anchor="w" 让文本从 x 坐标向右展开。
-            anchor="w",
-            # text 读取当前 Tk 变量中的选项。
-            text=str(self._var.get()),
-            # fill 是下拉框主文字颜色。
-            fill="#0F172A",
-            # font 指定下拉框统一字体和字号。
-            font=("Microsoft YaHei UI", 10),
-        )
-
-        # cx/cy 是下拉箭头中心。
-        cx = width - 15
-        cy = height // 2 + 1
-
-        # 小三角使用熟悉的下拉符号，不额外占用文字空间。
-        self.create_polygon(
-            # 第一个参数是箭头左上角 X。
-            cx - 4,
-            # 第二个参数是箭头左上角 Y。
-            cy - 2,
-            # 第三个参数是箭头右上角 X。
-            cx + 4,
-            # 第四个参数是箭头右上角 Y。
-            cy - 2,
-            # 第五个参数是箭头下方尖端 X。
-            cx,
-            # 第六个参数是箭头下方尖端 Y。
-            cy + 3,
-            # fill 是箭头内部颜色。
-            fill="#5B6B82",
-            # outline 为空，避免小尺寸箭头出现双重边缘。
-            outline="",
-        )
+        if min(width, height) < 5:
+            return
+        edge = ACCENT if self._focused else "#9DB5D3" if self._hovered else FIELD_EDGE
+        self._shape_photo = antialiased_rounded_rectangle_photo(
+            self, width=width, height=height, radius=8,
+            fill=SUBTLE if self._hovered else SURFACE, outline=edge)
+        self.create_image(0, 0, image=self._shape_photo, anchor="nw", tags="dropdown")
+        value = str(self._var.get())
+        available = max(1, width - 39)
+        if self._font.measure(value) > available:
+            lo, hi = 0, len(value)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if self._font.measure(value[:mid] + "…") <= available:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            value = value[:lo] + "…"
+        self.create_text(11, height // 2, anchor="w", text=value, fill=INK, font=self._font)
+        cx, cy = width - 15, height // 2
+        self.create_line(cx-4, cy-2, cx, cy+2, cx+4, cy-2, width=2,
+                         capstyle="round", joinstyle="round", fill=MUTED)
 
 
 class IconButtonCanvas(tk.Canvas):
@@ -1183,23 +1095,25 @@ class DesktopUiMixin:
             # background 与录制页白色表单背景一致。
             background="#FFFFFF",
             # foreground 使用弱化文字色区分标题和输入内容。
-            foreground="#64748B",
+            foreground=TEXT,
             # font 指定录制页字段标题统一字体和字号。
-            font=("Microsoft YaHei UI", 9),
+            font=(FONT, 10),
         )
 
         # 字段标题左对齐，并在上下字段之间保留稳定间距。
-        label_widget.pack(anchor="w", pady=(7, 3))
+        label_widget.pack(anchor="w", pady=(6, 4))
 
     def _record_entry(
         self: GuiRecorderDesktopApp,
         parent: tk.Misc,
         var: tk.Variable,
+        *,
+        path_field: bool = False,
     ) -> RoundedEntry:
         # ------------------------------- 创建录制页文本框 -------------------------------
 
         # 录制页文本框统一使用支持圆角和原生输入法的组合控件。
-        return RoundedEntry(parent, var)
+        return RoundedEntry(parent, var, path_field=path_field)
 
     def _record_small_entry(
         self: GuiRecorderDesktopApp,
@@ -1215,7 +1129,7 @@ class DesktopUiMixin:
         # 紧凑录制参数项由独立两列 grid 承载，窗口变宽时平均分配额外空间。
         box = tk.Frame(parent, background="#FFFFFF")
 
-        # 第一列贴左，第二列增加 24 像素列间距。
+        # 第一列贴左，第二列增加 14 像素列间距。
         box.grid(
             # row=0 表示两个紧凑字段位于同一行。
             row=0,
@@ -1224,7 +1138,7 @@ class DesktopUiMixin:
             # sticky="ew" 让字段容器横向填满网格单元。
             sticky="ew",
             # padx 只在第二列左侧增加列间距。
-            padx=(0 if column == 0 else 24, 0),
+            padx=(0 if column == 0 else 14, 0),
             # pady 由调用方控制本组字段上下间距。
             pady=vertical_padding,
         )
@@ -1241,9 +1155,9 @@ class DesktopUiMixin:
             # background 与录制页白色表单背景一致。
             background="#FFFFFF",
             # foreground 使用弱化文字色。
-            foreground="#64748B",
+            foreground=TEXT,
             # font 指定录制页参数标题统一字体和字号。
-            font=("Microsoft YaHei UI", 9),
+            font=(FONT, 10),
         )
 
         # 标题与输入框之间保留 6 像素垂直间距。
@@ -1539,15 +1453,15 @@ class DesktopUiMixin:
         width: int | None = None,
         height: int | None = None,
         fill: str = "#FFFFFF",
-        bg: str = "#F4F7FB",
+        bg: str = CANVAS,
         radius: int = 8,
-        border: str = "#D3DCE8",
+        border: str = BORDER,
         pad: int = 8,
     ) -> tuple[tk.Canvas, tk.Frame]:
         # ------------------------------- 规范化容器视觉参数 -------------------------------
 
-        # 面板和卡片统一最多 8px 圆角，保持工作台界面紧凑、克制。
-        radius = max(1, min(int(radius), 8))
+        elevated = bg == CANVAS and fill == SURFACE
+        radius = 16 if elevated else max(1, min(int(radius), 12))
 
         # ------------------------------- 创建外层 Canvas 与内容 Frame -------------------------------
 
@@ -1581,27 +1495,11 @@ class DesktopUiMixin:
             # 每次容器尺寸改变都重绘背景，并让内部 Frame 精确填满 padding 以内区域。
             canvas.delete("rounded_bg")
 
-            # 圆角背景覆盖整个 Canvas 并保留 1 像素边界。
-            self._draw_round_rect(
-                # canvas 是当前容器的外层绘图面。
-                canvas,
-                # x1=1 为左侧轮廓保留一个像素。
-                1,
-                # y1=1 为顶部轮廓保留一个像素。
-                1,
-                # x2 使用最新 Canvas 宽度并保留右侧边界。
-                max(2, event.width - 1),
-                # y2 使用最新 Canvas 高度并保留底部边界。
-                max(2, event.height - 1),
-                # radius 是经 8 像素上限规范化后的容器圆角。
-                radius,
-                # fill 是容器内容区背景色。
-                fill=fill,
-                # outline 是容器边框色。
-                outline=border,
-                # tags 只标记可重绘背景，不包含内嵌 Frame。
-                tags="rounded_bg",
-            )
+            if elevated:
+                panel_edges(canvas, event.width, event.height, fill, bg, radius)
+            else:
+                self._draw_round_rect(canvas, 1, 1, max(2, event.width - 1), max(2, event.height - 1),
+                                      radius, fill=fill, outline=border, tags="rounded_bg")
 
             # 背景必须位于内嵌 Frame 之下。
             canvas.tag_lower("rounded_bg")

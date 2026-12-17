@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import copy
+import math
 import threading
 import time
 from bisect import bisect_left, bisect_right
 import tkinter as tk
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
-from PIL import Image, ImageTk
+from PIL import Image, ImageDraw, ImageTk
+
+from .aurora import silk
+from .theme import SURFACE
 
 if TYPE_CHECKING:
     from .desktop_controller import GuiRecorderDesktopApp
@@ -19,12 +23,43 @@ from .review_steps import (
     patch_recording_steps,
     prepend_failed_step_replacements,
     recording_steps_file_version,
-    set_target_cursor_for_step,
-    step_is_input_down_navigation_target,
     target_input_state_for_step,
     target_step_index_for_step,
-    toggle_target_input_down,
+    review_frame_indices,
+    review_adjacent_step,
+    review_visual_state,
+    review_step_is_read_only,
 )
+
+
+def _review_art(width: int, height: int) -> Image.Image:
+    """Compose the preview artwork once per viewport size, never on real frames."""
+    base = silk(width, height, "review").convert("RGB")
+    art = ImageDraw.Draw(base, "RGBA")
+    art.rounded_rectangle((0, 0, width-1, height-1), radius=11, fill=(5, 17, 39, 44))
+    if min(width, height) >= 190:
+        # A glass film frame over a separate sheet, with two coloured cut marks.
+        scale = 4
+        mark = Image.new("RGBA", (144 * scale, 108 * scale))
+        ink = ImageDraw.Draw(mark)
+        for rect, fill, line in (
+            ((39, 12, 121, 68), (89, 222, 219, 52), (172, 255, 239, 140)),
+            ((23, 29, 105, 85), (10, 44, 65, 228), (171, 254, 239, 238)),
+        ):
+            ink.rounded_rectangle(tuple(c * scale for c in rect), radius=10*scale,
+                                  fill=fill, outline=line, width=scale*2)
+        ink.rounded_rectangle((131, 149, 381, 306), radius=25, fill=(164, 230, 230, 38))
+        ink.polygon([(236, 184), (236, 272), (303, 228)], fill=(170, 255, 235, 255))
+        ink.ellipse((434, 30, 493, 89), fill=(255, 153, 128, 255))
+        ink.line((435, 326, 490, 326), width=7, fill=(189, 255, 251, 185))
+        ink.line((462, 299, 462, 353), width=7, fill=(189, 255, 251, 185))
+        mark = mark.resize((144, 108), Image.Resampling.LANCZOS)
+        base.paste(mark, (width//2 - 72, height//2 - 95), mark)
+    # Mask outside the projector corners only, keeping the artwork opaque.
+    mask = Image.new("L", (width, height))
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, width-1, height-1), radius=10, fill=255)
+    base.putalpha(mask)
+    return base
 
 
 class ReviewPlayerMixin:
@@ -54,6 +89,9 @@ class ReviewPlayerMixin:
 
         # 时间标签显示当前录制时间与总时长。
         self.update_time_label()
+        refresh = getattr(self, "_refresh_review_edit_controls", None)
+        if callable(refresh):
+            refresh()
 
     def _schedule_player_resize_render(
         self: GuiRecorderDesktopApp,
@@ -104,26 +142,28 @@ class ReviewPlayerMixin:
         width = canvas.winfo_width()
         height = canvas.winfo_height()
 
-        # 先绘制稳定背景和网格。
-        self._draw_player_background(canvas, width, height)
-
         # ------------------------------- 处理空审核状态 -------------------------------
 
         if self.review_state is None or not self.review_state.steps:
-            # 没有录制数据时在画布中心显示占位提示。
-            canvas.create_text(
-                # 水平中心。
-                width // 2,
-                # 垂直中心。
-                height // 2,
-                # 空状态文本。
-                text="载入录制后显示当前帧",
-                # 次要文本色。
-                fill="#94A3B8",
-                # 正文字号。
-                font=("Microsoft YaHei UI", 10),
-            )
+            if width < 2 or height < 2:
+                return
+            if getattr(self, "_empty_player_size", None) != (width, height):
+                self._empty_player_art = ImageTk.PhotoImage(_review_art(width, height), master=canvas)
+                self._empty_player_size = width, height
+            canvas.create_image(0, 0, image=self._empty_player_art, anchor="nw", tags="player_bg")
+            cx, cy = width // 2, height // 2
+            with_mark = min(width, height) >= 190
+            canvas.create_text(cx, cy + 20 if with_mark else cy-12,
+                               text="等待载入录制", fill=SURFACE, font=("Microsoft YaHei UI", 14, "bold"))
+            if height >= 84:
+                canvas.create_text(cx, cy + 52 if with_mark else cy+18,
+                                   text="从左侧选择录制目录，点击「载入」",
+                                   fill="#CDF8F5", width=max(1, width-32), justify="center",
+                                   font=("Microsoft YaHei UI", 10))
             return
+
+        self._empty_player_art = self._empty_player_size = None
+        self._draw_player_background(canvas, width, height)
 
         # ------------------------------- 取得当前帧 PhotoImage -------------------------------
 
@@ -185,7 +225,7 @@ class ReviewPlayerMixin:
             )
 
             # 状态栏保留损坏 Step 下标，便于定位源帧。
-            self.status.set(f"当前帧无法读取：{self.selected_step}")
+            self.status.set("当前关键画面无法读取")
             return
 
         # ------------------------------- 绘制帧并发布图片边界 -------------------------------
@@ -220,9 +260,7 @@ class ReviewPlayerMixin:
         # ------------------------------- 绘制目标输入状态 -------------------------------
 
         # marker_state 是当前 observation 对应的后继目标输入状态。
-        marker_state = target_input_state_for_step(
-            self.review_state.steps, self.selected_step
-        )
+        marker_state = review_visual_state(self.review_state, self.selected_step)
 
         # 绘制目标光标并保存中心、半径供拖动命中。
         self.player_cursor_marker = self._draw_player_cursor_marker(
@@ -337,14 +375,10 @@ class ReviewPlayerMixin:
         # ------------------------------- 构造邻帧优先级 -------------------------------
 
         # step_count 是候选下标边界。
-        step_count = len(self.review_state.steps)
-
-        # 优先下一帧，再上一帧，随后扩展到距离 2 的两侧。
-        self.player_preload_queue = [
-            self.selected_step + offset
-            for offset in (1, -1, 2, -2)
-            if 0 <= self.selected_step + offset < step_count
-        ]
+        visible = review_frame_indices(self.review_state)
+        position = bisect_left(visible, self.selected_step)
+        self.player_preload_queue = [visible[position + offset] for offset in (1, -1, 2, -2)
+            if 0 <= position + offset < len(visible)]
 
         # ------------------------------- 登记首个 Idle 任务 -------------------------------
 
@@ -524,9 +558,9 @@ class ReviewPlayerMixin:
             # radius=8 是播放器背景圆角。
             8,
             # fill 是播放器深色背景。
-            fill="#111827",
+            fill="#0F1C34",
             # outline 与背景一致，不额外突出边缘。
-            outline="#111827",
+            outline="#0F1C34",
             # tags 允许背景在每帧重绘时单独管理。
             tags="player_bg",
         )
@@ -606,79 +640,22 @@ class ReviewPlayerMixin:
     ) -> None:
         """在暂停状态绘制播放器左右四个导航命令。"""
 
-        # ------------------------------- 定义导航视觉 -------------------------------
+        if width < 180:
+            return
 
-        # 暂停状态在画布左右显示上一按下帧、上一帧、下一帧和下一按下帧四个熟悉符号。
-        fill = "#A8B3C4"
-        active_fill = "#D8E2EF"
-
-        # ------------------------------- 绘制左侧导航 -------------------------------
-
-        # 左外侧双箭头跳到上一输入按下边缘。
-        canvas.create_text(
-            # x=30 固定在播放器左侧外层命令位置。
-            30,
-            # y=cy 与播放器垂直中心对齐。
-            cy,
-            # text 使用双左箭头表达跨输入边缘跳转。
-            text="<<",
-            # fill 使用外层命令弱化色。
-            fill=fill,
-            # font 使用紧凑双箭头字号。
-            font=("Segoe UI", 17),
-            # tags 是点击命中使用的命令标识。
-            tags="jump_prev_press",
-        )
-
-        # 左内侧单箭头跳到上一帧。
-        canvas.create_text(
-            # x=66 固定在左侧内层命令位置。
-            66,
-            # y=cy 与播放器垂直中心对齐。
-            cy,
-            # text 使用单左箭头表达逐帧后退。
-            text="<",
-            # fill 使用更明显的逐帧命令颜色。
-            fill=active_fill,
-            # font 使用较大的单箭头字号。
-            font=("Segoe UI", 22),
-            # tags 是点击命中使用的命令标识。
-            tags="prev_frame",
-        )
-
-        # ------------------------------- 绘制右侧导航 -------------------------------
-
-        # 右内侧单箭头跳到下一帧。
-        canvas.create_text(
-            # x=width-66 与左侧内层命令镜像对齐。
-            width - 66,
-            # y=cy 与播放器垂直中心对齐。
-            cy,
-            # text 使用单右箭头表达逐帧前进。
-            text=">",
-            # fill 使用更明显的逐帧命令颜色。
-            fill=active_fill,
-            # font 使用较大的单箭头字号。
-            font=("Segoe UI", 22),
-            # tags 是点击命中使用的命令标识。
-            tags="next_frame",
-        )
-
-        # 右外侧双箭头跳到下一输入按下边缘。
-        canvas.create_text(
-            # x=width-30 与左侧外层命令镜像对齐。
-            width - 30,
-            # y=cy 与播放器垂直中心对齐。
-            cy,
-            # text 使用双右箭头表达跨输入边缘跳转。
-            text=">>",
-            # fill 使用外层命令弱化色。
-            fill=fill,
-            # font 使用紧凑双箭头字号。
-            font=("Segoe UI", 17),
-            # tags 是点击命中使用的命令标识。
-            tags="jump_next_press",
-        )
+        # Align with the existing 48/90 px hit zones. A dark surround keeps
+        # both directions legible over light game scenes and letterboxing.
+        for x, direction, jump, tag in (
+            (28, -1, True, "jump_prev_press"), (68, -1, False, "prev_frame"),
+            (width-68, 1, False, "next_frame"), (width-28, 1, True, "jump_next_press"),
+        ):
+            canvas.create_oval(x-14, cy-14, x+14, cy+14, fill="#142943",
+                               outline="#7DC9CE" if not jump else "#61829B", tags=tag)
+            for offset in ((-3, 3) if jump else (0,)):
+                pivot = x + offset
+                canvas.create_line(pivot-2*direction, cy-5, pivot+2*direction, cy,
+                                   pivot-2*direction, cy+5, fill=SURFACE, width=2,
+                                   capstyle="round", joinstyle="round", tags=tag)
 
     def on_player_mouse_down(
         self: GuiRecorderDesktopApp,
@@ -696,21 +673,7 @@ class ReviewPlayerMixin:
         # ------------------------------- 命中光标标记 -------------------------------
 
         if self._event_hits_cursor_marker(event):
-            # 最后一帧只有当前状态，没有可编辑的下一帧 action target。
-            target_index = self._cursor_drag_target_index()
-
-            if target_index is None:
-                self.status.set("最后一帧没有后继动作，不能修改目标鼠标位置")
-                return
-
-            # 编辑目标状态前暂停播放。
-            self.pause_playback()
-
-            # 发布本次拖动状态和最终应写入的 target step。
-            self.cursor_dragging = True
-            self.cursor_drag_target_index = target_index
-
-            # 按下只进入拖动状态，不立即改写坐标；单击 marker 不应产生无意义 JSONL 事务。
+            self.status.set("合并操作只读显示；可以审核任务与意图")
             return
 
         # ------------------------------- 处理导航命中 -------------------------------
@@ -719,6 +682,11 @@ class ReviewPlayerMixin:
 
     def on_player_mouse_drag(self: GuiRecorderDesktopApp, event) -> None:
         # 只有从有效 cursor marker 开始的拖拽才更新内存预览。
+        if self.review_state is not None and (self.review_state.decision_projection is not None
+                or review_step_is_read_only(self.review_state, self.selected_step)):
+            self.cursor_dragging = self.cursor_drag_moved = False
+            self.cursor_drag_target_index = None
+            return
         if not self.cursor_dragging:
             return
         self.cursor_drag_moved = True
@@ -808,6 +776,8 @@ class ReviewPlayerMixin:
         # 当前 observation 的可编辑动作目标位于下一 step；最后一帧没有后继目标。
         if self.review_state is None or not self.review_state.steps:
             return None
+        if self.review_state.decision_projection is not None:
+            return None  # A merged trajectory is not one editable raw successor.
         if self.selected_step + 1 >= len(self.review_state.steps):
             return None
         return target_step_index_for_step(self.review_state.steps, self.selected_step)
@@ -874,48 +844,8 @@ class ReviewPlayerMixin:
         x: int,
         y: int,
     ) -> None:
-        """拖动期间只更新内存目标坐标并刷新当前视觉预览。"""
-
-        # ------------------------------- 校验拖动上下文 -------------------------------
-
-        # 拖动期间只修改内存中的下一状态并重绘，不执行高频 JSONL 写入。
-        if self.review_state is None or not self.review_state.steps:
-            return
-
-        if self.cursor_drag_target_index is None:
-            return
-
-        # ------------------------------- 映射 Canvas 坐标 -------------------------------
-
-        cursor = self._cursor_from_player_canvas_point(x, y)
-
-        if cursor is None:
-            return
-
-        # ------------------------------- 更新内存目标状态 -------------------------------
-
-        # helper 修改 selected_step 对应的后继 input_state，并返回真实 target 下标。
-        target_index = set_target_cursor_for_step(
-            # steps 是当前会话内存中的完整时间轴。
-            self.review_state.steps,
-            # selected_step 标识当前 transition 的 source Step。
-            self.selected_step,
-            # cursor_x 是目标帧新的录制参考横坐标。
-            cursor_x=cursor[0],
-            # cursor_y 是目标帧新的录制参考纵坐标。
-            cursor_y=cursor[1],
-        )
-
-        # 保存 target 下标供鼠标释放时单次持久化。
-        self.cursor_drag_target_index = target_index
-
-        # ------------------------------- 刷新拖动预览 -------------------------------
-
-        # 播放器重绘光标标记。
-        self.render_player()
-
-        # 检查器同步显示新坐标。
-        self.render_inspector()
+        if self.review_state is not None:
+            self.status.set("合并操作只读显示；可以审核任务与意图")
 
     def _persist_cursor_drag(self: GuiRecorderDesktopApp) -> None:
         """把拖动结束后的单个目标 step 排入异步 JSONL patch。"""
@@ -924,6 +854,8 @@ class ReviewPlayerMixin:
 
         # 鼠标释放后只提交一个被修改的 target step，后台线程流式 patch 长 JSONL。
         if self.review_state is None or not self.review_state.steps:
+            return
+        if self.review_state.decision_projection is not None or review_step_is_read_only(self.review_state, self.selected_step):
             return
 
         # target_index 在拖动开始时确定，并在内存更新时再次校准。
@@ -967,64 +899,8 @@ class ReviewPlayerMixin:
     def _toggle_target_input_down(
         self: GuiRecorderDesktopApp, *, field: str, value: str, label: str
     ) -> None:
-        # 没有时间轴或空键名时不产生修改。
-        if self.review_state is None or not self.review_state.steps:
-            return
-        if not value:
-            return
-        if self.selected_step + 1 >= len(self.review_state.steps):
-            self.status.set("最后一帧没有后继动作，不能修改目标键鼠状态")
-            return
-        if self.playing:
-            self.pause_playback()
-        target_index, enabled = toggle_target_input_down(
-            # steps 是当前会话内存中的完整时间轴。
-            self.review_state.steps,
-            # selected_step 标识当前 transition 的 source Step。
-            self.selected_step,
-            # field 在 keys_down 和 mouse_buttons_down 之间选择目标集合。
-            field=field,
-            # value 是需要切换保持状态的键名或鼠标按钮名。
-            value=value,
-        )
-
-        # ------------------------------- 增量更新按下边缘索引 -------------------------------
-        # target input_state 变化只会影响 selected->target 和 target->next 两个相邻 transition。
-        updated_input_down_steps = list(self.review_input_down_steps)
-        for candidate_index in (target_index - 1, target_index):
-            if candidate_index < 0 or candidate_index + 1 >= len(
-                self.review_state.steps
-            ):
-                continue
-
-            # position 是候选下标在当前有序索引中的插入点。
-            position = bisect_left(updated_input_down_steps, candidate_index)
-            indexed = (
-                position < len(updated_input_down_steps)
-                and updated_input_down_steps[position] == candidate_index
-            )
-            is_press_edge = step_is_input_down_navigation_target(
-                self.review_state.steps, candidate_index
-            )
-
-            # 新产生的按下边缘插入一次；已经消失的边缘从索引中删除。
-            if is_press_edge and not indexed:
-                updated_input_down_steps.insert(position, candidate_index)
-            elif not is_press_edge and indexed:
-                updated_input_down_steps.pop(position)
-
-        # 冻结回 tuple，导航期间不会观察到半更新列表。
-        self.review_input_down_steps = tuple(updated_input_down_steps)
-
-        state_text = "按下" if enabled else "松开"
-        self._write_recording_steps_async(
-            changed_step_indices=(target_index,),
-            status_message=(
-                f"目标输入已保存：帧 {self.selected_step} -> input_state {target_index}，"
-                f"{label} {state_text}"
-            ),
-        )
-        self.render_inspector()
+        if self.review_state is not None:
+            self.status.set("合并操作只读显示；可以审核任务与意图")
 
     def _write_recording_steps_async(
         self: GuiRecorderDesktopApp,
@@ -1038,6 +914,10 @@ class ReviewPlayerMixin:
 
         # 没有审核状态时不存在可绑定的 session 目录和版本基线。
         if self.review_state is None:
+            return
+        if (self.review_state.decision_projection is not None
+                or review_step_is_read_only(self.review_state, self.selected_step)):
+            self.status.set("当前为只读决策视图，不改写键鼠轨迹")
             return
 
         # ------------------------------- 快照修改行 -------------------------------
@@ -1223,21 +1103,21 @@ class ReviewPlayerMixin:
 
     def previous_frame(self: GuiRecorderDesktopApp) -> None:
         # 普通上一帧导航不立即重绘整套画廊。
-        self.select_step(
-            self.selected_step - 1, redraw_gallery=False, clear_gallery_selection=True
-        )
+        target = review_adjacent_step(self.review_state, self.selected_step, -1) if self.review_state else None
+        if target is not None:
+            self.select_step(target, redraw_gallery=False, clear_gallery_selection=True)
 
     def next_frame(self: GuiRecorderDesktopApp) -> None:
         # 普通下一帧导航与上一帧保持相同轻量路径。
-        self.select_step(
-            self.selected_step + 1, redraw_gallery=False, clear_gallery_selection=True
-        )
+        target = review_adjacent_step(self.review_state, self.selected_step, 1) if self.review_state else None
+        if target is not None:
+            self.select_step(target, redraw_gallery=False, clear_gallery_selection=True)
 
     def previous_input_down_frame(self: GuiRecorderDesktopApp) -> None:
         # 使用预计算按下边缘索引向前跳转，找不到时只更新状态栏。
         target = self._find_input_down_frame(direction=-1)
         if target is None:
-            self.status.set("前方没有新的键盘或鼠标按下帧")
+            self.status.set("前方没有更多决策画面")
             return
         self.select_step(target, redraw_gallery=False, clear_gallery_selection=True)
 
@@ -1245,7 +1125,7 @@ class ReviewPlayerMixin:
         # 使用预计算按下边缘索引向后跳转。
         target = self._find_input_down_frame(direction=1)
         if target is None:
-            self.status.set("后方没有新的键盘或鼠标按下帧")
+            self.status.set("后方没有更多决策画面")
             return
         self.select_step(target, redraw_gallery=False, clear_gallery_selection=True)
 
@@ -1407,7 +1287,8 @@ class ReviewPlayerMixin:
             return
 
         # 时间轴末尾自动停止，不登记无意义回调。
-        if self.selected_step >= len(self.review_state.steps) - 1:
+        target = review_adjacent_step(self.review_state, self.selected_step, 1)
+        if target is None:
             self.playing = False
             self._render_playback_controls()
             self.render_player()
@@ -1415,13 +1296,14 @@ class ReviewPlayerMixin:
 
         # ------------------------------- 计算下一帧延迟 -------------------------------
 
-        # 下一条 step.dt_ms 描述 current -> next 的真实录制间隔。
-        next_step = self.review_state.steps[self.selected_step + 1]
+        # 跨过中间观察时，使用两个可见锚点的记录时间差，而非某一原始相邻dt。
+        next_step = self.review_state.steps[target]
+        current_step = self.review_state.steps[self.selected_step]
 
         # 最小 20ms 防止异常短间隔让 Tk 事件循环被播放回调占满。
         delay_ms = max(
             20,
-            int(int(next_step.get("dt_ms", 130)) / self._speed_factor()),
+            int(max(0, next_step["timestamp_ms"] - current_step["timestamp_ms"]) / self._speed_factor()),
         )
 
         # ------------------------------- 登记下一次 Tick -------------------------------
@@ -1442,7 +1324,8 @@ class ReviewPlayerMixin:
             return
 
         # 到达末尾时停止并恢复暂停态导航控件。
-        if self.selected_step >= len(self.review_state.steps) - 1:
+        target = review_adjacent_step(self.review_state, self.selected_step, 1)
+        if target is None:
             self.playing = False
             self._render_playback_controls()
             self.render_player()
@@ -1452,7 +1335,7 @@ class ReviewPlayerMixin:
 
         # 只推进一帧；下一次延迟由推进后新的 current -> next transition 计算。
         self.select_step(
-            self.selected_step + 1,
+            target,
             redraw_gallery=False,
             clear_gallery_selection=True,
         )
@@ -1471,14 +1354,19 @@ class ReviewPlayerMixin:
 
         # 用户可编辑下拉框，因此解析需要容错。
         try:
-            base = max(0.1, float(value))
-        except ValueError:
+            base = float(value)
+            if not math.isfinite(base):
+                raise ValueError("playback speed must be finite")
+            base = max(0.1, base)
+        except (TypeError, ValueError, OverflowError):
             base = 1.0
 
         # ------------------------------- 叠加临时快进 -------------------------------
 
         # 按住快进时额外乘 2，松开后自动恢复基础倍率。
-        return base * (2.0 if self.fast_forward_active else 1.0)
+        factor = 2.0 if self.fast_forward_active else 1.0
+        result = base * factor
+        return result if math.isfinite(result) else factor
 
     def _format_speed_label(self: GuiRecorderDesktopApp, value: float) -> str:
         # 整数倍率不显示无意义小数，非整数保留一位。

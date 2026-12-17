@@ -5,7 +5,13 @@ from guipilot.inference import (
   gui_dt_bucket_index_for_ms,
   gui_dt_token_id_for_ms,
 )
+from guipilot.inference.prompt import GuiConversationHistoryTurn, build_qwen_gui_conversation_prompt
 from guipilot.models.gui_tokens import GUI_BASE_TOKEN_ID, gui_token_id
+from guipilot.models.gui_tokens import (
+  GUI_FRAME_MEMORY_PAD_ID,
+  QWEN_IM_START_TOKEN_ID,
+  QWEN_NATIVE_IMAGE_TOKEN_ID,
+)
 
 
 def test_build_gui_prompt_places_visual_memory_pads_and_side_metadata():
@@ -51,3 +57,32 @@ def test_build_gui_prompt_rejects_non_gui_action_history_tokens():
 def test_build_gui_prompt_rejects_bad_slot_values():
   with pytest.raises(ValueError, match=r"visual_memory_frame_indices\[0\] must be non-negative"):
     build_gui_prompt(task_token_ids=[101], visual_memory_frame_indices=[-1])
+
+
+class TinyTokenizer:
+  def encode(self, text, add_special_tokens=False):
+    del add_special_tokens
+    return [1000 + ord(char) for char in text]
+
+
+def test_qwen_conversation_prompt_interleaves_history_and_native_current_image():
+  prompt = build_qwen_gui_conversation_prompt(
+    tokenizer=TinyTokenizer(),
+    system_prompt="system",
+    task_text="task",
+    history_turns=(
+      GuiConversationHistoryTurn(
+        frame_index=7,
+        assistant_token_ids=(gui_token_id(4), gui_token_id(4373), gui_token_id(5)),
+      ),
+    ),
+    current_image_token_count=3,
+  )
+
+  assert prompt.token_ids[0] == QWEN_IM_START_TOKEN_ID
+  assert prompt.token_ids.count(GUI_FRAME_MEMORY_PAD_ID) == 1
+  assert prompt.frame_indices == (7,)
+  assert prompt.token_ids.count(QWEN_NATIVE_IMAGE_TOKEN_ID) == 3
+  assert prompt.visual_memory_pad_positions == (
+    prompt.token_ids.index(GUI_FRAME_MEMORY_PAD_ID),
+  )

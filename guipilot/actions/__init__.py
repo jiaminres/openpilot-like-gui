@@ -1,12 +1,23 @@
 # actions 包对外导出 GUI action token 解析、约束解码和控制计划转换接口。
-from guipilot.actions.adapter import (
+import logging
+import warnings
+
+# Lightweight action JSON CLIs must not be prefixed by optional FLA Windows diagnostics.
+logging.getLogger("fla").setLevel(logging.ERROR)
+warnings.filterwarnings(
+  "ignore",
+  message=r"Triton is not supported on current platform.*",
+  category=UserWarning,
+  module=r"fla\.utils",
+)
+from guipilot.actions.adapter import (  # noqa: E402
   GUI_KEY_NAMES,
   GuiActionControlPlan,
   GuiActionTokenController,
   control_from_action_step,
 )
-from guipilot.actions.control import ActionMode, GuiControl
-from guipilot.actions.decoder import (
+from guipilot.actions.control import ActionMode, GuiControl  # noqa: E402
+from guipilot.actions.decoder import (  # noqa: E402
   GuiActionConstrainedDecoder,
   GuiActionDecodeConfig,
   GuiActionDecodeResult,
@@ -16,7 +27,7 @@ from guipilot.actions.decoder import (
   decode_gui_action_from_provider,
   decode_gui_action_logits,
 )
-from guipilot.actions.parser import (
+from guipilot.actions.parser import (  # noqa: E402
   GuiActionParse,
   GuiActionParseError,
   GuiActionStep,

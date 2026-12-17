@@ -19,6 +19,34 @@ from guipilot.recorder.constants import RECORDING_CONTROL_POLL_INTERVAL_MS
 from guipilot.recorder.recording_page import RecordingPageMixin
 
 
+def _fixture_events(steps):
+    """Explicit ideal event timeline for in-memory action-preview fixtures."""
+    from guipilot.data.session_training import supervision_keyframe_for_transition
+    events = []
+    for index, step in enumerate(steps):
+        step.setdefault("timestamp_ms", index * 130)
+        if not index:
+            continue
+        previous, current = steps[index-1]["input_state"], step["input_state"]
+        previous_comparison = {**previous, "wheel_delta": {"dx": 0, "dy": 0}}
+        current_comparison = {**current, "wheel_delta": current.get("wheel_delta", {"dx": 0, "dy": 0})}
+        if previous_comparison == current_comparison and not current.get("mouse_buttons_down"):
+            continue
+        _keyframe, reason = supervision_keyframe_for_transition(
+            current_input_state=previous, target_input_state=current,
+            semantic_keyframe_reason="")
+        events.append({"event_index": len(events), "timestamp_ms": step["timestamp_ms"],
+                       "event_type": reason if reason != "buffer" else "pointer_move",
+                       "input_state": current})
+    return events
+
+
+def _preview_fixture(steps, index, *, action_space, input_events=None):
+    return app.action_preview_for_step(
+        steps, index, action_space=action_space,
+        input_events=_fixture_events(steps) if input_events is None else input_events)
+
+
 def test_desktop_review_state_loads_session_stats(tmp_path):
     session_dir = _write_session(tmp_path)
 
@@ -30,6 +58,8 @@ def test_desktop_review_state_loads_session_stats(tmp_path):
     assert state.stats["dt_max_ms"] == 130
     assert state.stats["dt_avg_ms"] == 130.0
     assert state.steps[0]["frame"]["path"] == "frames/frame_000000.png"
+    assert state.input_events == ()
+    assert state.stats["raw_event_count"] == 0
 
 
 def test_desktop_review_state_honors_pre_cancelled_load(tmp_path):
@@ -40,6 +70,57 @@ def test_desktop_review_state_honors_pre_cancelled_load(tmp_path):
 
     with pytest.raises(app.ReviewSessionLoadCancelled, match="载入已取消"):
         app.load_desktop_review_state(session_dir, cancel_event=cancel_event)
+
+
+def test_desktop_review_state_loads_v3_raw_event_sidecar(tmp_path):
+    session_dir = tmp_path / "v3-review"
+    frame = np.zeros((8, 16, 3), dtype=np.uint8)
+    with RecordingSessionWriter(
+        session_dir,
+        system_prompt="测试系统提示词",
+        overwrite=True,
+        continuous_capture={
+            "frames_per_second": 60.0,
+            "main_frame_window_ms": 10,
+            "observation_timing": "pre_event",
+            "callback_lateness_ms": 100,
+            "ring_seconds": 2.0,
+        },
+        capture_width=16,
+        capture_height=8,
+    ) as writer:
+        writer.write_input_event(
+            timestamp_ms=10,
+            timestamp_us=10_000,
+            event_type="key_press",
+            input_snapshot=GuiInputSnapshot(
+                0.01, 0, 0, keys_down=("KEY_A",)
+            ),
+        )
+        for timestamp_ms in (0, 20):
+            writer.write_step(
+                frame,
+                timestamp_ms=timestamp_ms,
+                input_snapshot=GuiInputSnapshot(
+                    timestamp_ms / 1000.0, 0, 0
+                ),
+                input_observation={
+                    "strategy": (
+                        "initial_snapshot" if timestamp_ms == 0 else "event_primary"
+                    ),
+                    "frame_role": "initial" if timestamp_ms == 0 else "event_primary",
+                    "event_index": 0 if timestamp_ms else None,
+                    "observation_timestamp_us": timestamp_ms * 1_000,
+                    "changed": bool(timestamp_ms),
+                },
+            )
+    state = app.load_desktop_review_state(session_dir)
+    assert len(state.input_events) == 1
+    assert state.input_events[0]["event_type"] == "key_press"
+    assert state.stats["raw_event_count"] == 1
+    assert state.stats["dt_avg_ms"] == 20.0
+    assert "dt_ms" not in state.steps[1]
+    assert state.steps[1]["dt_from_previous_observation_ms"] == 20
 
 
 def test_failed_step_write_retry_merges_newer_edits_without_dropping_other_steps(
@@ -113,25 +194,25 @@ def test_pending_step_edit_recovery_rejects_changed_timeline(tmp_path):
 def test_derived_events_for_step_uses_state_differences(tmp_path):
     state = app.load_desktop_review_state(_write_session(tmp_path))
 
-    events = app.derived_events_for_step(state.steps, 0)
+    events = app.derived_events_for_step(state.steps, 0, input_events=_fixture_events(state.steps))
 
-    assert "键盘 A 按下" in events
-    assert "鼠标左键按下" in events
-    assert "相对鼠标 dx=750 dy=750" in events
+    assert any("键盘 A 按下" in event for event in events)
+    assert any("鼠标左键按下" in event for event in events)
+    assert any("相对鼠标 dx=750 dy=750" in event for event in events)
 
 
 def test_action_preview_switches_between_absolute_and_relative(tmp_path):
     state = app.load_desktop_review_state(_write_session(tmp_path))
 
-    absolute = app.action_preview_for_step(
+    absolute = _preview_fixture(
         state.steps, 0, action_space="absolute_pointer"
     )
-    relative = app.action_preview_for_step(
+    relative = _preview_fixture(
         state.steps, 0, action_space="relative_mouse"
     )
 
-    assert "绝对鼠标 x=750 y=750" in absolute
-    assert "相对鼠标 dx=750 dy=750" in relative
+    assert any("绝对鼠标 x=750 y=750" in event for event in absolute)
+    assert any("相对鼠标 dx=750 dy=750" in event for event in relative)
 
 
 def test_action_preview_absolute_uses_raw_cursor_values():
@@ -162,9 +243,9 @@ def test_action_preview_absolute_uses_raw_cursor_values():
         },
     ]
 
-    absolute = app.action_preview_for_step(steps, 0, action_space="absolute_pointer")
+    absolute = _preview_fixture(steps, 0, action_space="absolute_pointer")
 
-    assert absolute == ("绝对鼠标 x=-720 y=-634",)
+    assert any("绝对鼠标 x=-720 y=-634" in event for event in absolute)
 
 
 def test_action_preview_omits_unchanged_pointer_without_held_button():
@@ -185,7 +266,7 @@ def test_action_preview_omits_unchanged_pointer_without_held_button():
         },
     ]
 
-    assert app.action_preview_for_step(steps, 0, action_space="absolute_pointer") == ()
+    assert _preview_fixture(steps, 0, action_space="absolute_pointer") == ("记录事件：0 个（无输入观察）",)
 
 
 def test_action_preview_repeats_pointer_while_mouse_button_is_held():
@@ -206,10 +287,9 @@ def test_action_preview_repeats_pointer_while_mouse_button_is_held():
         },
     ]
 
-    assert app.action_preview_for_step(steps, 0, action_space="absolute_pointer") == (
-        "鼠标左键保持",
-        "绝对鼠标 x=10 y=20",
-    )
+    events = _preview_fixture(steps, 0, action_space="absolute_pointer")
+    assert any("鼠标左键保持" in event for event in events)
+    assert any("绝对鼠标 x=10 y=20" in event for event in events)
 
 
 def test_action_preview_reads_wheel_delta_from_target_snapshot():
@@ -232,9 +312,125 @@ def test_action_preview_reads_wheel_delta_from_target_snapshot():
         },
     ]
 
-    assert app.action_preview_for_step(steps, 0, action_space="relative_mouse") == (
-        "滚轮 x=-1 y=2",
+    assert any("滚轮 x=-1 y=2" in event for event in _preview_fixture(steps, 0, action_space="relative_mouse"))
+
+
+def test_v3_action_preview_expands_unframed_fast_down_up_edges():
+    def state(keys=()):
+        return {
+            "keys_down": list(keys),
+            "mouse_buttons_down": [],
+            "cursor": {"x": 10, "y": 20},
+            "wheel_delta": {"dx": 0, "dy": 0},
+        }
+
+    steps = [
+        {
+            "timestamp_ms": 0,
+            "input_state": state(),
+            "input_observation": {"observation_timestamp_us": 0},
+        },
+        {
+            "timestamp_ms": 20,
+            "input_state": state(),
+            "input_observation": {
+                "observation_timestamp_us": 20_000,
+                "frame_role": "event_primary",
+                "event_index": 1,
+            },
+        },
+    ]
+    input_events = [
+        {
+            "event_index": 0,
+            "timestamp_ms": 10,
+            "timestamp_us": 10_000,
+            "event_type": "key_press",
+            "input_state": state(("KEY_A",)),
+        },
+        {
+            "event_index": 1,
+            "timestamp_ms": 10,
+            "timestamp_us": 10_500,
+            "event_type": "key_release",
+            "input_state": state(),
+        },
+    ]
+
+    preview = _preview_fixture(
+        steps,
+        0,
+        action_space="relative_mouse",
+        input_events=input_events,
     )
+    assert preview[0] == "记录事件：2 个"
+    assert any("键盘 A 按下（无独立画面）" in line for line in preview)
+    assert any("键盘 A 松开" in line and "无独立画面" not in line for line in preview)
+    assert app.input_down_step_indices(
+        steps,
+        input_events=input_events,
+    ) == (0,)
+
+
+def test_v3_late_observation_is_buffer_before_real_click_preview():
+    def state(buttons=()):
+        return {
+            "keys_down": [],
+            "mouse_buttons_down": list(buttons),
+            "cursor": {"x": 100, "y": 200},
+            "wheel_delta": {"dx": 0, "dy": 0},
+        }
+
+    steps = [
+        {
+            "timestamp_ms": 0,
+            "input_state": state(),
+            "input_observation": {"observation_timestamp_us": 0},
+        },
+        {
+            "timestamp_ms": 1_000,
+            "input_state": state(),
+            "input_observation": {
+                "observation_timestamp_us": 1_000_000,
+                "frame_role": "late_interval_observation",
+            },
+        },
+        {
+            "timestamp_ms": 1_100,
+            "input_state": state(("MOUSE_LEFT",)),
+            "input_observation": {
+                "observation_timestamp_us": 1_100_000,
+                "frame_role": "event_primary",
+                "event_index": 0,
+            },
+        },
+    ]
+    input_events = [
+        {
+            "event_index": 0,
+            "timestamp_ms": 1_050,
+            "timestamp_us": 1_050_000,
+            "event_type": "mouse_press",
+            "input_state": state(("MOUSE_LEFT",)),
+        }
+    ]
+    assert _preview_fixture(
+        steps, 0, action_space="absolute_pointer", input_events=input_events
+    ) == ("记录事件：0 个（无输入观察）",)
+    click_preview = _preview_fixture(
+        steps, 1, action_space="absolute_pointer", input_events=input_events
+    )
+    assert click_preview[0] == "记录事件：1 个"
+    assert any("鼠标左键按下" in line for line in click_preview)
+    assert app.input_down_step_indices(
+        steps, input_events=input_events
+    ) == (1,)
+    assert app.gallery_keyframe_indices(
+        steps,
+        {},
+        interval_ms=10_000,
+        input_events=input_events,
+    ) == [0, 1, 2]
 
 
 def test_gallery_cache_is_stale_uses_source_mtime(tmp_path):
@@ -316,7 +512,7 @@ def test_gallery_keyframe_indices_keeps_periodic_semantic_and_input_edges():
         },
     }
 
-    keyframes = app.gallery_keyframe_indices(steps, session, interval_ms=10_000)
+    keyframes = app.gallery_keyframe_indices(steps, session, interval_ms=10_000, input_events=_fixture_events(steps))
 
     assert keyframes == [0, 2, 3, 5, 8, 9, 10, 11]
     assert 1 not in keyframes
@@ -511,11 +707,11 @@ def test_step_has_press_edge_target_marks_press_source_frame_only():
         },
     ]
 
-    assert app.step_has_press_edge_target(steps, 0) is True
-    assert app.step_has_press_edge_target(steps, 1) is False
-    assert app.step_has_press_edge_target(steps, 2) is False
-    assert app.step_has_press_edge_target(steps, 3) is False
-    assert app.input_down_step_indices(steps) == (0,)
+    assert app.step_has_press_edge_target(steps, 0, input_events=_fixture_events(steps)) is True
+    assert app.step_has_press_edge_target(steps, 1, input_events=_fixture_events(steps)) is False
+    assert app.step_has_press_edge_target(steps, 2, input_events=_fixture_events(steps)) is False
+    assert app.step_has_press_edge_target(steps, 3, input_events=_fixture_events(steps)) is False
+    assert app.input_down_step_indices(steps, input_events=_fixture_events(steps)) == (0,)
 
 
 def test_input_down_step_indices_includes_initial_held_state():
@@ -524,7 +720,7 @@ def test_input_down_step_indices_includes_initial_held_state():
         {"input_state": {"keys_down": ["KEY_A"], "mouse_buttons_down": []}},
     ]
 
-    assert app.input_down_step_indices(steps) == (0,)
+    assert app.input_down_step_indices(steps, input_events=_fixture_events(steps)) == (0,)
 
 
 def test_build_launch_config_from_values_uses_production_values(tmp_path):
@@ -543,6 +739,24 @@ def test_build_launch_config_from_values_uses_production_values(tmp_path):
     assert config.control_file == tmp_path / "session" / "recorder_control.json"
     assert config.system_prompt == "你是地下城桌面操作助手。"
     assert config.output_mode == "overwrite"
+
+
+def test_build_launch_config_parses_editable_continuous_capture_fields(tmp_path):
+    config = app.build_launch_config_from_values(
+        {
+            "output_dir": str(tmp_path / "session"),
+            "system_prompt": "测试系统提示词",
+            "annotation_hotkey": "F8",
+            "output_mode": "continue",
+            "continuous_capture_fps": "48.5",
+            "capture_max_buffer_mib": "384",
+        }
+    )
+    assert config.continuous_capture_fps == 48.5
+    assert not hasattr(config, "event_main_frame_window_ms")
+    assert not hasattr(config, "long_interval_threshold_ms")
+    assert not hasattr(config, "late_observation_margin_ms")
+    assert config.capture_max_buffer_mib == 384
 
 
 def test_recording_output_mode_uses_last_explicit_selection():
@@ -590,6 +804,21 @@ def test_gui_parser_does_not_expose_internal_recorder_controls():
     assert "--max-steps" not in help_text
 
 
+def test_gui_parser_prefills_editable_recording_capture_parameters():
+    assert app.build_arg_parser().parse_args([]).recording_continuous_capture_fps == 120.0
+    parsed = app.build_arg_parser().parse_args(
+        [
+            "--recording-continuous-capture-fps", "50",
+            "--recording-capture-max-buffer-mib", "256",
+        ]
+    )
+    assert parsed.recording_continuous_capture_fps == 50.0
+    assert not hasattr(parsed, "recording_event_main_frame_window_ms")
+    assert not hasattr(parsed, "recording_long_interval_threshold_ms")
+    assert not hasattr(parsed, "recording_late_observation_margin_ms")
+    assert parsed.recording_capture_max_buffer_mib == 256
+
+
 @pytest.mark.parametrize(
     ("updates", "message"),
     (
@@ -597,6 +826,8 @@ def test_gui_parser_does_not_expose_internal_recorder_controls():
         ({"system_prompt": None}, "system prompt must be a string"),
         ({"system_prompt": "   "}, "system prompt cannot be empty"),
         ({"output_mode": "append"}, "output mode must be continue or overwrite"),
+        ({"continuous_capture_fps": 0}, "must be a positive number"),
+        ({"capture_max_buffer_mib": 0}, "must be positive"),
     ),
 )
 def test_build_launch_config_rejects_invalid_values_before_starting_process(
@@ -644,6 +875,13 @@ def test_build_record_session_argv_uses_only_production_recording_parameters(tmp
         RECORDING_CONTROL_POLL_INTERVAL_MS
     )
     assert _arg_value(argv, "--png-compression-level") == "0"
+    assert "--continuous-capture" not in argv
+    assert "--no-continuous-capture" not in argv
+    assert _arg_value(argv, "--continuous-capture-fps") == "120.0"
+    assert "--event-main-frame-window-ms" not in argv
+    assert "--long-interval-threshold-ms" not in argv
+    assert "--late-observation-margin-ms" not in argv
+    assert _arg_value(argv, "--capture-max-buffer-mib") == "512"
     assert _arg_value(argv, "--system-prompt") == "你是桌面操作助手。"
     assert "--task" not in argv
     assert "--interval-ms" not in argv
@@ -763,6 +1001,8 @@ def test_build_record_session_argv_rejects_lossy_capture_region_coercion(
         ({"png_compression_level": False}, "png-compression-level must be an integer"),
         ({"system_prompt": None}, "system prompt cannot be empty"),
         ({"output_mode": "append"}, "output mode must be continue or overwrite"),
+        ({"continuous_capture_fps": 0}, "frames_per_second must be positive"),
+        ({"capture_max_buffer_mib": 0}, "must be a positive integer"),
     ),
 )
 def test_recorder_launch_config_rejects_lossy_type_coercion(tmp_path, updates, message):
@@ -964,7 +1204,7 @@ def test_load_desktop_review_state_rejects_active_recording_directory(tmp_path):
     session_dir = _write_session(tmp_path)
 
     with app.recording_output_lock(session_dir, kind="test-active-recording"):
-        with pytest.raises(RuntimeError, match="停止录制后再载入"):
+        with pytest.raises(RuntimeError, match="停止占用任务再载入"):
             app.load_desktop_review_state(session_dir)
 
 
@@ -1242,7 +1482,7 @@ def test_training_status_from_output_lines_tracks_artifact_export():
     )
 
 
-def test_training_memory_rows_uses_only_process_peak_metric():
+def test_training_memory_rows_distinguish_torch_and_process_metrics():
     gib = 1024**3
     rows = app.training_memory_rows_from_metrics(
         {
@@ -1257,10 +1497,12 @@ def test_training_memory_rows_uses_only_process_peak_metric():
         }
     )
 
-    assert rows == [("训练进程显存峰值", 19.0, "#7F1D1D")]
+    assert rows == [("PyTorch 步末占用", 8.0, "#2378D4"),
+                    ("PyTorch 训练累计峰值", 24.0, "#8055B2"),
+                    ("该步训练段进程采样峰值", 19.0, "#7F1D1D")]
 
 
-def test_training_memory_rows_waits_without_process_peak_metric():
+def test_training_memory_rows_can_show_torch_without_profile():
     gib = 1024**3
     rows = app.training_memory_rows_from_metrics(
         {
@@ -1269,7 +1511,7 @@ def test_training_memory_rows_waits_without_process_peak_metric():
         }
     )
 
-    assert rows == []
+    assert rows == [("PyTorch 训练累计峰值", 24.0, "#8055B2")]
 
 
 def test_default_training_output_dir_prefers_d_drive_when_available():
@@ -1314,16 +1556,16 @@ def test_training_step_time_lines_include_profile_top_stages():
         max_profile_stages=2,
     )
 
-    assert lines[0] == "单步耗时：总计=12.35s 训练=10.00s"
-    assert lines[1] == "最慢阶段：train_step.backward=5.50s, resident_optimizer=3.00s"
-    assert lines[2] == "最慢层阶段：layers.train.grad.compute=2.00s"
+    assert lines[0] == "本步流程(不含保存/指标写入)：12.35s 训练段=10.00s"
+    assert lines[1] == "阶段包含耗时(含嵌套，不可相加)：train_step.backward=5.50s, resident_optimizer=3.00s"
+    assert lines[2] == "层阶段包含耗时：layers.train.grad.compute=2.00s"
 
 
 def test_training_step_time_lines_warn_when_profile_stage_data_missing():
     lines = app.training_step_time_lines_from_metrics({"step_seconds": 23.0})
 
     assert lines == (
-        "单步耗时：总计=23.00s 训练=-",
+        "本步流程(不含保存/指标写入)：23.00s 训练段=-",
         "阶段计时未开启：启用调试计时可查看瓶颈",
     )
 
@@ -1334,7 +1576,7 @@ def test_training_step_time_lines_do_not_warn_after_profile_sample_exists():
         profile_sample_available=True,
     )
 
-    assert lines == ("单步耗时：总计=23.00s 训练=-",)
+    assert lines == ("本步流程(不含保存/指标写入)：23.00s 训练段=-",)
 
 
 def test_training_profile_summary_lines_rank_sampled_stage_records():
@@ -1366,9 +1608,9 @@ def test_training_profile_summary_lines_rank_sampled_stage_records():
     )
 
     assert lines == (
-        "计时摘要：记录=2 已分析=1",
-        "阶段组：train_step.backward total=6.00s mean=6.00s max=6.00s",
-        "阶段瓶颈：train_step.backward total=6.00s mean=6.00s max=6.00s",
+        "计时摘要(阶段含嵌套，不可相加)：记录=2 已分析=1",
+        "阶段组包含耗时：train_step.backward total=6.00s mean=6.00s max=6.00s",
+        "阶段包含耗时：train_step.backward total=6.00s mean=6.00s max=6.00s",
     )
 
 
@@ -1388,29 +1630,26 @@ def test_build_production_training_command_uses_production_qwen_path(tmp_path):
         output_dir=tmp_path / "train",
         target_epochs="10",
         max_context_tokens="32768",
-        max_resident_parameter_gb="8",
+        max_resident_layers="8",
         pinned_frozen_parameter_gb="60",
-        continuous_cache_block_size_tokens="128",
         micro_batch_size="2",
-        supervision_policy="keyframes",
-        full_save_interval_steps="10",
+        full_save_interval_windows="10",
         learning_rate="0.00001",
     )
 
     assert metrics_path == tmp_path / "train" / "qwen-production-session-metrics.jsonl"
     assert argv[:3] == [app.sys.executable, "-m", app.TRAINING_MODULE]
-    assert "--continuous-cache-block-size-tokens" in argv
-    assert argv[argv.index("--continuous-cache-block-size-tokens") + 1] == "128"
-    assert "--max-resident-parameter-gb" in argv
-    assert argv[argv.index("--max-resident-parameter-gb") + 1] == "8"
+    assert "--continuous-cache-block-size-tokens" not in argv
+    assert "--max-resident-layers" in argv
+    assert argv[argv.index("--max-resident-layers") + 1] == "8"
     assert "--pinned-frozen-parameter-gb" in argv
     assert argv[argv.index("--pinned-frozen-parameter-gb") + 1] == "60"
     assert "--micro-batch-size" in argv
     assert argv[argv.index("--micro-batch-size") + 1] == "2"
-    assert "--supervision-policy" in argv
-    assert argv[argv.index("--supervision-policy") + 1] == "keyframes"
-    assert "--full-save-interval-steps" in argv
-    assert argv[argv.index("--full-save-interval-steps") + 1] == "10"
+    assert "--supervision-policy" not in argv
+    assert "--history-turn-sample-ratio" not in argv
+    assert "--full-save-interval-steps" not in argv
+    assert argv[argv.index("--full-save-interval-windows") + 1] == "10"
     assert "--device" in argv
     assert argv[argv.index("--device") + 1] == "cuda"
     assert "--pinned-memory-budget-gb" not in argv
@@ -1428,16 +1667,14 @@ def test_gui_training_startup_args_include_production_initial_values(tmp_path):
         [
             "--training-session-dirs",
             session_dirs,
-            "--training-max-resident-parameter-gb",
+            "--training-max-resident-layers",
             "8",
             "--training-pinned-frozen-parameter-gb",
             "60",
-            "--training-full-save-interval-steps",
+            "--training-full-save-interval-windows",
             "10",
             "--training-micro-batch-size",
             "2",
-            "--training-supervision-policy",
-            "keyframes",
             "--training-debug-profile",
             "--training-profile-steps",
             "2",
@@ -1445,11 +1682,11 @@ def test_gui_training_startup_args_include_production_initial_values(tmp_path):
     )
 
     assert args.training_session_dirs == session_dirs
-    assert args.training_max_resident_parameter_gb == 8
+    assert args.training_max_resident_layers == 8
     assert args.training_pinned_frozen_parameter_gb == 60
-    assert args.training_full_save_interval_steps == 10
+    assert args.training_full_save_interval_windows == 10
     assert args.training_micro_batch_size == 2
-    assert args.training_supervision_policy == "keyframes"
+    assert not hasattr(args, "training_supervision_policy")
     assert args.training_debug_profile is True
     assert args.training_profile_steps == 2
 
@@ -1576,7 +1813,6 @@ def test_training_sequence_summary_cache_key_changes_when_timeline_changes(tmp_p
     session_dir = _write_session(tmp_path)
     first_key = app.training_sequence_summary_cache_key(
         (session_dir,),
-        supervision_policy="keyframes",
     )
 
     # 追加空白不改变 JSONL 语义，但文件版本必须使缓存失效。
@@ -1586,7 +1822,6 @@ def test_training_sequence_summary_cache_key_changes_when_timeline_changes(tmp_p
     )
     second_key = app.training_sequence_summary_cache_key(
         (session_dir,),
-        supervision_policy="keyframes",
     )
 
     assert second_key != first_key

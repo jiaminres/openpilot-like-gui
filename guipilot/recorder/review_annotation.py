@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left
+from functools import wraps
 import tkinter as tk
 from tkinter import messagebox, simpledialog
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
@@ -14,6 +15,8 @@ from guipilot.capture import load_recording_session
 
 from .constants import TRAINING_MODE_EXCLUDE, TRAINING_MODE_INCLUDE
 from .desktop_widgets import AutoHideScrollbar
+from .aurora import set_panel_heading
+from .theme import CANVAS, INK, SURFACE, TEXT
 from .review_metadata import (
     _join_notes,
     apply_training_segment,
@@ -28,6 +31,72 @@ from .review_metadata import (
     write_recording_session_metadata,
     write_task_ranges,
 )
+
+
+def _review_edit_allowed(app) -> bool:
+    """Reject before dialogs, in-memory changes or any filesystem writer."""
+    state = getattr(app, "review_state", None)
+    if state is None:
+        return True  # Existing entry points retain their no-session behavior.
+    if getattr(app, "_closing", False) or getattr(app, "review_load_pending_dir", None) is not None:
+        status = getattr(app, "status", None)
+        if status is not None:
+            status.set("正在更新决策视图，暂不可编辑")
+        return False
+    from .review_steps import review_source_is_locked, review_step_is_read_only
+
+    root = getattr(state, "session_dir", None)
+    locked = bool(getattr(state, "read_only", False)) or (root is not None and review_source_is_locked(root))
+    expected_versions = getattr(state, "source_versions", None)
+    if not locked and root is not None and expected_versions is not None:
+        from guipilot.decision_review import decision_review_source_versions
+        try:
+            unchanged = decision_review_source_versions(root) == expected_versions
+        except OSError:
+            unchanged = False
+        if not unchanged:
+            status = getattr(app, "status", None)
+            if status is not None:
+                status.set("素材已在外部改变，请重新载入决策视图后再编辑")
+            return False
+    indices = [int(getattr(app, "selected_step", 0))]
+    keyframes = getattr(app, "gallery_keyframes", ())
+    for index in getattr(app, "gallery_selection", ()):
+        if 0 <= int(index) < len(keyframes):
+            indices.append(int(keyframes[int(index)]))
+    blocked = locked or any(review_step_is_read_only(state, index) for index in indices)
+    if blocked:
+        status = getattr(app, "status", None)
+        if status is not None:
+            status.set("会话正在使用，只读浏览，未修改标注" if locked else "所选画面只读，不设置下一动作或标注")
+    return not blocked
+
+
+def _requires_review_edit(method):
+    @wraps(method)
+    def guarded(owner, *args, **kwargs):
+        app = getattr(owner, "app", owner)
+        if not _review_edit_allowed(app):
+            return False
+        return method(owner, *args, **kwargs)
+    return guarded
+
+
+def _annotation_key(app, raw_index: int | None = None) -> str:
+    from .review_steps import review_annotation_step
+
+    state = app.review_state
+    source = int(app.selected_step if raw_index is None else raw_index)
+    mapped = review_annotation_step(state, source)
+    return str(int(state.steps[mapped].get("step_index", mapped)))
+
+
+def _reload_canonical_review(app) -> bool:
+    loader = getattr(app, "load_session", None)
+    if getattr(app.review_state, "decision_projection", None) is not None and callable(loader):
+        loader(preserve_step=True)
+        return True
+    return False
 
 
 class IntentTextDialog:
@@ -57,7 +126,7 @@ class IntentTextDialog:
         self.window.title(title)
 
         # 对话框背景沿用审核工作台浅色主题。
-        self.window.configure(background="#F4F7FB")
+        self.window.configure(background=CANVAS)
 
         # transient 让对话框保持在主窗口上方，并随主窗口最小化。
         self.window.transient(app.root)
@@ -76,7 +145,7 @@ class IntentTextDialog:
         # root 统一承载编辑框、preset 列表和底部命令区。
         root = tk.Frame(
             self.window,
-            background="#F4F7FB",
+            background=CANVAS,
             padx=18,
             pady=16,
         )
@@ -85,18 +154,7 @@ class IntentTextDialog:
         root.pack(fill="both", expand=True)
 
         # 标题说明上方文本框编辑的是当前帧意图。
-        tk.Label(
-            # root 是意图编辑对话框的根内容容器。
-            root,
-            # text 说明下方多行框的业务含义。
-            text="当前帧意图",
-            # background 与对话框根背景一致。
-            background="#F4F7FB",
-            # foreground 是主标题文字颜色。
-            foreground="#0F172A",
-            # font 使用略大的粗体突出字段标题。
-            font=("Microsoft YaHei UI", 11, "bold"),
-        ).pack(anchor="w")
+        set_panel_heading(root, "当前帧意图", "review", size=11).pack(anchor="w")
 
         # text 是支持多行编辑的当前帧意图输入框。
         self.text = tk.Text(
@@ -110,18 +168,19 @@ class IntentTextDialog:
             relief="flat",
             # borderwidth=0 由 highlight 边框统一表达边界。
             borderwidth=0,
+            padx=8, pady=5, spacing3=2,
             # highlightthickness 是输入框边框宽度。
             highlightthickness=1,
             # highlightbackground 是未聚焦时的边框色。
-            highlightbackground="#CBD5E1",
+            highlightbackground="#C1DADA",
             # highlightcolor 是聚焦时的边框色。
-            highlightcolor="#7BA7D9",
+            highlightcolor="#057D86",
             # background 是文本编辑区域底色。
-            background="#FFFFFF",
+            background=SURFACE,
             # foreground 是已输入文字颜色。
-            foreground="#0F172A",
+            foreground=INK,
             # insertbackground 是文本插入光标颜色。
-            insertbackground="#0F172A",
+            insertbackground=INK,
             # font 指定标注意图正文的字体和字号。
             font=("Microsoft YaHei UI", 10),
         )
@@ -135,17 +194,17 @@ class IntentTextDialog:
         # ------------------------------- 构造文本预设区 -------------------------------
 
         # middle 左侧展示可复用文本，右侧放置保留/删除命令。
-        middle = tk.Frame(root, background="#F4F7FB")
+        middle = tk.Frame(root, background=CANVAS)
 
         # 预设区吸收窗口增加的全部高度。
         middle.pack(fill="both", expand=True)
 
         # left 承载可滚动预设列表。
-        left = tk.Frame(middle, background="#F4F7FB")
+        left = tk.Frame(middle, background=CANVAS)
         left.pack(side="left", fill="both", expand=True)
 
         # right 固定承载“保留”和“删除选项”命令。
-        right = tk.Frame(middle, background="#F4F7FB")
+        right = tk.Frame(middle, background=CANVAS)
         right.pack(side="left", fill="y", padx=(12, 0))
 
         # 预设列表标题。
@@ -155,9 +214,9 @@ class IntentTextDialog:
             # text 说明列表内容来自已保留意图文本。
             text="保留的意图文本",
             # background 与预设区背景一致。
-            background="#F4F7FB",
+            background=CANVAS,
             # foreground 使用次级标题色。
-            foreground="#334155",
+            foreground=TEXT,
             # font 指定预设列表标题字体和字号。
             font=("Microsoft YaHei UI", 10),
         ).pack(anchor="w")
@@ -165,9 +224,9 @@ class IntentTextDialog:
         # list_frame 提供列表边框，并共同容纳 Listbox 与自动隐藏滚动条。
         list_frame = tk.Frame(
             left,
-            background="#FFFFFF",
+            background=SURFACE,
             highlightthickness=1,
-            highlightbackground="#CBD5E1",
+            highlightbackground="#C1DADA",
         )
 
         # 列表容器填满预设区剩余空间。
@@ -184,13 +243,13 @@ class IntentTextDialog:
             # activestyle="none" 去掉当前行默认下划线。
             activestyle="none",
             # background 是列表内容区底色。
-            background="#FFFFFF",
+            background=SURFACE,
             # foreground 是普通预设文字颜色。
-            foreground="#0F172A",
+            foreground=INK,
             # selectbackground 是当前预设的选中底色。
-            selectbackground="#DCEBFF",
+            selectbackground="#DDF7F2",
             # selectforeground 保持选中文字清晰。
-            selectforeground="#0F172A",
+            selectforeground=INK,
             # font 指定预设列表统一字体和字号。
             font=("Microsoft YaHei UI", 10),
             # height 是无滚动时默认可见行数。
@@ -251,7 +310,7 @@ class IntentTextDialog:
         # ------------------------------- 构造确认命令区 -------------------------------
 
         # bottom 让确认和取消按钮与编辑内容保持独立布局。
-        bottom = tk.Frame(root, background="#F4F7FB")
+        bottom = tk.Frame(root, background=CANVAS)
         bottom.pack(fill="x", pady=(16, 0))
 
         # “确定”发布编辑结果并关闭模态窗口。
@@ -363,6 +422,7 @@ class IntentTextDialog:
         # Listbox 允许多选配置扩展，但当前界面只应用第一个选项。
         self._set_text(str(self.listbox.get(selection[0])))
 
+    @_requires_review_edit
     def _keep_current_text(self) -> None:
         """把当前编辑文本保存为会话级意图预设。"""
 
@@ -389,7 +449,9 @@ class IntentTextDialog:
         # helper 基于磁盘最新版本提交；成功后重读小型 session.json，同步 updated_at 和其它并发元数据。
         self.app._reload_review_session_metadata()
         self._refresh_list()
+        _reload_canonical_review(self.app)
 
+    @_requires_review_edit
     def _delete_selected(self) -> None:
         """删除 Listbox 中当前选中的意图预设。"""
 
@@ -419,6 +481,7 @@ class IntentTextDialog:
         # 与新增路径保持一致，不能只更新 annotation 而留下旧 metadata 版本号。
         self.app._reload_review_session_metadata()
         self._refresh_list()
+        _reload_canonical_review(self.app)
 
     def _ok(self) -> None:
         """确认当前文本并关闭模态窗口。"""
@@ -467,7 +530,7 @@ class ReviewAnnotationMixin:
             # y2=y 保持轨道水平。
             y,
             # fill 是尚无任务覆盖区域的中性底色。
-            fill="#D5DCE8",
+            fill="#D5E9EB",
             # width 是调用方指定的轨道粗细。
             width=width,
             # capstyle="round" 让整个进度轨两端圆润。
@@ -622,7 +685,7 @@ class ReviewAnnotationMixin:
                 # y2=y 保持排除底轨水平。
                 y,
                 # fill 是训练排除区间的中性底色。
-                fill="#D8DEE8",
+                fill="#FDEAE1",
                 # width 略宽于任务轨，以完整覆盖原任务颜色。
                 width=width,
                 # capstyle="butt" 避免相邻排除区间端点超出真实边界。
@@ -655,7 +718,7 @@ class ReviewAnnotationMixin:
                         # y2 位于进度轨中心上方。
                         y - half,
                         # fill 是排除状态的高对比纹理色。
-                        fill="#111827",
+                        fill="#B04B39",
                         # width=1 保持斜纹细密且不遮住全部底色。
                         width=1,
                     )
@@ -705,7 +768,7 @@ class ReviewAnnotationMixin:
                 # y2 位于进度轨中心下方 15 像素。
                 y + 15,
                 # fill 是任务边界深色提示色。
-                fill="#334155",
+                fill="#4C3C88",
                 # width=2 保证边界在彩色进度轨上清晰可见。
                 width=2,
             )
@@ -721,7 +784,7 @@ class ReviewAnnotationMixin:
                 # y2 与竖线顶端对齐，形成水平短柄。
                 y - 15,
                 # fill 与边界主体使用相同提示色。
-                fill="#334155",
+                fill="#4C3C88",
                 # width 与边界主体一致。
                 width=2,
             )
@@ -799,6 +862,7 @@ class ReviewAnnotationMixin:
         start, end = self.review_training_exclusion_ranges[candidate_position]
         return int(start) <= index < int(end)
 
+    @_requires_review_edit
     def _commit_task_ranges(
         self: GuiRecorderDesktopApp,
         ranges: Sequence[Mapping[str, Any]],
@@ -847,6 +911,10 @@ class ReviewAnnotationMixin:
             messagebox.showerror("任务区间保存失败", str(exc))
             return
 
+        if _reload_canonical_review(self):
+            self.status.set(status + "；正在更新决策视图")
+            return
+
         # ------------------------------- 选择画廊刷新范围 -------------------------------
 
         # task start/end 会改变强制关键帧集合；纯文本修改只需重绘现有卡片。
@@ -873,6 +941,7 @@ class ReviewAnnotationMixin:
         # 底部状态栏显示调用场景提供的成功信息。
         self.status.set(status)
 
+    @_requires_review_edit
     def insert_task_boundary(self: GuiRecorderDesktopApp) -> None:
         """在当前选中帧处分割所属任务段。"""
 
@@ -942,6 +1011,7 @@ class ReviewAnnotationMixin:
 
         self._commit_task_ranges(output, status=f"任务边界已插入：帧 {boundary}")
 
+    @_requires_review_edit
     def delete_task_boundary(self: GuiRecorderDesktopApp) -> None:
         """删除当前帧对应的内部任务边界并合并左右任务。"""
 
@@ -1052,9 +1122,14 @@ class ReviewAnnotationMixin:
 
     def update_current_task_field(self: GuiRecorderDesktopApp) -> None:
         # 选帧后把所属任务文本同步到编辑框。
+        screen = getattr(self.review_state, "screenshot_by_source", {}).get(self.selected_step) if self.review_state else None
+        if screen is not None:
+            self.current_task_text.set(screen.task_text)
+            return
         task = self._task_for_step(self.selected_step)
         self.current_task_text.set(str(task.get("user_instruction", "")))
 
+    @_requires_review_edit
     def save_current_task_text(self: GuiRecorderDesktopApp) -> None:
         """保存当前选中帧所属任务段的说明文字。"""
 
@@ -1067,8 +1142,9 @@ class ReviewAnnotationMixin:
         # ranges 是可修改任务副本。
         ranges = self._task_ranges()
 
+        annotation_index = int(_annotation_key(self))
         for task in ranges:
-            if int(task["start_step"]) <= self.selected_step < int(task["end_step"]):
+            if int(task["start_step"]) <= annotation_index < int(task["end_step"]):
                 # 输入框首尾空白不写入 session metadata。
                 task["user_instruction"] = self.current_task_text.get().strip()
                 break
@@ -1077,6 +1153,7 @@ class ReviewAnnotationMixin:
 
         self._commit_task_ranges(ranges, status="当前任务说明已保存")
 
+    @_requires_review_edit
     def apply_gallery_intent(self: GuiRecorderDesktopApp) -> None:
         # 批量意图只作用于画廊中明确选择的关键帧。
         if self.review_state is None:
@@ -1097,13 +1174,14 @@ class ReviewAnnotationMixin:
         raw_overrides = self.review_state.session.get("frame_intent_overrides", {})
         overrides = dict(raw_overrides) if isinstance(raw_overrides, Mapping) else {}
         for step_index in selected_steps:
-            overrides[str(int(step_index))] = {"mode": "text", "text": text}
+            overrides[_annotation_key(self, int(step_index))] = {"mode": "text", "text": text}
         self.review_state.session["frame_intent_overrides"] = overrides
         if self._write_review_session_and_refresh(
             redraw_gallery=True, rebuild_keyframes=True
         ):
             self.status.set(f"已为 {len(selected_steps)} 个画廊帧设置意图")
 
+    @_requires_review_edit
     def clear_gallery_intent(self: GuiRecorderDesktopApp) -> None:
         """清除当前画廊选择中所有关键帧的单帧意图覆盖。"""
 
@@ -1130,7 +1208,7 @@ class ReviewAnnotationMixin:
 
         for step_index in selected_steps:
             # pop(..., None) 让重复清除保持幂等。
-            overrides.pop(str(int(step_index)), None)
+            overrides.pop(_annotation_key(self, int(step_index)), None)
 
         # 整个覆盖表作为一次内存修改发布。
         self.review_state.session["frame_intent_overrides"] = overrides
@@ -1143,14 +1221,17 @@ class ReviewAnnotationMixin:
         ):
             self.status.set(f"已清除 {len(selected_steps)} 个画廊帧的意图覆盖")
 
+    @_requires_review_edit
     def apply_gallery_training_exclude(self: GuiRecorderDesktopApp) -> None:
         # 画廊排除按钮映射到统一训练模式提交入口。
         self._apply_gallery_training_mode(TRAINING_MODE_EXCLUDE)
 
+    @_requires_review_edit
     def apply_gallery_training_include(self: GuiRecorderDesktopApp) -> None:
         # 画廊纳入按钮与排除按钮共享范围规范化逻辑。
         self._apply_gallery_training_mode(TRAINING_MODE_INCLUDE)
 
+    @_requires_review_edit
     def _apply_gallery_training_mode(self: GuiRecorderDesktopApp, mode: str) -> None:
         # 没有审核状态或选择区间时不修改 session metadata。
         if self.review_state is None:
@@ -1183,6 +1264,7 @@ class ReviewAnnotationMixin:
             )
             self.status.set(f"已将 {len(ranges)} 个画廊区间设置为{mode_label}")
 
+    @_requires_review_edit
     def clear_gallery_training_validity(self: GuiRecorderDesktopApp) -> None:
         """清除当前画廊选择范围内的训练区间和单帧覆盖。"""
 
@@ -1310,7 +1392,7 @@ class ReviewAnnotationMixin:
 
         # 非对象旧字段按没有覆盖处理。
         override = (
-            overrides.get(str(step_index)) if isinstance(overrides, Mapping) else None
+            overrides.get(_annotation_key(self, int(step_index))) if isinstance(overrides, Mapping) else None
         )
 
         if isinstance(override, Mapping):
@@ -1324,8 +1406,13 @@ class ReviewAnnotationMixin:
 
         # ------------------------------- 返回未标注状态 -------------------------------
 
-        return "", "未标注"
+        screen = getattr(self.review_state, "screenshot_by_source", {}).get(int(step_index))
+        text = None if screen is None else screen.intention_text
+        if text == "":
+            return "", "显式置空"
+        return (str(text), "决策意图") if text is not None else ("", "未标注")
 
+    @_requires_review_edit
     def save_frame_intent_override(self: GuiRecorderDesktopApp) -> None:
         """通过模态对话框保存当前帧的文字意图覆盖。"""
 
@@ -1364,6 +1451,7 @@ class ReviewAnnotationMixin:
         if self._set_frame_intent_override_fast({"mode": "text", "text": text}):
             self.status.set(f"当前帧意图已保存：{self.selected_step}")
 
+    @_requires_review_edit
     def set_frame_intent_empty(self: GuiRecorderDesktopApp) -> None:
         # 显式空意图写入 mode=empty，与完全没有 override 的 None 语义不同。
         if self.review_state is None:
@@ -1371,6 +1459,7 @@ class ReviewAnnotationMixin:
         if self._set_frame_intent_override_fast({"mode": "empty"}):
             self.status.set(f"当前帧意图已显式置空：{self.selected_step}")
 
+    @_requires_review_edit
     def clear_frame_intent_override(self: GuiRecorderDesktopApp) -> None:
         # 移除单帧覆盖后恢复未标注状态。
         if self.review_state is None:
@@ -1378,6 +1467,7 @@ class ReviewAnnotationMixin:
         if self._clear_frame_intent_override_fast():
             self.status.set(f"当前帧意图覆盖已移除：{self.selected_step}")
 
+    @_requires_review_edit
     def set_current_frame_training_override(
         self: GuiRecorderDesktopApp, mode: str
     ) -> None:
@@ -1407,6 +1497,7 @@ class ReviewAnnotationMixin:
                 f"当前帧训练状态已保存：帧 {self.selected_step}，{mode_label}"
             )
 
+    @_requires_review_edit
     def clear_current_frame_training_override(self: GuiRecorderDesktopApp) -> None:
         # 删除当前帧覆盖后重新使用范围 segment 或默认 include。
         if self.review_state is None:
@@ -1414,6 +1505,7 @@ class ReviewAnnotationMixin:
         if self._clear_frame_training_override_fast():
             self.status.set(f"当前帧训练覆盖已移除：{self.selected_step}")
 
+    @_requires_review_edit
     def _set_frame_intent_override_fast(
         self: GuiRecorderDesktopApp, override: Mapping[str, Any]
     ) -> bool:
@@ -1432,7 +1524,7 @@ class ReviewAnnotationMixin:
         overrides = dict(raw_overrides) if isinstance(raw_overrides, Mapping) else {}
 
         # 当前 selected_step 使用十进制字符串作为持久化 key。
-        overrides[str(int(self.selected_step))] = dict(override)
+        overrides[_annotation_key(self)] = dict(override)
 
         # 发布修改后的完整覆盖表。
         self.review_state.session["frame_intent_overrides"] = overrides
@@ -1444,6 +1536,7 @@ class ReviewAnnotationMixin:
             rebuild_keyframes=True,
         )
 
+    @_requires_review_edit
     def _clear_frame_intent_override_fast(self: GuiRecorderDesktopApp) -> bool:
         """删除当前帧意图覆盖并执行一次元数据事务。"""
 
@@ -1460,7 +1553,7 @@ class ReviewAnnotationMixin:
         overrides = dict(raw_overrides) if isinstance(raw_overrides, Mapping) else {}
 
         # pop(..., None) 让清除操作保持幂等。
-        overrides.pop(str(int(self.selected_step)), None)
+        overrides.pop(_annotation_key(self), None)
 
         # 发布修改后的完整覆盖表。
         self.review_state.session["frame_intent_overrides"] = overrides
@@ -1472,6 +1565,7 @@ class ReviewAnnotationMixin:
             rebuild_keyframes=True,
         )
 
+    @_requires_review_edit
     def _set_frame_training_override_fast(
         self: GuiRecorderDesktopApp, override: Mapping[str, Any]
     ) -> bool:
@@ -1493,7 +1587,7 @@ class ReviewAnnotationMixin:
         overrides = dict(raw_overrides) if isinstance(raw_overrides, Mapping) else {}
 
         # 只持久化训练协议允许的三个字段。
-        overrides[str(int(self.selected_step))] = {
+        overrides[_annotation_key(self)] = {
             "mode": mode,
             "reason": str(override.get("reason", "")),
             "notes": str(override.get("notes", "")),
@@ -1506,6 +1600,7 @@ class ReviewAnnotationMixin:
 
         return self._write_review_session_and_refresh(redraw_gallery=True)
 
+    @_requires_review_edit
     def _clear_frame_training_override_fast(self: GuiRecorderDesktopApp) -> bool:
         """删除当前帧训练覆盖并刷新训练排除派生状态。"""
 
@@ -1522,7 +1617,7 @@ class ReviewAnnotationMixin:
         overrides = dict(raw_overrides) if isinstance(raw_overrides, Mapping) else {}
 
         # pop(..., None) 让重复清除保持幂等。
-        overrides.pop(str(int(self.selected_step)), None)
+        overrides.pop(_annotation_key(self), None)
 
         # 发布修改后的完整覆盖表。
         self.review_state.session["frame_training_overrides"] = overrides
@@ -1554,6 +1649,7 @@ class ReviewAnnotationMixin:
         # task/training 派生区间与新 metadata 同步更新，后续画廊重绘不再重复全量解析。
         self.refresh_review_range_cache()
 
+    @_requires_review_edit
     def _write_review_session_and_refresh(
         self: GuiRecorderDesktopApp,
         *,
@@ -1586,6 +1682,9 @@ class ReviewAnnotationMixin:
             # 向用户显示最初的提交失败原因。
             messagebox.showerror("保存失败", str(exc))
             return False
+
+        if _reload_canonical_review(self):
+            return True
 
         # ------------------------------- 刷新派生缓存 -------------------------------
 

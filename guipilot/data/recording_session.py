@@ -24,7 +24,10 @@ from guipilot.models.gui_tokens import (
 )
 
 # capture 模块负责读取录制 session 和逐 step 帧/输入状态。
-from guipilot.capture import iter_recording_steps, load_recording_session
+from guipilot.capture import (
+    iter_recording_steps,
+    load_recording_session,
+)
 
 # Qwen native 视觉预处理参数用于计算当前图像 token 数。
 from guipilot.capture.preprocess import QWEN_NATIVE_IMAGE_TOKEN_ID, qwen_smart_resize
@@ -34,6 +37,11 @@ from guipilot.data.gui_action import GuiActionSupervisedSample
 
 # dt token helper 将毫秒间隔映射到最近的 GUI dt bucket。
 from guipilot.inference.prompt import gui_dt_token_id_for_ms
+from guipilot.recording_segments import (
+    recording_input_event_timestamp_us as recording_input_event_timestamp_us,
+    recording_observation_available_timestamp_us as recording_observation_available_timestamp_us,
+    recording_observation_timestamp_us as recording_observation_timestamp_us,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,8 +49,8 @@ class RecordingSessionActionRecord:
     # step_index 是当前帧 step，模型输入上下文基于它构造。
     step_index: int
 
-    # target_step_index 是下一帧 step，目标 action 表示从当前状态到下一状态的操作。
-    target_step_index: int
+    # 段末可以只有停止时间；不存在真实结果图时不借用下一段的首帧。
+    target_step_index: int | None
 
     # task_token_ids 是用户任务 token，训练中固定保留在 prompt 起点。
     task_token_ids: tuple[int, ...]
@@ -104,102 +112,63 @@ def iter_recording_session_action_records(
         include_native_current_image: bool = True,
         max_history_token_count: int = 2048,
 ) -> Iterable[RecordingSessionActionRecord]:
-    # root 是录制 session 目录。
+    """Export the same causal decision spans as production session training."""
+    # Runtime-only import avoids a package initialization cycle.
+    from guipilot.data.session_training import load_turns
+    from guipilot.sample_contract import current_sample_contract
+
     root = Path(session_dir)
-
-    # session.json 里保存 task/intent/training segment 和全局配置。
     session = load_recording_session(root)
-
-    # steps 是按顺序读取的帧和输入状态记录。
-    steps = tuple(iter_recording_steps(root))
-
-    # 需要至少当前帧和下一帧，才能构造一个监督 action。
-    if len(steps) < 2:
-        return
-
-    # task_ids 规范化并校验。
+    steps = {int(step["step_index"]): step for step in iter_recording_steps(root)}
     task_ids = validate_task_token_ids(task_token_ids)
-
-    # action_space 从 session.training.action_space 读取；缺失时默认使用 absolute_pointer。
-    resolved_action_space = resolve_action_space(session)
-
-    # history 保存已经导出的 action token，作为后续样本上下文。
-    history: list[int] = []
-
-    # 使用相邻 step 构造“当前状态 -> 下一状态”的监督样本。
-    for current, target in zip(steps, steps[1:]):
-        # 当前和目标 step index。
-        step_index = int(current["step_index"])
-        target_step_index = int(target["step_index"])
-
-        # 训练有效性来自 frame override 或 training segment。
-        training_validity = training_validity_for_step(session, step_index)
-
-        # 根据下一帧 input_state 与当前 input_state 差异构造目标 action token。
-        target_action_ids = input_state_target_action_token_ids(
-            target["input_state"],
-            current_input_state=current["input_state"],
-            dt_ms=max(1, int(target["timestamp_ms"]) - int(current["timestamp_ms"])),
-            action_space=resolved_action_space,
-        )
-
-        # native_current_image 元信息描述当前帧如何作为 Qwen 原生视觉输入。
-        native_current_image = (
-            native_current_image_metadata(current["frame"])
-            if include_native_current_image
-            else None
-        )
-
-        # current_image_ids 是 prompt 中需要放置的 image placeholder token 数。
-        current_image_ids = (
-            (QWEN_NATIVE_IMAGE_TOKEN_ID,) * int(native_current_image["image_token_count"])
-            if native_current_image is not None
-            else ()
-        )
-
-        # frame_intent_override 是当前 step 的单帧意图覆盖。
-        frame_intent_override = frame_intent_override_for_step(session, step_index)
-
-        # 构造当前样本记录。
-        record = RecordingSessionActionRecord(
-            step_index=step_index,
-            target_step_index=target_step_index,
-            task_token_ids=task_ids,
-            target_action_ids=target_action_ids,
-            action_history_ids=tuple(history) if include_action_history else (),
-            current_image_ids=current_image_ids,
-            native_current_image=native_current_image,
-            metadata={
-                "recording_schema": session["schema"],
-                "recording_session_id": session["session"]["session_id"],
-                "step_index": step_index,
-                "target_step_index": target_step_index,
-                "frame_path": current["frame"]["path"],
-                "target_frame_path": target["frame"]["path"],
-                "task_segment": segment_for_step(session["task_segments"], step_index),
-                "frame_intent_override": frame_intent_override,
-                "assistant_intent": resolved_assistant_intent(
-                    frame_intent_override=frame_intent_override,
-                ),
-                "training_validity": training_validity,
-                "exclude_from_loss": training_validity["exclude_from_loss"],
-                "keep_in_context": True,
-                "training_action_space": resolved_action_space,
-                "input_state": current["input_state"],
-                "target_input_state": target["input_state"],
-            },
-        )
-
-        # 流式产出记录。
-        yield record
-
-        # 记录本 target action 作为后续样本 action history。
+    turns, _ = load_turns((root,))
+    history: list[tuple[int, ...]] = []
+    active_segment = None
+    for turn in turns:
+        if active_segment != turn.recording_segment_index:
+            history.clear()
+            active_segment = turn.recording_segment_index
+        source = steps[turn.source_step]
+        intent_override = frame_intent_override_for_step(
+            session, turn.annotation_step if turn.annotation_step is not None else turn.source_step)
+        native = native_current_image_metadata(source["frame"]) if include_native_current_image else None
+        validity = training_validity_for_step(session, turn.annotation_step
+                                             if turn.annotation_step is not None else turn.source_step)
+        yield RecordingSessionActionRecord(
+            step_index=turn.source_step, target_step_index=turn.target_step,
+            task_token_ids=task_ids, target_action_ids=turn.action_token_ids,
+            action_history_ids=tuple(value for chunk in history for value in chunk) if include_action_history else (),
+            current_image_ids=((QWEN_NATIVE_IMAGE_TOKEN_ID,) * int(native["image_token_count"])
+                               if native is not None else ()),
+            native_current_image=native,
+            metadata=dict(
+                sample_contract=current_sample_contract(), recording_schema=session["schema"],
+                recording_session_id=turn.session_id, recording_segment_index=turn.recording_segment_index,
+                step_index=turn.source_step, target_step_index=turn.target_step,
+                frame_path=turn.current_frame_path, target_frame_path=turn.result_frame_path,
+                task_segment=segment_for_step(session["task_segments"], turn.annotation_step
+                                             if turn.annotation_step is not None else turn.source_step),
+                assistant_intent=resolved_assistant_intent(frame_intent_override=intent_override),
+                frame_intent_override=intent_override, training_validity=validity,
+                exclude_from_loss=not turn.loss_enabled, keep_in_context=True,
+                training_action_space=turn.action_space, input_state=turn.current_input_state,
+                target_input_state=turn.target_input_state, raw_input_event_count=turn.raw_input_event_count,
+                raw_input_event_indices=list(turn.raw_input_event_indices), explicit_no_input=turn.explicit_no_input,
+                dt_quantization_errors_ms=list(turn.dt_quantization_errors_ms),
+                source_event_gap_us=turn.source_event_gap_us,
+                source_observation_us=turn.source_observation_us, result_observation_us=turn.result_observation_us,
+                decision_start_us=turn.decision_start_us, decision_end_us=turn.decision_end_us,
+                post_event_observation_delay_ms=(None if turn.result_observation_us is None
+                                                 else turn.post_event_observation_delay_ms)))
         if include_action_history:
-            history.extend(target_action_ids)
-
-            # 历史过长时只保留最近 max_history_token_count 个 token。
-            if max_history_token_count > 0 and len(history) > max_history_token_count:
-                history = history[-max_history_token_count:]
+            history.append(tuple(turn.action_token_ids))
+            if max_history_token_count > 0:
+                total, first = 0, len(history)
+                for index in range(len(history)-1, -1, -1):
+                    if total + len(history[index]) > max_history_token_count:
+                        break
+                    first, total = index, total + len(history[index])
+                history = history[first:]
 
 
 def export_recording_session_gui_action_jsonl(
@@ -232,10 +201,88 @@ def export_recording_session_gui_action_jsonl(
             handle.write(json.dumps(record.to_jsonl_payload(), ensure_ascii=False, sort_keys=True) + "\n")
             count += 1
 
-    # 0 条记录通常表示 session 太短。
     if count <= 0:
-        raise ValueError("recording session must contain at least two steps")
+        raise ValueError("recording session contains no closed decisions to export")
     return count
+
+
+def quantized_action_dt_ms(dt_ms: int) -> int:
+    """Return the duration represented by the existing nearest DT buckets."""
+
+    if isinstance(dt_ms, bool) or not isinstance(dt_ms, int) or dt_ms <= 0:
+        raise ValueError("dt_ms must be a positive integer")
+    maximum = int(DT_BUCKETS_MS[-1])
+    remaining = int(dt_ms)
+    total = 0
+    while remaining > maximum:
+        total += maximum
+        remaining -= maximum
+    total += min(DT_BUCKETS_MS, key=lambda value: abs(int(value) - remaining))
+    return int(total)
+
+
+def input_event_sequence_action_token_ids(
+        events: Sequence[Mapping[str, Any]],
+        *,
+        current_input_state: Mapping[str, Any],
+        source_timestamp_ms: int,
+        end_timestamp_us: int,
+        source_timestamp_us: int | None = None,
+        action_space: str,
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Apply each state/motion once, then hold it until the next real event.
+
+    Identical observed persistent states are not extra commands. Their true
+    time is included in the preceding command before DT quantization. Motion
+    and wheel impulses are never repeated or summed away.
+    """
+    if not events:
+        raise ValueError("events cannot be empty")
+    source_us = int(source_timestamp_ms) * 1000 if source_timestamp_us is None else int(source_timestamp_us)
+    if end_timestamp_us <= source_us:
+        raise ValueError("decision result must follow its source")
+    commands: list[tuple[int, Mapping[str, Any], Mapping[str, Any]]] = []
+    previous = current_input_state
+    previous_index = -1
+    previous_us = source_us
+    for event in events:
+        index = int(event["event_index"])
+        timestamp = recording_input_event_timestamp_us(event)
+        state = event.get("input_state")
+        if not isinstance(state, Mapping) or index <= previous_index or timestamp < previous_us:
+            raise ValueError("decision input events must be ordered states after the source")
+        if timestamp >= end_timestamp_us:
+            raise ValueError("decision event must precede its result boundary")
+        a, b = previous.get("cursor", {}), state.get("cursor", {})
+        wheel = state.get("wheel_delta", {})
+        changed = (
+            set(previous.get("keys_down", ())) != set(state.get("keys_down", ()))
+            or set(previous.get("mouse_buttons_down", ())) != set(state.get("mouse_buttons_down", ()))
+            or a != b or previous.get("focus") != state.get("focus")
+            or int(wheel.get("dx", 0)) != 0 or int(wheel.get("dy", 0)) != 0
+        )
+        if changed:
+            commands.append((timestamp, state, previous))
+        previous, previous_index, previous_us = state, index, timestamp
+    if not commands:
+        commands.append((source_us, _persistent_input_state(current_input_state), current_input_state))
+    token_ids: list[int] = []
+    errors: list[int] = []
+    from guipilot.models.gui_tokens import DT_MS_BY_ID
+    for position, (timestamp, state, before) in enumerate(commands):
+        until = commands[position + 1][0] if position + 1 < len(commands) else end_timestamp_us
+        raw_ms = max(1, int(round((until - timestamp) / 1000.0)))
+        chunk = input_state_target_action_token_ids(
+            state, current_input_state=before, dt_ms=raw_ms, action_space=action_space)
+        token_ids.extend(chunk)
+        errors.append(sum(DT_MS_BY_ID.get(value, 0) for value in chunk) - raw_ms)
+    return tuple(token_ids), tuple(errors)
+
+
+def _persistent_input_state(state: Mapping[str, Any]) -> dict[str, Any]:
+    result = dict(state)
+    result["wheel_delta"] = {"dx": 0, "dy": 0}
+    return result
 
 
 def input_state_target_action_token_ids(
@@ -258,40 +305,22 @@ def input_state_target_action_token_ids(
 
     # ------------------------------- 拆分超长保持区间 -------------------------------
 
-    # 单个 DT token 最长只能表达 3000ms；更长间隔先输出保持当前状态的等待 step。
+    # Post-action holds apply the new state/impulses once, then keep only its
+    # persistent state in additional chunks. Never delay the transition until
+    # the last chunk or replay a relative move/wheel while holding.
     max_dt_ms = int(DT_BUCKETS_MS[-1])
     if dt_ms > max_dt_ms:
-        if current_input_state is None:
-            raise ValueError(
-                "current_input_state is required when dt_ms exceeds the largest DT bucket"
-            )
-
-        # 等待 step 维持 current 状态；旧 snapshot 的 wheel_delta 是已发生事件，不能重复执行。
-        waiting_state = dict(current_input_state)
-        waiting_state["wheel_delta"] = {"dx": 0, "dy": 0}
-
-        remaining_dt_ms = int(dt_ms)
-        split_token_ids: list[int] = []
-        while remaining_dt_ms > max_dt_ms:
-            split_token_ids.extend(
-                input_state_target_action_token_ids(
-                    waiting_state,
-                    current_input_state=waiting_state,
-                    dt_ms=max_dt_ms,
-                    action_space=action_space,
-                )
-            )
-            remaining_dt_ms -= max_dt_ms
-
-        # 最后一个 step 使用剩余真实时长完成 current -> target 的状态变化。
-        split_token_ids.extend(
-            input_state_target_action_token_ids(
-                input_state,
-                current_input_state=waiting_state,
-                dt_ms=remaining_dt_ms,
-                action_space=action_space,
-            )
-        )
+        first = input_state_target_action_token_ids(
+            input_state, current_input_state=current_input_state,
+            dt_ms=max_dt_ms, action_space=action_space)
+        persistent = _persistent_input_state(input_state)
+        remaining = int(dt_ms) - max_dt_ms
+        split_token_ids = list(first)
+        while remaining > 0:
+            part = min(max_dt_ms, remaining)
+            split_token_ids.extend(input_state_target_action_token_ids(
+                persistent, current_input_state=persistent, dt_ms=part, action_space=action_space))
+            remaining -= part
         return tuple(split_token_ids)
 
     # ------------------------------- 编码单个物理 Action Step -------------------------------
@@ -341,7 +370,7 @@ def input_state_target_action_token_ids(
         # step_begin 标记一个可立即执行的 GUI 操作开始。
         GUI_ACTION_STEP_BEGIN,
 
-        # dt token 表示从当前帧到目标帧的时间间隔，用于还原动作节奏。
+    # Apply this target state first; DT is its following hold, not a pre-wait.
         gui_dt_token_id_for_ms(int(dt_ms)),
     ]
 
@@ -414,10 +443,16 @@ def input_state_target_action_token_ids(
         main_step_has_no_pointer = not emit_pointer_motion
         if main_step_has_no_pointer:
             token_ids.clear()
+        else:
+            # Separate physical effects use the minimum representable gap;
+            # the final wheel chunk carries the remaining post-action hold.
+            token_ids[1] = gui_dt_token_id_for_ms(8)
 
         for chunk_index, (chunk_x, chunk_y) in enumerate(wheel_chunks):
             # 第一个纯 wheel step 保留真实 dt；复合动作或后续拆分 step 使用最小 8ms 间隔。
-            wheel_dt_ms = int(dt_ms) if main_step_has_no_pointer and chunk_index == 0 else 8
+            prior_steps = chunk_index + int(not main_step_has_no_pointer)
+            wheel_dt_ms = (max(1, int(dt_ms) - prior_steps * 8)
+                           if chunk_index == len(wheel_chunks) - 1 else 8)
 
             token_ids.extend(
                 (

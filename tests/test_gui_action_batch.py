@@ -27,7 +27,7 @@ def test_gui_action_batch_cycler_loads_visual_memory_tensors(tmp_path):
   batch = cycler.batch_for_step(0)
 
   assert batch.history_clips is not None
-  assert batch.history_clips.shape == (1, 2, 12, 2, 4)
+  assert batch.history_clips.shape == (1, 2, 6, 2, 4)
   assert batch.history_clips.dtype == torch.uint8
   assert batch.frame_indices.tolist() == [[5, 6]]
   assert batch.pixel_values is not None
@@ -52,6 +52,14 @@ def test_gui_action_batch_cycler_rejects_missing_clip(tmp_path):
 
   with pytest.raises(FileNotFoundError):
     cycler.batch_for_step(0)
+
+
+def test_old_paired_twelve_channel_clip_is_rejected_not_sliced_or_duplicated(tmp_path):
+  from guipilot.data.gui_action import _load_recorded_clip
+  path = tmp_path/"legacy-pair.npy"
+  np.save(path, np.zeros((12,2,4),dtype=np.uint8))
+  with pytest.raises(ValueError, match="6 single-source channels"):
+    _load_recorded_clip(path)
 
 
 def test_gui_action_batch_cycler_rejects_mixed_memory_counts(tmp_path):

@@ -1,28 +1,32 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from hashlib import sha256
 from numbers import Integral
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
+from guipilot.capture.continuous import ContinuousCaptureConfig
 from guipilot.capture.input_state import GuiInputSnapshot
+from guipilot.config_defaults import DEFAULT_CONTINUOUS_CAPTURE_FPS
+from guipilot.window_policy import PREDICTION_LEAD_MS, validate_prediction_window
 
-# RECORDING_SESSION_SCHEMA/VERSION 固定录制 session.json 的格式标识。
+# 单一录制结构：独立观察帧与事件流，不再按历史版本分支。
 RECORDING_SESSION_SCHEMA = "guipilot.recording_session"
-RECORDING_SESSION_VERSION = 2
 
-# 当前录制协议只允许键鼠输入边缘驱动截图。
-RECORDING_CAPTURE_MODE_INPUT_EVENTS = "input_events"
+RECORDING_CAPTURE_MODE_CONTINUOUS_FRAMES = "continuous_frames_with_input_events"
 
 # 默认文件/目录名，训练和客户端都按这些名字读取录制产物。
 DEFAULT_STEPS_NAME = "steps.jsonl"
+DEFAULT_EVENTS_NAME = "events.jsonl"
 DEFAULT_SESSION_NAME = "session.json"
 DEFAULT_FRAME_DIR = "frames"
 DEFAULT_THUMBNAIL_DIR = "thumbnails"
@@ -32,6 +36,7 @@ PENDING_STEP_EDITS_RECOVERY_NAME = ".guipilot-pending-step-edits.json"
 
 # 任务段只允许这些状态；active 表示尚未结束。
 TASK_STATUSES = frozenset({"active", "achieved", "failed", "aborted", "invalid"})
+TASK_PRESET_COUNT = 4
 
 # 意图文本来源用于区分人工、自动、模型或导入标注。
 INTENT_SOURCES = frozenset({"human", "auto", "model", "imported"})
@@ -43,6 +48,25 @@ DEFAULT_COORDINATE_REFERENCE_HEIGHT = 1500
 
 # 滚轮增量归属于“上一帧到当前帧”区间；训练读取 target snapshot 时据此生成当前 transition。
 WHEEL_DELTA_INTERVAL = "previous_step_to_current_step"
+
+
+def _pixel_key(frame: np.ndarray) -> tuple:
+    """Exact RGB identity for this recording segment, without retaining pixels."""
+    return (*frame.shape, sha256(np.ascontiguousarray(frame)).digest())
+
+
+def normalize_task_presets(values: Sequence[str]) -> tuple[str, ...]:
+    """Normalize fixed wheel slots without shifting later shortcuts."""
+    if (isinstance(values, (str, bytes)) or not isinstance(values, Sequence)
+            or len(values) > TASK_PRESET_COUNT or any(not isinstance(item, str) for item in values)):
+        raise ValueError(f"task_presets must contain up to {TASK_PRESET_COUNT} strings")
+    slots = [""] * TASK_PRESET_COUNT
+    for index, value in enumerate(values):
+        text = value.strip()
+        if text and text not in slots:
+            slots[index] = text
+    return tuple(slots)
+
 
 @dataclass(frozen=True, slots=True)
 class RecordingFrameRef:
@@ -79,6 +103,19 @@ class RecordingStep:
 
     # input_observation 记录输入观察策略和延迟等元数据，可为空。
     input_observation: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RecordingInputEvent:
+    """One ordered raw-input edge independent from visual observations."""
+
+    event_index: int
+    timestamp_ms: int
+    timestamp_us: int
+    event_type: str
+    input_state: dict[str, Any]
+    timestamp_source: str | None = None
+    prediction_observation: dict[str, Any] | None = None
 
 
 class RecordingStepCommitError(RuntimeError):
@@ -135,6 +172,7 @@ class RecordingSessionWriter:
             thumbnail_max_side: int = 256,
             png_compression_level: int = 3,
             overwrite: bool = False,
+            continuous_capture: Mapping[str, Any] | None = None,
             time_fn: Callable[[], float] | None = None,
             wall_time_fn: Callable[[], datetime] | None = None,
     ) -> None:
@@ -165,6 +203,8 @@ class RecordingSessionWriter:
         # overwrite 决定是否在初始化期间清空已有会话产物，必须保持真实 JSON boolean 语义。
         if not isinstance(overwrite, bool):
             raise ValueError("overwrite must be a boolean")
+
+        requested_continuous_capture = normalize_continuous_capture_config(continuous_capture)
 
         # ------------------------------- 校验会话身份与文本 -------------------------------
 
@@ -238,6 +278,10 @@ class RecordingSessionWriter:
         # 四个路径在 Writer 生命周期内保持不变，续录和覆盖都操作同一组位置。
         self.session_path = self.output_dir / DEFAULT_SESSION_NAME
         self.steps_path = self.output_dir / DEFAULT_STEPS_NAME
+        self.events_path = self.output_dir / DEFAULT_EVENTS_NAME
+        self.predictions_dir = self.output_dir / "predictions"
+        if self.predictions_dir.is_symlink() or self.predictions_dir.is_junction():
+            raise ValueError("prediction images must stay inside the recording directory")
         self.frames_dir = self.output_dir / DEFAULT_FRAME_DIR
         self.thumbnails_dir = self.output_dir / DEFAULT_THUMBNAIL_DIR
 
@@ -262,6 +306,9 @@ class RecordingSessionWriter:
 
         # app 保存窗口、进程和焦点等可选上下文；构造副本避免调用方后续原位修改。
         self.app = dict(app or {})
+
+        # 所有录制都保存独立事件时间线。
+        self.continuous_capture = requested_continuous_capture
 
         # ------------------------------- 保存帧输出策略 -------------------------------
 
@@ -300,6 +347,8 @@ class RecordingSessionWriter:
         # 没有 session.json 却存在旧 JSONL/帧时，不能把孤立产物静默解释成一个新 session。
         if not self.session_path.exists() and (
                 self.steps_path.exists()
+                or self.events_path.exists()
+                or next(self.predictions_dir.glob("event_*.png"), None) is not None
                 or next(self.frames_dir.glob("frame_*.png"), None) is not None
                 or next(self.thumbnails_dir.glob("frame_*.png"), None) is not None
         ):
@@ -328,7 +377,6 @@ class RecordingSessionWriter:
             # _session_payload 是 session.json 的完整内存副本。
             self._session_payload = {
                 "schema": RECORDING_SESSION_SCHEMA,
-                "version": RECORDING_SESSION_VERSION,
                 "session": {
                     "session_id": session_id or default_session_id(created_at),
                     "created_at": created_at,
@@ -339,8 +387,7 @@ class RecordingSessionWriter:
                     "system_prompt": requested_system_prompt,
                     # recorder 固定帧触发策略、原图编码协议和可选缩略图协议。
                     "recorder": {
-                        # 新会话固定由键鼠输入边缘触发截图，不再支持固定周期生产模式。
-                        "capture_mode": RECORDING_CAPTURE_MODE_INPUT_EVENTS,
+                        "capture_mode": RECORDING_CAPTURE_MODE_CONTINUOUS_FRAMES,
                         # frame_storage 描述 frames/ 下所有原始帧共享的无损编码格式。
                         "frame_storage": {
                             "format": "png",
@@ -350,6 +397,7 @@ class RecordingSessionWriter:
                         },
                         "thumbnail_enabled": self.thumbnail_enabled,
                         "thumbnail_max_side": self.thumbnail_max_side,
+                        "continuous_capture": requested_continuous_capture,
                     },
                     # capture 保存原始帧尺寸、唯一物理捕获矩形和鼠标归一化参考系。
                     "capture": {
@@ -365,6 +413,8 @@ class RecordingSessionWriter:
                 },
                 # task_segments 是人工任务标注区间，不再由生产录制器自动创建或封口。
                 "task_segments": [],
+                # 即使槽位为空也要显式保存，避免标注页的逐帧意图变成快捷任务。
+                "annotation": {"task_presets": [""] * TASK_PRESET_COUNT},
                 # training_segments 保存训练包含/排除区间，默认没有人工覆盖。
                 "training_segments": [],
                 # frame_training_overrides 保存逐帧训练有效性覆盖，键为 Step 下标文本。
@@ -373,15 +423,27 @@ class RecordingSessionWriter:
                 "pause_segments": [],
                 # steps_path 使用相对路径，允许整个会话目录移动后继续读取。
                 "steps_path": DEFAULT_STEPS_NAME,
+                "events_path": DEFAULT_EVENTS_NAME,
             }
         else:
             # ------------------------------- 载入并校验已有会话 -------------------------------
 
-            # 已有 session 必须完整符合当前 schema/version。
+            # 已有 session 必须完整符合当前结构。
             validate_session_payload(existing_session)
 
             # load_json_file 已返回独立 dict；续录期间只修改当前会话的可变元数据。
             self._session_payload = existing_session
+
+            existing_continuous_capture = normalize_continuous_capture_config(
+                self._session_payload["session"]["recorder"].get("continuous_capture"),
+                required=True,
+            )
+            # 实际时间戳决定样本对齐，采样率、缓冲等参数无需跨录制保持不变。
+            if requested_continuous_capture["observation_timing"] != existing_continuous_capture["observation_timing"]:
+                raise ValueError(
+                    "continuous capture config does not match existing session: "
+                    "observation_timing differs; use a new directory or explicitly overwrite"
+                )
 
             # ------------------------------- 读取已有坐标协议 -------------------------------
 
@@ -399,16 +461,6 @@ class RecordingSessionWriter:
                     "coordinate reference does not match existing session; "
                     "start a new session or use --overwrite"
                 )
-
-            # ------------------------------- 发布本轮捕获区域 -------------------------------
-
-            # 窗口位置和大小允许在续录时变化；每条 Step 都独立保存其真实帧宽高。
-            self.capture_region = requested_capture_region
-
-            # session.capture 表示最近一次录制配置，不用于解释已经归一化的历史鼠标坐标。
-            capture_payload["width"] = capture_width
-            capture_payload["height"] = capture_height
-            capture_payload["region"] = requested_capture_region
 
             # 坐标参考系仍沿用会话首次创建时固定的 1500 × 1500 协议。
             self.coordinate_space = existing_coordinate_space
@@ -428,11 +480,6 @@ class RecordingSessionWriter:
             # thumbnail_max_side 与既有画廊资源尺寸保持一致，避免同目录出现两种缩略图规格。
             self.thumbnail_max_side = int(existing_recorder["thumbnail_max_side"])
 
-        # ------------------------------- 应用会话级可变元数据 -------------------------------
-
-        # 续录时当前 GUI 值直接覆盖旧值；历史和新增 Step 训练时都读取同一个会话字段。
-        self._session_payload["session"]["system_prompt"] = requested_system_prompt
-
         # ------------------------------- 初始化时间轴摘要状态 -------------------------------
 
         # 首尾 Step payload 只各保留一份，供结束摘要和续录检查使用。
@@ -449,11 +496,56 @@ class RecordingSessionWriter:
 
         # 扫描已有 steps，确认 JSONL 尾部和帧文件一致，并取得有效 step_count。
         self._valid_step_count, self._last_timestamp_ms = self.scan_steps()
+        (
+            self._valid_event_count,
+            self._last_event_timestamp_ms,
+            self._last_event_timestamp_us,
+        ) = self.scan_input_events()
+
+        # Offsets are physical row positions, not timestamps. A writer opened
+        # after a crash must never claim earlier unsealed rows as its own.
+        self._segment_start_step = self._valid_step_count
+        self._segment_start_event = self._valid_event_count
+        self._prediction_images: dict[tuple, dict[str, Any]] = {}
+        self.prediction_observation_count = 0
+        self.prediction_new_image_count = 0
+        closed = self._session_payload["session"]["recorder"].get("recording_segments", ())
+        if closed and (closed[-1]["end_step"] > self._valid_step_count
+                       or closed[-1]["end_event"] > self._valid_event_count):
+            raise ValueError("recording_segments exceed the committed timeline")
+
+        # 续录配置与首条成功写入的帧/事件一起发布。仅打开目录、修改标注或采集启动
+        # 失败都不能改变上一次实际使用的参数及会话级提示词。
+        self._pending_append: dict[str, Any] | None = None
+        if existing_session is not None:
+            capture = dict(capture_payload, width=capture_width, height=capture_height,
+                           region=requested_capture_region)
+            recorder = dict(existing_recorder, continuous_capture=requested_continuous_capture)
+            previous = _capture_profile(capture_payload, existing_continuous_capture)
+            current = _capture_profile(capture, requested_continuous_capture)
+            segments = existing_recorder.get("capture_segments")
+            if segments and (
+                segments[-1]["start_step"] > self._valid_step_count
+                or segments[-1]["start_event"] > self._valid_event_count
+                or (segments[-1]["start_step"], segments[-1]["start_event"])
+                == (self._valid_step_count, self._valid_event_count)
+            ):
+                raise ValueError("capture_segments exceed the committed timeline")
+            if previous != current and (self._valid_step_count or self._valid_event_count):
+                # 相同参数的相邻录制共用一条记录。首次改配置时才为历史数据补起点。
+                recorder["capture_segments"] = [
+                    *(segments or [dict(previous, start_step=0, start_event=0)]),
+                    dict(current, start_step=self._valid_step_count, start_event=self._valid_event_count),
+                ]
+            self._pending_append = dict(
+                capture=capture, recorder=recorder, system_prompt=requested_system_prompt,
+            )
 
         # ------------------------------- 清理未提交帧产物 -------------------------------
 
         # 崩溃可能留下尚未提交到 JSONL 的尾部 PNG 或临时文件；续录前统一清理。
         self.cleanup_uncommitted_frame_artifacts(self._valid_step_count)
+        self._cleanup_predictions(first_uncommitted=self._valid_event_count)
 
         # ------------------------------- 恢复单调时间原点 -------------------------------
 
@@ -470,13 +562,16 @@ class RecordingSessionWriter:
 
         # steps.jsonl 以 append 模式打开，write_step 每次写一行。
         self._steps_handle = self.steps_path.open("a", encoding="utf-8")
+        self._events_handle = self.events_path.open("a", encoding="utf-8")
 
         try:
-            # 初始化或刷新 session.json；失败时不能遗留打开的 JSONL 句柄。
-            self.write_session()
+            if existing_session is None:
+                self.write_session()
         except BaseException:
             # session.json 提交失败时关闭刚打开的 JSONL，避免半初始化 Writer 泄漏句柄。
             self._steps_handle.close()
+            if self._events_handle is not None:
+                self._events_handle.close()
             raise
 
     def __enter__(self) -> "RecordingSessionWriter":
@@ -506,6 +601,48 @@ class RecordingSessionWriter:
     def last_timestamp_ms(self) -> int | None:
         # last_timestamp_ms 返回最后一条有效 step 的时间戳。
         return self._last_timestamp_ms
+
+    @property
+    def event_count(self) -> int:
+        return self._valid_event_count
+
+    @property
+    def last_event_timestamp_ms(self) -> int | None:
+        return self._last_event_timestamp_ms
+
+    @property
+    def last_recording_end_us(self) -> int | None:
+        segments = self._session_payload["session"]["recorder"].get("recording_segments", ())
+        return segments[-1]["end_us"] if segments else None
+
+    def finish_recording_segment(self, *, end_us: int) -> None:
+        """Seal only flushed rows. The stop clock is independent of the optional final image."""
+        self.ensure_open()
+        if type(end_us) is not int or end_us < 0:
+            raise ValueError("recording segment end_us must be a non-negative integer")
+        if (self._segment_start_step, self._segment_start_event) == (self.step_count, self.event_count):
+            return
+        if (self.event_count > self._segment_start_event
+                and self._last_event_timestamp_us is not None and end_us < self._last_event_timestamp_us):
+            raise ValueError("recording segment ends before its last input event")
+        recorder = self._session_payload["session"]["recorder"]
+        segments = recorder.setdefault("recording_segments", [])
+        segments.append({
+            "start_step": self._segment_start_step,
+            "start_event": self._segment_start_event,
+            "end_step": self.step_count,
+            "end_event": self.event_count,
+            "end_us": end_us,
+        })
+        try:
+            self.write_session()
+        except BaseException:
+            segments.pop()
+            if not segments:
+                del recorder["recording_segments"]
+            raise
+        self._segment_start_step, self._segment_start_event = self.step_count, self.event_count
+        self._prediction_images.clear()
 
     @property
     def session_payload(self) -> dict[str, Any]:
@@ -644,9 +781,14 @@ class RecordingSessionWriter:
         # 只有事务完整提交后才推进内存进度。
         self._valid_step_count += 1
         self._last_timestamp_ms = resolved_timestamp_ms
+        if "prediction_window_ms" in self.continuous_capture:
+            self._prediction_images.setdefault(_pixel_key(frame), dict(
+                path=frame_ref.path, width=frame_ref.width, height=frame_ref.height))
 
         # 时间轴摘要只保存首尾 payload 和 transition dt 标量，内存不会随录制时长增长。
-        step_payload = step_to_dict(step)
+        step_payload = step_to_dict(
+            step,
+        )
         if self._first_step_payload is None:
             self._first_step_payload = step_payload
         self._last_step_payload = step_payload
@@ -660,6 +802,144 @@ class RecordingSessionWriter:
 
         # 调用方只需要已经提交到 JSONL 的结构化 Step；图片路径可由 output_dir 与 step.frame.path 直接定位。
         return step
+
+    def write_input_event(
+            self,
+            *,
+            timestamp_ms: int,
+            timestamp_us: int | None = None,
+            event_type: str,
+            input_snapshot: GuiInputSnapshot | None = None,
+            input_state: Mapping[str, Any] | None = None,
+            prediction_frame: np.ndarray | None = None,
+            prediction_capture_us: int | None = None,
+    ) -> RecordingInputEvent:
+        """Append one input edge independently from captured frames."""
+
+        self.ensure_open()
+        # Like write_step(), reject paused writes before allocating a prediction
+        # PNG or reopening the just-sealed recording span with a stray event.
+        if self._pause_started_wall_time is not None:
+            raise RuntimeError("cannot write input events while recording is paused")
+        if (input_snapshot is None) == (input_state is None):
+            raise ValueError("provide exactly one of input_snapshot or input_state")
+        if (
+                isinstance(timestamp_ms, bool)
+                or not isinstance(timestamp_ms, Integral)
+                or timestamp_ms < 0
+        ):
+            raise ValueError("event timestamp_ms must be a non-negative integer")
+        resolved_timestamp_ms = int(timestamp_ms)
+        if timestamp_us is not None and (
+                isinstance(timestamp_us, bool)
+                or not isinstance(timestamp_us, Integral)
+        ):
+            raise ValueError("event timestamp_us must be an integer")
+        resolved_timestamp_us = (
+            resolved_timestamp_ms * 1_000
+            if timestamp_us is None
+            else int(timestamp_us)
+        )
+        if (
+                resolved_timestamp_us < 0
+                or (
+                    self._last_event_timestamp_us is not None
+                    and resolved_timestamp_us < self._last_event_timestamp_us
+                )
+        ):
+            raise ValueError("event timestamp_us must be a non-decreasing integer")
+        if resolved_timestamp_us // 1_000 != resolved_timestamp_ms:
+            raise ValueError("event timestamp_ms must equal timestamp_us // 1000")
+        if (
+                self._last_event_timestamp_ms is not None
+                and resolved_timestamp_ms < self._last_event_timestamp_ms
+        ):
+            raise ValueError("event timestamp_ms cannot move backwards")
+        if not isinstance(event_type, str) or not event_type.strip():
+            raise ValueError("event_type must be a non-empty string")
+
+        if input_state is not None:
+            state = normalize_recording_input_state(input_state)
+        else:
+            assert input_snapshot is not None
+            capture_payload = (self._pending_append or self._session_payload["session"])["capture"]
+            last_frame = (
+                self._last_step_payload.get("frame")
+                if self._pending_append is None and isinstance(self._last_step_payload, Mapping)
+                else None
+            )
+            frame_width = int(
+                (last_frame.get("width") if isinstance(last_frame, Mapping) else None)
+                or capture_payload.get("width")
+                or 1
+            )
+            frame_height = int(
+                (last_frame.get("height") if isinstance(last_frame, Mapping) else None)
+                or capture_payload.get("height")
+                or 1
+            )
+            state = input_state_from_snapshot(
+                input_snapshot,
+                frame_width=frame_width,
+                frame_height=frame_height,
+                capture_region=self.capture_region,
+                coordinate_reference_width=self.coordinate_space["reference_width"],
+                coordinate_reference_height=self.coordinate_space["reference_height"],
+                app=self.app,
+            )
+
+        prediction = new_path = None
+        if prediction_frame is not None:
+            # An optional, event-triggered look-back is earlier than the
+            # near-edge review frame. Linking it to a Step would reorder Steps.
+            target_us = resolved_timestamp_us - PREDICTION_LEAD_MS * 1000
+            if type(prediction_capture_us) is not int or not 0 <= prediction_capture_us <= target_us:
+                raise ValueError("prediction image must be available by the prediction cutoff")
+            pixels = validate_rgb_frame(prediction_frame)
+            key = _pixel_key(pixels)
+            ref = self._prediction_images.get(key)
+            if ref is None:
+                self.predictions_dir.mkdir(exist_ok=True)
+                new_path = self.predictions_dir / f"event_{self._valid_event_count:08d}.png"
+                if new_path.exists():
+                    raise FileExistsError(f"prediction image already exists: {new_path}")
+                save_png_atomically(new_path, pixels, compress_level=2)
+                ref = dict(path=relative_posix(new_path, self.output_dir),
+                           width=int(pixels.shape[1]), height=int(pixels.shape[0]))
+            prediction = dict(sample_us=target_us, capture_ended_us=prediction_capture_us,
+                              observation_timestamp_us=prediction_capture_us, frame=dict(ref))
+        elif prediction_capture_us is not None:
+            raise ValueError("prediction capture time requires an image")
+        event = RecordingInputEvent(
+            event_index=self._valid_event_count,
+            timestamp_ms=resolved_timestamp_ms,
+            timestamp_us=resolved_timestamp_us,
+            event_type=event_type.strip(),
+            input_state=state,
+            timestamp_source=input_snapshot.timestamp_source if input_snapshot is not None else None,
+            prediction_observation=prediction,
+        )
+        assert self._events_handle is not None
+        try:
+            append_jsonl_payload_transactionally(
+                self._events_handle,
+                input_event_to_dict(event),
+                description=f"recording input event {event.event_index}",
+                after_flush=self._commit_append_metadata,
+            )
+        except RecordingStepCommitError as exc:
+            if exc.rollback_succeeded and new_path is not None:
+                new_path.unlink(missing_ok=True)
+            raise
+        if prediction is not None:
+            self.prediction_observation_count += 1
+            if new_path is not None:
+                self._prediction_images[key] = ref
+                self.prediction_new_image_count += 1
+        self._valid_event_count += 1
+        self._last_event_timestamp_ms = resolved_timestamp_ms
+        self._last_event_timestamp_us = resolved_timestamp_us
+        return event
 
     def start_task(self, user_instruction: str, *, color: str = "", notes: str = "") -> dict[str, Any]:
         # task segment 用于记录用户任务范围。
@@ -906,6 +1186,13 @@ class RecordingSessionWriter:
             None if right is None else dict(right),
         )
 
+    def set_task_presets(self, values: Sequence[str]) -> tuple[str, ...]:
+        """Update only the four task shortcuts; never replace per-frame intent history."""
+        self.ensure_open()
+        slots = normalize_task_presets(values)
+        self._write_annotation_presets("task_presets", slots)
+        return slots
+
     def set_intent_text_presets(self, values: Sequence[str]) -> tuple[str, ...]:
         """替换当前会话的常用意图文本，并稳定去重。"""
 
@@ -926,24 +1213,20 @@ class RecordingSessionWriter:
             seen.add(clean)
             presets.append(clean)
 
-        # ------------------------------- 提交 Annotation 配置 -------------------------------
+        self._write_annotation_presets("intent_text_presets", presets)
+        return tuple(presets)
 
-        previous_annotation = json.loads(
-            json.dumps(self._session_payload.get("annotation", {}), ensure_ascii=False)
-        )
-        annotation = dict(previous_annotation)
-        annotation["intent_text_presets"] = presets
-        self._session_payload["annotation"] = annotation
+    def _write_annotation_presets(self, field: str, values: Sequence[str]) -> None:
+        previous = self._session_payload.get("annotation")
+        self._session_payload["annotation"] = {**(previous or {}), field: list(values)}
         try:
             self.write_session()
         except BaseException:
-            if previous_annotation:
-                self._session_payload["annotation"] = previous_annotation
-            else:
+            if previous is None:
                 self._session_payload.pop("annotation", None)
+            else:
+                self._session_payload["annotation"] = previous
             raise
-
-        return tuple(presets)
 
     def finish_task(self, *, status: str = "achieved", notes: str | None = None) -> dict[str, Any]:
         # 结束 active task，并记录状态。
@@ -1066,27 +1349,32 @@ class RecordingSessionWriter:
             primary_traceback = exc.__traceback__
 
         # ------------------------------- 关闭 JSONL 文件句柄 -------------------------------
-        try:
-            # steps 先 flush，保证已写入的最后一条完整 step 对其它读取方可见。
-            self._steps_handle.flush()
-        except BaseException as exc:
-            if primary_error is None:
-                primary_error = exc
-                primary_traceback = exc.__traceback__
+        for handle in (self._steps_handle, self._events_handle):
+            if handle is None:
+                continue
+            try:
+                handle.flush()
+            except BaseException as exc:
+                if primary_error is None:
+                    primary_error = exc
+                    primary_traceback = exc.__traceback__
 
-        try:
-            # 无论 resume/flush 是否失败，都必须释放 JSONL 句柄。
-            self._steps_handle.close()
-        except BaseException as exc:
-            if primary_error is None:
-                primary_error = exc
-                primary_traceback = exc.__traceback__
-        finally:
-            # close 尝试完成后立即标记关闭，使重复 close 保持幂等。
-            self._closed = True
+        for handle in (self._steps_handle, self._events_handle):
+            if handle is None:
+                continue
+            try:
+                # Each log owns a separate handle; one close failure cannot
+                # prevent the other timeline from releasing its descriptor.
+                handle.close()
+            except BaseException as exc:
+                if primary_error is None:
+                    primary_error = exc
+                    primary_traceback = exc.__traceback__
+        # close 尝试完成后立即标记关闭，使重复 close 保持幂等。
+        self._closed = True
 
         # ------------------------------- 刷新 session 元数据 -------------------------------
-        if primary_error is None:
+        if primary_error is None and self._pending_append is None:
             try:
                 # 文件句柄已关闭后刷新 session.json；失败仍保持 close 幂等。
                 self.write_session()
@@ -1137,34 +1425,73 @@ class RecordingSessionWriter:
             thumbnail_path,
         )
 
-    def append_step(self, step: RecordingStep) -> None:
-        # line_start 是当前事务起点，写入或 flush 失败时可截断回该位置。
-        line_start = self._steps_handle.tell()
-
+    def _commit_append_metadata(self) -> None:
+        if self._pending_append is None:
+            return
+        previous = self._session_payload["session"]
+        self._session_payload["session"] = {**previous, **self._pending_append}
         try:
-            # steps.jsonl 每个 step 一行，sort_keys 使 diff 更稳定。
-            self._steps_handle.write(json.dumps(step_to_dict(step), sort_keys=True, ensure_ascii=False) + "\n")
+            self.write_session()
+        except Exception:
+            self._session_payload["session"] = previous
+            raise
+        self._pending_append = None
 
-            # 每步 flush，减少异常退出时的标注损失。
-            self._steps_handle.flush()
-        except Exception as exc:
-            # rollback_succeeded 只在 seek/truncate/flush 全部成功后置真，不能凭一次 truncate 调用推断结果。
-            rollback_succeeded = False
+    def append_step(self, step: RecordingStep) -> None:
+        append_jsonl_payload_transactionally(
+            self._steps_handle,
+            step_to_dict(step),
+            description=f"recording step {step.step_index}",
+            after_flush=self._commit_append_metadata,
+        )
 
-            # 尽力回滚半写行；回滚结果会决定 write_step 是否可以删除未提交帧并允许原位重试。
-            try:
-                self._steps_handle.seek(line_start)
-                self._steps_handle.truncate()
-                self._steps_handle.flush()
-                rollback_succeeded = True
-            except Exception:
-                pass
+    def scan_input_events(self) -> tuple[int, int | None, int | None]:
+        if not self.events_path.exists():
+            return 0, None, None
 
-            # 统一携带回滚状态，同时用异常链保留原始 I/O 异常类型和堆栈。
-            raise RecordingStepCommitError(
-                f"failed to commit recording step {step.step_index}: {exc}",
-                rollback_succeeded=rollback_succeeded,
-            ) from exc
+        count = 0
+        last_timestamp_ms: int | None = None
+        last_timestamp_us: int | None = None
+        with self.events_path.open("r+b") as handle:
+            line_number = 0
+            valid_tail_needs_newline = False
+            while True:
+                line_start = handle.tell()
+                raw_line = handle.readline()
+                if raw_line == b"":
+                    break
+                line_number += 1
+                stripped = raw_line.strip()
+                if not stripped:
+                    raise ValueError(
+                        f"{self.events_path}:{line_number}: blank JSONL input event"
+                    )
+                try:
+                    payload = json.loads(stripped.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    rest = handle.read()
+                    if not raw_line.endswith(b"\n") and not rest.strip():
+                        handle.seek(line_start)
+                        handle.truncate()
+                        break
+                    raise ValueError(
+                        f"{self.events_path}:{line_number}: corrupt JSONL input event"
+                    ) from exc
+                last_timestamp_ms, last_timestamp_us = validate_recording_input_event_payload(
+                    payload,
+                    root=self.output_dir,
+                    expected_event_index=count,
+                    previous_timestamp_ms=last_timestamp_ms,
+                    previous_timestamp_us=last_timestamp_us,
+                    source=f"{self.events_path}:{line_number}",
+                )
+                count += 1
+                valid_tail_needs_newline = not raw_line.endswith(b"\n")
+            if valid_tail_needs_newline:
+                handle.seek(0, 2)
+                handle.write(b"\n")
+                handle.flush()
+        return count, last_timestamp_ms, last_timestamp_us
 
     def write_session(self) -> None:
         # 每次持久化前校验完整 schema，内部状态损坏不能被原子替换成新的正式 session.json。
@@ -1313,12 +1640,20 @@ class RecordingSessionWriter:
         elapsed_ms = int(round((self._time_fn() - self._start_perf) * 1000.0))
         return max(0, elapsed_ms - self._paused_effective_ms)
 
+    def _cleanup_predictions(self, *, first_uncommitted: int) -> None:
+        for path in self.predictions_dir.glob("event_*.png*"):
+            match = re.fullmatch(r"event_([0-9]{8,})\.png(?:\.tmp)?", path.name)
+            if match and path.is_file() and int(match[1]) >= first_uncommitted:
+                path.unlink(missing_ok=True)
+
     def clear_existing_artifacts(self) -> None:
+        self._cleanup_predictions(first_uncommitted=0)
         # ------------------------------- 删除会话主文件和事务残留 -------------------------------
         # 恢复 sidecar 绑定旧 steps.jsonl；覆盖后保留它会把旧 step 修改错误应用到新时间轴。
         metadata_artifacts = (
             self.session_path,
             self.steps_path,
+            self.events_path,
             self.session_path.with_suffix(".json.tmp"),
             self.output_dir / ".steps.jsonl.patch.tmp",
             self.output_dir / PENDING_STEP_EDITS_RECOVERY_NAME,
@@ -1350,7 +1685,7 @@ class RecordingSessionWriter:
 
 
 def load_recording_session(output_dir: str | Path) -> dict[str, Any]:
-    # 加载 session.json 并校验 schema/version。
+    # 加载 session.json 并校验结构。
     payload = load_json_file(Path(output_dir) / DEFAULT_SESSION_NAME)
     validate_session_payload(payload)
     return payload
@@ -1407,6 +1742,46 @@ def iter_recording_steps(
             # 对外只暴露经过当前协议规范化的 canonical input_state。
             payload["input_state"] = normalize_recording_input_state(payload["input_state"])
             expected_step_index += 1
+            yield payload
+
+
+def iter_recording_input_events(
+        output_dir: str | Path,
+        *,
+        recording_session: Mapping[str, Any] | None = None,
+) -> Iterable[dict[str, Any]]:
+    """Yield the ordered input-event stream independently from observations."""
+
+    root = Path(output_dir)
+    session = load_recording_session(root) if recording_session is None else recording_session
+    validate_session_payload(session)
+    events_path = root / str(session["events_path"])
+    expected_event_index = 0
+    previous_timestamp_ms: int | None = None
+    previous_timestamp_us: int | None = None
+    with events_path.open("r", encoding="utf-8") as handle:
+        for line_number, raw_line in enumerate(handle, start=1):
+            line = raw_line.strip()
+            if not line:
+                raise ValueError(f"{events_path}:{line_number}: blank JSONL input event")
+            try:
+                payload = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"{events_path}:{line_number}: corrupt JSONL input event"
+                ) from exc
+            previous_timestamp_ms, previous_timestamp_us = validate_recording_input_event_payload(
+                payload,
+                root=root,
+                expected_event_index=expected_event_index,
+                previous_timestamp_ms=previous_timestamp_ms,
+                previous_timestamp_us=previous_timestamp_us,
+                source=f"{events_path}:{line_number}",
+            )
+            payload["input_state"] = normalize_recording_input_state(
+                payload["input_state"]
+            )
+            expected_event_index += 1
             yield payload
 
 
@@ -1494,14 +1869,18 @@ def validate_recording_step_payload(
         except (TypeError, ValueError) as exc:
             raise ValueError(f"{source}: invalid input_observation: {exc}") from exc
 
-    # dt_ms 必须是整数，并精确等于相邻 timestamp 的差；首帧固定为 0。
-    dt_value = payload.get("dt_ms")
+    if "dt_ms" in payload:
+        raise ValueError(f"{source}: step cannot contain ambiguous dt_ms")
+    dt_field_name = "dt_from_previous_observation_ms"
+    dt_value = payload.get(dt_field_name)
     if isinstance(dt_value, bool) or not isinstance(dt_value, int):
-        raise ValueError(f"{source}: dt_ms must be an integer")
+        raise ValueError(f"{source}: {dt_field_name} must be an integer")
     dt_ms = int(dt_value)
     expected_dt_ms = 0 if previous_timestamp_ms is None else timestamp_ms - previous_timestamp_ms
     if dt_ms != expected_dt_ms:
-        raise ValueError(f"{source}: dt_ms does not match timestamp_ms")
+        raise ValueError(
+            f"{source}: {dt_field_name} does not match timestamp_ms"
+        )
 
     # 返回后续扫描累计需要的两个整数值。
     return timestamp_ms, dt_ms
@@ -1740,6 +2119,10 @@ def normalize_input_observation(value: Mapping[str, Any]) -> dict[str, Any]:
         "input_event",
         "task_boundary",
         "resume_snapshot",
+        "terminal_snapshot",
+        "event_primary",
+        "late_interval_observation",
+        "migrated_snapshot",
     }:
         raise ValueError(
             f"input_observation.strategy is unsupported: {strategy!r}"
@@ -1776,6 +2159,70 @@ def normalize_input_observation(value: Mapping[str, Any]) -> dict[str, Any]:
     ):
         raise ValueError("input_observation.event_type must be a non-empty string")
 
+    frame_role = value.get("frame_role", None)
+    if frame_role is not None and frame_role not in {
+        "initial",
+        "event_primary",
+        "late_interval_observation",
+        "task_boundary",
+        "resume_snapshot",
+        "terminal_snapshot",
+        "migrated_snapshot",
+    }:
+        raise ValueError("input_observation.frame_role is unsupported")
+
+    optional_non_negative_ints: dict[str, int] = {}
+    for field_name in (
+        "frame_id",
+        "event_index",
+        "next_event_index",
+        "event_timestamp_ms",
+        "capture_started_ms",
+        "capture_ended_ms",
+        "input_sample_timestamp_ms",
+        "alignment_delay_ms",
+        "raw_event_start_index",
+        "raw_event_end_index",
+        "observation_timestamp_us",
+        "event_timestamp_us",
+        "capture_started_us",
+        "capture_ended_us",
+        "desktop_present_age_us",
+        "input_sample_timestamp_us",
+        "pre_event_frame_age_us",
+    ):
+        field_value = value.get(field_name, None)
+        if field_value is None:
+            continue
+        if (
+                isinstance(field_value, bool)
+                or not isinstance(field_value, int)
+                or field_value < 0
+        ):
+            raise ValueError(
+                f"input_observation.{field_name} must be a non-negative integer"
+            )
+        optional_non_negative_ints[field_name] = int(field_value)
+
+    explicit_no_input = value.get("explicit_no_input", False)
+    if not isinstance(explicit_no_input, bool):
+        raise ValueError("input_observation.explicit_no_input must be a boolean")
+    capture_watermark_reached = value.get("capture_watermark_reached", None)
+    if capture_watermark_reached is not None and not isinstance(
+        capture_watermark_reached, bool
+    ):
+        raise ValueError(
+            "input_observation.capture_watermark_reached must be a boolean"
+        )
+    if "pre_event_frame_age_us" in optional_non_negative_ints:
+        event_us = optional_non_negative_ints.get("event_timestamp_us")
+        picture_us = optional_non_negative_ints.get("capture_ended_us")
+        sample_us = optional_non_negative_ints.get("input_sample_timestamp_us")
+        if (event_us is None or picture_us is None or picture_us >= event_us
+                or (sample_us is not None and sample_us >= event_us)
+                or optional_non_negative_ints["pre_event_frame_age_us"] != event_us - picture_us):
+            raise ValueError("pre-event observation must contain a real earlier picture/state and its true age")
+
     # output 先写必需字段，再按存在性追加可选字段。
     output: dict[str, Any] = {
         "strategy": strategy,
@@ -1791,6 +2238,17 @@ def normalize_input_observation(value: Mapping[str, Any]) -> dict[str, Any]:
         output["poll_interval_ms"] = int(poll_interval_ms)
     if event_type is not None:
         output["event_type"] = event_type
+    if frame_role is not None:
+        output["frame_role"] = frame_role
+    output.update(optional_non_negative_ints)
+    if "desktop_unchanged" in value:
+        if not isinstance(value["desktop_unchanged"], bool):
+            raise ValueError("input_observation.desktop_unchanged must be a boolean")
+        output["desktop_unchanged"] = value["desktop_unchanged"]
+    if explicit_no_input:
+        output["explicit_no_input"] = True
+    if capture_watermark_reached is not None:
+        output["capture_watermark_reached"] = capture_watermark_reached
     return output
 
 
@@ -2091,12 +2549,14 @@ def normalize_coordinate_space(value: Mapping[str, Any] | None) -> dict[str, Any
     }
 
 
-def step_to_dict(step: RecordingStep) -> dict[str, Any]:
+def step_to_dict(
+        step: RecordingStep,
+) -> dict[str, Any]:
     # dataclass 转成 JSON 可序列化 dict。
     return {
         "step_index": step.step_index,
         "timestamp_ms": step.timestamp_ms,
-        "dt_ms": step.dt_ms,
+        "dt_from_previous_observation_ms": step.dt_ms,
         "frame": {
             "path": step.frame.path,
             "width": step.frame.width,
@@ -2109,6 +2569,243 @@ def step_to_dict(step: RecordingStep) -> dict[str, Any]:
     }
 
 
+def input_event_to_dict(event: RecordingInputEvent) -> dict[str, Any]:
+    return {
+        **({"prediction_observation": event.prediction_observation}
+           if event.prediction_observation is not None else {}),
+        **({"timestamp_source": event.timestamp_source} if event.timestamp_source is not None else {}),
+        "event_index": event.event_index,
+        "timestamp_ms": event.timestamp_ms,
+        "timestamp_us": event.timestamp_us,
+        "event_type": event.event_type,
+        "input_state": event.input_state,
+    }
+
+
+def normalize_continuous_capture_config(
+        value: Mapping[str, Any] | None,
+        *,
+        required: bool = False,
+) -> dict[str, Any]:
+    if value is None:
+        if required:
+            raise ValueError("continuous_capture config is required")
+        value = {}
+    if not isinstance(value, Mapping):
+        raise ValueError("continuous_capture config must be an object")
+    allowed = {
+        "frames_per_second",
+        "prediction_window_ms",
+        "main_frame_window_ms",
+        "long_interval_threshold_ms",
+        "late_observation_margin_ms",
+        "callback_lateness_ms",
+        "ring_seconds",
+        "max_buffer_bytes",
+        "calibration_status",
+        "observation_timing",
+    }
+    unexpected = set(value).difference(allowed)
+    if unexpected:
+        raise ValueError(
+            f"continuous_capture config contains unsupported fields: {sorted(unexpected)}"
+        )
+    config = ContinuousCaptureConfig(
+        frames_per_second=value.get("frames_per_second", DEFAULT_CONTINUOUS_CAPTURE_FPS),
+        callback_lateness_ms=value.get("callback_lateness_ms", 100),
+        ring_seconds=value.get("ring_seconds", 2.0),
+        max_buffer_bytes=value.get("max_buffer_bytes", 512 * 1024 * 1024),
+    )
+    config.validate()
+    calibration_status = value.get("calibration_status", "requires_hardware_validation")
+    if not isinstance(calibration_status, str) or not calibration_status.strip():
+        raise ValueError("continuous_capture calibration_status must be non-empty")
+    # Old raw recordings remain readable as provenance, never as an active
+    # late-frame capture policy. New writers emit only the current fields.
+    for old_field in ("long_interval_threshold_ms", "late_observation_margin_ms"):
+        old_value = value.get(old_field)
+        if old_value is not None and (type(old_value) is not int or old_value < 0):
+            raise ValueError(f"continuous_capture {old_field} provenance must be a non-negative integer")
+    observation_timing = value.get("observation_timing", "unspecified")
+    if observation_timing not in ("pre_event", "post_event", "unspecified"):
+        raise ValueError("continuous_capture observation_timing is unsupported")
+    return {
+        "frames_per_second": float(config.frames_per_second),
+        **({"prediction_window_ms": validate_prediction_window(value["prediction_window_ms"])}
+           if "prediction_window_ms" in value else {}),
+        "observation_timing": observation_timing,
+        "callback_lateness_ms": int(config.callback_lateness_ms),
+        "ring_seconds": float(config.ring_seconds),
+        "max_buffer_bytes": int(config.max_buffer_bytes),
+        "calibration_status": calibration_status.strip(),
+    }
+
+
+def _capture_profile(capture: Mapping[str, Any], settings: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "width": capture.get("width"),
+        "height": capture.get("height"),
+        "region": capture.get("region"),
+        "continuous_capture": settings,
+    }
+
+
+def _validate_capture_segments(recorder: Mapping[str, Any], capture: Mapping[str, Any]) -> None:
+    if "capture_segments" not in recorder:
+        return
+    segments = recorder["capture_segments"]
+    if not isinstance(segments, list) or not segments:
+        raise ValueError("capture_segments must be a non-empty list")
+    settings = normalize_continuous_capture_config(recorder["continuous_capture"], required=True)
+    previous = None
+    for segment in segments:
+        if not isinstance(segment, Mapping) or set(segment) != {
+            "start_step", "start_event", "width", "height", "region", "continuous_capture",
+        }:
+            raise ValueError("invalid capture_segments fields")
+        index = (segment["start_step"], segment["start_event"])
+        if any(type(i) is not int or i < 0 for i in index):
+            raise ValueError("invalid capture_segments index")
+        if previous is None:
+            if index != (0, 0):
+                raise ValueError("capture_segments must start at the beginning")
+        elif index == previous or index[0] < previous[0] or index[1] < previous[1]:
+            raise ValueError("capture_segments cannot overlap or move backwards")
+        previous = index
+        dimensions = (segment["width"], segment["height"])
+        if dimensions != (None, None) and any(type(i) is not int or i <= 0 for i in dimensions):
+            raise ValueError("invalid capture_segments dimensions")
+        normalize_capture_region(segment["region"])
+        recorded = normalize_continuous_capture_config(segment["continuous_capture"], required=True)
+        if recorded["observation_timing"] != settings["observation_timing"]:
+            raise ValueError("capture_segments must share observation_timing")
+    if _capture_profile(segments[-1], recorded) != _capture_profile(capture, settings):
+        raise ValueError("capture_segments tail must match the current capture configuration")
+
+
+def _validate_recording_segments(recorder: Mapping[str, Any]) -> None:
+    """Half-open row ranges may leave gaps for legacy or interrupted recordings."""
+    if "recording_segments" not in recorder:
+        return
+    segments = recorder["recording_segments"]
+    if not isinstance(segments, list) or not segments:
+        raise ValueError("recording_segments must be a non-empty list")
+    fields = {"start_step", "start_event", "end_step", "end_event", "end_us"}
+    previous_step = previous_event = previous_us = 0
+    for item in segments:
+        if (not isinstance(item, Mapping) or set(item) != fields
+                or any(type(value) is not int or value < 0 for value in item.values())):
+            raise ValueError("invalid recording_segments fields")
+        if (not previous_step <= item["start_step"] <= item["end_step"]
+                or not previous_event <= item["start_event"] <= item["end_event"]
+                or item["end_us"] < previous_us
+                or (item["start_step"], item["start_event"]) == (item["end_step"], item["end_event"])):
+            raise ValueError("recording_segments cannot be empty, overlap or move backwards")
+        previous_step, previous_event, previous_us = item["end_step"], item["end_event"], item["end_us"]
+
+
+def validate_recording_input_event_payload(
+        payload: Any,
+        *,
+        expected_event_index: int,
+        previous_timestamp_ms: int | None,
+        previous_timestamp_us: int | None,
+        source: str,
+        root: Path | None = None,
+) -> tuple[int, int]:
+    if not isinstance(payload, Mapping):
+        raise ValueError(f"{source}: input event must be an object")
+    event_index = payload.get("event_index")
+    if (
+            isinstance(event_index, bool)
+            or not isinstance(event_index, int)
+            or event_index != expected_event_index
+    ):
+        raise ValueError(f"{source}: non-continuous event_index")
+    timestamp_ms = payload.get("timestamp_ms")
+    if (
+            isinstance(timestamp_ms, bool)
+            or not isinstance(timestamp_ms, int)
+            or timestamp_ms < 0
+            or (
+                previous_timestamp_ms is not None
+                and timestamp_ms < previous_timestamp_ms
+            )
+    ):
+        raise ValueError(f"{source}: event timestamp_ms must be non-decreasing")
+    event_type = payload.get("event_type")
+    if not isinstance(event_type, str) or not event_type.strip():
+        raise ValueError(f"{source}: event_type must be a non-empty string")
+    timestamp_us = payload.get("timestamp_us", int(timestamp_ms) * 1_000)
+    if (
+            isinstance(timestamp_us, bool)
+            or not isinstance(timestamp_us, int)
+            or timestamp_us < 0
+            or timestamp_us // 1_000 != int(timestamp_ms)
+            or (
+                previous_timestamp_us is not None
+                and timestamp_us < previous_timestamp_us
+            )
+    ):
+        raise ValueError(f"{source}: event timestamp_us must be non-decreasing")
+    if "prediction_observation" in payload:
+        obs = payload["prediction_observation"]
+        if not isinstance(obs, Mapping) or not isinstance(obs.get("frame"), Mapping):
+            raise ValueError(f"{source}: invalid prediction observation")
+        sample, captured, observed = (obs.get(k) for k in (
+            "sample_us", "capture_ended_us", "observation_timestamp_us"))
+        if (any(type(t) is not int for t in (sample, captured, observed))
+                or not 0 <= observed <= captured <= sample
+                or sample != timestamp_us - PREDICTION_LEAD_MS * 1000):
+            raise ValueError(f"{source}: noncausal prediction image")
+        frame = obs["frame"]
+        name = frame.get("path")
+        if (any(type(frame.get(k)) is not int or frame[k] <= 0 for k in ("width", "height"))
+                or not isinstance(name, str)
+                or not re.fullmatch(r"(?:frames/frame_[0-9]{6,}|predictions/event_[0-9]{8,})\.png", name)):
+            raise ValueError(f"{source}: invalid prediction image reference")
+        if root is not None:
+            image = root / name
+            if not image.resolve().is_relative_to(root.resolve()) or not image.is_file():
+                raise ValueError(f"{source}: missing or external prediction image")
+    input_state = payload.get("input_state")
+    if not isinstance(input_state, Mapping):
+        raise ValueError(f"{source}: input_state must be an object")
+    try:
+        normalize_recording_input_state(input_state)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{source}: invalid input_state: {exc}") from exc
+    return int(timestamp_ms), int(timestamp_us)
+
+
+def append_jsonl_payload_transactionally(
+        handle,
+        payload: Mapping[str, Any],
+        *,
+        description: str,
+        after_flush: Callable[[], None] | None = None,
+) -> None:
+    line_start = handle.tell()
+    try:
+        handle.write(json.dumps(dict(payload), sort_keys=True, ensure_ascii=False) + "\n")
+        handle.flush()
+        if after_flush is not None:
+            after_flush()
+    except Exception as exc:
+        rollback_succeeded = False
+        try:
+            handle.seek(line_start)
+            handle.truncate()
+            handle.flush()
+            rollback_succeeded = True
+        except Exception:
+            pass
+        raise RecordingStepCommitError(
+            f"failed to commit {description}: {exc}",
+            rollback_succeeded=rollback_succeeded,
+        ) from exc
+
+
 def load_json_file(path: Path) -> dict[str, Any]:
     # 加载 JSON 文件并要求顶层为 object。
     payload = json.loads(path.read_text(encoding="utf-8"))
@@ -2118,11 +2815,11 @@ def load_json_file(path: Path) -> dict[str, Any]:
 
 
 def validate_session_payload(payload: Mapping[str, Any]) -> None:
-    # v2 顶层字段固定；未知字段属于其它协议版本，当前读取器不做兼容解释。
+    # 单一结构；不在生产加载器中维护旧版分支。
     top_level_fields = {
         "schema",
-        "version",
         "session",
+        "window_annotations",
         "task_segments",
         "training_segments",
         "frame_training_overrides",
@@ -2131,6 +2828,7 @@ def validate_session_payload(payload: Mapping[str, Any]) -> None:
         "annotation",
         "training",
         "steps_path",
+        "events_path",
     }
     unexpected_session_fields = set(payload).difference(top_level_fields)
     if unexpected_session_fields:
@@ -2138,18 +2836,26 @@ def validate_session_payload(payload: Mapping[str, Any]) -> None:
             "recording session contains unsupported fields: "
             f"{sorted(unexpected_session_fields)}"
         )
+    annotations = payload.get("window_annotations", {})
+    if not isinstance(annotations, Mapping):
+        raise ValueError("window_annotations must be an object")
+    for window_id, values in annotations.items():
+        if (not isinstance(window_id, str) or not window_id.strip() or not isinstance(values, Mapping)
+                or set(values).difference({"mode", "task", "intent"})
+                or ("mode" in values and values["mode"] not in ("include", "exclude"))
+                or any(values.get(key) is not None and not isinstance(values[key], str)
+                       for key in ("task", "intent"))):
+            raise ValueError("invalid window_annotations entry")
 
     # schema 必须匹配当前录制格式。
     if payload.get("schema") != RECORDING_SESSION_SCHEMA:
         raise ValueError("recording session schema mismatch")
 
-    # version 必须匹配当前版本。
-    if payload.get("version") != RECORDING_SESSION_VERSION:
-        raise ValueError("recording session version mismatch")
-
     # steps_path 当前固定为 steps.jsonl。
     if payload.get("steps_path") != DEFAULT_STEPS_NAME:
         raise ValueError("recording session steps_path must be steps.jsonl")
+    if payload.get("events_path") != DEFAULT_EVENTS_NAME:
+        raise ValueError("recording session events_path must be events.jsonl")
 
     # ------------------------------- Session 主体 -------------------------------
     # session 保存录制来源、时间、捕获坐标和键位协议；缺失时所有续录配置都无法解释。
@@ -2199,19 +2905,22 @@ def validate_session_payload(payload: Mapping[str, Any]) -> None:
     # ------------------------------- Recorder 与捕获配置 -------------------------------
     recorder_payload = session_payload["recorder"]
 
-    # 当前协议只允许键鼠输入边缘驱动截图，不再接受固定周期模式。
     capture_mode = recorder_payload.get("capture_mode")
-    if capture_mode != RECORDING_CAPTURE_MODE_INPUT_EVENTS:
+    expected_capture_mode = RECORDING_CAPTURE_MODE_CONTINUOUS_FRAMES
+    if capture_mode != expected_capture_mode:
         raise ValueError(
-            "recording session.recorder.capture_mode must be input_events"
+            f"recording session.recorder.capture_mode must be {expected_capture_mode}"
         )
 
-    # recorder 字段集合由 v2 固定；新增字段需要提升版本，不能被当前读取端静默忽略。
+    # recorder 字段集合固定，未知字段不能被静默忽略。
     recorder_fields = {
         "capture_mode",
         "frame_storage",
         "thumbnail_enabled",
         "thumbnail_max_side",
+        "continuous_capture",
+        "capture_segments",
+        "recording_segments",
     }
     unexpected_recorder_fields = set(recorder_payload).difference(recorder_fields)
     if unexpected_recorder_fields:
@@ -2219,6 +2928,8 @@ def validate_session_payload(payload: Mapping[str, Any]) -> None:
             "recording session.recorder contains unsupported fields: "
             f"{sorted(unexpected_recorder_fields)}"
         )
+    normalize_continuous_capture_config(recorder_payload.get("continuous_capture"), required=True)
+    _validate_recording_segments(recorder_payload)
 
     # frame_storage 固定描述无损 PNG；格式漂移会使帧路径和解码器无法保持同一协议。
     frame_storage = recorder_payload.get("frame_storage")
@@ -2270,7 +2981,7 @@ def validate_session_payload(payload: Mapping[str, Any]) -> None:
     ):
         raise ValueError("recording capture width/height must be positive integers")
 
-    # capture 字段集合由 v2 固定，region 保存最近一轮截图和坐标归一化使用的物理矩形。
+    # region 保存最近一轮截图和坐标归一化使用的物理矩形。
     capture_fields = {"source", "width", "height", "region", "coordinate_space"}
     unexpected_capture_fields = set(capture_payload).difference(capture_fields)
     if unexpected_capture_fields:
@@ -2279,6 +2990,7 @@ def validate_session_payload(payload: Mapping[str, Any]) -> None:
             f"{sorted(unexpected_capture_fields)}"
         )
     normalize_capture_region(capture_payload.get("region"))
+    _validate_capture_segments(recorder_payload, capture_payload)
 
     # coordinate_space 是当前协议的必需对象，不能依赖规范化器补齐缺失字段。
     coordinate_space = capture_payload.get("coordinate_space")
@@ -2452,6 +3164,8 @@ def validate_session_payload(payload: Mapping[str, Any]) -> None:
     annotation = payload.get("annotation", {})
     if not isinstance(annotation, Mapping):
         raise ValueError("recording annotation must be an object")
+    if "task_presets" in annotation:
+        normalize_task_presets(annotation["task_presets"])
     intent_presets = annotation.get("intent_text_presets", [])
     if (
             isinstance(intent_presets, (str, bytes))

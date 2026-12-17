@@ -12,11 +12,12 @@ import torch
 from guipilot.training.cpu_adamw import CpuAdamWConfig, CpuAdamWStateStore
 from guipilot.training.operators import require_training_operator_stack
 from guipilot.training.parameter_store import CpuMasterParameterStore
+from guipilot.config_defaults import runtime_cache_environment
 
 
 def main(argv: list[str] | None = None) -> int:
   parser = argparse.ArgumentParser(description="Verify Windows training operators with real forward/backward calls.")
-  parser.add_argument("--triton-cache-dir", type=Path, default=Path("outputs") / "triton_cache")
+  parser.add_argument("--triton-cache-dir", type=Path, default=Path(runtime_cache_environment()["TRITON_CACHE_DIR"]))
   parser.add_argument("--skip-qwen-linear-attention", action="store_true")
   parser.add_argument("--verbose-errors", action="store_true")
   args = parser.parse_args(argv)

@@ -13,13 +13,22 @@ if TYPE_CHECKING:
 
 from .constants import TRAINING_MODE_EXCLUDE
 from .desktop_widgets import softened_hex_color
+from .theme import ACCENT, INK, MUTED, SUBTLE, SURFACE, TEAL, TEXT
 from .review_metadata import resolved_training_validity
 from .review_steps import (
     action_preview_for_step,
     format_ms,
     gallery_keyframe_index_for_step,
-    target_input_state_for_step,
+    review_action_preview,
+    review_visual_state,
+    review_nearest_step,
+    review_annotation_step,
+    review_step_is_read_only,
 )
+
+
+_JADE = TEAL
+_VIOLET = ACCENT
 
 
 class ReviewGalleryMixin:
@@ -67,7 +76,8 @@ class ReviewGalleryMixin:
             # y 是进度轨中心纵坐标。
             y,
             # draw_boundaries=True 同时绘制可编辑任务边界。
-            draw_boundaries=True,
+            draw_boundaries=(self.review_state is not None
+                and not review_step_is_read_only(self.review_state, self.selected_step)),
         )
 
         # 没有时间轴时只显示任务底轨。
@@ -117,7 +127,7 @@ class ReviewGalleryMixin:
                 )
 
                 # 状态栏明确说明此次命中了任务边界。
-                self.status.set(f"已选择任务边界：帧 {step_index}")
+                self.status.set("已选择任务边界")
                 return
 
         # ------------------------------- 映射普通进度位置 -------------------------------
@@ -191,9 +201,9 @@ class ReviewGalleryMixin:
 
         # ------------------------------- 绘制画廊标题 -------------------------------
 
-        canvas.create_text(
-            # x=14 是标题距离 Canvas 左边缘的间距。
-            14,
+        title_item = canvas.create_text(
+            # 与可见进度条一起固定在视口左端。
+            int(canvas.canvasx(0)) + 14,
             # y=10 是标题距离 Canvas 上边缘的间距。
             10,
             # 从左上角向右下排版。
@@ -201,9 +211,9 @@ class ReviewGalleryMixin:
             # 固定标题。
             text="关键帧画廊",
             # 主文字色。
-            fill="#0F172A",
+            fill=_VIOLET,
             # 紧凑标题字号。
-            font=("Microsoft YaHei UI", 10),
+            font=("Microsoft YaHei UI", 10, "bold"),
         )
 
         # track_y 是任务进度轨中心线。
@@ -219,12 +229,25 @@ class ReviewGalleryMixin:
             track_left = viewport_left + 14
             track_right = max(track_left + 1, viewport_left + width - 14)
 
-            # 空状态仍绘制任务底轨，保持页面结构稳定。
-            self._draw_task_progress_track(canvas, track_left, track_right, track_y)
+            # The empty strip has no position or click targets.
+            canvas.create_line(track_left, track_y, track_right, track_y, fill="#E6E3F6")
+            center = viewport_left + width // 2
+            if width >= 290:
+                for offset, tint, edge in (
+                    (-54, "#EAF0FE", "#A7BCEC"),
+                    (0, "#DDF7F2", "#77CABC"),
+                    (54, "#F1E9FE", "#C0ABE7"),
+                ):
+                    x = center + offset
+                    self._draw_round_rect(canvas, x-22, 62, x+22, 93, 5,
+                                          fill=tint, outline=edge, tags="empty_frames")
+                    for pin_x in range(x-15, x+16, 10):
+                        canvas.create_rectangle(pin_x-2, 66, pin_x+2, 68, fill=edge, outline="")
+                        canvas.create_rectangle(pin_x-2, 87, pin_x+2, 89, fill=edge, outline="")
 
             # 未载入和已载入但无关键帧使用不同提示。
             empty_text = (
-                "载入录制后显示关键帧"
+                "载入后可在这里浏览关键帧，拖动选择标注范围"
                 if self.review_state is None
                 else "当前录制没有可显示的关键帧"
             )
@@ -234,11 +257,11 @@ class ReviewGalleryMixin:
                 # x 位于当前横向可见视口中心。
                 viewport_left + width // 2,
                 # y=98 位于标题和进度轨下方。
-                98,
+                119 if width >= 290 else 98,
                 # 根据当前审核状态选择提示。
                 text=empty_text,
                 # 弱化空状态颜色。
-                fill="#94A3B8",
+                fill=MUTED,
                 # 正文字号。
                 font=("Microsoft YaHei UI", 9),
             )
@@ -282,7 +305,7 @@ class ReviewGalleryMixin:
         content_width = max(width, 20 + len(self.gallery_keyframes) * item_stride)
 
         # 高度固定为标题、进度轨、卡片和时间标签所需空间。
-        canvas.configure(scrollregion=(0, 0, content_width, 152))
+        canvas.configure(scrollregion=(0, 0, content_width, 162))
 
         # 外部请求同步时先把选中关键帧移动到视口附近。
         if sync_to_selected:
@@ -291,6 +314,13 @@ class ReviewGalleryMixin:
         # 同步滚动后重新读取视口内容坐标。
         viewport_left = int(canvas.canvasx(0))
         viewport_right = viewport_left + width
+        canvas.coords(title_item, viewport_left + 14, 10)
+        if not cache_building and cache_done >= cache_total:
+            selection_count = len(self.gallery_selection)
+            status = f"已选 {selection_count} 帧" if selection_count else f"共 {len(self.gallery_keyframes)} 帧"
+            canvas.create_text(viewport_right - 14, 10, text=status, anchor="ne",
+                               fill=_JADE if selection_count else MUTED,
+                               font=("Microsoft YaHei UI", 9, "bold"))
 
         # 任务进度轨只覆盖当前可见区域。
         track_left = viewport_left + 14
@@ -314,7 +344,7 @@ class ReviewGalleryMixin:
 
         # ------------------------------- 绘制缩略图缓存进度 -------------------------------
 
-        if cache_total:
+        if cache_total and (cache_building or cache_done < cache_total):
             # progress_x 是已完成缩略图数量对应的轨道位置。
             progress_x = track_left + int(
                 (track_right - track_left)
@@ -351,7 +381,7 @@ class ReviewGalleryMixin:
                 # y2 与起点纵坐标相同，保持水平。
                 track_y + 12,
                 # fill 使用绿色表达已完成状态。
-                fill="#27AE60",
+                fill=TEAL,
                 # width 与完整缓存底轨一致。
                 width=3,
                 # capstyle="round" 让已完成进度端点圆润。
@@ -370,7 +400,7 @@ class ReviewGalleryMixin:
                     # 优先使用 worker 提供的具体状态。
                     text=cache_message or f"正在构建画廊 {cache_done} / {cache_total}",
                     # 次要文本色。
-                    fill="#64748B",
+                    fill=MUTED,
                     # 紧凑状态字号。
                     font=("Microsoft YaHei UI", 9),
                 )
@@ -419,13 +449,14 @@ class ReviewGalleryMixin:
             color = task.get("color") or "#CBD5E1"
 
             # 卡片底色由任务色柔化得到。
-            card_fill = softened_hex_color(str(color), 0.82)
+            card_fill = softened_hex_color(str(color), 0.89)
 
             # gallery_selection 存储关键帧下标。
             selected = index in self.gallery_selection
 
             # 选中描边使用产品主色。
-            selected_outline = "#2176D2"
+            current = step_index == self.selected_step
+            selected_outline = _JADE
 
             # 外层圆角矩形提供卡片底色和默认描边。
             self._draw_round_rect(
@@ -444,7 +475,7 @@ class ReviewGalleryMixin:
                 # 任务色柔化底色。
                 fill=card_fill,
                 # 选中时外层也使用蓝色描边。
-                outline=selected_outline if selected else card_fill,
+                outline=selected_outline if selected else _VIOLET if current else card_fill,
                 # 统一 tag 供点击命中。
                 tags=f"gallery_{index}",
             )
@@ -544,7 +575,7 @@ class ReviewGalleryMixin:
 
             # ------------------------------- 绘制训练排除状态 -------------------------------
 
-            if self.review_step_is_excluded(step_index):
+            if self.review_step_is_excluded(review_annotation_step(self.review_state, step_index)):
                 # 灰色斜纹覆盖被排除训练的卡片。
                 self._draw_training_exclusion_card_overlay(
                     # canvas 是关键帧画廊画布。
@@ -588,6 +619,14 @@ class ReviewGalleryMixin:
 
             # ts 是当前录制 Step 的毫秒时间戳。
             ts = int(step["timestamp_ms"])
+            caption = format_ms(ts)
+            if self.review_state.decision_projection is not None:
+                screen = self.review_state.screenshot_by_source[step_index]
+                if screen.role == "decision_source":
+                    kind = f"决策 {screen.decision_index + 1}"
+                else:
+                    kind = {"final_result": "结果", "observation": "观察", "semantic_boundary": "语义边界"}[screen.role]
+                caption = f"{kind} · {caption}"
 
             # 时间文本放在卡片下方。
             canvas.create_text(
@@ -598,11 +637,11 @@ class ReviewGalleryMixin:
                 # anchor="w" 让时间文字从给定位置向右展开。
                 anchor="w",
                 # text 是当前 Step 毫秒时间格式化后的显示值。
-                text=f"{format_ms(ts)}",
+                text=caption,
                 # fill 是卡片时间的次级文字颜色。
-                fill="#334155",
+                fill=_JADE if selected else _VIOLET if current else TEXT,
                 # font 使用画廊卡片紧凑字号。
-                font=("Microsoft YaHei UI", 8),
+                font=("Microsoft YaHei UI", -12, "bold" if current else "normal"),
                 # tags 把时间文字绑定到当前卡片点击目标。
                 tags=(f"gallery_{index}",),
             )
@@ -610,7 +649,7 @@ class ReviewGalleryMixin:
         # ------------------------------- 保持完整滚动范围 -------------------------------
 
         # scrollregion 始终表示全部关键帧，不受当前可见卡片数量影响。
-        canvas.configure(scrollregion=(0, 0, content_width, 152))
+        canvas.configure(scrollregion=(0, 0, content_width, 162))
 
     def _draw_training_exclusion_card_overlay(
         self: GuiRecorderDesktopApp,
@@ -676,7 +715,7 @@ class ReviewGalleryMixin:
                     # y2=y1 位于卡片顶边。
                     y1,
                     # fill 是排除斜纹的高对比颜色。
-                    fill="#111827",
+                    fill=INK,
                     # width=1 保持纹理细密。
                     width=1,
                     # tags 沿用卡片标签，便于统一清理。
@@ -816,6 +855,11 @@ class ReviewGalleryMixin:
                 self.gallery_selection.clear()
                 self.render_gallery()
             return
+        if self.review_state is not None and review_step_is_read_only(self.review_state, self.selected_step):
+            self.gallery_drag_mode = self.gallery_drag_start = None
+            self.select_step(self.gallery_keyframes[index], redraw_gallery=False, clear_gallery_selection=True)
+            self.render_gallery()
+            return
 
         # selection 模式后续拖动扩展连续卡片范围。
         self.gallery_drag_mode = "selection"
@@ -847,6 +891,9 @@ class ReviewGalleryMixin:
 
         # ------------------------------- 校验卡片选择拖动 -------------------------------
 
+        if self.review_state is not None and review_step_is_read_only(self.review_state, self.selected_step):
+            self.gallery_drag_start = self.gallery_drag_mode = None
+            return
         if self.gallery_drag_start is None:
             return
 
@@ -873,6 +920,9 @@ class ReviewGalleryMixin:
         # 释放后清空拖动起点和模式，下一次按下重新判定交互类型。
         self.gallery_drag_start = None
         self.gallery_drag_mode = None
+        refresh = getattr(self, "_refresh_review_edit_controls", None)
+        if callable(refresh):
+            refresh()
 
     def _toggle_gallery_selection(self: GuiRecorderDesktopApp, index: int) -> None:
         # 单击卡片对其选择状态做集合异或，不影响其它已选卡片。
@@ -975,27 +1025,24 @@ class ReviewGalleryMixin:
 
         # 未载入时间轴时清空全部检查器控件，并使下次有效状态强制重绘键盘。
         if self.review_state is None or not self.review_state.steps:
-            # 清空键盘 Canvas 和渲染签名。
-            self.keyboard_canvas.delete("all")
-            self.keyboard_render_signature = None
-
-            # mouse_canvas 在审核页完整构造后才存在。
-            if hasattr(self, "mouse_canvas"):
-                self.mouse_canvas.delete("all")
+            # 空态也展示键位布局，当前未选中任何动作。
+            self.render_keyboard(set())
+            self.render_mouse(set())
+            self.mouse_label.configure(text="鼠标位置：—", foreground=_JADE, background="#ECF9F7")
+            self.effective_training_label.configure(text="未选择画面", background=SUBTLE, foreground=MUTED)
+            self.effective_intent_label.configure(text="未选择画面", background=SUBTLE, foreground=MUTED)
 
             # 动作文本短暂解锁后清空，再恢复只读状态。
             self.action_text.configure(state="normal")
             self.action_text.delete("1.0", "end")
+            self.action_text.insert("1.0", "选中关键帧后显示对应的键鼠操作。")
             self.action_text.configure(state="disabled")
             return
 
         # ------------------------------- 解析当前目标输入状态 -------------------------------
 
         # visual_state 是当前 step 对应 target 时刻的完整键鼠保持态和光标坐标。
-        visual_state = target_input_state_for_step(
-            self.review_state.steps,
-            self.selected_step,
-        )
+        visual_state = review_visual_state(self.review_state, self.selected_step)
 
         # keys_down 转为 set，供键帽 O(1) 判断激活状态。
         keys_down = set(visual_state.get("keys_down", ()))
@@ -1041,17 +1088,20 @@ class ReviewGalleryMixin:
         # 鼠标位置标签同时用红色提示越界状态。
         self.mouse_label.configure(
             text=f"鼠标位置：{cursor_x}, {cursor_y} / {reference_width} × {reference_height}",
-            foreground="#DC2626" if outside else "#64748B",
+            foreground="#B23C31" if outside else _JADE,
+            background="#FFF0EC" if outside else "#ECF9F7",
         )
 
         # ------------------------------- 构造动作预览 -------------------------------
 
         # events 使用当前训练动作空间解释 selected_step 到下一 step 的动作。
-        events = action_preview_for_step(
+        events = (review_action_preview(self.review_state, self.selected_step)
+            if self.review_state.decision_projection is not None else action_preview_for_step(
             self.review_state.steps,
             self.selected_step,
             action_space=self.training_action_space.get(),
-        )
+            input_events=self.review_state.input_events,
+        ))
 
         # Text 平时保持只读，只在重绘期间短暂解锁并一次替换完整预览。
         self.action_text.configure(state="normal")
@@ -1069,6 +1119,7 @@ class ReviewGalleryMixin:
 
         # 写入完整预览并恢复只读状态。
         self.action_text.insert("1.0", action_preview)
+        self.action_text.yview_moveto(0)
         self.action_text.configure(state="disabled")
 
         # ------------------------------- 展示训练有效性 -------------------------------
@@ -1076,7 +1127,7 @@ class ReviewGalleryMixin:
         # training 已应用单帧覆盖、后写区间和默认值优先级。
         training = resolved_training_validity(
             self.review_state.session,
-            self.selected_step,
+            review_annotation_step(self.review_state, self.selected_step),
         )
 
         # 界面将协议值转换为用户可读状态。
@@ -1085,15 +1136,28 @@ class ReviewGalleryMixin:
         )
 
         # label 同时显示状态来源，例如“单帧覆盖”或“区间覆盖”。
+        role = (self.review_state.screenshot_by_source[self.selected_step].role
+                if self.review_state.decision_projection is not None else "decision_source")
+        if self.review_state.decision_projection is not None:
+            decision = self.review_state.decision_by_source.get(self.selected_step)
+            if decision is not None and getattr(decision, "result_step", None) is None:
+                training_status += " · 本段无结束图"
+        excluded = training["mode"] == TRAINING_MODE_EXCLUDE
         self.effective_training_label.configure(
-            text=f"{training['label']}：{training_status}"
+            text=("结果画面：只读，不作为动作样本" if role == "final_result" else
+                  "观察画面：只读，不作为动作样本" if role == "observation" else
+                  "任务／意图边界（非动作）" if role == "semantic_boundary" else
+                  f"{training['label']}：{training_status}"),
+            foreground=MUTED if role != "decision_source" else "#AA392E" if excluded else TEAL,
+            background=SUBTLE if role != "decision_source" else "#FDEFEF" if excluded else "#EAF6F3",
         )
 
         # ------------------------------- 展示有效意图 -------------------------------
 
         # text/source 区分文字覆盖、显式置空和未标注。
         text, source = self.effective_intent_for_step(self.selected_step)
-        self.effective_intent_label.configure(text=f"{source}：{text or '-'}")
+        self.effective_intent_label.configure(text=f"{source}：{text or '—'}",
+            foreground=_VIOLET if text else MUTED, background="#F2EEFC" if text else SUBTLE)
 
     def _inspector_visual_scale(self: GuiRecorderDesktopApp, width: int) -> float:
         # 只缩放键鼠几何尺寸，文字字号保持固定；窄检查器也能完整容纳最右侧按键。
@@ -1119,7 +1183,7 @@ class ReviewGalleryMixin:
         # target_height 让 Canvas 高度与缩放后的鼠标轮廓一致。
         target_height = int(68 * scale)
 
-        if int(canvas.cget("height")) != target_height:
+        if canvas.winfo_pixels(canvas.cget("height")) != target_height:
             canvas.configure(height=target_height)
 
         # ------------------------------- 计算鼠标区域几何 -------------------------------
@@ -1141,7 +1205,7 @@ class ReviewGalleryMixin:
         radius = max(6, int(7 * scale))
 
         # font_size 保持固定，避免窄面板中文字跳变。
-        font_size = 7
+        font_size = -max(10, int(10 * scale))
 
         # top_h 是左键、中键和右键区域高度。
         top_h = int(24 * scale)
@@ -1166,10 +1230,11 @@ class ReviewGalleryMixin:
             # 每个鼠标区域同时绘制状态色、文字和可点击 tag。
             is_active = active(button)
 
-            # 按住状态使用红底白字，释放状态使用浅底深字。
-            fill = "#EF4B5A" if is_active else "#F8FAFC"
-            outline = "#EF4B5A" if is_active else "#C8D2E2"
-            text_fill = "#FFFFFF" if is_active else "#334155"
+            side = button in {"MOUSE_X1", "MOUSE_X2"}
+            ink = _VIOLET if side else _JADE
+            fill = ink if is_active else "#F1EEFD" if side else "#E3F6F3"
+            outline = ink if is_active else "#D4CCF0" if side else "#AADBD3"
+            text_fill = SURFACE if is_active else ink
 
             # coords 是当前按钮区域边界。
             x1, y1, x2, y2 = coords
@@ -1290,7 +1355,7 @@ class ReviewGalleryMixin:
             # background 是错误提示深红底色。
             background="#991B1B",
             # foreground 是高对比白色文字。
-            foreground="#FFFFFF",
+            foreground=SURFACE,
             # justify="left" 让多行提示内部左对齐。
             justify="left",
             # wraplength 限制长提示的最大排版宽度。
@@ -1353,27 +1418,27 @@ class ReviewGalleryMixin:
         # scale 只调整键帽几何。
         scale = self._inspector_visual_scale(canvas_width)
 
-        # key_w/key_h 是单单位键帽尺寸。
-        key_w = max(13, int(16 * scale))
-        key_h = max(12, int(13 * scale))
-
         # gap 是相邻键帽间距。
         gap = max(2, int(3 * scale))
+        # The longest row plus the independent ↑ key needs just over 16 units.
+        # Centre the capped keyboard when the inspector is dragged wider.
+        pitch = max(13, min(int(19 * scale), int((canvas_width-6) / 16.35)))
+        key_w = pitch - gap
+        key_h = max(14, int(16 * scale))
 
         # radius 是键帽圆角。
         radius = max(4, int(4 * scale))
 
-        # 字号固定，避免窗口缩放造成文字跳变。
-        font_size = 6
+        # Keycap labels use pixel sizes so high DPI cannot push them over the sides.
+        font_size = -max(9, int(10 * scale))
 
         # x0/y 是键盘首行起点。
-        x0 = max(4, int(4 * scale))
+        x0 = max(3, (canvas_width - int(16.35 * pitch)) // 2)
         y = max(4, int(4 * scale))
 
-        # target_height 覆盖五行键帽和行间距。
-        target_height = int(116 * scale)
+        target_height = 2*y + 6*key_h + 5*gap + int(2*scale)
 
-        if int(canvas.cget("height")) != target_height:
+        if canvas.winfo_pixels(canvas.cget("height")) != target_height:
             canvas.configure(height=target_height)
 
         def key_width(width_units: float) -> int:
@@ -1388,10 +1453,18 @@ class ReviewGalleryMixin:
             # 使用最终像素宽度绘制单个键帽，并为可编辑规范键绑定点击事件。
             is_active = key in keys_down
 
-            # 按住状态使用红底白字，释放状态使用浅底深字。
-            fill = "#EF4B5A" if is_active else "#F8FAFC"
-            outline = "#EF4B5A" if is_active else "#C8D2E2"
-            text_fill = "#FFFFFF" if is_active else "#1F2937"
+            # Tint rows by function, reserving solid colour for keys actually held.
+            function = label.startswith("F") and label[1:].isdigit()
+            special = len(label) > 1 or label in {"←", "↑", "↓", "→"}
+            base, rim, ink = (
+                ("#FFECE7", "#F5C5B8", "#AA4331") if label == "Esc" else
+                ("#F1EDFC", "#DCD4F4", _VIOLET) if function else
+                ("#E5F7F3", "#B4E2DA", _JADE) if special else
+                ("#F4F7FE", "#D4DFF0", TEXT)
+            )
+            fill = _JADE if is_active else base
+            outline = _JADE if is_active else rim
+            text_fill = SURFACE if is_active else ink
 
             # 空 key 只作为视觉占位，不注册编辑 tag。
             tags = ("key", f"target_key_{key}") if key else ("key",)
@@ -1426,7 +1499,7 @@ class ReviewGalleryMixin:
                 # y 位于当前键帽垂直中心。
                 y_pos + key_h // 2,
                 # text 是当前键帽显示名称。
-                text=label,
+                text="⌫" if label == "Backspace" else label,
                 # fill 根据按键按下状态选择文字颜色。
                 fill=text_fill,
                 # font 随键盘示意图缩放比例选择字号。
@@ -1678,7 +1751,7 @@ class ReviewGalleryMixin:
         # 方向键块尽量靠右，但不能覆盖 Ctrl/Alt 后的最小空格键宽度。
         arrow_x = max(
             x + key_width(3.0) + gap,
-            canvas_width - arrow_block_w - int(5 * scale),
+            canvas_width - arrow_block_w - x0,
         )
 
         # Space 填充控制键与方向键之间的可用区域。
@@ -1756,7 +1829,7 @@ class ReviewGalleryMixin:
         previous_step = self.selected_step
 
         # 目标下标裁剪到真实时间轴范围。
-        self.selected_step = max(0, min(int(index), len(self.review_state.steps) - 1))
+        self.selected_step = review_nearest_step(self.review_state, int(index))
 
         # ------------------------------- 更新画廊选择与视口 -------------------------------
 

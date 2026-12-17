@@ -1,5 +1,6 @@
 from dataclasses import replace
 
+import pytest
 import torch
 
 from guipilot.models.openpilot_like_vision import (
@@ -47,6 +48,13 @@ def test_non_overlapping_patch_conv2d_matches_stride_conv2d():
   torch.testing.assert_close(optimized.bias.grad, reference.bias.grad)
 
 
+def test_default_history_encoder_is_single_image_six_channel_and_rejects_old_pairs():
+  assert OpenpilotLikeVisionConfig().input_channels == 6
+  encoder = OpenpilotLikeVisionEncoder(_small_vision_config())
+  with pytest.raises(ValueError, match="Expected 6 channels, got 12"):
+    encoder(torch.zeros((1,1,12,32,64),dtype=torch.uint8))
+
+
 def test_training_clip_chunked_forward_matches_full_batch_and_keeps_gradients():
   torch.manual_seed(0)
   chunked = OpenpilotLikeVisionEncoder(replace(_small_vision_config(), training_clip_chunk_size=1))
@@ -55,7 +63,7 @@ def test_training_clip_chunked_forward_matches_full_batch_and_keeps_gradients():
   chunked.train()
   full.train()
 
-  history = torch.randint(0, 256, (2, 2, 12, 32, 64), dtype=torch.uint8)
+  history = torch.randint(0, 256, (2, 2, 6, 32, 64), dtype=torch.uint8)
   chunked_output = chunked(history)
   full_output = full(history)
 

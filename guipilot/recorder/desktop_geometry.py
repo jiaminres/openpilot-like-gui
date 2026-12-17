@@ -590,12 +590,22 @@ def desktop_monitor_rectangles(root: Any) -> tuple[tuple[int, int, int, int], ..
     return fallback
 
 
-def visible_window_snap_rectangles(
+def _accepts_window_input(style: int, extended: int) -> bool:
+    # Skip disabled owners, non-activating HUDs and click-through layers,
+    # including overlays exactly the same size as the game.
+    disabled, no_activate = 0x08000000, 0x08000000
+    layered, transparent = 0x00080000, 0x20
+    return not (style & disabled or extended & no_activate
+                or (extended & layered and extended & transparent))
+
+
+def visible_capture_windows(
     desktop_bounds: tuple[int, int, int, int],
     *,
     excluded_process_id: int | None = None,
-) -> tuple[tuple[int, int, int, int], ...]:
-    """枚举可见顶层窗口的真实边框，供桌面取框吸附和整窗选择。"""
+    input_targets_only: bool = True,
+) -> tuple[tuple[int, int, tuple[int, int, int, int]], ...]:
+    """Return (HWND, PID, physical bounds) in enumeration order; never activate a window."""
 
     # ------------------------------- 平台快速路径 -------------------------------
 
@@ -617,7 +627,7 @@ def visible_window_snap_rectangles(
     }
 
     # rectangles 收集通过可见性、进程和尺寸检查的窗口边界。
-    rectangles: list[tuple[int, int, int, int]] = []
+    windows: list[tuple[int, int, tuple[int, int, int, int]]] = []
 
     # ------------------------------- 配置窗口枚举 API -------------------------------
 
@@ -631,6 +641,9 @@ def visible_window_snap_rectangles(
         # ctypes DLL 导出函数均在运行时解析；局部函数引用同时消除 IDE 的动态成员误报。
         is_window_visible = getattr(user32, "IsWindowVisible")
         is_iconic = getattr(user32, "IsIconic")
+        get_window_style = user32.GetWindowLongW
+        get_window_style.argtypes = (ctypes.wintypes.HWND, ctypes.c_int)
+        get_window_style.restype = ctypes.wintypes.LONG
         get_window_rect = getattr(user32, "GetWindowRect")
         get_window_thread_process_id = getattr(user32, "GetWindowThreadProcessId")
         get_class_name = getattr(user32, "GetClassNameW")
@@ -695,6 +708,9 @@ def visible_window_snap_rectangles(
 
             # 隐藏或最小化窗口不应参与点击整窗选择和吸附。
             if not is_window_visible(window_handle) or is_iconic(window_handle):
+                return True
+            if input_targets_only and not _accepts_window_input(
+                    get_window_style(window_handle, -16), get_window_style(window_handle, -20)):
                 return True
 
             # 无标题顶层通常是输入法、浏览器浮层或系统辅助窗口，不应抢占整窗选择和吸附。
@@ -785,7 +801,7 @@ def visible_window_snap_rectangles(
 
             # 过滤工具提示等过小窗口，保留可实际录制的区域。
             if right - left >= 120 and bottom - top >= 80:
-                rectangles.append((left, top, right, bottom))
+                windows.append((int(window_handle), int(process_id.value), (left, top, right, bottom)))
 
             # 返回 True 继续枚举下一个顶层窗口。
             return True
@@ -799,18 +815,29 @@ def visible_window_snap_rectangles(
         enum_windows.argtypes = (callback_type, ctypes.wintypes.LPARAM)
         enum_windows.restype = ctypes.wintypes.BOOL
 
-        # payload=0；所有结果都写入闭包中的 rectangles。
-        enum_windows(callback, 0)
+        if not enum_windows(callback, 0):
+            return ()
     except (AttributeError, OSError, TypeError, ValueError):
         # API 缺失或枚举失败时关闭窗口吸附，不影响手动取框。
         return ()
 
-    # ------------------------------- 稳定排序并返回 -------------------------------
+    return tuple(windows)
+
+
+def visible_window_snap_rectangles(
+    desktop_bounds: tuple[int, int, int, int],
+    *,
+    excluded_process_id: int | None = None,
+) -> tuple[tuple[int, int, int, int], ...]:
+    """For region snapping only: order small rectangles first."""
+    windows = visible_capture_windows(desktop_bounds, excluded_process_id=excluded_process_id,
+                                      input_targets_only=False)
+    rectangles = {rect for _, _, rect in windows}
 
     # 小窗口优先，单击重叠窗口时会选择最贴近用户看到内容的前景区域。
     return tuple(
         sorted(
-            set(rectangles),
+            rectangles,
             key=lambda rectangle: (
                 (rectangle[2] - rectangle[0]) * (rectangle[3] - rectangle[1]),
                 rectangle,

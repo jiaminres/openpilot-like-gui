@@ -227,7 +227,7 @@ class GuiActionBatchCycler:
             if len(sample.visual_memory_paths) != sample.prompt.visual_memory_count:
                 raise ValueError("sample visual_memory_paths length must match prompt visual memory count")
 
-            # 单个 clip 形状是 [12, H, W]，M 个 clip 堆成 [M, 12, H, W]。
+            # Each clip is one source image [6, H, W].
             clips = [_load_recorded_clip(self.root / path) for path in sample.visual_memory_paths]
             clips_by_sample.append(np.stack(clips, axis=0))
             frame_indices.append(sample.prompt.frame_indices)
@@ -237,7 +237,7 @@ class GuiActionBatchCycler:
         if len(shapes) != 1:
             raise ValueError(f"selected GUI action samples must have matching visual clip shapes, got {sorted(shapes)}")
 
-        # 输出 history_clips=[B, M, 12, H, W] 和 frame_indices=[B, M]。
+        # history_clips=[B, M, 6, H, W], frame_indices=[B, M].
         return (
             torch.from_numpy(np.stack(clips_by_sample, axis=0)),
             torch.tensor(frame_indices, dtype=torch.long),
@@ -326,16 +326,15 @@ def _validate_gui_action_token_ids(token_ids: Sequence[int], *, field_name: str)
 
 
 def _load_recorded_clip(path: Path) -> np.ndarray:
-    # 历史视觉压缩输入保存为 npy，形状固定为 [12, H, W]。
+    # Single action-source YUV420 image, [6, H, W]. Old pairs are not migrated here.
     clip = np.load(path)
 
     # clip 必须是 C x H x W。
     if clip.ndim != 3:
         raise ValueError(f"{path}: expected clip shape C x H x W, got {clip.shape}")
 
-    # 12 通道通常表示多个历史帧/差分通道拼接后的 openpilot_like 输入。
-    if clip.shape[0] != 12:
-        raise ValueError(f"{path}: expected 12 channels, got {clip.shape[0]}")
+    if clip.shape[0] != 6:
+        raise ValueError(f"{path}: expected 6 single-source channels, got {clip.shape[0]}")
 
     # uint8 保持磁盘体积小，模型 forward 中再转换 dtype/归一化。
     if clip.dtype != np.uint8:

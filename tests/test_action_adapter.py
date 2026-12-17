@@ -1,4 +1,6 @@
 ﻿from guipilot.actions import GuiActionTokenController
+import pytest
+
 from guipilot.controls.safety import SafetyLimits
 from guipilot.executor import DryRunKeyboardMouseExecutor
 from guipilot.models.gui_tokens import gui_token_id
@@ -102,3 +104,10 @@ def test_action_token_absolute_pointer_uses_normalized_coordinates():
 
   assert control.abs_x_norm == 1.0
   assert control.abs_y_norm == 0.0
+
+
+def test_action_controller_rejects_inverted_or_negative_safety_limits():
+  with pytest.raises(ValueError, match="max_mouse_delta cannot be negative"):
+    GuiActionTokenController(limits=SafetyLimits(max_mouse_delta=-1))
+  with pytest.raises(ValueError, match="max_duration_ms"):
+    GuiActionTokenController(limits=SafetyLimits(min_duration_ms=100, max_duration_ms=10))

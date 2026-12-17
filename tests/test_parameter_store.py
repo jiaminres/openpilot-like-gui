@@ -1,5 +1,6 @@
 import torch
 from torch import nn
+import pytest
 
 from guipilot.training import CpuMasterParameterStore
 
@@ -285,3 +286,56 @@ def test_cpu_master_parameter_store_subset_shares_parent_bucket_view():
 
   assert torch.equal(store.tensor(name), torch.full((2, 2), 12.0))
   assert subset.bucket_storage(subset.bucket_indices_for_layers([2])[0]).data_ptr() == store.bucket_storage(store.bucket_indices_for_layers([2])[0]).data_ptr()
+
+
+def test_layer_bucket_option_is_explicit_and_does_not_pack_other_stores_by_default():
+  model = FakeWrappedQwen()
+  names = [name for name, _value in model.named_parameters() if '.layers.' in name]
+  generic = CpuMasterParameterStore.from_model(model, names=names, dtype=torch.float32)
+  layered = CpuMasterParameterStore.from_model(model, names=names, dtype=torch.float32, bucket_by_layer=True)
+  assert generic.bucket_count == 1
+  assert layered.bucket_count == 3
+  assert [bucket.layer_indices for bucket in layered.bucket_layout.buckets] == [(0,), (1,), (2,)]
+  for name in names:
+    assert torch.equal(layered.tensor(name), generic.tensor(name))
+  assert len({storage.data_ptr() for storage in layered.bucket_storages}) == 3
+
+
+def test_layer_bucket_option_rejects_non_backbone_selection():
+  with pytest.raises(ValueError, match='requires only backbone layer parameters'):
+    CpuMasterParameterStore.from_model(FakeWrappedQwen(), bucket_by_layer=True)
+
+
+def test_layer_streaming_loader_ignores_byte_target_and_preserves_tensor_views():
+  from guipilot.training.parameter_store import ParameterSpec
+  names = ('model.language_model.layers.0.a.weight', 'model.language_model.layers.0.b.weight',
+           'model.language_model.layers.1.a.weight')
+  values = {name: torch.full((4,), index + 1, dtype=torch.float32) for index, name in enumerate(names)}
+  specs = {name: ParameterSpec(name, (4,), torch.float32, 4, 0 if index < 2 else 1, False)
+           for index, name in enumerate(names)}
+  store = CpuMasterParameterStore.from_specs_and_tensor_loader(
+    specs, values.__getitem__, bucket_max_bytes=1, bucket_by_layer=True,
+  )
+  assert [bucket.total_bytes for bucket in store.bucket_layout.buckets] == [32, 16]
+  for name in names:
+    assert torch.equal(store.tensor(name), values[name])
+    spec = store.bucket_layout.specs_by_name[name]
+    assert store.tensor(name).data_ptr() == store.bucket_storage(spec.bucket_index).data_ptr() + spec.offset_bytes
+
+
+def test_layer_packing_groups_interleaved_specs_in_layer_order_and_aligns_dtypes():
+  from guipilot.training.parameter_store import ParameterSpec
+  tensors = {
+    'later': torch.tensor([5], dtype=torch.bfloat16),
+    'bytes': torch.tensor([1, 2, 3], dtype=torch.uint8),
+    'floats': torch.tensor([2.0, 3.0], dtype=torch.float32),
+  }
+  specs = {name: ParameterSpec(name, tuple(value.shape), value.dtype, value.numel(),
+                              1 if name == 'later' else 0, False)
+           for name, value in tensors.items()}
+  store = CpuMasterParameterStore(tensors, specs, bucket_by_layer=True, bucket_max_bytes=1)
+  assert [bucket.names for bucket in store.bucket_layout.buckets] == [('bytes', 'floats'), ('later',)]
+  assert store.bucket_layout.specs_by_name['floats'].offset_bytes == 4
+  assert store.bucket_layout.buckets[0].total_bytes == 12
+  for name, value in tensors.items():
+    assert torch.equal(store.tensor(name), value)

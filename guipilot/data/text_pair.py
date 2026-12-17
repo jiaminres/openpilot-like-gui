@@ -134,6 +134,12 @@ class GuiTextPairBatch:
 
     # continuous_segment_ids 是每行所属 compact/session 段；cache 只能在相同 segment 内复用。
     continuous_segment_ids: tuple[int, ...] = ()
+    # Optional target weights aligned with labels. None is ordinary uniform CE;
+    # ignored/context/padding positions must be zero when weights are supplied.
+    loss_weights: torch.Tensor | None = None
+    # Explicit history-anchor ownership; a literal reserved ID in ordinary
+    # prose is not a history image. Native current-image pads are independent.
+    history_memory_mask: torch.BoolTensor | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -345,12 +351,16 @@ def build_continuous_suffix_batch(batch: GuiTextPairBatch) -> GuiTextPairBatch:
 
     # suffix_labels 收集每行 suffix labels，切片前形状 [suffix_Ti]。
     suffix_labels: list[torch.Tensor] = []
+    suffix_weights: list[torch.Tensor] = []
+    if batch.loss_weights is not None and batch.loss_weights.shape != batch.labels.shape:
+        raise ValueError("loss_weights must align with labels")
 
     # suffix_attention 收集每行 suffix attention_mask，切片前形状 [suffix_Ti]。
     suffix_attention: list[torch.Tensor] = []
 
     # suffix_mm 收集每行 suffix mm_token_type_ids，切片前形状 [suffix_Ti]。
     suffix_mm: list[torch.Tensor] = []
+    suffix_history_masks: list[torch.Tensor] = []
 
     # context_lengths 记录 suffix 内上下文长度。
     context_lengths: list[int] = []
@@ -430,6 +440,9 @@ def build_continuous_suffix_batch(batch: GuiTextPairBatch) -> GuiTextPairBatch:
                 batch.labels.new_tensor(IGNORE_INDEX),
             )
         )
+        if batch.loss_weights is not None:
+            suffix_weights.append(_right_pad_tensor(
+                batch.loss_weights[batch_index, start:end], pad_count, batch.loss_weights.new_tensor(0)))
 
         # attention_mask 同样切成 [suffix_len]，padding 位置使用 0。
         suffix_attention.append(
@@ -450,6 +463,11 @@ def build_continuous_suffix_batch(batch: GuiTextPairBatch) -> GuiTextPairBatch:
                     batch.mm_token_type_ids.new_tensor(0),
                 )
             )
+        if batch.history_memory_mask is not None:
+            if batch.history_memory_mask.shape!=batch.input_ids.shape or batch.history_memory_mask.dtype!=torch.bool:
+                raise ValueError("history_memory_mask must be boolean and align with input IDs")
+            suffix_history_masks.append(_right_pad_tensor(batch.history_memory_mask[batch_index,start:end],
+                pad_count,batch.history_memory_mask.new_tensor(False)))
 
         # 记录该行 suffix 内上下文长度。
         context_lengths.append(current_context_suffix_len)
@@ -502,6 +520,7 @@ def build_continuous_suffix_batch(batch: GuiTextPairBatch) -> GuiTextPairBatch:
 
         # labels 与 input_ids 使用相同切片；上下文和 Padding 位置仍为 IGNORE_INDEX。
         labels=suffix_label_ids,
+        loss_weights=None if batch.loss_weights is None else torch.stack(suffix_weights, dim=0).contiguous(),
 
         # attention_mask 中真实 Suffix Token 为 1，右侧 Padding 为 0。
         attention_mask=suffix_attention_mask,
@@ -530,6 +549,8 @@ def build_continuous_suffix_batch(batch: GuiTextPairBatch) -> GuiTextPairBatch:
         image_grid_thw=batch.image_grid_thw,
         video_grid_thw=batch.video_grid_thw,
         mm_token_type_ids=suffix_mm_token_type_ids,
+        history_memory_mask=(torch.stack(suffix_history_masks,dim=0).contiguous()
+                             if suffix_history_masks else None),
 
         # ------------------------------- 连续 Cache Token 坐标 -------------------------------
         # 以下长度仍使用完整样本坐标系，供 Continuous Cache 关联已 Replay 的共享 Prefix。
@@ -559,6 +580,8 @@ def build_continuous_suffix_batch(batch: GuiTextPairBatch) -> GuiTextPairBatch:
 
 
 def build_continuous_prefix_replay_batch(batch: GuiTextPairBatch) -> GuiTextPairBatch:
+    if batch.loss_weights is not None and batch.loss_weights.shape != batch.labels.shape:
+        raise ValueError("loss_weights must align with labels")
     # ------------------------------- 校验共享 Token Prefix 元数据 -------------------------------
     # continuous_prefix_lengths 必须存在。
     if not batch.continuous_prefix_lengths:
@@ -603,7 +626,7 @@ def build_continuous_prefix_replay_batch(batch: GuiTextPairBatch) -> GuiTextPair
         # prefix_mm_token_type_ids 形状为 [1, prefix_len]。
         prefix_mm_token_type_ids = cast(
             torch.IntTensor,
-            batch.mm_token_type_ids[:1, :prefix_len].contiguous(),
+            batch.mm_token_type_ids[:1, :prefix_len].clone(memory_format=torch.contiguous_format),
         )
 
         # prefix replay 不能包含当前 Qwen native image token。
@@ -643,8 +666,9 @@ def build_continuous_prefix_replay_batch(batch: GuiTextPairBatch) -> GuiTextPair
         first_row_only=True,
     )
 
-    # 张量切片在 torch 类型桩中返回通用 Tensor；cast 只收紧静态类型，不复制底层 Storage。
-    replay_input_ids = cast(torch.LongTensor, batch.input_ids[:1, :prefix_len].contiguous())
+    # Replay tensors own their exact storage rather than retaining a whole
+    # multi-row batch through otherwise-contiguous first-row views.
+    replay_input_ids = cast(torch.LongTensor, batch.input_ids[:1, :prefix_len].clone(memory_format=torch.contiguous_format))
 
     # full_like 保持源 labels 的 long dtype；cast 消除构造 GuiTextPairBatch 时的通用 Tensor 类型警告。
     replay_labels = cast(
@@ -655,7 +679,7 @@ def build_continuous_prefix_replay_batch(batch: GuiTextPairBatch) -> GuiTextPair
     # attention_mask 切片保持 long dtype 和连续内存布局，cast 同样不产生运行时转换。
     replay_attention_mask = cast(
         torch.LongTensor,
-        batch.attention_mask[:1, :prefix_len].contiguous(),
+        batch.attention_mask[:1, :prefix_len].clone(memory_format=torch.contiguous_format),
     )
 
     # ------------------------------- 构造单行 Prefix Replay Batch -------------------------------
@@ -667,6 +691,7 @@ def build_continuous_prefix_replay_batch(batch: GuiTextPairBatch) -> GuiTextPair
 
         # Detached Replay 不参与 Loss，全部 Label 使用 IGNORE_INDEX。
         labels=replay_labels,
+        loss_weights=None if batch.loss_weights is None else torch.zeros_like(batch.loss_weights[:1, :prefix_len]),
 
         # attention_mask 与共享 Prefix 使用相同的单行切片。
         attention_mask=replay_attention_mask,
@@ -679,8 +704,12 @@ def build_continuous_prefix_replay_batch(batch: GuiTextPairBatch) -> GuiTextPair
 
         # ------------------------------- Openpilot 历史视觉输入 -------------------------------
         # prefix_history 已裁成第 0 行共享历史，其 Clip 与帧序号保持同一 Slot 区间。
-        history_clips=prefix_history[0],
-        frame_indices=prefix_history[1],
+        # Replay inputs outlive the current B2 batch in the reverse-VJP
+        # transition table. contiguous() alone would retain that larger storage.
+        history_clips=(None if prefix_history[0] is None else
+                       prefix_history[0].clone(memory_format=torch.contiguous_format)),
+        frame_indices=(None if prefix_history[1] is None else
+                       cast(torch.LongTensor, prefix_history[1].clone(memory_format=torch.contiguous_format))),
 
         # ------------------------------- 禁用当前 Qwen 原生视觉输入 -------------------------------
         # 当前原生图像属于训练 Suffix，不能进入无梯度的 Prefix Replay。
@@ -691,6 +720,8 @@ def build_continuous_prefix_replay_batch(batch: GuiTextPairBatch) -> GuiTextPair
 
         # Prefix 内若存在其他多模态类型标记，则保留其单行切片；原生图像类型已在前面拒绝。
         mm_token_type_ids=prefix_mm_token_type_ids,
+        history_memory_mask=(None if batch.history_memory_mask is None else
+            batch.history_memory_mask[:1,:prefix_len].clone(memory_format=torch.contiguous_format)),
 
         # ------------------------------- 重建 Replay Continuous 坐标 -------------------------------
         # 新 Batch 从本地 Token 0 开始执行，因此不再有已提交 Prefix。

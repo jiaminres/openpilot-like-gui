@@ -9,6 +9,7 @@ import torch
 from torch import nn
 
 from guipilot.models.qwen_gui_vla import DEFAULT_QWEN36_LOCAL_PATH
+from guipilot.training.layers import is_lora_parameter_name
 from guipilot.training.async_pipeline import CudaReadyEvent, LayerParameterTransferPool, LayerParameterTransferResult, \
     ReadyEvent
 from guipilot.training.parameter_store import CpuMasterParameterStore
@@ -365,15 +366,34 @@ def build_qwen_parameter_bucket_resident_manager(
 
     # ------------------------------- 校验完整主干覆盖 -------------------------------
 
-    # manifest_plan 描述全部 decoder layer 应有的 Tensor；生产 Runtime 不再逐 Segment 重复核验。
-    manifest_plan = model_manifest.load_plan_for_layers(range(resolved_schedule.num_layers))
-
-    # 完整 Store 必须一次覆盖全部主干 Tensor，否则永久 Hook 与全局 Bucket 链会发生错位。
-    if len(backbone_store.names) != manifest_plan.tensor_count:
+    # A saved training artifact contains layer-local resident LoRA tensors as
+    # well as the frozen base. Match the frozen loader's predicate here only;
+    # the generic manifest load plan must retain its all-layer-tensors meaning.
+    frozen_entries = {
+        entry.mapped_model_parameter_name(): entry
+        for entry in model_manifest.entries_for_layers(range(resolved_schedule.num_layers))
+        if not is_lora_parameter_name(entry.name)
+    }
+    expected_names = set(frozen_entries)
+    actual_names = set(backbone_store.names)
+    # Exact names, not just counts: excluding resident adapters must not hide
+    # a missing base tensor or an equally sized but incorrect store entry.
+    if actual_names != expected_names:
         raise ValueError(
             "Backbone store does not fully cover the configured decoder layers: "
-            f"store_tensors={len(backbone_store.names)} plan_tensors={manifest_plan.tensor_count}"
+            f"store_tensors={len(actual_names)} frozen_plan_tensors={len(expected_names)} "
+            f"missing={sorted(expected_names - actual_names)} "
+            f"unexpected={sorted(actual_names - expected_names)}"
         )
+    invalid_shapes = {
+        name: {"store": tuple(backbone_store.spec(name).shape), "manifest": entry.shape}
+        for name, entry in frozen_entries.items()
+        if (tuple(backbone_store.spec(name).shape) != entry.shape
+            or backbone_store.spec(name).numel != entry.numel
+            or backbone_store.spec(name).layer_index != entry.layer_index)
+    }
+    if invalid_shapes:
+        raise ValueError(f"Backbone store metadata does not match frozen manifest: {invalid_shapes}")
 
     # 构造 runtime 生命周期内唯一的 lazy bucket manager。
     return ParameterBucketResidentManager(
@@ -401,10 +421,13 @@ def _qwen_store_factory(
     def factory(window: LayerWindow) -> tuple[CpuMasterParameterStore, LayerWindowLoadPlan | None]:
         # window_load_plan 描述该 window 对应的 tensor 数量、参数量和原始 shard 文件。
         window_load_plan = manifest.load_plan_for_layers(window.layer_indices)
-        # 单窗口推理从 safetensors 加载当前窗口 CPU master。
+        # LoRA belongs to the already resident adapter store. Reloading and
+        # evicting those views with the base would break its ownership.
+        frozen = tuple(entry.name for entry in manifest.entries_for_layers(window.layer_indices)
+                       if not is_lora_parameter_name(entry.name))
         window_store = load_cpu_master_store_from_safetensors(
             manifest,
-            layer_indices=window.layer_indices,
+            names=frozen,
             dtype=parameter_dtype,
             model_name_prefix="qwen.",
         )

@@ -193,6 +193,69 @@ GUI_TOKEN_COUNT = len(GUI_ADDED_TOKENS)
 # FINAL_VOCAB_SIZE 是 Qwen 原生保留行与全部 GUI 扩展行之和。
 FINAL_VOCAB_SIZE = GUI_BASE_TOKEN_ID + GUI_TOKEN_COUNT
 
+
+@dataclass(frozen=True, slots=True)
+class GuiTokenSchema:
+    """Model-specific numeric IDs for the stable GUI token text/offset protocol."""
+
+    base_token_id: int = GUI_BASE_TOKEN_ID
+    im_start_id: int = QWEN_IM_START_TOKEN_ID
+    im_end_id: int = QWEN_IM_END_TOKEN_ID
+    vision_start_id: int = QWEN_VISION_START_TOKEN_ID
+    vision_end_id: int = QWEN_VISION_END_TOKEN_ID
+    image_pad_id: int = QWEN_NATIVE_IMAGE_TOKEN_ID
+    version: int = 1
+
+    def __post_init__(self) -> None:
+        if self.version != 1 or self.base_token_id <= 0:
+            raise ValueError("Unsupported GUI token schema")
+        markers = (self.im_start_id, self.im_end_id, self.vision_start_id,
+                   self.vision_end_id, self.image_pad_id)
+        if any(isinstance(v, bool) or not isinstance(v, int) or not 0 <= v < self.base_token_id
+               for v in markers) or len(set(markers)) != len(markers):
+            raise ValueError("Native message/vision IDs must be distinct reserved vocabulary rows")
+
+    @property
+    def final_vocab_size(self) -> int:
+        return self.base_token_id + GUI_TOKEN_COUNT
+
+    @property
+    def token_ids(self) -> dict[str, int]:
+        return {token: self.base_token_id+offset for offset, token in enumerate(GUI_ADDED_TOKENS)}
+
+    @property
+    def memory_pad_id(self) -> int:
+        return self.token_ids["<|gui_frame_memory_pad|>"]
+
+    def gui_id(self, offset: int) -> int:
+        if isinstance(offset, bool) or not isinstance(offset, int) or not 0 <= offset < GUI_TOKEN_COUNT:
+            raise ValueError("GUI token offset outside protocol")
+        return self.base_token_id+offset
+
+    def remap_gui_ids(self, canonical_gui_ids) -> tuple[int, ...]:
+        """Only for known GUI-only action/history arrays, NOT arbitrary text IDs."""
+        return tuple(self.gui_id(int(value)-GUI_BASE_TOKEN_ID) for value in canonical_gui_ids)
+
+    def to_dict(self) -> dict:
+        return {"version": self.version, "base_token_id": self.base_token_id,
+                "im_start_id": self.im_start_id, "im_end_id": self.im_end_id,
+                "vision_start_id": self.vision_start_id, "vision_end_id": self.vision_end_id,
+                "image_pad_id": self.image_pad_id, "final_vocab_size": self.final_vocab_size,
+                "memory_pad_id": self.memory_pad_id}
+
+    @classmethod
+    def from_dict(cls, payload: dict) -> "GuiTokenSchema":
+        fields = cls.__dataclass_fields__
+        unknown = set(payload)-set(fields)-{"final_vocab_size", "memory_pad_id"}
+        if unknown:
+            raise ValueError(f"Unknown token schema fields: {sorted(unknown)}")
+        result = cls(**{key: value for key, value in payload.items() if key in fields})
+        if payload.get("final_vocab_size", result.final_vocab_size) != result.final_vocab_size:
+            raise ValueError("Saved final vocabulary size does not match GUI protocol")
+        if payload.get("memory_pad_id", result.memory_pad_id) != result.memory_pad_id:
+            raise ValueError("Saved memory pad does not match GUI protocol")
+        return result
+
 # ------------------------------ 固定 ID 与范围 ------------------------------
 # 当前实际 ID 对照：
 # structure 248320..248326；mode 248327..248329；keyboard 248330..248457；
@@ -442,24 +505,25 @@ def empty_intention_token_ids() -> tuple[int, int]:
     return (INTENTION_BEGIN_TOKEN_ID, INTENTION_END_TOKEN_ID)
 
 
-def extend_tokenizer_for_gui(tokenizer) -> int:
+def extend_tokenizer_for_gui(tokenizer, *, schema: GuiTokenSchema | None = None) -> int:
     """补齐 Qwen 保留词表空洞并追加当前 GUI 协议 token。"""
 
     # current_len 是 tokenizer 当前可寻址 token 数，可能小于 Qwen 配置预留的 248320 行。
+    schema = schema or GuiTokenSchema()
     current_len = len(tokenizer)
 
     # 已越过 GUI 基址说明 tokenizer 应当已经扩展过；完整校验后保持幂等返回。
-    if current_len > GUI_BASE_TOKEN_ID:
-        validate_gui_tokenizer_layout(tokenizer)
+    if current_len > schema.base_token_id:
+        validate_gui_tokenizer_layout(tokenizer, schema=schema)
         return 0
 
     # added 累计本次实际注册的 gap token 和 GUI token 数量。
     added = 0
 
     # tokenizer 未暴露 Qwen 预留行时，先用无业务语义 gap token 补齐到固定 GUI 基址。
-    if current_len < GUI_BASE_TOKEN_ID:
+    if current_len < schema.base_token_id:
         # 每个 gap token 都有唯一编号，保证 tokenizer 不会去重导致 GUI 起始 ID 前移。
-        gap_tokens = [f"<|gui_reserved_qwen_gap_{index:03d}|>" for index in range(GUI_BASE_TOKEN_ID - current_len)]
+        gap_tokens = [f"<|gui_reserved_qwen_gap_{index:03d}|>" for index in range(schema.base_token_id - current_len)]
 
         # add_special_tokens 返回当前调用实际新增数量。
         added += tokenizer.add_special_tokens({"additional_special_tokens": gap_tokens})
@@ -468,21 +532,22 @@ def extend_tokenizer_for_gui(tokenizer) -> int:
     added += tokenizer.add_special_tokens({"additional_special_tokens": build_gui_added_tokens()})
 
     # 注册后立即验证长度和逐 token ID，禁止带错位词表进入训练或推理。
-    validate_gui_tokenizer_layout(tokenizer)
+    validate_gui_tokenizer_layout(tokenizer, schema=schema)
 
     # 返回实际新增数量，供调用方决定是否需要 resize embedding/lm_head。
     return added
 
 
-def validate_gui_tokenizer_layout(tokenizer) -> None:
+def validate_gui_tokenizer_layout(tokenizer, *, schema: GuiTokenSchema | None = None) -> None:
     """验证 tokenizer 与当前 GUI 固定 token 协议完全一致。"""
 
     # 最终长度必须精确覆盖 Qwen 原生保留行和当前全部 GUI 扩展 token。
-    if len(tokenizer) != FINAL_VOCAB_SIZE:
-        raise ValueError(f"Tokenizer length {len(tokenizer)} != final vocab size {FINAL_VOCAB_SIZE}")
+    schema = schema or GuiTokenSchema()
+    if len(tokenizer) != schema.final_vocab_size:
+        raise ValueError(f"Tokenizer length {len(tokenizer)} != final vocab size {schema.final_vocab_size}")
 
     # 逐项验证 token 文字对应的最终 ID，长度相同也不能掩盖顺序错位。
-    for token, expected_id in GUI_TOKEN_ID_BY_TEXT.items():
+    for token, expected_id in schema.token_ids.items():
         # convert_tokens_to_ids 读取 tokenizer 实际注册 ID。
         actual_id = tokenizer.convert_tokens_to_ids(token)
 

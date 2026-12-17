@@ -17,6 +17,51 @@ from guipilot.training import (
 )
 
 
+def test_full_only_continuous_cache_does_not_require_linear_state_pool():
+  pool = FullAttentionKVBlockPool(
+    FullAttentionKVCacheSpec(
+      layer_count=1,
+      block_count=4,
+      block_size_tokens=2,
+      kv_heads=1,
+      head_dim=2,
+      dtype=torch.float32,
+      device="cpu",
+    )
+  )
+  replay = build_qwen_continuous_cache_from_pools(
+    layer_types=("full_attention",),
+    suffix_token_count=3,
+    batch_size=1,
+    full_kv_pool=pool,
+    linear_cache_pool=None,
+  )
+  replay_keys = torch.arange(6, dtype=torch.float32).view(1, 1, 3, 2)
+  replay_values = replay_keys + 10
+  replay.update(replay_keys, replay_values, 0)
+  committed = commit_qwen_continuous_cache_working_state(
+    cache=replay,
+    state_id="full-only-prefix",
+    context_token_count=3,
+  )
+  assert committed.linear_cache_slot is None
+
+  suffix = build_qwen_continuous_cache_from_committed_state(
+    committed_state=committed,
+    layer_types=("full_attention",),
+    suffix_token_count=1,
+    full_kv_pool=pool,
+    linear_cache_pool=None,
+  )
+  current_keys = torch.tensor([[[[20.0, 21.0]]]])
+  current_values = current_keys + 10
+  combined_keys, combined_values = suffix.update(current_keys, current_values, 0)
+  assert torch.equal(combined_keys[:, :, :3], replay_keys)
+  assert torch.equal(combined_values[:, :, :3], replay_values)
+  assert torch.equal(combined_keys[:, :, 3:], current_keys)
+  assert torch.equal(combined_values[:, :, 3:], current_values)
+
+
 def build_qwen_continuous_cache(
     *,
     text_config,

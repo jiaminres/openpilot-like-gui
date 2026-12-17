@@ -72,6 +72,7 @@ def rgb_to_yuv420_6ch(frame: np.ndarray) -> np.ndarray:
 
 
 def rgb_pair_to_yuv420_12ch(previous_frame: np.ndarray, current_frame: np.ndarray) -> np.ndarray:
+    """Legacy pair diagnostic only. Current history encoders accept single-image C6."""
     # previous/current 各自转为 [6, H/2, W/2]。
     previous = rgb_to_yuv420_6ch(previous_frame)
 
@@ -86,39 +87,32 @@ def rgb_pair_to_yuv420_12ch(previous_frame: np.ndarray, current_frame: np.ndarra
 
 
 def rgb_frames_to_yuv420_history_clips(frames: Sequence[np.ndarray]) -> np.ndarray:
-    # 至少需要一帧；第一帧会与自身配对。
+    """Encode each source image independently as [M, 6, H/2, W/2]."""
     if not frames:
         raise ValueError("frames cannot be empty")
 
-    # 首帧只转换一次；它同时构成起始 clip 的 previous/current 两半。
-    previous_yuv = rgb_to_yuv420_6ch(frames[0])
+    first_yuv = rgb_to_yuv420_6ch(frames[0])
 
     # 直接预分配最终连续数组，避免先常驻 clip list、再由 np.stack 复制整批数据的双倍峰值内存。
     clips = np.empty(
-        (len(frames), previous_yuv.shape[0] * 2, *previous_yuv.shape[1:]),
-        dtype=previous_yuv.dtype,
+        (len(frames), *first_yuv.shape),
+        dtype=first_yuv.dtype,
     )
 
-    # 第一帧与自身配对，表示“尚无历史变化”的起始状态。
-    clips[0, :6] = previous_yuv
-    clips[0, 6:] = previous_yuv
+    clips[0] = first_yuv
 
-    # 后续每个 RGB 帧只转换一次，并与上一帧已经计算好的 YUV 结果配对。
+    # No temporal duplication or implicit adjacent-frame mixing.
     for frame_index in range(1, len(frames)):
         current_yuv = rgb_to_yuv420_6ch(frames[frame_index])
 
         # 所有帧必须保持相同尺寸；否则不能写入同一个历史视觉 batch。
-        if current_yuv.shape != previous_yuv.shape:
+        if current_yuv.shape != first_yuv.shape:
             raise ValueError(
-                f"history frame shape {current_yuv.shape} differs from first frame shape {previous_yuv.shape}"
+                f"history frame shape {current_yuv.shape} differs from first frame shape {first_yuv.shape}"
             )
 
-        # 直接写入最终 storage 的前后 6 个通道，不再创建临时 12 通道 concatenate 结果。
-        clips[frame_index, :6] = previous_yuv
-        clips[frame_index, 6:] = current_yuv
-        previous_yuv = current_yuv
+        clips[frame_index] = current_yuv
 
-    # 输出 [M, 12, H/2, W/2]，M 是历史帧数量。
     return clips
 
 

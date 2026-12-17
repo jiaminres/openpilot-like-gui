@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from math import isfinite
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,7 @@ class EvalReportGateConfig:
   # expected_model/expected_checkpoint 用于部署前校验报告来源。
   expected_model: str | None = None
   expected_checkpoint: str | Path | None = None
+  expected_input_protocol: str | None = None
 
   def validate(self) -> None:
     # min_samples 可以为 0，但不能为负。
@@ -117,7 +119,7 @@ def write_eval_report(path: str | Path, payload: dict[str, Any]) -> None:
 
   # 使用临时文件 + replace，避免半写报告。
   tmp_path = resolved.with_suffix(resolved.suffix + ".tmp")
-  tmp_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+  tmp_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False), encoding="utf-8")
   tmp_path.replace(resolved)
 
 
@@ -134,10 +136,12 @@ def validate_eval_report_payload(payload: dict[str, Any], *, config: EvalReportG
   # ok/schema/version 是报告格式的基础约束。
   if payload.get("ok") is not True:
     failures.append("eval report ok must be true")
-  if payload.get("schema") not in (None, EVAL_REPORT_SCHEMA):
+  if payload.get("schema") != EVAL_REPORT_SCHEMA:
     failures.append(f"eval report schema must be {EVAL_REPORT_SCHEMA}")
-  if payload.get("version") not in (None, EVAL_REPORT_VERSION):
+  if payload.get("version") != EVAL_REPORT_VERSION:
     failures.append(f"eval report version must be {EVAL_REPORT_VERSION}")
+  if config.expected_input_protocol is not None and payload.get("input_protocol") != config.expected_input_protocol:
+    failures.append(f"eval report input_protocol must be {config.expected_input_protocol}")
 
   # 提取报告中的模型和 checkpoint 字段。
   report_model = _optional_str(payload.get("model"))
@@ -158,6 +162,15 @@ def validate_eval_report_payload(payload: dict[str, Any], *, config: EvalReportG
   sample_count = _int_field(payload, "sample_count", failures)
   token_exact_accuracy = _float_field(payload, "token_exact_accuracy", failures)
   control_exact_accuracy = _float_field(payload, "control_exact_accuracy", failures)
+
+  for field, value in (
+    ("token_exact_accuracy", token_exact_accuracy),
+    ("control_exact_accuracy", control_exact_accuracy),
+  ):
+    if not isfinite(value):
+      failures.append(f"{field} must be finite")
+    elif value < 0.0 or value > 1.0:
+      failures.append(f"{field} must be in [0, 1]")
 
   # 应用数量和准确率门槛。
   if sample_count < config.min_samples:
@@ -223,5 +236,5 @@ def _resolved_path(path: str | Path) -> Path:
 
 def _validate_accuracy(value: float, name: str) -> None:
   # accuracy 必须落在闭区间 [0, 1]。
-  if value < 0.0 or value > 1.0:
+  if not isfinite(float(value)) or value < 0.0 or value > 1.0:
     raise ValueError(f"{name} must be in [0, 1]")

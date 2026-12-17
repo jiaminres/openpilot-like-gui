@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import json
 import sys
 from pathlib import Path
@@ -16,6 +17,7 @@ from guipilot.models.gui_tokens import (
   extend_tokenizer_for_gui,
 )
 from guipilot.models.qwen_gui_vla import DEFAULT_QWEN36_LOCAL_PATH, GuiVLAModel, GuiVLAModelConfig
+from guipilot.models.backbone import ModelSpec
 from guipilot.quant import summarize_qat_parameters
 from guipilot.training import TrainingScheduleConfig, build_safetensors_manifest, load_cpu_master_store_from_safetensors
 
@@ -136,7 +138,7 @@ def main(argv: list[str] | None = None) -> int:
       tokenizer_len=len(tokenizer),
       frame_memory_pad_id=tokenizer.convert_tokens_to_ids("<|gui_frame_memory_pad|>"),
     )
-    _record_core_contract(record, qwen_config)
+    _record_core_contract(record, qwen_config, model_path=model_path)
   except Exception as exc:
     record("tokenizer_extension", False, error=repr(exc))
     record("core_arch_contract", False, error=repr(exc))
@@ -157,7 +159,7 @@ def main(argv: list[str] | None = None) -> int:
     manifest_summary = manifest.summary()
     record(
       "safetensors_manifest",
-      manifest_summary.shard_count == 26 and manifest_summary.qat_target_tensors == 80,
+      manifest_summary.shard_count > 0 and manifest_summary.tensor_count > 0,
       tensor_count=manifest_summary.tensor_count,
       shard_count=manifest_summary.shard_count,
       total_params=manifest_summary.total_params,
@@ -180,7 +182,7 @@ def main(argv: list[str] | None = None) -> int:
     small_name = "qwen.model.language_model.layers.0.input_layernorm.weight"
     record(
       "safetensors_selective_load",
-      small_store.tensor(small_name).shape == (2048,),
+      small_store.tensor(small_name).shape == (ModelSpec.from_model_path(model_path).hidden_size,),
       tensor_name=small_name,
       shape=tuple(small_store.tensor(small_name).shape),
       dtype=str(small_store.tensor(small_name).dtype),
@@ -191,10 +193,13 @@ def main(argv: list[str] | None = None) -> int:
   try:
     model = GuiVLAModel.from_config_on_meta(model_path=model_path)
     qat_summary = summarize_qat_parameters(model)
-    windows = TrainingScheduleConfig().windows()
+    spec = ModelSpec.from_model_path(model_path)
+    windows = replace(TrainingScheduleConfig(), num_layers=spec.num_layers, layer_types=spec.layer_types).windows()
     record(
       "model_meta",
-      qat_summary.target_tensors == 80 and qat_summary.target_params > 0 and len(windows) == 7,
+      len(windows) == spec.num_layers and (
+        (qat_summary.target_tensors == 2*spec.num_layers and qat_summary.target_params > 0)
+        if spec.adapter.feed_forward_kind == "moe" else qat_summary.target_tensors == 0),
       qwen_class=type(model.qwen).__name__,
       embedding_rows=model.qwen.get_input_embeddings().num_embeddings,
       qat_target_tensors=qat_summary.target_tensors,
@@ -225,8 +230,17 @@ def _print_report(report: dict[str, Any], *, json_output: bool) -> None:
   print(f"overall: {'ok' if report['ok'] else 'fail'}")
 
 
-def _record_core_contract(record, qwen_config) -> None:
-  gui_config = GuiVLAModelConfig()
+def _record_core_contract(record, qwen_config, *, model_path=None) -> None:
+  payload = qwen_config.to_dict()
+  spec = ModelSpec.from_payload(payload)
+  # File-backed sources use the same evidence-checked architecture migration
+  # as training/inference; raw payload-only probes stay strict.
+  gui_config = (
+    GuiVLAModelConfig.from_model_path(model_path)
+    if model_path is not None else
+    GuiVLAModelConfig.from_backbone_payload(
+      getattr(qwen_config, "model_path", ""), spec.hidden_size, payload)
+  )
   text_config = getattr(qwen_config, "text_config", qwen_config)
   vision_config = getattr(qwen_config, "vision_config", None)
   text_hidden_size = getattr(text_config, "hidden_size", None)
@@ -237,16 +251,14 @@ def _record_core_contract(record, qwen_config) -> None:
   qwen_vision_out = None if vision_config is None else getattr(vision_config, "out_hidden_size", None)
 
   ok = (
-    getattr(qwen_config, "model_type", None) == "qwen3_5_moe"
-    and getattr(text_config, "model_type", None) == "qwen3_5_moe_text"
-    and text_vocab_size == GUI_BASE_TOKEN_ID
+    getattr(qwen_config, "model_type", None) in ("qwen3_5_moe", "qwen3_5")
+    and text_vocab_size in (gui_config.gui_base_vocab_size, gui_config.final_vocab_size)
     and FINAL_VOCAB_SIZE == GUI_BASE_TOKEN_ID + GUI_TOKEN_COUNT
     and text_hidden_size == gui_config.bridge.qwen_hidden_dim
     and qwen_vision_out == gui_config.bridge.qwen_hidden_dim
     and gui_config.vision.output_hidden_dim == gui_config.bridge.memory_hidden_dim
-    and text_layers == 40
-    and text_experts == 256
-    and text_topk == 8
+    and text_layers == spec.num_layers and text_layers > 0
+    and (spec.adapter.feed_forward_kind == "dense" or (text_experts > 0 and 0 < text_topk <= text_experts))
   )
   record(
     "core_arch_contract",
@@ -274,7 +286,7 @@ def _record_openpilot_like_vision_contract(record) -> None:
   stage2_hw = (cfg.image_height // 16, cfg.image_width // 16)
   stage3_hw = (cfg.image_height // 32, cfg.image_width // 32)
   ok = (
-    cfg.input_channels == 12
+    cfg.input_channels == 6
     and cfg.image_height % 32 == 0
     and cfg.image_width % 32 == 0
     and cfg.stem_channels == 192
@@ -313,7 +325,7 @@ def _record_visual_memory_bridge_contract(record) -> None:
     output_shape=list(tokens.shape),
     bridge_hidden_dim=cfg.bridge_hidden_dim,
     qwen_hidden_dim=cfg.qwen_hidden_dim,
-    max_memory_slots=cfg.max_memory_slots,
+    history_position_encoding=cfg.history_position_encoding,
   )
 
 

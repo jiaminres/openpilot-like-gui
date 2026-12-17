@@ -1,4 +1,6 @@
 ﻿from guipilot.actions import GuiActionDecodeConfig, decode_gui_action_from_provider, decode_gui_action_logits
+import pytest
+
 from guipilot.models.gui_tokens import (
   GUI_BASE_TOKEN_ID,
   INTENTION_BEGIN_TOKEN_ID,
@@ -75,6 +77,11 @@ def test_constrained_decoder_rejects_short_logits_sequence():
     assert "Not enough logits" in str(exc)
   else:
     raise AssertionError("decoder should reject incomplete logits")
+
+
+def test_constrained_decoder_rejects_sparse_position_without_finite_allowed_score():
+  with pytest.raises(ValueError, match="no finite allowed token score"):
+    decode_gui_action_logits([{}])
 
 
 def test_constrained_decoder_can_pull_logits_from_incremental_provider():

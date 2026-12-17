@@ -340,6 +340,12 @@ _LAYER_PARAMETER_EXECUTION_PREFIXES: tuple[str, ...] = (
     "linear_attn.norm.",
     "linear_attn.out_proj.",
     "post_attention_layernorm.",
+    # Dense Qwen3.8 uses these directly, without the shared_expert prefix.
+    # Falling through to lexical mlp.* order put down before gate/up; the
+    # no-grad streaming forward then evicted down before its first use.
+    "mlp.gate_proj.",
+    "mlp.up_proj.",
+    "mlp.down_proj.",
     "mlp.shared_expert.gate_proj.",
     "mlp.shared_expert.up_proj.",
     "mlp.shared_expert.down_proj.",
@@ -470,6 +476,8 @@ def load_cpu_master_store_from_safetensors(
         target_shapes_by_model_name: Mapping[str, tuple[int, ...]] | None = None,
         extra_model_specs: Mapping[str, ParameterSpec] | None = None,
         extra_model_loaders: Mapping[str, Callable[[], torch.Tensor]] | None = None,
+        bucket_by_layer: bool = False,
+        preserve_source_dtype: bool = False,
 ) -> CpuMasterParameterStore:
     # names 和 layer_indices 是互斥筛选方式。
     if names is not None and layer_indices is not None:
@@ -524,7 +532,9 @@ def load_cpu_master_store_from_safetensors(
         specs[model_parameter_name] = ParameterSpec(
             name=model_parameter_name,
             shape=target_shape,
-            dtype=dtype,
+            dtype=TORCH_DTYPE_BY_SAFE_DTYPE[entry.dtype] if (
+                preserve_source_dtype or entry.name.endswith((".weight_packed", ".weight_scale", ".weight_shape"))
+            ) else dtype,
             numel=_numel_from_shape(target_shape),
             layer_index=entry.layer_index,
             pinned=False,
@@ -582,7 +592,11 @@ def load_cpu_master_store_from_safetensors(
         # safe_open 只打开当前 tensor 所在 shard；这里才真正读取权重数据。
         with safe_open(str(manifest.model_path / entry.shard_file), framework="pt", device="cpu") as f:
             # get_tensor 会把完整 tensor 载入 CPU；to(dtype) 对齐到 CPU master store 的保存 dtype。
-            source_tensor = f.get_tensor(entry.name).to(dtype=dtype)
+            source_tensor = f.get_tensor(entry.name).to(dtype=specs[model_parameter_name].dtype)
+        if entry.name.endswith(".weight_shape"):
+            packed = manifest.entries.get(entry.name.removesuffix(".weight_shape") + ".weight_packed")
+            if packed is None or source_tensor.tolist() != [packed.shape[0], packed.shape[1] * 8]:
+                raise ValueError(f"Invalid W4 logical matrix shape: {entry.name}")
 
         # source 形状与 spec 一致时可直接写入 CPU master bucket。
         target_shape = tuple(specs[model_parameter_name].shape)
@@ -600,7 +614,9 @@ def load_cpu_master_store_from_safetensors(
 
     # ------------------------------- 分配并填充 CPU Bucket Store -------------------------------
     # CpuMasterParameterStore 根据 specs 先分配连续 bucket，再逐个调用 load_tensor 填充。
-    return CpuMasterParameterStore.from_specs_and_tensor_loader(specs, load_tensor)
+    return CpuMasterParameterStore.from_specs_and_tensor_loader(
+        specs, load_tensor, bucket_by_layer=bucket_by_layer
+    )
 
 
 def _numel_from_shape(shape: tuple[int, ...]) -> int:

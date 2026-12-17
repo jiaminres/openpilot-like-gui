@@ -1042,7 +1042,7 @@ def build_qwen_linear_attention_cache_pool(
         conv_dtype: torch.dtype,
         recurrent_dtype: torch.dtype,
         device: torch.device | str,
-) -> QwenLinearAttentionCachePool:
+) -> QwenLinearAttentionCachePool | None:
     """按模型结构和最大 Micro Batch 一次性分配 Runtime Linear Cache Pool。"""
 
     # ------------------------------- 解析 Linear Attention 结构 -------------------------------
@@ -1054,7 +1054,7 @@ def build_qwen_linear_attention_cache_pool(
         if layer_type == "linear_attention"
     )
     if linear_layer_count <= 0:
-        raise ValueError("Qwen continuous cache requires at least one linear_attention layer")
+        return None
 
     linear_num_key_heads = int(getattr(text_config, "linear_num_key_heads", 16))
     linear_num_value_heads = int(getattr(text_config, "linear_num_value_heads", 32))
@@ -1196,6 +1196,8 @@ class QwenContinuousCacheLayer:
             # full attention 层没有 conv state。
             raise ValueError("conv_states is only available for linear_attention layers")
         # 可写 Cache 返回 [B, conv_dim, kernel] Store View；单 Token Kernel 会原位滚动该状态。
+        if self.cache.linear_cache_store is None:
+            raise RuntimeError("linear cache store is unavailable")
         return self.cache.linear_cache_store.conv_state_view(self.linear_layer_index)
 
     @property
@@ -1205,6 +1207,8 @@ class QwenContinuousCacheLayer:
             # full attention 层没有 recurrent state。
             raise ValueError("recurrent_states is only available for linear_attention layers")
         # 返回 [B, H_v, D_k, D_v] Store View；Kernel 输出新状态后由 update_recurrent_state 发布。
+        if self.cache.linear_cache_store is None:
+            raise RuntimeError("linear cache store is unavailable")
         return self.cache.linear_cache_store.recurrent_state_view(self.linear_layer_index)
 
     def update_full_attention(
@@ -1323,6 +1327,8 @@ class QwenContinuousCacheLayer:
             # full attention 层不应调用该方法。
             raise ValueError("conv_states is only available for linear_attention layers")
         # target 是目标 linear 层 conv cache view，形状 [B, conv_dim, kernel]。
+        if self.cache.linear_cache_store is None:
+            raise RuntimeError("linear cache store is unavailable")
         target = self.cache.linear_cache_store.conv_state_view(self.linear_layer_index)
         # 输入 conv_states 必须与 target 形状完全一致。
         if conv_states.shape != target.shape:
@@ -1350,6 +1356,8 @@ class QwenContinuousCacheLayer:
             # full attention 层不应调用该方法。
             raise ValueError("recurrent_states is only available for linear_attention layers")
         # target 是目标 linear 层 recurrent cache view，形状 [B, H_v, D_k, D_v]。
+        if self.cache.linear_cache_store is None:
+            raise RuntimeError("linear cache store is unavailable")
         target = self.cache.linear_cache_store.recurrent_state_view(self.linear_layer_index)
         # 输入 recurrent_states 必须与 target 形状完全一致。
         if recurrent_states.shape != target.shape:
@@ -1420,6 +1428,8 @@ class QwenContinuousCacheLayer:
                 # 这说明 cache 构造异常。
                 raise ValueError("linear_attention cache layer is missing linear_layer_index")
             # 替换该层的 conv/recurrent 状态。
+            if self.cache.linear_cache_store is None:
+                raise RuntimeError("linear cache store is unavailable")
             self.cache.linear_cache_store.replace_layer_state(
                 self.linear_layer_index,
                 conv_states=snapshot.conv_states,
@@ -1435,7 +1445,7 @@ class QwenContinuousCache:
             *,
             layer_types: tuple[str, ...],
             full_kv_pool: FullAttentionKVBlockPool,
-            linear_cache_pool: QwenLinearAttentionCachePool,
+            linear_cache_pool: QwenLinearAttentionCachePool | None,
             full_kv_block_tables: tuple[tuple[int, ...], ...],
             base_state: QwenCommittedCacheState | None = None,
     ) -> None:
@@ -1471,13 +1481,17 @@ class QwenContinuousCache:
 
         # 当前 Linear Store 由 Runtime Pool、Batch 行数和 Base State 唯一决定，不接受外部重复传入。
         self.linear_cache_store = (
-            linear_cache_pool.fresh_store_for_batch(
-                len(full_kv_block_tables)
-            )
-            if base_state is None
-            else linear_cache_pool.store_for_batch(
-                linear_cache_pool.state_store(base_state.linear_cache_slot),
-                batch_size=len(full_kv_block_tables),
+            None
+            if linear_cache_pool is None
+            else (
+                linear_cache_pool.fresh_store_for_batch(
+                    len(full_kv_block_tables)
+                )
+                if base_state is None
+                else linear_cache_pool.store_for_batch(
+                    linear_cache_pool.state_store(base_state.linear_cache_slot),
+                    batch_size=len(full_kv_block_tables),
+                )
             )
         )
 
@@ -1548,7 +1562,15 @@ class QwenContinuousCache:
                 f"but pool only has {full_kv_pool.spec.layer_count}"
             )
         # 实际需要的 linear attention cache 层数不能超过 store 规格。
-        if linear_layer_index > self.linear_cache_store.spec.layer_count:
+        if linear_layer_index > 0 and self.linear_cache_store is None:
+            raise ValueError(
+                "layer_types require linear-attention state but no linear cache pool was provided"
+            )
+        if (
+                linear_layer_index > 0
+                and self.linear_cache_store is not None
+                and linear_layer_index > self.linear_cache_store.spec.layer_count
+        ):
             # store 过小会导致某些 linear attention 层无法保存状态。
             raise ValueError(
                 f"layer_types require {linear_layer_index} linear-attention cache layers, "
@@ -1663,7 +1685,7 @@ class QwenCommittedCacheState:
     # context_token_count 是该状态覆盖的上下文 token 数。
     context_token_count: int
     # linear_cache_slot 指向 Runtime Linear Cache Pool 的 Committed 双槽之一。
-    linear_cache_slot: int
+    linear_cache_slot: int | None
     # full_kv_block_table 是 committed prefix 的 full KV block table。
     full_kv_block_table: tuple[int, ...]
 
@@ -1671,7 +1693,7 @@ class QwenCommittedCacheState:
             self,
             *,
             full_kv_pool: FullAttentionKVBlockPool,
-            linear_cache_pool: QwenLinearAttentionCachePool,
+            linear_cache_pool: QwenLinearAttentionCachePool | None,
     ) -> None:
         # ------------------------------- 校验 State 身份与长度 -------------------------------
 
@@ -1687,7 +1709,13 @@ class QwenCommittedCacheState:
         # ------------------------------- 校验 Committed Block Table -------------------------------
 
         # Linear State 下标必须指向当前 Runtime Pool 的双槽之一。
-        linear_cache_pool.state_store(self.linear_cache_slot)
+        if linear_cache_pool is None:
+            if self.linear_cache_slot is not None:
+                raise ValueError("full-only cache state cannot reference a linear cache slot")
+        else:
+            if self.linear_cache_slot is None:
+                raise ValueError("hybrid cache state is missing its linear cache slot")
+            linear_cache_pool.state_store(self.linear_cache_slot)
 
         # block table 必须引用当前 Runtime Pool 中已分配的 full KV blocks。
         full_kv_pool.validate_block_table(self.full_kv_block_table)
@@ -1710,7 +1738,7 @@ def build_qwen_continuous_cache(
         suffix_token_count: int,
         batch_size: int,
         full_kv_pool: FullAttentionKVBlockPool,
-        linear_cache_pool: QwenLinearAttentionCachePool,
+        linear_cache_pool: QwenLinearAttentionCachePool | None,
         zero_initialize_working_blocks: bool = True,
 ) -> QwenContinuousCache:
     # ------------------------------- 校验 Token 与 Batch 参数 -------------------------------
@@ -1752,11 +1780,6 @@ def build_qwen_continuous_cache(
     if full_layer_count <= 0:
         # 没有 full attention 层时当前 cache 设计不成立。
         raise ValueError("Qwen continuous cache requires at least one full_attention layer")
-    # continuous cache 也需要 linear attention state store。
-    if linear_layer_count <= 0:
-        # 没有 linear 层通常说明 text_config 与 Qwen3.6 预期不符。
-        raise ValueError("Qwen continuous cache requires at least one linear_attention layer")
-
     # ------------------------------- 校验外部 Runtime Pool -------------------------------
 
     # Full KV Pool 必须覆盖 layer_types 中的全部 Full Attention 层。
@@ -1767,20 +1790,31 @@ def build_qwen_continuous_cache(
         )
 
     # Linear Cache Pool 必须覆盖全部 Linear Attention 层和当前真实 Batch。
-    if linear_cache_pool.spec.layer_count != linear_layer_count:
+    if linear_layer_count > 0 and linear_cache_pool is None:
+        raise ValueError("linear attention layers require a linear cache pool")
+    if (
+            linear_layer_count > 0
+            and linear_cache_pool is not None
+            and linear_cache_pool.spec.layer_count != linear_layer_count
+    ):
         raise ValueError(
             "linear cache pool layer count does not match layer_types: "
             f"pool={linear_cache_pool.spec.layer_count} required={linear_layer_count}"
         )
-    if linear_cache_pool.spec.batch_size < batch_size:
+    if (
+            linear_cache_pool is not None
+            and linear_cache_pool.spec.batch_size < batch_size
+    ):
         raise ValueError(
             "linear cache pool batch capacity is too small: "
             f"pool={linear_cache_pool.spec.batch_size} required={batch_size}"
         )
 
     # 两类 Cache 必须位于同一设备，Qwen Layer 才能同时消费 Full KV 和 Linear State。
-    linear_cache_device = linear_cache_pool.state_stores[0].device
-    if full_kv_pool.device != linear_cache_device:
+    linear_cache_device = (
+        None if linear_cache_pool is None else linear_cache_pool.state_stores[0].device
+    )
+    if linear_cache_device is not None and full_kv_pool.device != linear_cache_device:
         raise ValueError(
             "full KV pool and linear cache pool must use the same device: "
             f"full_kv={full_kv_pool.device} linear={linear_cache_device}"
@@ -1889,8 +1923,10 @@ def commit_qwen_continuous_cache_working_state(
     state = QwenCommittedCacheState(
         state_id=state_id,
         context_token_count=context_token_count,
-        linear_cache_slot=cache.linear_cache_pool.state_slot(
-            cache.linear_cache_store
+        linear_cache_slot=(
+            None
+            if cache.linear_cache_pool is None or cache.linear_cache_store is None
+            else cache.linear_cache_pool.state_slot(cache.linear_cache_store)
         ),
         full_kv_block_table=working_block_table,
     )
@@ -2108,10 +2144,16 @@ def commit_qwen_continuous_cache_sample_working_state(
 
     # 先完整校验并准备 linear boundary，再修改旧 base 尾部 KV；失败时旧 committed state 必须保持不变。
     final_suffix_tokens = continuous_cache_full_attention_suffix_token_count(cache)
-    if boundary_linear_cache_store is None:
+    if cache.linear_cache_pool is None:
+        if boundary_linear_cache_store is not None:
+            raise ValueError("full-only cache cannot accept a linear boundary store")
+        linear_cache_store = None
+    elif boundary_linear_cache_store is None:
         # 没有边界 store 时只能提交完整 suffix 末尾，否则 linear recurrent state 与 token 边界不一致。
         if committed_suffix_tokens != final_suffix_tokens:
             raise ValueError("partial sample commit requires boundary_linear_cache_store")
+        if cache.linear_cache_store is None:
+            raise RuntimeError("hybrid cache is missing its linear cache store")
         linear_cache_store = cache.linear_cache_pool.committed_store_for_sample(
             cache.linear_cache_store,
             sample_index=sample_index,
@@ -2125,6 +2167,8 @@ def commit_qwen_continuous_cache_sample_working_state(
         )
     else:
         # 显式 boundary store 必须与当前 cache 的 linear cache 规格完全一致。
+        if cache.linear_cache_store is None:
+            raise RuntimeError("hybrid cache is missing its linear cache store")
         _validate_boundary_linear_cache_store(
             cache.linear_cache_store,
             boundary_linear_cache_store,
@@ -2161,7 +2205,11 @@ def commit_qwen_continuous_cache_sample_working_state(
     state = QwenCommittedCacheState(
         state_id=state_id,
         context_token_count=context_token_count,
-        linear_cache_slot=cache.linear_cache_pool.state_slot(linear_cache_store),
+        linear_cache_slot=(
+            None
+            if cache.linear_cache_pool is None or linear_cache_store is None
+            else cache.linear_cache_pool.state_slot(linear_cache_store)
+        ),
         full_kv_block_table=committed_table,
     )
     # 返回可作为下一轮 base 的 committed state。
@@ -2176,7 +2224,7 @@ def build_qwen_continuous_cache_from_committed_state(
         layer_types: Sequence[str],
         suffix_token_count: int,
         full_kv_pool: FullAttentionKVBlockPool,
-        linear_cache_pool: QwenLinearAttentionCachePool,
+        linear_cache_pool: QwenLinearAttentionCachePool | None,
         batch_size: int = 1,
         zero_initialize_working_blocks: bool = True,
 ) -> QwenContinuousCache:

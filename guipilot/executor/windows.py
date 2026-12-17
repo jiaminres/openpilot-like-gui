@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import threading
 import sys
 import time
 from dataclasses import dataclass, field
@@ -8,6 +9,8 @@ from dataclasses import dataclass, field
 from guipilot.actions.control import GuiControl
 from guipilot.controls.safety import ActionGuard, SafetyLimits
 from guipilot.executor.keymap import GUI_KEY_WINDOWS_VK, WINDOWS_MOUSE_BUTTONS
+from guipilot.executor.plan import ExecutionViewport, validate_control_plan
+from guipilot.executor.window_guard import WindowGuard, WindowGuardWatchdog
 
 
 # 真实输入执行器必须显式传入该短语，防止误触发 SendInput。
@@ -31,6 +34,12 @@ class WindowsKeyboardMouseExecutorConfig:
   # limits 是真实输入前的安全限制。
   limits: SafetyLimits = field(default_factory=SafetyLimits)
 
+  # viewport maps model-local absolute coordinates into the captured physical desktop rectangle.
+  viewport: ExecutionViewport | None = None
+
+  # Native execution binds both foreground identity and the original window rectangle.
+  window_guard: WindowGuard | None = None
+
 
 class WindowsKeyboardMouseExecutor:
   def __init__(
@@ -51,6 +60,9 @@ class WindowsKeyboardMouseExecutor:
 
     # guard 对 GuiControl 做安全裁剪和停止判断。
     self.guard = ActionGuard(self.config.limits)
+    # The mission dispatch thread and foreground watchdog can race a press.
+    # Never let a release get in between registering a key and sending it.
+    self._input_lock = threading.RLock()
 
     # events 保存执行日志，供 GUI/测试 drain。
     self.events: list[str] = []
@@ -60,6 +72,18 @@ class WindowsKeyboardMouseExecutor:
     self.mouse_buttons_down: set[str] = set()
 
   def execute(self, control: GuiControl) -> None:
+    with self._input_lock:
+      try:
+        self.validate_plan((control,))
+        self._execute_validated(control)
+      except BaseException:
+        self.release_all_best_effort()
+        raise
+    if (self.config.sleep_after_control and control.duration_ms > 0
+        and not control.safety_stop and not control.release_all):
+      time.sleep(control.duration_ms / 1000.0)
+
+  def _execute_validated(self, control: GuiControl) -> None:
     # 所有真实输入先经过 safety guard 裁剪。
     control = self.guard.clamp(control)
 
@@ -76,18 +100,21 @@ class WindowsKeyboardMouseExecutor:
 
     # 绝对移动允许只指定一个轴；未指定轴沿用当前归一化坐标。
     if control.abs_x_norm is not None or control.abs_y_norm is not None:
-      x_norm = control.abs_x_norm if control.abs_x_norm is not None else self.backend.current_x_norm()
-      y_norm = control.abs_y_norm if control.abs_y_norm is not None else self.backend.current_y_norm()
+      self.assert_safe_target()
+      x_norm, y_norm = self._absolute_virtual_coordinates(control)
       self.backend.move_absolute(x_norm, y_norm)
       self.events.append(f"MOVE_ABS x={x_norm} y={y_norm} duration={control.duration_ms}ms")
 
     # 相对移动直接发送 dx/dy。
     if control.mouse_dx or control.mouse_dy:
-      self.backend.move_relative(control.mouse_dx, control.mouse_dy)
-      self.events.append(f"MOVE dx={control.mouse_dx} dy={control.mouse_dy} duration={control.duration_ms}ms")
+      self.assert_safe_target()
+      move_dx, move_dy = self._relative_physical_delta(control.mouse_dx, control.mouse_dy)
+      self.backend.move_relative(move_dx, move_dy)
+      self.events.append(f"MOVE dx={move_dx} dy={move_dy} duration={control.duration_ms}ms")
 
     # 滚轮动作按单位格发送。
     if control.scroll_x or control.scroll_y:
+      self.assert_safe_target()
       self.backend.wheel(control.scroll_x, control.scroll_y)
       self.events.append(f"SCROLL x={control.scroll_x} y={control.scroll_y}")
 
@@ -107,14 +134,85 @@ class WindowsKeyboardMouseExecutor:
     if control.middle_click:
       self._click("middle")
 
-    # 某些真实动作需要模拟持续时间时，在执行后 sleep。
-    if self.config.sleep_after_control and control.duration_ms > 0:
-      time.sleep(control.duration_ms / 1000.0)
-
   def drain(self) -> list[str]:
     # 返回并清空本轮执行事件。
-    events, self.events = self.events, []
+    with self._input_lock:
+      events, self.events = self.events, []
     return events
+
+  def validate_plan(self, controls) -> tuple[GuiControl, ...]:
+    plan = validate_control_plan(controls)
+    window_snapshot = self.assert_safe_target()
+    if self.config.viewport is not None:
+      self.config.viewport.validate()
+      if window_snapshot is not None:
+        viewport_left, viewport_top, viewport_width, viewport_height = self.config.viewport.physical_bbox
+        viewport_bbox = (
+          viewport_left,
+          viewport_top,
+          viewport_left + viewport_width,
+          viewport_top + viewport_height,
+        )
+        window_left, window_top, window_right, window_bottom = window_snapshot.bbox
+        if not (
+          window_left <= viewport_bbox[0]
+          and window_top <= viewport_bbox[1]
+          and viewport_bbox[2] <= window_right
+          and viewport_bbox[3] <= window_bottom
+        ):
+          raise ValueError("capture viewport must stay inside the bound target window")
+      virtual_desktop = self.backend.virtual_desktop_bounds()
+      # Validate both viewport corners before any SendInput call is possible.
+      self.config.viewport.to_virtual_norm(0.0, 0.0, virtual_desktop=virtual_desktop)
+      self.config.viewport.to_virtual_norm(1.0, 1.0, virtual_desktop=virtual_desktop)
+    return plan
+
+  @property
+  def window_guard_active(self) -> bool:
+    return self.config.window_guard is not None
+
+  def assert_safe_target(self):
+    if self.config.window_guard is not None:
+      return self.config.window_guard.assert_safe()
+    return None
+
+  def create_window_watchdog(self, cancel_event=None) -> WindowGuardWatchdog | None:
+    if self.config.window_guard is None:
+      return None
+    return WindowGuardWatchdog(
+      self.config.window_guard,
+      on_violation=self.release_all_best_effort,
+      external_cancel_event=cancel_event,
+    )
+
+  def _absolute_virtual_coordinates(self, control: GuiControl) -> tuple[float, float]:
+    current_x = self.backend.current_x_norm()
+    current_y = self.backend.current_y_norm()
+    if self.config.viewport is None:
+      return (
+        control.abs_x_norm if control.abs_x_norm is not None else current_x,
+        control.abs_y_norm if control.abs_y_norm is not None else current_y,
+      )
+    virtual_desktop = self.backend.virtual_desktop_bounds()
+    mapped_x, mapped_y = self.config.viewport.to_virtual_norm(
+      control.abs_x_norm if control.abs_x_norm is not None else 0.0,
+      control.abs_y_norm if control.abs_y_norm is not None else 0.0,
+      virtual_desktop=virtual_desktop,
+    )
+    return (
+      mapped_x if control.abs_x_norm is not None else current_x,
+      mapped_y if control.abs_y_norm is not None else current_y,
+    )
+
+  def _relative_physical_delta(self, dx_units: int, dy_units: int) -> tuple[int, int]:
+    if self.config.viewport is None:
+      return int(dx_units), int(dy_units)
+    _left, _top, width, height = self.config.viewport.physical_bbox
+    # Relative action tokens use the same 0..1023 normalized grid as absolute pointer bins.
+    return (
+      int(round(int(dx_units) * max(width - 1.0, 1.0) / 1023.0)),
+      int(round(int(dy_units) * max(height - 1.0, 1.0) / 1023.0)),
+    )
 
   def _sync_keys(self, desired_keys: list[str]) -> None:
     # desired 是目标保持按下的键集合。
@@ -122,7 +220,10 @@ class WindowsKeyboardMouseExecutor:
 
     # 需要新增保持的键发送 key_down。
     for key in sorted(desired - self.keys_down):
+      self.assert_safe_target()
       vk = _vk_for_gui_key(key)
+      # Pre-register so an ambiguous backend exception still triggers a conservative KEY_UP.
+      self.keys_down.add(key)
       self.backend.key_down(vk)
       self.events.append(f"KEY_DOWN {key}")
 
@@ -130,10 +231,8 @@ class WindowsKeyboardMouseExecutor:
     for key in sorted(self.keys_down - desired):
       vk = _vk_for_gui_key(key)
       self.backend.key_up(vk)
+      self.keys_down.discard(key)
       self.events.append(f"KEY_UP {key}")
-
-    # 更新执行器内部保持态。
-    self.keys_down = desired
 
   def _sync_mouse_buttons(self, desired_buttons: list[str]) -> None:
     # desired 是目标保持按下的鼠标按钮集合。
@@ -141,7 +240,10 @@ class WindowsKeyboardMouseExecutor:
 
     # 新增按钮发送 mouse_button_down。
     for button in sorted(desired - self.mouse_buttons_down):
+      self.assert_safe_target()
       button = _validate_mouse_button(button)
+      # Pre-register so partial backend failures are covered by best-effort release.
+      self.mouse_buttons_down.add(button)
       self.backend.mouse_button_down(button)
       self.events.append(f"MOUSE_DOWN {button}")
 
@@ -149,40 +251,82 @@ class WindowsKeyboardMouseExecutor:
     for button in sorted(self.mouse_buttons_down - desired):
       button = _validate_mouse_button(button)
       self.backend.mouse_button_up(button)
+      self.mouse_buttons_down.discard(button)
       self.events.append(f"MOUSE_UP {button}")
 
-    # 更新执行器内部鼠标保持态。
-    self.mouse_buttons_down = desired
-
   def _release_all(self) -> None:
+    failures: list[BaseException] = []
     # 释放所有保持的键盘按键。
     for key in sorted(self.keys_down):
-      self.backend.key_up(_vk_for_gui_key(key))
-      self.events.append(f"KEY_UP {key}")
+      try:
+        self.backend.key_up(_vk_for_gui_key(key))
+      except BaseException as exc:
+        failures.append(exc)
+      else:
+        self.keys_down.discard(key)
+        self.events.append(f"KEY_UP {key}")
 
     # 释放所有保持的鼠标按钮。
     for button in sorted(self.mouse_buttons_down):
-      button = _validate_mouse_button(button)
-      self.backend.mouse_button_up(button)
-      self.events.append(f"MOUSE_UP {button}")
+      try:
+        button = _validate_mouse_button(button)
+        self.backend.mouse_button_up(button)
+      except BaseException as exc:
+        failures.append(exc)
+      else:
+        self.mouse_buttons_down.discard(button)
+        self.events.append(f"MOUSE_UP {button}")
 
-    # 清空保持态并记录 RELEASE_ALL。
-    self.keys_down.clear()
-    self.mouse_buttons_down.clear()
     self.events.append("RELEASE_ALL")
+    if failures:
+      raise RuntimeError(f"failed to release {len(failures)} held GUI inputs") from failures[0]
+
+  def release_all(self) -> None:
+    self._release_all()
+
+  def release_all_best_effort(self) -> None:
+    # A transient backend failure gets one retry; remaining state stays visible for diagnostics.
+    with self._input_lock:
+      for _attempt in range(2):
+        if not self.keys_down and not self.mouse_buttons_down:
+          return
+        try:
+          self._release_all()
+        except BaseException:
+          continue
+
+  def close(self) -> None:
+    self.release_all_best_effort()
+
+  def __enter__(self):
+    return self
+
+  def __exit__(self, exc_type, exc, traceback) -> None:
+    del exc_type, exc, traceback
+    self.close()
 
   def _tap_key(self, key: str) -> None:
     # 一次性按键由 down/up 组成。
+    if key in self.keys_down:
+      raise ValueError(f"Cannot tap a key that is already held: {key}")
+    self.assert_safe_target()
     vk = _vk_for_gui_key(key)
+    self.keys_down.add(key)
     self.backend.key_down(vk)
     self.backend.key_up(vk)
+    self.keys_down.discard(key)
     self.events.append(f"KEY {key}")
 
   def _click(self, button: str) -> None:
     # 一次性点击由 button down/up 组成。
     button = _validate_mouse_button(button)
+    if button in self.mouse_buttons_down:
+      raise ValueError(f"Cannot click a mouse button that is already held: {button}")
+    self.assert_safe_target()
+    self.mouse_buttons_down.add(button)
     self.backend.mouse_button_down(button)
     self.backend.mouse_button_up(button)
+    self.mouse_buttons_down.discard(button)
     self.events.append(f"CLICK {button}")
 
 
@@ -251,6 +395,14 @@ class WindowsSendInputBackend:
     top = self.user32.GetSystemMetrics(77)
     height = max(1, self.user32.GetSystemMetrics(79) - 1)
     return (y - top) / height
+
+  def virtual_desktop_bounds(self) -> tuple[int, int, int, int]:
+    return (
+      int(self.user32.GetSystemMetrics(76)),
+      int(self.user32.GetSystemMetrics(77)),
+      max(1, int(self.user32.GetSystemMetrics(78))),
+      max(1, int(self.user32.GetSystemMetrics(79))),
+    )
 
   def _configure(self) -> None:
     # INPUT_* 和 *_EVENTF_* 常量来自 Win32 SendInput。

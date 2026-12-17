@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import argparse
 import sys
 import uuid
 from dataclasses import dataclass, field
 from numbers import Integral
 from pathlib import Path
 from typing import Any, Literal, Mapping, cast
+
+from guipilot.config_defaults import DEFAULT_CONTINUOUS_CAPTURE_FPS
+from guipilot.window_policy import DEFAULT_PREDICTION_WINDOW_MS, validate_prediction_window
 
 from .constants import (
     DEFAULT_RECORDER_ANNOTATION_HOTKEY,
@@ -27,6 +31,34 @@ RECORDER_OUTPUT_MODES = frozenset(
         RECORDER_OUTPUT_MODE_OVERWRITE,
     }
 )
+
+# First production defaults are intentionally recorded as requiring hardware
+# calibration; CLI and desktop launch paths share these exact values.
+DEFAULT_CAPTURE_CALLBACK_LATENESS_MS = 100
+DEFAULT_CAPTURE_RING_SECONDS = 2.0
+DEFAULT_CAPTURE_MAX_BUFFER_MIB = 512
+
+
+class RecordingPrefill(argparse.Action):
+    """An explicit option (even 120 FPS) takes precedence over the saved value."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        namespace.recording_prefills = (*getattr(namespace, "recording_prefills", ()), self.dest)
+
+
+def saved_capture_options(session: Mapping[str, Any]) -> dict[str, int | float]:
+    """Convert the last validated capture profile to the recorder's launch units."""
+    capture = session["recorder"]["continuous_capture"]
+    mib = 1024 * 1024
+    size = capture.get("max_buffer_bytes", DEFAULT_CAPTURE_MAX_BUFFER_MIB * mib)
+    return {
+        "prediction_window_ms": capture.get("prediction_window_ms", DEFAULT_PREDICTION_WINDOW_MS),
+        "continuous_capture_fps": capture.get("frames_per_second", DEFAULT_CONTINUOUS_CAPTURE_FPS),
+        "capture_max_buffer_mib": (size + mib - 1) // mib,
+        "capture_ring_seconds": capture.get("ring_seconds", DEFAULT_CAPTURE_RING_SECONDS),
+        "capture_callback_lateness_ms": capture.get("callback_lateness_ms", DEFAULT_CAPTURE_CALLBACK_LATENESS_MS),
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +88,12 @@ class RecorderLaunchConfig:
 
     # output_mode 明确区分续录与覆盖；生产启动路径不再用缺省布尔值猜测用户选择。
     output_mode: RecorderOutputMode = RECORDER_OUTPUT_MODE_CONTINUE
+
+    continuous_capture_fps: float = DEFAULT_CONTINUOUS_CAPTURE_FPS
+    capture_callback_lateness_ms: int = DEFAULT_CAPTURE_CALLBACK_LATENESS_MS
+    capture_ring_seconds: float = DEFAULT_CAPTURE_RING_SECONDS
+    capture_max_buffer_mib: int = DEFAULT_CAPTURE_MAX_BUFFER_MIB
+    prediction_window_ms: int = DEFAULT_PREDICTION_WINDOW_MS
 
 
 def build_record_session_argv(
@@ -104,6 +142,16 @@ def build_record_session_argv(
         "--png-compression-level",
         # PNG 压缩级别参数值。
         str(config.png_compression_level),
+        "--continuous-capture-fps",
+        str(config.continuous_capture_fps),
+        "--prediction-window-ms",
+        str(config.prediction_window_ms),
+        "--capture-callback-lateness-ms",
+        str(config.capture_callback_lateness_ms),
+        "--capture-ring-seconds",
+        str(config.capture_ring_seconds),
+        "--capture-max-buffer-mib",
+        str(config.capture_max_buffer_mib),
         # 捕获区域左坐标参数名。
         "--viewport-left",
         # 捕获区域左坐标参数值。
@@ -194,6 +242,7 @@ def validate_recorder_launch_config(config: RecorderLaunchConfig) -> None:
     # Path('.') 可能来自空输入，必须在 Path 转换前由构造函数阻止；这里继续拒绝空字符串表示。
     if not str(config.output_dir).strip():
         raise ValueError("output directory cannot be empty")
+    validate_prediction_window(config.prediction_window_ms)
 
     # ------------------------------- 校验图像压缩级别 -------------------------------
 
@@ -206,6 +255,21 @@ def validate_recorder_launch_config(config: RecorderLaunchConfig) -> None:
     # 超出 Pillow 支持范围时立即报告配置错误。
     if not 0 <= config.png_compression_level <= 9:
         raise ValueError("png-compression-level must be in [0, 9]")
+
+    if (
+        isinstance(config.capture_max_buffer_mib, bool)
+        or not isinstance(config.capture_max_buffer_mib, Integral)
+        or config.capture_max_buffer_mib <= 0
+    ):
+        raise ValueError("capture_max_buffer_mib must be a positive integer")
+    from guipilot.capture.continuous import ContinuousCaptureConfig
+
+    ContinuousCaptureConfig(
+        frames_per_second=config.continuous_capture_fps,
+        callback_lateness_ms=config.capture_callback_lateness_ms,
+        ring_seconds=config.capture_ring_seconds,
+        max_buffer_bytes=int(config.capture_max_buffer_mib) * 1024 * 1024,
+    ).validate()
 
     # ------------------------------- 校验系统提示词与覆盖开关 -------------------------------
 
@@ -255,6 +319,12 @@ def validate_recorder_launch_config(config: RecorderLaunchConfig) -> None:
 def build_launch_config_from_values(values: Mapping[str, Any]) -> RecorderLaunchConfig:
     """把录制页字符串状态转换为生产录制进程的强类型配置。"""
 
+    removed = {"long_interval_threshold_ms", "late_observation_margin_ms"}.intersection(values)
+    if removed:
+        raise ValueError("旧的长间隔补帧参数已删除：" + ", ".join(sorted(removed)))
+    if "event_main_frame_window_ms" in values:
+        raise ValueError("截图目标窗口已删除，录制器会选择最近的有效操作前画面")
+
     # ------------------------------- 解析输出目录 -------------------------------
 
     # 空字符串经 Path 转换会变成当前目录，必须在转换前明确拒绝。
@@ -303,6 +373,45 @@ def build_launch_config_from_values(values: Mapping[str, Any]) -> RecorderLaunch
         values.get("output_mode", RECORDER_OUTPUT_MODE_CONTINUE)
     )
 
+    def parse_float_field(name: str, default: float) -> float:
+        raw_value = values.get(name, default)
+        if isinstance(raw_value, bool):
+            raise ValueError(f"{name} must be a positive number")
+        try:
+            parsed = float(raw_value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{name} must be a positive number") from exc
+        if parsed <= 0:
+            raise ValueError(f"{name} must be a positive number")
+        return parsed
+
+    def parse_int_field(name: str, default: int, *, allow_zero: bool = False) -> int:
+        raw_value = values.get(name, default)
+        if isinstance(raw_value, bool):
+            raise ValueError(f"{name} must be an integer")
+        if isinstance(raw_value, str):
+            stripped = raw_value.strip()
+            if not stripped or not stripped.lstrip("-").isdigit():
+                raise ValueError(f"{name} must be an integer")
+            parsed = int(stripped)
+        elif isinstance(raw_value, Integral):
+            parsed = int(raw_value)
+        else:
+            raise ValueError(f"{name} must be an integer")
+        minimum = 0 if allow_zero else 1
+        if parsed < minimum:
+            qualifier = "non-negative" if allow_zero else "positive"
+            raise ValueError(f"{name} must be {qualifier}")
+        return parsed
+
+    prediction_window_ms = parse_int_field("prediction_window_ms", DEFAULT_PREDICTION_WINDOW_MS)
+    continuous_capture_fps = parse_float_field(
+        "continuous_capture_fps", DEFAULT_CONTINUOUS_CAPTURE_FPS
+    )
+    capture_max_buffer_mib = parse_int_field(
+        "capture_max_buffer_mib", DEFAULT_CAPTURE_MAX_BUFFER_MIB
+    )
+
     # ------------------------------- 构造强类型配置 -------------------------------
 
     # config 是 UI 字符串到强类型生产配置的唯一转换点。
@@ -325,6 +434,15 @@ def build_launch_config_from_values(values: Mapping[str, Any]) -> RecorderLaunch
         else Path(str(values["control_file"])),
         # 使用前面验证过的唯一输出模式。
         output_mode=output_mode,
+        continuous_capture_fps=continuous_capture_fps,
+        prediction_window_ms=prediction_window_ms,
+        capture_callback_lateness_ms=values.get(
+            "capture_callback_lateness_ms", DEFAULT_CAPTURE_CALLBACK_LATENESS_MS
+        ),
+        capture_ring_seconds=values.get(
+            "capture_ring_seconds", DEFAULT_CAPTURE_RING_SECONDS
+        ),
+        capture_max_buffer_mib=capture_max_buffer_mib,
     )
 
     # ------------------------------- 提交配置 -------------------------------

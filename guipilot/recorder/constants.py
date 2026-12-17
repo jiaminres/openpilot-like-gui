@@ -1,6 +1,7 @@
 """录制器桌面端跨模块共享的稳定常量。"""
 
 from __future__ import annotations
+from guipilot.config_defaults import TRAINING_DEFAULTS
 
 # ------------------------------- 子进程模块入口 -------------------------------
 
@@ -58,7 +59,7 @@ TRAINING_MODE_EXCLUDE = "exclude"
 TRAINING_MODES = {TRAINING_MODE_INCLUDE, TRAINING_MODE_EXCLUDE}
 
 # 默认锁页冻结参数预算与生产训练 CLI 默认值保持一致。
-DEFAULT_TRAINING_PINNED_FROZEN_PARAMETER_GB = 60.0
+DEFAULT_TRAINING_PINNED_FROZEN_PARAMETER_GB = TRAINING_DEFAULTS.pinned_frozen_parameter_gb
 
 # ------------------------------- 录制控制协议 -------------------------------
 
@@ -70,6 +71,7 @@ DEFAULT_RECORDER_ANNOTATION_HOTKEY = "F8"
 
 # RECORDER_LIFECYCLE_CONTROL_COMMANDS 控制录制进程运行、暂停和正常结束。
 RECORDER_LIFECYCLE_CONTROL_COMMANDS = frozenset({"pause", "resume", "finish"})
+RECORDER_WHEEL_COMMANDS = frozenset({"wheel_open", "wheel_close"})
 
 # RECORDER_TASK_CONTROL_COMMANDS 在已提交 Step 边界维护实时任务段和常用意图。
 RECORDER_TASK_CONTROL_COMMANDS = frozenset(
@@ -85,7 +87,7 @@ RECORDER_TASK_CONTROL_COMMANDS = frozenset(
 
 # RECORDER_CONTROL_COMMANDS 是跨进程原子命令队列允许的完整命令集合。
 RECORDER_CONTROL_COMMANDS = (
-    RECORDER_LIFECYCLE_CONTROL_COMMANDS | RECORDER_TASK_CONTROL_COMMANDS
+    RECORDER_LIFECYCLE_CONTROL_COMMANDS | RECORDER_TASK_CONTROL_COMMANDS | RECORDER_WHEEL_COMMANDS
 )
 
 # 录制子进程在没有 Raw Input 事件时检查跨进程控制命令的内部等待周期。

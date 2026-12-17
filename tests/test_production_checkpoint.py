@@ -350,9 +350,9 @@ def test_find_latest_verified_production_checkpoint_and_prune_step_artifacts(tmp
 
   removed = prune_previous_verified_step_checkpoints(tmp_path, keep=latest)
 
-  assert set(removed) == {first.parent.resolve(), older_higher_global.parent.resolve()}
+  assert set(removed) == {first.parent.resolve()}
   assert not first.parent.exists()
-  assert not older_higher_global.parent.exists()
+  assert older_higher_global.parent.exists()  # Never prune a higher global step.
   assert second.parent.exists()
 
 
@@ -393,6 +393,11 @@ def _write_verified_artifact(
     target_epochs=max(1, completed_epochs),
     weight_files=weight_files,
     full_weight_coverage=True,
-    training_state={"current_epoch_step": current_epoch_step},
+    training_state={"current_epoch_step": current_epoch_step,
+                    "training_run_id": "fixture-run", "dataset_fingerprint": "fixture-data",
+                    "lora_recipe": {"attention_rank": 8}, "epoch_steps_at_save": 500,
+                    "micro_batch_size": 1, "max_context_tokens": 128,
+                    "supervision_policy": "all", "history_turn_sample_ratio": 1.0,
+                    "gradient_accumulation_steps": 1},
     tokenizer={},
   )

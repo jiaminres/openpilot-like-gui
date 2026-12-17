@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import copy
+import contextlib
 import json
+import os
 import threading
 from bisect import bisect_left
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -15,12 +17,14 @@ from guipilot.capture import (
     PENDING_STEP_EDITS_RECOVERY_NAME,
     RecordingDirectoryLockedError,
     iter_recording_steps,
+    iter_recording_input_events,
     load_recording_session,
     recording_output_lock,
     validate_recording_step_payload,
 )
 
 from .constants import MOUSE_BUTTON_ORDER
+from .recording_quality import AlignmentReview
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,11 +38,122 @@ class DesktopReviewState:
     # steps 是与 steps_file_version 同一目录锁事务内读取的完整时间轴快照。
     steps: tuple[dict[str, Any], ...]
 
+    # Input/observed-state events are independent from observation frames.
+    input_events: tuple[dict[str, Any], ...]
+
     # stats 是基于 steps 一次聚合的轻量时间轴摘要。
     stats: dict[str, Any]
 
     # steps_file_version 绑定载入时 steps.jsonl 的 size/mtime，保存旧编辑时用于拒绝覆盖新版本。
     steps_file_version: tuple[int, int]
+    decision_projection: Any | None = None
+    read_only: bool = False
+    source_versions: dict[str, list[int]] | None = None
+    alignment: AlignmentReview | None = None
+    navigation_steps: tuple[int, ...] = field(init=False, default=())
+    decision_by_source: dict[int, Any] = field(init=False, default_factory=dict, repr=False, compare=False)
+    screenshot_by_source: dict[int, Any] = field(init=False, default_factory=dict, repr=False, compare=False)
+
+    def __post_init__(self):
+        if self.decision_projection is not None:
+            screens = self.decision_projection.screenshots
+            indices = tuple(screen.source_step for screen in screens)
+            if tuple(sorted(set(indices))) != indices or any(not 0 <= index < len(self.steps) for index in indices):
+                raise ValueError("Decision review picture indices do not match the original timeline")
+            object.__setattr__(self, "navigation_steps", indices)
+            object.__setattr__(self, "decision_by_source", {item.source_step: item for item in self.decision_projection.decisions})
+            object.__setattr__(self, "screenshot_by_source", {item.source_step: item for item in screens})
+
+
+def review_source_is_locked(session_dir: str | Path) -> bool:
+    """Probe the existing OS lock read-only; never touch/create its payload."""
+    path = Path(session_dir) / "recording.lock"
+    try:
+        with path.open("rb", buffering=0) as handle:
+            if os.fstat(handle.fileno()).st_size == 0:
+                return False
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBRLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except OSError:
+                return True
+            if os.name == "nt":
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return False
+
+
+def review_frame_indices(state: DesktopReviewState) -> tuple[int, ...]:
+    return state.navigation_steps if state.decision_projection is not None else tuple(range(len(state.steps)))
+
+
+def review_nearest_step(state: DesktopReviewState, index: int) -> int:
+    indices = review_frame_indices(state)
+    if not indices:
+        return 0
+    position = bisect_left(indices, int(index))
+    if position == 0:
+        return indices[0]
+    if position == len(indices):
+        return indices[-1]
+    before, after = indices[position - 1], indices[position]
+    return before if index - before <= after - index else after
+
+
+def review_adjacent_step(state: DesktopReviewState, index: int, direction: int) -> int | None:
+    indices = review_frame_indices(state)
+    position = bisect_left(indices, index)
+    if direction > 0 and position < len(indices) and indices[position] == index:
+        position += 1
+    elif direction < 0:
+        position -= 1
+    return indices[position] if 0 <= position < len(indices) else None
+
+
+def review_annotation_step(state: DesktopReviewState, index: int) -> int:
+    decision = state.decision_by_source.get(index)
+    return int(decision.annotation_step) if decision is not None else index
+
+
+def review_step_is_read_only(state: DesktopReviewState, index: int) -> bool:
+    screen = state.screenshot_by_source.get(index)
+    return state.read_only or (screen is not None and screen.role in ("final_result", "observation"))
+
+
+def review_action_preview(state: DesktopReviewState, index: int) -> tuple[str, ...]:
+    decision = state.decision_by_source.get(index)
+    if decision is not None:
+        return tuple(decision.human_action_text.splitlines())
+    screen = state.screenshot_by_source.get(index)
+    if screen is not None and screen.role == "final_result":
+        return ("结果画面：本图没有待执行动作",)
+    if screen is not None and screen.role == "observation":
+        return ("观察画面：本图没有待执行动作",)
+    if screen is not None:
+        return ("任务／意图边界：非动作画面",)
+    return ()
+
+
+def review_visual_state(state: DesktopReviewState, index: int) -> dict[str, Any]:
+    if state.decision_projection is None:
+        return target_input_state_for_step(state.steps, index)
+    result = copy.deepcopy(state.steps[index]["input_state"])
+    decision = state.decision_by_source.get(index)
+    if decision is not None and decision.action_segments:
+        first = decision.action_segments[0]
+        names = {"上方向键": "UP", "下方向键": "DOWN", "左方向键": "LEFT", "右方向键": "RIGHT"}
+        result["keys_down"] = ["KEY_" + names.get(name, name.upper()) for name in first.target_keys]
+        result["mouse_buttons_down"] = ["MOUSE_" + name.upper() for name in first.mouse_buttons]
+    return result
 
 
 class ReviewSessionLoadCancelled(RuntimeError):
@@ -49,8 +164,9 @@ def load_desktop_review_state(
     session_dir: str | Path,
     *,
     cancel_event: threading.Event | None = None,
+    allow_locked_read: bool = False,
 ) -> DesktopReviewState:
-    """在目录锁内读取一致的 session、steps 和文件版本快照。"""
+    """读取一致快照；只读浏览使用版本校验，与训练并行而不抢目录锁。"""
 
     # ------------------------------- 校验会话目录 -------------------------------
 
@@ -63,9 +179,12 @@ def load_desktop_review_state(
 
     # ------------------------------- 锁定并读取会话快照 -------------------------------
 
+    from guipilot.decision_review import decision_review_source_versions
+    before = decision_review_source_versions(root) if allow_locked_read else None
     try:
-        with recording_output_lock(root, kind="guipilot-session-review-loader"):
-            # session/steps/version 在锁内形成一个一致快照；活动录制期间审核入口会明确拒绝载入。
+        with (contextlib.nullcontext() if allow_locked_read else
+              recording_output_lock(root, kind="guipilot-session-review-loader")):
+            # 离线编辑走锁事务；只读浏览在前后版本相同后才发布快照。
             session = load_recording_session(root)
 
             # 逐行检查 cancellation，快速切换大 session 时旧 worker 不会继续占用磁盘和大量内存。
@@ -87,11 +206,20 @@ def load_desktop_review_state(
             # 冻结步骤列表，审核页不会原地增删时间轴。
             steps = tuple(loaded_steps)
 
+            loaded_events: list[dict[str, Any]] = []
+            for event in iter_recording_input_events(root, recording_session=session):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ReviewSessionLoadCancelled(f"审核会话载入已取消：{root}")
+                loaded_events.append(event)
+            input_events = tuple(loaded_events)
+
             # 文件版本与上面读取结果处于同一目录锁事务。
             steps_file_version = recording_steps_file_version(root)
     except RecordingDirectoryLockedError as exc:
         # 活动录制目录不能同时进入审核编辑。
-        raise RuntimeError(f"录制目录正在写入，停止录制后再载入：{root}") from exc
+        raise RuntimeError(f"录制目录正由录制或训练任务使用，请先停止占用任务再载入：{root}") from exc
+    if allow_locked_read and decision_review_source_versions(root) != before:
+        raise RuntimeError("素材在只读载入期间发生变化，请重新载入")
 
     # ------------------------------- 构造审核状态 -------------------------------
 
@@ -103,26 +231,41 @@ def load_desktop_review_state(
         session=session,
         # steps 是完成协议校验后的不可变时间轴。
         steps=steps,
+        input_events=input_events,
         # stats 保存帧数、时长和间隔等审核摘要。
-        stats=_stats(steps),
+        stats={**_stats(steps), "raw_event_count": len(input_events)},
         # steps_file_version 用于拒绝异步编辑覆盖已变化文件。
         steps_file_version=steps_file_version,
+        read_only=review_source_is_locked(root) if allow_locked_read else False,
+        source_versions=before,
     )
 
 
 def derived_events_for_step(
-    steps: Sequence[Mapping[str, Any]], index: int
+    steps: Sequence[Mapping[str, Any]],
+    index: int,
+    *,
+    input_events: Sequence[Mapping[str, Any]] = (),
 ) -> tuple[str, ...]:
     """按审核页默认相对鼠标动作空间生成当前步骤摘要。"""
 
     # ------------------------------- 委托动作预览 -------------------------------
 
     # 审核页的“派生事件”默认采用相对鼠标语义，便于直接查看 current->target 位移。
-    return action_preview_for_step(steps, index, action_space="relative_mouse")
+    return action_preview_for_step(
+        steps,
+        index,
+        action_space="relative_mouse",
+        input_events=input_events,
+    )
 
 
 def action_preview_for_step(
-    steps: Sequence[Mapping[str, Any]], index: int, *, action_space: str
+    steps: Sequence[Mapping[str, Any]],
+    index: int,
+    *,
+    action_space: str,
+    input_events: Sequence[Mapping[str, Any]] = (),
 ) -> tuple[str, ...]:
     """把 current 到下一 snapshot 的训练动作转换为人工可读事件。"""
 
@@ -132,86 +275,156 @@ def action_preview_for_step(
     if index < 0 or index + 1 >= len(steps):
         return ()
 
-    # ------------------------------- 读取当前与目标状态 -------------------------------
-
-    # current 是当前 observation 的输入状态，next_state 是训练 action 要达到的目标状态。
-    current = steps[index]["input_state"]
-    next_state = steps[index + 1]["input_state"]
-
-    # ------------------------------- 生成人工输入差分 -------------------------------
-
-    # events 按键盘、鼠标按钮、指针、滚轮的执行顺序生成人工可读摘要。
-    events: list[str] = []
-
-    # 保持态差分会输出按下、释放或保持，规则与训练动作编码读取的目标状态一致。
-    _append_human_input_diff(
-        current.get("keys_down", ()), next_state.get("keys_down", ()), "key", events
+    return raw_event_action_preview_for_step(
+        steps, input_events, index, action_space=action_space,
     )
 
-    # 鼠标按钮保持态使用同一差分规则。
-    _append_human_input_diff(
-        # 第一个集合是 source Step 当前保持的鼠标按钮。
-        current.get("mouse_buttons_down", ()),
-        # 第二个集合是 target Step 当前保持的鼠标按钮。
-        next_state.get("mouse_buttons_down", ()),
-        # “mouse”选择鼠标按钮的人类可读文案。
-        "mouse",
-        # events 接收按下、释放和保持摘要。
-        events,
+
+def raw_event_action_preview_for_step(
+    steps: Sequence[Mapping[str, Any]],
+    input_events: Sequence[Mapping[str, Any]],
+    index: int,
+    *,
+    action_space: str,
+) -> tuple[str, ...]:
+    """Render every recorded edge in one observation interval."""
+
+    interval_events = input_events_for_step_interval(steps, input_events, index)
+    if not interval_events:
+        return ("记录事件：0 个（无输入观察）",)
+
+    source_timestamp_us = observation_timestamp_us(steps[index])
+    anchored_event_indices = event_primary_frame_indices(steps)
+    previous_state = steps[index]["input_state"]
+    output: list[str] = [f"记录事件：{len(interval_events)} 个"]
+    for event in interval_events:
+        event_state = event["input_state"]
+        delta_ms = max(
+            0.0,
+            (input_event_timestamp_us(event) - source_timestamp_us) / 1_000.0,
+        )
+        event_lines: list[str] = []
+        _append_human_input_diff(
+            previous_state.get("keys_down", ()),
+            event_state.get("keys_down", ()),
+            "key",
+            event_lines,
+        )
+        _append_human_input_diff(
+            previous_state.get("mouse_buttons_down", ()),
+            event_state.get("mouse_buttons_down", ()),
+            "mouse",
+            event_lines,
+        )
+
+        previous_cursor = previous_state["cursor"]
+        event_cursor = event_state["cursor"]
+        cursor_changed = (
+            int(previous_cursor["x"]) != int(event_cursor["x"])
+            or int(previous_cursor["y"]) != int(event_cursor["y"])
+        )
+        if cursor_changed or event_state.get("mouse_buttons_down", ()):
+            if action_space == "absolute_pointer":
+                event_lines.append(
+                    f"绝对鼠标 x={int(event_cursor['x'])} y={int(event_cursor['y'])}"
+                )
+            elif action_space == "relative_mouse":
+                event_lines.append(
+                    "相对鼠标 "
+                    f"dx={int(event_cursor['x']) - int(previous_cursor['x'])} "
+                    f"dy={int(event_cursor['y']) - int(previous_cursor['y'])}"
+                )
+            else:
+                raise ValueError(f"unsupported action space: {action_space}")
+
+        wheel = event_state.get("wheel_delta", {"dx": 0, "dy": 0})
+        if int(wheel.get("dx", 0)) or int(wheel.get("dy", 0)):
+            event_lines.append(
+                f"滚轮 x={int(wheel.get('dx', 0))} y={int(wheel.get('dy', 0))}"
+            )
+        if not event_lines:
+            event_lines.append(str(event.get("event_type", "input_event")))
+
+        event_index = int(event["event_index"])
+        missing_suffix = (
+            "（无独立画面）"
+            if event_index not in anchored_event_indices
+            else ""
+        )
+        source_suffix = "〔轮询观察〕" if event.get("event_type") == "legacy_polled_state" else ""
+        for line in event_lines:
+            output.append(
+                f"+{delta_ms:.1f} ms · #{event_index} · {line}{source_suffix}{missing_suffix}"
+            )
+        previous_state = event_state
+    return tuple(output)
+
+
+def observation_timestamp_us(step: Mapping[str, Any]) -> int:
+    observation = step.get("input_observation")
+    if isinstance(observation, Mapping):
+        value = observation.get("observation_timestamp_us")
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            return int(value)
+    return int(step["timestamp_ms"]) * 1_000
+
+
+def input_event_timestamp_us(event: Mapping[str, Any]) -> int:
+    value = event.get("timestamp_us")
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return int(value)
+    return int(event["timestamp_ms"]) * 1_000
+
+
+def input_events_for_step_interval(
+    steps: Sequence[Mapping[str, Any]],
+    input_events: Sequence[Mapping[str, Any]],
+    index: int,
+) -> tuple[Mapping[str, Any], ...]:
+    if index < 0 or index + 1 >= len(steps):
+        return ()
+    start_us = observation_timestamp_us(steps[index])
+    end_us = observation_timestamp_us(steps[index + 1])
+    return tuple(
+        event
+        for event in input_events
+        if start_us < input_event_timestamp_us(event) <= end_us
     )
 
-    # 两端 cursor 用于判断本 transition 是否需要输出坐标，以及相对空间中的 dx/dy。
-    current_cursor = current["cursor"]
-    next_cursor = next_state["cursor"]
 
-    # ------------------------------- 判断指针动作是否存在 -------------------------------
+def iter_observation_event_intervals(
+    steps: Sequence[Mapping[str, Any]],
+    input_events: Sequence[Mapping[str, Any]],
+):
+    """Partition sorted events once; full-session review must not scan N×E."""
+    event_times = tuple(input_event_timestamp_us(event) for event in input_events)
+    position = 0
+    for step_position, (current, target) in enumerate(zip(steps, steps[1:])):
+        start_us = observation_timestamp_us(current)
+        end_us = observation_timestamp_us(target)
+        while position < len(event_times) and event_times[position] <= start_us:
+            position += 1
+        end_position = position
+        while end_position < len(event_times) and event_times[end_position] <= end_us:
+            end_position += 1
+        yield step_position, input_events[position:end_position]
+        position = end_position
 
-    # action token 只在坐标变化或目标帧存在鼠标按住状态时携带指针语义。
-    cursor_changed = int(next_cursor["x"]) != int(current_cursor["x"]) or int(
-        next_cursor["y"]
-    ) != int(current_cursor["y"])
 
-    # 拖拽保持态即使坐标恰好不变也保留指针语义。
-    emit_pointer_motion = cursor_changed or bool(
-        next_state.get("mouse_buttons_down", ())
-    )
-
-    # ------------------------------- 生成指针动作 -------------------------------
-
-    # absolute_pointer 直接展示目标 snapshot 的绝对坐标。
-    if action_space == "absolute_pointer":
-        if emit_pointer_motion:
-            # 审核预览显示录制原始 signed 坐标；训练 token 编码阶段才按参考空间裁剪。
-            raw_x = int(next_cursor["x"])
-            raw_y = int(next_cursor["y"])
-            events.append(f"绝对鼠标 x={raw_x} y={raw_y}")
-
-    # relative_mouse 展示 current 到 target 的相对位移。
-    elif action_space == "relative_mouse":
-        # 相对位移直接用目标减当前，录制分辨率缩放由训练编码器统一处理。
-        dx = int(next_cursor["x"]) - int(current_cursor["x"])
-        dy = int(next_cursor["y"]) - int(current_cursor["y"])
-
-        # 只在存在指针语义时追加动作文本。
-        if emit_pointer_motion:
-            events.append(f"相对鼠标 dx={dx} dy={dy}")
-
-    # 未知动作空间不能生成与训练协议不一致的预览。
-    else:
-        # 未定义空间不能以某种默认值伪装，否则人工审核内容会与训练 token 不一致。
-        raise ValueError(f"unsupported action space: {action_space}")
-
-    # ------------------------------- 生成滚轮动作 -------------------------------
-
-    # wheel_delta 保存在目标 snapshot，表示 current->next_state 区间内累计的滚轮量。
-    wheel = next_state.get("wheel_delta", {"dx": 0, "dy": 0})
-
-    # 任一方向非零时追加一条滚轮摘要。
-    if int(wheel.get("dx", 0)) or int(wheel.get("dy", 0)):
-        events.append(f"滚轮 x={wheel.get('dx', 0)} y={wheel.get('dy', 0)}")
-
-    # 返回不可变事件序列供检查器展示。
-    return tuple(events)
+def event_primary_frame_indices(
+    steps: Sequence[Mapping[str, Any]],
+) -> frozenset[int]:
+    indices: set[int] = set()
+    for step in steps:
+        observation = step.get("input_observation")
+        if not isinstance(observation, Mapping):
+            continue
+        if observation.get("frame_role") != "event_primary":
+            continue
+        event_index = observation.get("event_index")
+        if isinstance(event_index, int) and not isinstance(event_index, bool):
+            indices.add(int(event_index))
+    return frozenset(indices)
 
 
 def target_input_state_for_step(
@@ -274,7 +487,7 @@ def set_target_cursor_for_step(
 
     # ------------------------------- 复制 Cursor 子对象 -------------------------------
 
-    # v2 Step 已在加载时完成协议校验；编辑器直接读取必需的 input_state/cursor。
+    # Step 已在加载时完成协议校验；编辑器直接读取必需的 input_state/cursor。
     input_state = steps[target_index]["input_state"]
     cursor = dict(input_state["cursor"])
 
@@ -446,6 +659,7 @@ def patch_recording_steps_under_lock(
 
     # previous_timestamp_ms 在逐行 schema 校验间传递，保证时间戳单调且 dt 一致。
     previous_timestamp_ms: int | None = None
+    load_recording_session(root)
 
     # 任一解析、校验或替换异常都会进入 finally 删除未发布的临时文件。
     try:
@@ -752,7 +966,12 @@ def restore_pending_step_edits(session_dir: str | Path) -> bool:
     return True
 
 
-def step_has_press_edge_target(steps: Sequence[Mapping[str, Any]], index: int) -> bool:
+def step_has_press_edge_target(
+    steps: Sequence[Mapping[str, Any]],
+    index: int,
+    *,
+    input_events: Sequence[Mapping[str, Any]] = (),
+) -> bool:
     """判断当前步骤到下一 snapshot 是否新增键盘键或鼠标按钮。"""
 
     # ------------------------------- 校验 Transition 边界 -------------------------------
@@ -761,26 +980,25 @@ def step_has_press_edge_target(steps: Sequence[Mapping[str, Any]], index: int) -
     if index < 0 or index + 1 >= len(steps):
         return False
 
-    # ------------------------------- 读取两端保持态 -------------------------------
-
-    # current/target 分别是 transition 两端保持态。
     current_state = steps[index]["input_state"]
-    target_state = steps[index + 1]["input_state"]
-
-    # ------------------------------- 计算新增按下集合 -------------------------------
-
-    # set 差分只检测新增按下；保持和释放不会被“下一输入按下”导航选中。
     current_keys = set(current_state.get("keys_down", ()))
-    target_keys = set(target_state.get("keys_down", ()))
     current_buttons = set(current_state.get("mouse_buttons_down", ()))
-    target_buttons = set(target_state.get("mouse_buttons_down", ()))
-
-    # 任一新增键或按钮都使当前步骤成为导航目标。
-    return bool((target_keys - current_keys) or (target_buttons - current_buttons))
+    for event in input_events_for_step_interval(steps, input_events, index):
+        event_state = event["input_state"]
+        event_keys = set(event_state.get("keys_down", ()))
+        event_buttons = set(event_state.get("mouse_buttons_down", ()))
+        if (event_keys - current_keys) or (event_buttons - current_buttons):
+            return True
+        current_keys = event_keys
+        current_buttons = event_buttons
+    return False
 
 
 def step_is_input_down_navigation_target(
-    steps: Sequence[Mapping[str, Any]], index: int
+    steps: Sequence[Mapping[str, Any]],
+    index: int,
+    *,
+    input_events: Sequence[Mapping[str, Any]] = (),
 ) -> bool:
     """判断一个步骤是否应出现在“上一/下一输入按下”导航索引中。"""
 
@@ -805,20 +1023,39 @@ def step_is_input_down_navigation_target(
     # ------------------------------- 检查后续按下边缘 -------------------------------
 
     # 普通帧只有在它的下一 snapshot 新增键盘键或鼠标按钮时才是“按下帧”。
-    return step_has_press_edge_target(steps, index)
+    return step_has_press_edge_target(
+        steps,
+        index,
+        input_events=input_events,
+    )
 
 
-def input_down_step_indices(steps: Sequence[Mapping[str, Any]]) -> tuple[int, ...]:
+def input_down_step_indices(
+    steps: Sequence[Mapping[str, Any]],
+    *,
+    input_events: Sequence[Mapping[str, Any]] = (),
+) -> tuple[int, ...]:
     """构造按时间排序的全部输入按下导航步骤下标。"""
 
     # ------------------------------- 扫描导航目标 -------------------------------
 
-    # 一次线性扫描同时收集首帧初始按住态和后续 press edge；结果天然按时间顺序排列。
-    return tuple(
-        step_index
-        for step_index in range(len(steps))
-        if step_is_input_down_navigation_target(steps, step_index)
-    )
+    selected: set[int] = set()
+    if steps and (steps[0]["input_state"].get("keys_down")
+                  or steps[0]["input_state"].get("mouse_buttons_down")):
+        selected.add(0)
+    for step_index, events in iter_observation_event_intervals(steps, input_events):
+        current_state = steps[step_index]["input_state"]
+        keys = set(current_state.get("keys_down", ()))
+        buttons = set(current_state.get("mouse_buttons_down", ()))
+        for event in events:
+            state = event["input_state"]
+            next_keys = set(state.get("keys_down", ()))
+            next_buttons = set(state.get("mouse_buttons_down", ()))
+            if (next_keys - keys) or (next_buttons - buttons):
+                selected.add(step_index)
+                break
+            keys, buttons = next_keys, next_buttons
+    return tuple(sorted(selected))
 
 
 def gallery_cache_is_stale(source_path: Path, cache_path: Path) -> bool:
@@ -912,6 +1149,7 @@ def gallery_keyframe_indices(
     session: Mapping[str, Any],
     *,
     interval_ms: int,
+    input_events: Sequence[Mapping[str, Any]] = (),
 ) -> list[int]:
     """选择画廊需要展示的周期帧和真实语义/输入关键帧。"""
 
@@ -1010,42 +1248,8 @@ def gallery_keyframe_indices(
 
     # ------------------------------- 强制保留输入动作边缘 -------------------------------
 
-    # 相邻帧成对扫描；steps[1:] 比 steps 少一项是这里的预期行为。
-    for step_position, (current, target) in enumerate(
-        zip(steps, steps[1:], strict=False)
-    ):
-        # current -> target 是训练中的一个 action transition；关键帧应落在发出动作前的 current observation。
-        current_state = current["input_state"]
-        target_state = target["input_state"]
-        current_keys = set(current_state.get("keys_down", ()))
-        target_keys = set(target_state.get("keys_down", ()))
-        current_buttons = set(current_state.get("mouse_buttons_down", ()))
-        target_buttons = set(target_state.get("mouse_buttons_down", ()))
-
-        # 任意键盘/鼠标按钮按下或释放都属于执行边缘。
-        state_edge = current_keys != target_keys or current_buttons != target_buttons
-
-        # target snapshot 保存 current -> target 区间累计的滚轮格数。
-        wheel_delta = target_state.get("wheel_delta", {})
-        wheel_edge = isinstance(wheel_delta, Mapping) and (
-            int(wheel_delta.get("dx", 0)) != 0 or int(wheel_delta.get("dy", 0)) != 0
-        )
-
-        # 两端都保持鼠标按钮且坐标发生变化时，当前 transition 是拖拽轨迹关键帧。
-        current_cursor = current_state.get("cursor", {})
-        target_cursor = target_state.get("cursor", {})
-        held_buttons = current_buttons & target_buttons
-        drag_edge = (
-            bool(held_buttons)
-            and isinstance(current_cursor, Mapping)
-            and isinstance(target_cursor, Mapping)
-            and (
-                int(current_cursor.get("x", 0)) != int(target_cursor.get("x", 0))
-                or int(current_cursor.get("y", 0)) != int(target_cursor.get("y", 0))
-            )
-        )
-
-        if state_edge or wheel_edge or drag_edge:
+    for step_position, events in iter_observation_event_intervals(steps, input_events):
+        if events:
             selected.add(step_position)
 
     # ------------------------------- 返回稳定关键帧序列 -------------------------------
@@ -1064,7 +1268,7 @@ def _stats(steps: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
 
     # 首帧 dt_ms=0 只是 session 时间轴原点；统计从第二帧对应的首个 transition 开始。
     for step in steps[1:]:
-        dt_ms = int(step["dt_ms"])
+        dt_ms = step_dt_from_previous_observation_ms(step)
         dt_count += 1
         dt_sum_ms += dt_ms
         dt_min_ms = dt_ms if dt_min_ms is None else min(dt_min_ms, dt_ms)
@@ -1079,6 +1283,10 @@ def _stats(steps: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "dt_max_ms": dt_max_ms,
         "dt_avg_ms": None if dt_count == 0 else round(dt_sum_ms / dt_count, 3),
     }
+
+
+def step_dt_from_previous_observation_ms(step: Mapping[str, Any]) -> int:
+    return int(step["dt_from_previous_observation_ms"])
 
 
 def _append_human_input_diff(

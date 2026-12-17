@@ -11,6 +11,7 @@ from guipilot.training.async_pipeline import (
     CudaReadyEvent,
     LayerParameterTransferPool,
     LayerParameterTransferResult,
+    ParameterStagingBackpressure,
     ReadyEvent,
 )
 from guipilot.training.parameter_store import CpuMasterParameterStore
@@ -73,7 +74,7 @@ class ParameterBucketResidentManager:
         # model 是永久 Hook 和动态参数绑定共同作用的完整训练模型。
         self.model = model
 
-        # schedule 保存已经按真实参数预算解析完成的生产调度配置。
+        # 生产 schedule 的 R 同时决定层驻留数与 checkpoint 段宽。
         self.schedule = schedule
 
         # backbone_store 是本 Runtime 唯一的冻结主干 CPU 连续 Bucket Store。
@@ -245,6 +246,30 @@ class ParameterBucketResidentManager:
             raise RuntimeError("backbone parameter access occurred outside a parameter execution")
 
         return execution
+
+    def finish_segment_backward(self, execution: ParameterBucketExecution) -> None:
+        """Retire graph branches unused by a cache-output-only objective.
+
+        The caller MUST have returned from the entire segment backward. This
+        is not an early leaf hook: Q/output/MLP branches may legitimately have
+        no adjoint when only newborn cache states are differentiated.
+        """
+        if self._active_forward_execution is not None or not execution._forward_closed:
+            raise RuntimeError("cannot retire parameter uses before segment backward completes")
+        if self._executions.get(execution.execution_id) is not execution:
+            return
+        for module_id, uses in tuple(self._backward_uses_by_module_id.items()):
+            remaining = [use for use in uses if use[0] != execution.execution_id]
+            if remaining:
+                self._backward_uses_by_module_id[module_id] = remaining
+            else:
+                self._backward_uses_by_module_id.pop(module_id, None)
+        execution._pending_uses.clear()
+        execution._pending_bucket_use_count.clear()
+        for bucket in reversed(execution.primary_bucket_indices):
+            self.release_bucket(bucket)
+        execution._prefetch_until_full()
+        execution._finalize_if_complete()
 
     def reset_execution_state(self) -> None:
         """归还当前 step 的所有 Bucket Slot，同时保留永久 Hook 和固定 Ring Storage。"""
@@ -808,6 +833,20 @@ class ParameterBucketExecution:
                 f"layers={layer_indices} buckets={len(self.primary_bucket_indices)} slots={slot_count}"
             )
 
+        # Layer-sized homes are assigned within the same R-wide checkpoint
+        # partition. A recompute segment must not combine layers that share a
+        # home: that would wait for parameters retained by its own graph.
+        if self.retain_for_backward and manager.parameter_transfer_pool.bucket_home_slots is not None:
+            homes = tuple(
+                manager.parameter_transfer_pool.home_slot_for_bucket(bucket)
+                for bucket in self.primary_bucket_indices
+            )
+            if len(set(homes)) != len(homes):
+                raise RuntimeError(
+                    "checkpoint segment conflicts with layer-sized parameter homes: "
+                    f"layers={layer_indices} homes={homes}; use the R-wide checkpoint partition"
+                )
+
         # ------------------------------- 构造主段与下一段预取顺序 -------------------------------
 
         # prefetch_bucket_indices 是当前反向释放 Slot 后可以提前加载的下一段 Bucket。
@@ -1018,15 +1057,21 @@ class ParameterBucketExecution:
 
         # ------------------------------- 提交并等待真实参数 Bucket -------------------------------
 
-        # 使用非阻塞 acquire 防止同线程永久等待。
+        # 前面的 GPU 容量不变量保证 demand 装载不会等待自身持有的 Parameter Slot。
+        # 但 pageable 源的 CPU Staging Ring 可能仍被 DMA 占用；真实需求可等待最早
+        # H2D 完成，不能把这种独立的有限背压误判成模型参数执行乱序。
         for bucket_index in requested:
-            # 已经提交预取或被其他执行引用的 Bucket 不重复提交。
-            if not self.manager.has_submitted_bucket_transfer(bucket_index):
-                # 前面的容量判断保证 non-blocking acquire 此时应当成功。
-                self.manager.start_bucket_transfer(bucket_index, block=False)
-
-        # 按 Module 参数顺序等待全部目标 Bucket 对当前计算 Stream 可见。
-        for bucket_index in requested:
+            pool = self.manager.parameter_transfer_pool
+            if (not self.manager.has_submitted_bucket_transfer(bucket_index)
+                    and not pool.is_bucket_home_available(bucket_index)):
+                # A demand may wait for staging DMA or a reuse event, but it
+                # must never wait for an active parameter lease on this same
+                # training thread. Correct ordered groups always free it first.
+                raise RuntimeError(
+                    "layer parameter home still occupied at demand: "
+                    f"bucket={bucket_index} home={pool.home_slot_for_bucket(bucket_index)} "
+                    f"submitted={self.manager.submitted_bucket_indices}"
+                )
             self.manager.ensure_bucket_ready(bucket_index)
 
         # 真实请求满足后，用剩余 Slot 继续推进主链或下一反向段预取。
@@ -1096,22 +1141,32 @@ class ParameterBucketExecution:
         # ------------------------------- 填充当前空闲参数 Slot -------------------------------
 
         # 在仍有待预取 Bucket 且固定 Ring 存在空闲 Slot 时持续提交异步 H2D。
-        while (
-                self._prefetch_cursor_position < len(self.bucket_order)
-                and self.manager.free_parameter_transfer_slots > 0
-        ):
+        while self._prefetch_cursor_position < len(self.bucket_order):
             # bucket_index 是当前预取游标指向的主段或下一反向段 Bucket。
             bucket_index = self.bucket_order[self._prefetch_cursor_position]
 
-            # 无论该 Bucket 是否已经提交 H2D，游标都向后推进一次。
-            self._prefetch_cursor_position += 1
-
             # 已由此前预取或跨段共享而提交传输的 Bucket 无需重复加载。
             if self.manager.has_submitted_bucket_transfer(bucket_index):
+                self._prefetch_cursor_position += 1
                 continue
 
+            # Advance across already-loaded homes even when the ring is full.
+            # Otherwise a completely prefetched recompute group keeps cursor
+            # at its first layer and reloads that same layer after backward has
+            # released it, blocking the next group with stale parameters.
+            if self.manager.free_parameter_transfer_slots == 0:
+                break
+
             # 使用非阻塞 Slot 获取，保持预取循环不会在训练线程中等待自身释放。
-            self.manager.start_bucket_transfer(bucket_index, block=False)
+            try:
+                self.manager.start_bucket_transfer(bucket_index, block=False)
+            except ParameterStagingBackpressure:
+                # A free region of another size is not interchangeable with
+                # this layer's home. Busy home/staging merely delays prefetch;
+                # never allocate a temporary extra layer to preserve overlap.
+                _bucket_live_trace(f"层空间或 CPU Staging 忙，延后预取 | Bucket：{bucket_index}")
+                break
+            self._prefetch_cursor_position += 1
 
     def _cancel_pending_uses(self) -> None:
         # ------------------------------- 取消异常执行域引用状态 -------------------------------

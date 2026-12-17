@@ -2,13 +2,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from collections.abc import Callable, Iterable
+from numbers import Integral
+import weakref
 
 import torch
 from torch import nn
 
 from guipilot.training.layers import parameter_layer_index
 
-# 单个连续 CPU Parameter Bucket 的默认最大容量为 512 MiB。
+# 通用按字节分桶的默认软目标为512MiB；显式按层分桶不使用这个目标。
 DEFAULT_PARAMETER_BUCKET_MAX_BYTES = 512 * 1024 * 1024
 
 
@@ -213,6 +215,7 @@ class CpuMasterParameterStore:
         bucket_storages: tuple[torch.Tensor, ...] = (),
         pack_buckets: bool = True,
         bucket_max_bytes: int = DEFAULT_PARAMETER_BUCKET_MAX_BYTES,
+        bucket_by_layer: bool = False,
     ) -> None:
         # ------------------------------- 解析或构造 Bucket 布局 -------------------------------
 
@@ -226,6 +229,7 @@ class CpuMasterParameterStore:
                     tensors,
                     specs,
                     bucket_max_bytes=bucket_max_bytes,
+                    bucket_by_layer=bucket_by_layer,
                 )
             )
         else:
@@ -237,6 +241,7 @@ class CpuMasterParameterStore:
                     tensors,
                     specs,
                     bucket_max_bytes=bucket_max_bytes,
+                    bucket_by_layer=bucket_by_layer,
                 )
             )
 
@@ -247,6 +252,11 @@ class CpuMasterParameterStore:
 
         # _specs 持有每个参数的形状、层号和 pinned 状态。
         self._specs = specs
+
+        # Subsets copy immutable specs but share tensor storage. Keep only
+        # weak peers so external registration can refresh their pin metadata
+        # together without creating a parent/child storage ownership cycle.
+        self._pin_metadata_family: weakref.WeakSet[CpuMasterParameterStore] = weakref.WeakSet((self,))
 
         # _bucket_layout 描述参数 bucket 链和每个参数的 offset。
         self._bucket_layout = resolved_bucket_layout
@@ -267,6 +277,7 @@ class CpuMasterParameterStore:
         names: Iterable[str] | None = None,
         bucket_max_bytes: int = DEFAULT_PARAMETER_BUCKET_MAX_BYTES,
         pack_buckets: bool = True,
+        bucket_by_layer: bool = False,
     ) -> CpuMasterParameterStore:
         # ------------------------------- 初始化筛选与输出容器 -------------------------------
 
@@ -333,6 +344,7 @@ class CpuMasterParameterStore:
             pack_buckets=pack_buckets,
             # bucket_max_bytes 控制每个 CPU Bucket 的目标容量上限。
             bucket_max_bytes=bucket_max_bytes,
+            bucket_by_layer=bucket_by_layer,
         )
 
     @classmethod
@@ -342,6 +354,7 @@ class CpuMasterParameterStore:
         load_tensor: Callable[[str], torch.Tensor],
         *,
         bucket_max_bytes: int = DEFAULT_PARAMETER_BUCKET_MAX_BYTES,
+        bucket_by_layer: bool = False,
     ) -> CpuMasterParameterStore:
         # ------------------------------- 规划无真实 Storage 的 Bucket 布局 -------------------------------
 
@@ -353,10 +366,13 @@ class CpuMasterParameterStore:
             for name, spec in specs.items()
         }
 
-        # groups 是按 bucket_max_bytes 规划出的参数名分组，每组会成为一个连续 bucket。
-        groups = _parameter_bucket_groups_by_bytes(
+        # Frozen-backbone callers can explicitly keep each whole layer in one
+        # bucket; all other stores retain the generic byte-target grouping.
+        groups = _parameter_bucket_groups(
             layout_tensors,
+            specs,
             bucket_max_bytes=bucket_max_bytes,
+            bucket_by_layer=bucket_by_layer,
         )
 
         # ------------------------------- 初始化打包结果容器 -------------------------------
@@ -584,6 +600,8 @@ class CpuMasterParameterStore:
 
         # subset 必须共享父 store 的设备侧 bucket storage，否则 optimizer 无法整 bucket reload 到 GPU。
         subset._materialized_bucket_storages = self._materialized_bucket_storages
+        subset._pin_metadata_family = self._pin_metadata_family
+        self._pin_metadata_family.add(subset)
 
         # 返回轻量可见性子集。
         return subset
@@ -595,6 +613,29 @@ class CpuMasterParameterStore:
     def spec(self, name: str) -> ParameterSpec:
         # 返回指定参数的元数据，供预算、形状校验和调度使用。
         return self._specs[name]
+
+    def refresh_pinned_metadata(self, names: Iterable[str] | None = None) -> None:
+        """Refresh actual pin state, without changing a tensor or its layout.
+
+        Existing subsets sharing the same named storage are refreshed too.
+        A peer whose storage was replaced independently must not be retagged.
+        Read every driver state before publishing any metadata updates.
+        """
+        selected = tuple(self.names if names is None else names)
+        if any(name not in self._tensors for name in selected):
+            raise KeyError('pin metadata refresh contains unknown parameter names')
+        states = {name: (self._tensors[name].untyped_storage().data_ptr(), bool(self._tensors[name].is_pinned()))
+                  for name in selected}
+        updates = []
+        for peer in tuple(self._pin_metadata_family):
+            for name, (pointer, pinned) in states.items():
+                tensor = peer._tensors.get(name)
+                if tensor is not None and tensor.untyped_storage().data_ptr() == pointer:
+                    old = peer._specs[name]
+                    if old.pinned != pinned:
+                        updates.append((peer, name, replace(old, pinned=pinned)))
+        for peer, name, spec in updates:
+            peer._specs[name] = spec
 
     def names_for_layers(self, layer_indices: Iterable[int]) -> tuple[str, ...]:
         # layers 是调用方要 materialize 或同步的主干 layer 集合。
@@ -937,7 +978,7 @@ class CpuMasterParameterStore:
                 bucket_index,
                 target_specs=tuple(target_specs),
                 total_bytes=offset,
-                pin_memory=target_device.type == "cuda",
+                pin_memory=target_device.type == "cuda" and non_blocking,
             )
 
             # CPU byte Bucket -> 设备 byte Bucket；返回值是真正参与 DMA 且必须暂时保持存活的源 Storage。
@@ -1048,6 +1089,7 @@ class CpuMasterParameterStore:
         if (
             target_storage.device.type == "cuda"
             and source_storage.device.type == "cpu"
+            and non_blocking
             and not source_storage.is_pinned()
         ):
             # staging 是临时 pinned byte bucket，避免 pageable CPU 直接 H2D 破坏异步传输性能。
@@ -1229,6 +1271,7 @@ def _pack_parameter_tensors_into_buckets(
     specs: dict[str, ParameterSpec],
     *,
     bucket_max_bytes: int,
+    bucket_by_layer: bool = False,
 ) -> tuple[
     dict[str, torch.Tensor],
     dict[str, ParameterSpec],
@@ -1238,9 +1281,11 @@ def _pack_parameter_tensors_into_buckets(
     # ------------------------------- 规划参数分组 -------------------------------
 
     # groups 是按 bucket_max_bytes 和参数插入顺序排列的参数名分组。
-    groups = _parameter_bucket_groups_by_bytes(
+    groups = _parameter_bucket_groups(
         tensors,
+        specs,
         bucket_max_bytes=bucket_max_bytes,
+        bucket_by_layer=bucket_by_layer,
     )
 
     # ------------------------------- 初始化打包结果 -------------------------------
@@ -1422,13 +1467,16 @@ def _build_external_parameter_bucket_layout(
     specs: dict[str, ParameterSpec],
     *,
     bucket_max_bytes: int,
+    bucket_by_layer: bool = False,
 ) -> ParameterBucketLayout:
     # ------------------------------- 规划虚拟 Bucket 分组 -------------------------------
 
     # 外部 layout 只建立 offset 元数据，不重新分配 storage。
-    groups = _parameter_bucket_groups_by_bytes(
+    groups = _parameter_bucket_groups(
         tensors,
+        specs,
         bucket_max_bytes=bucket_max_bytes,
+        bucket_by_layer=bucket_by_layer,
     )
 
     # ------------------------------- 初始化布局容器 -------------------------------
@@ -1516,6 +1564,34 @@ def _build_external_parameter_bucket_layout(
     return ParameterBucketLayout(buckets=tuple(buckets), specs_by_name=specs_by_name)
 
 
+def _parameter_bucket_groups(
+    tensors: dict[str, torch.Tensor],
+    specs: dict[str, ParameterSpec],
+    *,
+    bucket_max_bytes: int,
+    bucket_by_layer: bool,
+) -> tuple[tuple[str, ...], ...]:
+    """Choose explicit frozen-layer packing or the unchanged generic byte packing."""
+    if not bucket_by_layer:
+        return _parameter_bucket_groups_by_bytes(
+            tensors, bucket_max_bytes=bucket_max_bytes
+        )
+    if set(tensors) != set(specs):
+        raise ValueError("layer bucket tensor/spec names must match")
+    names_by_layer: dict[int, list[str]] = {}
+    for name in tensors:
+        layer = specs[name].layer_index
+        if isinstance(layer, bool) or not isinstance(layer, Integral) or layer < 0:
+            raise ValueError(
+                "bucket_by_layer requires only backbone layer parameters: "
+                f"name={name} layer={layer}"
+            )
+        # Keep each layer's operator order, but never join it to another layer
+        # or split it at the generic 512MiB byte target.
+        names_by_layer.setdefault(int(layer), []).append(name)
+    return tuple(tuple(names_by_layer[layer]) for layer in sorted(names_by_layer))
+
+
 def _parameter_bucket_groups_by_bytes(
     tensors: dict[str, torch.Tensor],
     *,
@@ -1555,7 +1631,12 @@ def _parameter_bucket_groups_by_bytes(
         next_bytes = aligned_offset + tensor_bytes
 
         # 当前 bucket 非空且加入该 tensor 会超出上限时，先结束当前 bucket。
-        if current_names and next_bytes > bucket_max_bytes:
+        # A vision phase may release its entire base while the embedding and
+        # head stay live. Never let those modules alias a vision storage.
+        vision_boundary = bool(current_names) and (
+            name.startswith("qwen.model.visual.") != current_names[0].startswith("qwen.model.visual.")
+        )
+        if current_names and (next_bytes > bucket_max_bytes or vision_boundary):
             # 固化当前 bucket。
             groups.append(tuple(current_names))
 

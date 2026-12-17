@@ -2,12 +2,17 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes
+import math
 import sys
 import threading
 import time
 from collections import deque
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
+
+from .windows_message_clock import WindowsMessageClock
+
+WINDOWS_MESSAGE_TIMESTAMP_SOURCE = "windows_msg_time"
 
 # Raw Input 鼠标按钮输出使用 MOUSE_* 名称，这里定义稳定排序顺序。
 RAW_INPUT_MOUSE_BUTTON_ORDER = (
@@ -25,6 +30,12 @@ RAW_INPUT_MOUSE_BUTTON_VK = {
     "MOUSE_MIDDLE": 0x04,
     "MOUSE_X1": 0x05,
     "MOUSE_X2": 0x06,
+}
+
+_MODIFIER_SIDE_VKS = {
+    0x10: (0xA0, 0xA1),  # Shift: left / right
+    0x11: (0xA2, 0xA3),  # Ctrl: left / right
+    0x12: (0xA4, 0xA5),  # Alt: left / right
 }
 
 # 以下常量来自 Win32 消息、Raw Input 和窗口创建 API。
@@ -103,6 +114,32 @@ def pressed_input_state_from_backend(
     return keys_down, mouse_buttons_down
 
 
+def _seed_initial_physical_keyboard_state(
+    backend: WindowsAsyncInputStateBackend,
+    *,
+    key_by_vk: Mapping[int, str],
+    initial_keys_down: Collection[str],
+) -> dict[tuple[int, int, int], str]:
+    """Build the startup ledger; async state is never queried while replaying edges.
+
+    Left/right modifiers are sampled separately. Other already-held keys use
+    a startup-only unknown-scan identity, claimed by their first raw edge.
+    """
+    physical: dict[tuple[int, int, int], str] = {}
+    for vkey, key in key_by_vk.items():
+        sides = _MODIFIER_SIDE_VKS.get(int(vkey), ())
+        side_found = False
+        for side in sides:
+            if backend.key_is_down(side):
+                physical[(side, 0, 0)] = str(key)
+                side_found = True
+        if key in initial_keys_down and not side_found:
+            # The initial canonical observation can be known even when the
+            # backend has no side-specific state (e.g. a diagnostic backend).
+            physical[(int(vkey), -1, 0)] = str(key)
+    return physical
+
+
 @dataclass(frozen=True, slots=True)
 class GuiInputSnapshot:
     # timestamp_s 是采样时间，使用秒为单位的单调时间。
@@ -124,6 +161,7 @@ class GuiInputSnapshot:
 
     # capture_reason 标记触发本快照的 Raw Input 边缘；普通即时状态查询时为 None。
     capture_reason: str | None = None
+    timestamp_source: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,7 +174,7 @@ class RawInputStateEvent:
     # mouse_buttons_down 是该边缘发生后完整的鼠标按钮保持态。
     mouse_buttons_down: tuple[str, ...]
 
-    # timestamp_s 是 Raw Input 回调观察到该事件的单调时间，不能用稍后的消费时间替代。
+    # Windows MSG.time mapped to the frame clock, never a callback/consumption time.
     timestamp_s: float = 0.0
 
     # capture_reason 区分按下、释放、拖拽和滚轮，供录制器写入输入观察元数据。
@@ -173,6 +211,8 @@ class WindowsAsyncInputStateBackend:
         self.user32.GetCursorPos.restype = ctypes.wintypes.BOOL
         self.user32.WindowFromPoint.argtypes = (POINT,)
         self.user32.WindowFromPoint.restype = ctypes.wintypes.HWND
+        self.user32.GetAncestor.argtypes = (ctypes.wintypes.HWND, ctypes.wintypes.UINT)
+        self.user32.GetAncestor.restype = ctypes.wintypes.HWND
         self.user32.GetForegroundWindow.argtypes = ()
         self.user32.GetForegroundWindow.restype = ctypes.wintypes.HWND
         self.user32.GetWindowThreadProcessId.argtypes = (
@@ -191,6 +231,16 @@ class WindowsAsyncInputStateBackend:
         if not self.user32.GetCursorPos(ctypes.byref(point)):
             raise ctypes.WinError(ctypes.get_last_error())
         return int(point.x), int(point.y)
+
+    def foreground_window(self) -> int | None:
+        return self.user32.GetForegroundWindow() or None
+
+    def root_window_at_point(self, x: int, y: int) -> int | None:
+        """Match child controls to their top-level window, not just its PID."""
+        hit = self.user32.WindowFromPoint(self.POINT(int(x), int(y)))
+        if not hit:
+            return None
+        return self.user32.GetAncestor(hit, 2) or None  # GA_ROOT
 
     def foreground_process_id(self) -> int | None:
         """返回当前前台窗口所属进程；桌面暂时没有前台窗口时返回 None。"""
@@ -237,10 +287,21 @@ class WindowsRawInputStatePoller:
         key_vk_map: Mapping[str, int] | None = None,
         visible_window: bool = False,
         excluded_foreground_process_ids: Collection[int] | None = None,
+        target_hwnd: int | None = None,
     ):
         # Raw Input 消息循环也只支持 Windows。
         if sys.platform != "win32":
             raise OSError("WindowsRawInputStatePoller is only available on Windows")
+        if target_hwnd is not None and (
+            type(target_hwnd) is not int or not 0 < target_hwnd < 1 << (8 * ctypes.sizeof(ctypes.c_void_p))
+        ):
+            raise ValueError("target_hwnd must be a positive integer or None")
+        self.target_hwnd = target_hwnd
+        self._target_pause_started_s: float | None = None
+        # A foreground notification may reach the recording loop after input
+        # callbacks. Track only the origin of currently held physical keys.
+        self._key_down_times: dict[tuple[int, int, int], float] = {}
+        self._button_down_times: dict[str, float] = {}
 
         # cursor_backend 仍使用 GetCursorPos，Raw Input 本身只提供相对移动和按钮事件。
         self.cursor_backend = cursor_backend or WindowsAsyncInputStateBackend()
@@ -262,7 +323,12 @@ class WindowsRawInputStatePoller:
         self.mouse_buttons_down = initial_mouse_buttons_down
 
         # physical_keys_down 区分左右 Shift/Ctrl/Alt；输出协议仍把它们合并成一个 canonical key。
-        self.physical_keys_down: dict[tuple[int, int, int], str] = {}
+        self.physical_keys_down = _seed_initial_physical_keyboard_state(
+            self.cursor_backend,
+            key_by_vk=self.key_by_vk,
+            initial_keys_down=initial_keys_down,
+        )
+        self.keys_down.update(self.physical_keys_down.values())
 
         # wheel_raw_delta_x/y 只保存尚未凑满一格的 Win32 原始余数；完整 detent 会按时序进入事件队列。
         self.wheel_raw_delta_x = 0
@@ -270,6 +336,14 @@ class WindowsRawInputStatePoller:
 
         # pending_state_events 按发生顺序保存键鼠边缘，避免快速按下并释放落在两次 snapshot 之间时被吞掉。
         self.pending_state_events: deque[RawInputStateEvent] = deque()
+
+        # Source timestamps can precede Python dispatch by an arbitrary delay.
+        # Only bounded watermarks are retained, never one entry per boundary.
+        self._input_epoch_started_s: float | None = None
+        self._sealed_input_cutoff_s: float | None = None
+        self._late_control_boundary_events_dropped = 0
+        self._pre_epoch_events_dropped = 0
+        self._queued_reset_events_discarded = 0
 
         # event_count 系列用于调试 Raw Input 是否持续收到键鼠事件。
         self.event_count = 0
@@ -292,6 +366,10 @@ class WindowsRawInputStatePoller:
         # suppressed_* 记住在被排除窗口中开始的按键/鼠标按下，防止焦点切回目标后仅录到孤立 release。
         self.suppressed_physical_keys: set[tuple[int, int, int]] = set()
         self.suppressed_mouse_buttons: set[str] = set()
+        if target_hwnd is not None:
+            self._suppress_activation_holds_locked(all_keys=self._foreground_process_is_excluded())
+        # 只跟踪一个最近的游戏坐标；控制窗获得焦点后，不能拿它的光标来标注游戏截图。
+        self._last_game_cursor: tuple[int, int] | None = None
 
         # _lock 保护 Raw Input 线程和 snapshot 调用之间的共享状态。
         self._lock = threading.Lock()
@@ -344,12 +422,85 @@ class WindowsRawInputStatePoller:
             self._stop_threads(raise_if_alive=False)
             raise
 
+    def _suppress_activation_holds_locked(self, *, all_keys: bool = False) -> None:
+        # A held activation click must not be interpreted as the start of a
+        # drag in the new segment. Keep suppression through physical UP.
+        cutoff = self._target_pause_started_s
+        for button in self.mouse_buttons_down:
+            if cutoff is None or self._button_down_times.get(button, -math.inf) >= cutoff:
+                self.suppressed_mouse_buttons.add(button)
+        for physical in self.physical_keys_down:
+            if (all_keys or _normalize_raw_keyboard_vk(physical[0]) in (0x12, 0x09)  # Alt / Tab
+                    or cutoff is not None and self._key_down_times.get(physical, -math.inf) >= cutoff):
+                self.suppressed_physical_keys.add(physical)
+
+    def begin_target_pause(self, cutoff_s: float) -> None:
+        """Seal input ownership, without deleting pre-cutoff FIFO events."""
+        if isinstance(cutoff_s, bool) or not math.isfinite(float(cutoff_s)):
+            raise ValueError("target pause cutoff must be finite")
+        if self.target_hwnd is None:
+            return
+        self._raise_if_failed()
+        with self._lock:
+            if self._target_pause_started_s is None:
+                self._target_pause_started_s = float(cutoff_s)
+
+    def end_target_pause(self, *, timestamp_s: float | None = None) -> GuiInputSnapshot:
+        """Return one atomic new baseline after the recorder confirms focus."""
+        return self._reset_input_epoch(timestamp_s=timestamp_s, resume_target=self.target_hwnd is not None)
+
+    def _target_blocked_at(self, timestamp_s: float | None) -> bool:
+        if not getattr(self, "target_hwnd", None):
+            return False
+        pause = self._target_pause_started_s
+        resumed = self._input_epoch_started_s
+        return ((pause is not None and (timestamp_s is None or timestamp_s >= pause))
+                or (timestamp_s is not None and resumed is not None and timestamp_s <= resumed))
+
+    def _recordable_keys_locked(self) -> set[str]:
+        """Return the game-visible hold state without mutating the physical ledger."""
+        suppressed = getattr(self, "suppressed_physical_keys", ())
+        if not suppressed:
+            return self.keys_down
+        # 左右修饰键映射到同一个名称。只隐藏在控制窗按下的那一侧。
+        return {key for physical, key in self.physical_keys_down.items() if physical not in suppressed}
+
+    def _recordable_holds_locked(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        # 事件入队时就冻结可见状态；不能等消费时再查当前的抑制集合。
+        keys = self._recordable_keys_locked()
+        buttons = self.mouse_buttons_down
+        suppressed = getattr(self, "suppressed_mouse_buttons", None)
+        if suppressed:
+            buttons = buttons - suppressed
+        return tuple(sorted(keys)), tuple(sorted(buttons, key=_mouse_button_sort_key))
+
+    def _recordable_cursor_locked(
+        self, cursor: tuple[int, int], excluded: bool,
+    ) -> tuple[int, int]:
+        # 第一次采样建立基线。后续只有非控制区位置能刷新它；关闭浮层后才消费
+        # 的已入队事件仍使用自己的冻结坐标，不受此处基线更新影响。
+        last = getattr(self, "_last_game_cursor", None)
+        if last is not None and (excluded or getattr(self, "suppressed_mouse_buttons", ())):
+            return last
+        self._last_game_cursor = cursor
+        return cursor
+
+    def _sample_cursor(self, *, foreground_excluded: bool = False,
+                       message_cursor: tuple[int, int] | None = None,
+                       event_timestamp_s: float | None = None) -> tuple[int, int]:
+        cursor = message_cursor if message_cursor is not None else self.cursor_backend.cursor_pos()
+        if not getattr(self, "target_hwnd", None) and not getattr(self, "excluded_foreground_process_ids", ()):
+            return cursor
+        excluded = foreground_excluded or self._mouse_input_is_excluded(cursor, event_timestamp_s=event_timestamp_s)
+        with self._lock:
+            return self._recordable_cursor_locked(cursor, excluded or self._target_blocked_at(event_timestamp_s))
+
     def snapshot(self, *, timestamp_s: float | None = None) -> GuiInputSnapshot:
         # 如果后台线程已经失败，先中止本次采样。
         self._raise_if_failed()
 
         # Raw Input 鼠标移动是相对量，因此当前绝对坐标仍从 cursor_backend 读取。
-        x, y = self.cursor_backend.cursor_pos()
+        x, y = self._sample_cursor()
         with self._lock:
             # ------------------------------- 消费最早的键鼠边缘 -------------------------------
             # 有待处理边缘时一次只弹出一个，使快速 click 的 down/up 能落到两个连续录制 snapshot。
@@ -361,10 +512,7 @@ class WindowsRawInputStatePoller:
 
             if state_event is None:
                 # 没有边缘积压时输出当前实时保持态。
-                keys_down = tuple(sorted(self.keys_down))
-                mouse_buttons_down = tuple(
-                    sorted(self.mouse_buttons_down, key=_mouse_button_sort_key)
-                )
+                keys_down, mouse_buttons_down = self._recordable_holds_locked()
             else:
                 # 边缘事件已经保存发生时的完整保持态，不能被后续 release 覆盖。
                 keys_down = state_event.keys_down
@@ -378,7 +526,7 @@ class WindowsRawInputStatePoller:
             wheel_delta_x = 0 if state_event is None else int(state_event.wheel_delta_x)
             wheel_delta_y = 0 if state_event is None else int(state_event.wheel_delta_y)
 
-        # 显式 timestamp_s 只供确定性测试覆盖；生产事件快照使用事件实际到达时间。
+        # An empty-queue state query may use the current clock; an edge never does.
         resolved_timestamp_s = (
             float(timestamp_s)
             if timestamp_s is not None
@@ -397,6 +545,84 @@ class WindowsRawInputStatePoller:
             wheel_delta_x=wheel_delta_x,
             wheel_delta_y=wheel_delta_y,
             capture_reason=None if state_event is None else state_event.capture_reason,
+            timestamp_source=(WINDOWS_MESSAGE_TIMESTAMP_SOURCE
+                              if state_event is not None and timestamp_s is None else None),
+        )
+
+    def drain_pending_events_through(self, cutoff_s: float) -> tuple[GuiInputSnapshot, ...]:
+        """Consume dispatched FIFO edges whose source stamp is on/before a boundary.
+
+        This is not a claim that Windows has dispatched every older WM_INPUT.
+        Seal the source boundary atomically with the drain: an older message
+        dispatched afterwards is discarded and counted, never relabelled as an
+        event of the new task. Same-tick uncertainty uses this non-fatal policy.
+        """
+        if isinstance(cutoff_s, bool) or not math.isfinite(float(cutoff_s)):
+            raise ValueError("input boundary cutoff must be finite")
+        self._raise_if_failed()
+        x, y = self._sample_cursor()
+        with self._lock:
+            events = []
+            while (self.pending_state_events
+                   and self.pending_state_events[0].timestamp_s <= float(cutoff_s)):
+                events.append(self.pending_state_events.popleft())
+            previous = getattr(self, "_sealed_input_cutoff_s", None)
+            self._sealed_input_cutoff_s = (
+                float(cutoff_s) if previous is None else max(previous, float(cutoff_s))
+            )
+        return tuple(GuiInputSnapshot(
+            timestamp_s=float(event.timestamp_s),
+            cursor_x=int(x if event.cursor is None else event.cursor[0]),
+            cursor_y=int(y if event.cursor is None else event.cursor[1]),
+            keys_down=event.keys_down,
+            mouse_buttons_down=event.mouse_buttons_down,
+            wheel_delta_x=int(event.wheel_delta_x),
+            wheel_delta_y=int(event.wheel_delta_y),
+            capture_reason=event.capture_reason,
+            timestamp_source=WINDOWS_MESSAGE_TIMESTAMP_SOURCE,
+        ) for event in events)
+
+    def boundary_diagnostics(self) -> dict[str, int | str]:
+        """Report explicitly discarded source-time edges without pretending completeness."""
+        with self._lock:
+            return {
+                "raw_input_boundary_policy": "discard_late_source_events_and_count",
+                "raw_input_late_control_boundary_events_dropped": int(
+                    getattr(self, "_late_control_boundary_events_dropped", 0)
+                ),
+                "raw_input_pre_epoch_events_dropped": int(
+                    getattr(self, "_pre_epoch_events_dropped", 0)
+                ),
+                "raw_input_queued_reset_events_discarded": int(
+                    getattr(self, "_queued_reset_events_discarded", 0)
+                ),
+            }
+
+    def current_state_snapshot(
+        self, *, timestamp_s: float | None = None
+    ) -> GuiInputSnapshot:
+        """Read the current held state without consuming a pending raw edge.
+
+        Continuous screen capture uses this method to attach frame-time cursor
+        and held-state metadata.  Wheel input remains owned by the ordered raw
+        event that produced it and is therefore always zero here.
+        """
+
+        self._raise_if_failed()
+        x, y = self._sample_cursor()
+        with self._lock:
+            keys_down, mouse_buttons_down = self._recordable_holds_locked()
+        return GuiInputSnapshot(
+            timestamp_s=(
+                time.perf_counter() if timestamp_s is None else float(timestamp_s)
+            ),
+            cursor_x=int(x),
+            cursor_y=int(y),
+            keys_down=keys_down,
+            mouse_buttons_down=mouse_buttons_down,
+            wheel_delta_x=0,
+            wheel_delta_y=0,
+            capture_reason=None,
         )
 
     def wait_for_event(self, timeout_s: float) -> bool:
@@ -426,15 +652,47 @@ class WindowsRawInputStatePoller:
         self, *, timestamp_s: float | None = None
     ) -> GuiInputSnapshot:
         """丢弃调用前积压的边缘，并返回此刻真实保持态。"""
+        return self._reset_input_epoch(timestamp_s=timestamp_s, resume_target=False)
+
+    def _reset_input_epoch(self, *, timestamp_s: float | None, resume_target: bool) -> GuiInputSnapshot:
 
         # 后台消息线程失败时不能用清队列掩盖根因。
         self._raise_if_failed()
 
         # Raw Input 只提供相对移动；当前绝对坐标仍从 cursor backend 查询。
-        x, y = self.cursor_backend.cursor_pos()
+        # At resume the now-focused cursor establishes a new baseline, not a
+        # movement through the background application's previous position.
+        x, y = self.cursor_backend.cursor_pos() if resume_target else self._sample_cursor()
+        if resume_target:
+            try:
+                cursor_in_game = (self.cursor_backend.foreground_window() == self.target_hwnd
+                                  and self.cursor_backend.root_window_at_point(x, y) == self.target_hwnd)
+            except (AttributeError, OSError):
+                cursor_in_game = False
 
         # ------------------------------- 建立新的录制边界 -------------------------------
         with self._lock:
+            boundary_s = time.perf_counter() if timestamp_s is None else float(timestamp_s)
+            if not math.isfinite(boundary_s):
+                raise ValueError("input reset boundary must be finite")
+            previous = getattr(self, "_input_epoch_started_s", None)
+            if previous is not None and boundary_s < previous:
+                raise ValueError("input reset boundary cannot move backwards")
+            if resume_target or (getattr(self, "target_hwnd", None) and previous is None):
+                if resume_target:
+                    if self._target_pause_started_s is not None and boundary_s < self._target_pause_started_s:
+                        raise ValueError("target resume cannot precede pause")
+                    if cursor_in_game:
+                        self._last_game_cursor = (int(x), int(y))
+                    elif self._last_game_cursor is not None:
+                        x, y = self._last_game_cursor
+                self._suppress_activation_holds_locked()
+                if resume_target:
+                    self._target_pause_started_s = None
+            self._input_epoch_started_s = boundary_s
+            self._queued_reset_events_discarded = int(
+                getattr(self, "_queued_reset_events_discarded", 0)
+            ) + len(self.pending_state_events)
             # 调用前的键鼠边缘属于初始化或暂停区间，不能泄漏到后续训练时间轴。
             self.pending_state_events.clear()
 
@@ -443,16 +701,11 @@ class WindowsRawInputStatePoller:
             self.wheel_raw_delta_y = 0
 
             # keys/buttons 使用消息线程维护的当前保持态，而不是重放已经丢弃的历史边缘。
-            keys_down = tuple(sorted(self.keys_down))
-            mouse_buttons_down = tuple(
-                sorted(self.mouse_buttons_down, key=_mouse_button_sort_key)
-            )
+            keys_down, mouse_buttons_down = self._recordable_holds_locked()
 
         # 新边界快照不携带滚轮 delta；后续新到达事件会重新进入 FIFO。
         return GuiInputSnapshot(
-            timestamp_s=time.perf_counter()
-            if timestamp_s is None
-            else float(timestamp_s),
+            timestamp_s=boundary_s,
             cursor_x=int(x),
             cursor_y=int(y),
             keys_down=keys_down,
@@ -517,6 +770,7 @@ class WindowsRawInputStatePoller:
                 visible_window=self.visible_window,
                 on_keyboard=self._on_raw_keyboard,
                 on_mouse=self._on_raw_mouse,
+                **({"pass_message_cursor": True} if self.target_hwnd is not None else {}),
             )
         except BaseException as exc:
             # 保存异常并释放 ready_event，避免主线程一直等待。
@@ -531,14 +785,13 @@ class WindowsRawInputStatePoller:
     def _on_raw_keyboard(
         self,
         *,
+        event_timestamp_s: float,
         vkey: int,
         make_code: int = 0,
         flags: int,
         message: int,
+        message_cursor: tuple[int, int] | None = None,
     ) -> None:
-        # event_timestamp_s 在进入 Python 回调时冻结，后续截图或磁盘延迟不能改变动作间隔。
-        event_timestamp_s = time.perf_counter()
-
         # 根据 Raw Input flags/message 归一化为 down/up。
         event = _raw_keyboard_event_type(flags=flags, message=message)
         if event is None:
@@ -556,8 +809,17 @@ class WindowsRawInputStatePoller:
             flags=flags,
         )
 
-        # 工作台浮层处于前台时，键盘输入只更新物理保持态，不进入训练事件队列。
-        foreground_excluded = self._foreground_process_is_excluded()
+        # 排除控制窗内新按下的键，不排除游戏中已经按住的键在此时真实松开。
+        foreground_excluded = self._foreground_process_is_excluded(event_timestamp_s=event_timestamp_s)
+        cursor = None
+        bound = bool(getattr(self, "target_hwnd", None))
+        if bound or getattr(self, "excluded_foreground_process_ids", ()):
+            try:
+                cursor = self._sample_cursor(foreground_excluded=foreground_excluded,
+                                             message_cursor=message_cursor, event_timestamp_s=event_timestamp_s)
+            except (AttributeError, OSError):
+                # 坐标查询失败不应丢弃真实键盘边沿。
+                cursor = getattr(self, "_last_game_cursor", None)
 
         # 直接构造 __new__ 的底层事件测试也通过这里补齐抑制集合。
         if not hasattr(self, "suppressed_physical_keys"):
@@ -565,50 +827,61 @@ class WindowsRawInputStatePoller:
 
         # ------------------------------- 更新键盘状态并保存边缘 -------------------------------
         with self._lock:
-            # 在排除窗口中按下的物理键，其后续 release 即使发生在焦点切换瞬间也必须一起忽略。
-            if event == "down" and foreground_excluded:
+            # Claim the registration-time unknown scan code with this message,
+            # without consulting a newer asynchronous state. A startup hold's
+            # repeat DOWN is not a new press; its first UP can still release it.
+            was_visible = key in self._recordable_keys_locked()
+            startup_id = (_normalize_raw_keyboard_vk(vkey), -1, 0)
+            startup_key = self.physical_keys_down.pop(startup_id, None)
+            if startup_id in self.suppressed_physical_keys:
+                self.suppressed_physical_keys.remove(startup_id)
                 self.suppressed_physical_keys.add(physical_key_id)
-            suppress_edge = (
-                foreground_excluded or physical_key_id in self.suppressed_physical_keys
-            )
-
-            # changed 只在真实保持态变化时为 True；系统自动重复 keydown 不应制造重复训练边缘。
-            changed = False
+            foreground_excluded = foreground_excluded or self._target_blocked_at(event_timestamp_s)
+            # 在排除窗口中按下的物理键，其后续 release 即使发生在焦点切换瞬间也必须一起忽略。
+            # 游戏中已经按住的键即使在浮层触发自动重复，也仍属于游戏。
+            if (event == "down" and foreground_excluded and startup_key is None
+                    and physical_key_id not in self.physical_keys_down):
+                self.suppressed_physical_keys.add(physical_key_id)
+            suppress_edge = physical_key_id in self.suppressed_physical_keys
 
             if event == "down":
                 # 自动重复 keydown 使用相同 physical_key_id，不应重复制造训练边缘。
                 if physical_key_id not in self.physical_keys_down:
                     self.physical_keys_down[physical_key_id] = key
+                    if bound and startup_key is None:
+                        self._key_down_times[physical_key_id] = event_timestamp_s
 
                 # 同一 canonical key 的另一侧修饰键已经按下时，输出保持态没有变化。
-                if key not in self.keys_down:
-                    self.keys_down.add(key)
-                    changed = True
+                self.keys_down.add(key)
             else:
                 # 未观察到对应 keydown 的孤立 keyup 不改变当前保持态。
                 self.physical_keys_down.pop(physical_key_id, None)
+                if bound:
+                    self._key_down_times.pop(physical_key_id, None)
 
-                # physical map 覆盖注册后观察到的左右修饰键；异步状态补充启动前已按住但没有 down 边缘的键。
+                # Only earlier messages and the startup baseline define this
+                # point in the FIFO. Async state may already include a later
+                # DOWN and must not suppress this earlier UP.
                 key_still_held = any(
                     held_key == key for held_key in self.physical_keys_down.values()
-                ) or self.cursor_backend.key_is_down(_normalize_raw_keyboard_vk(vkey))
+                )
 
                 # 最后一个物理键释放后输出 canonical release；孤立 keyup 也可清除初始化播种的保持态。
                 if not key_still_held and key in self.keys_down:
                     self.keys_down.remove(key)
-                    changed = True
 
                 # release 完成后移除抑制标记；下次真实目标应用按下仍可正常进入队列。
                 self.suppressed_physical_keys.discard(physical_key_id)
 
             # 保存事件发生后的完整保持态，后续 snapshot 按 FIFO 顺序消费。
-            if changed and not suppress_edge:
+            if not suppress_edge and was_visible != (key in self._recordable_keys_locked()):
                 self._append_pending_state_event(
                     self._current_state_event(
                         timestamp_s=event_timestamp_s,
                         capture_reason="key_press"
                         if event == "down"
                         else "key_release",
+                        cursor=cursor,
                     )
                 )
 
@@ -617,10 +890,10 @@ class WindowsRawInputStatePoller:
             self.keyboard_event_count += 1
 
     def _on_raw_mouse(
-        self, *, dx: int, dy: int, button_flags: int, button_data: int
+        self, *, event_timestamp_s: float, dx: int, dy: int, button_flags: int, button_data: int,
+        message_cursor: tuple[int, int] | None = None,
     ) -> None:
-        # 同一 Raw Input 包内的按钮、滚轮和移动共享一个事件时间。
-        event_timestamp_s = time.perf_counter()
+        # Every button, wheel and movement from this packet shares its MSG.time.
 
         # button_flags 同时携带按钮事件和滚轮事件。
         button_events = _raw_mouse_button_events(button_flags)
@@ -633,41 +906,48 @@ class WindowsRawInputStatePoller:
         if not hasattr(self, "suppressed_mouse_buttons"):
             self.suppressed_mouse_buttons = set()
 
-        # 按钮、滚轮和按住移动都需要事件位置；普通悬停移动不触发查询或截图。
+        # Motion is recorded independently of screenshots, including hover and
+        # camera movement without a pressed button.
         capture_cursor: tuple[int, int] | None = None
         drag_candidate = (
-            bool(dx or dy) and bool(self.mouse_buttons_down) and not button_events
+            bool(dx or dy) and not button_events
         )
         if button_events or wheel_raw_delta_x or wheel_raw_delta_y or drag_candidate:
             try:
                 # 每个 Raw Input 包只查询一次坐标，同包内全部事件共享同一物理时刻。
-                capture_cursor = self.cursor_backend.cursor_pos()
+                capture_cursor = message_cursor if message_cursor is not None else self.cursor_backend.cursor_pos()
             except Exception:
                 # 坐标读取失败时不影响按钮或滚轮状态更新；拖拽事件则因缺少端点而跳过。
                 capture_cursor = None
 
         # 前台 PID 覆盖键盘与持续交互；命中窗口 PID 额外消除首次点击侧栏时的焦点切换竞态。
-        input_excluded = self._mouse_input_is_excluded(capture_cursor)
+        input_excluded = self._mouse_input_is_excluded(capture_cursor, event_timestamp_s=event_timestamp_s)
 
         # ------------------------------- 更新鼠标状态并保存边缘 -------------------------------
         with self._lock:
+            input_excluded = input_excluded or self._target_blocked_at(event_timestamp_s)
+            if capture_cursor is not None and (getattr(self, "target_hwnd", None)
+                                                or getattr(self, "excluded_foreground_process_ids", ())):
+                capture_cursor = self._recordable_cursor_locked(capture_cursor, input_excluded)
             for button, event in button_events:
                 # 在浮层中开始的点击，其 release 也属于同一次 UI 操作。
-                if event == "down" and input_excluded:
+                if event == "down" and input_excluded and button not in self.mouse_buttons_down:
                     self.suppressed_mouse_buttons.add(button)
-                suppress_edge = (
-                    input_excluded or button in self.suppressed_mouse_buttons
-                )
+                suppress_edge = button in self.suppressed_mouse_buttons
 
                 # 每个真实按钮边缘单独入队；同一 Raw Input 包同时含多个 flag 时仍保持执行顺序。
                 if event == "down":
                     if button in self.mouse_buttons_down:
                         continue
                     self.mouse_buttons_down.add(button)
+                    if getattr(self, "target_hwnd", None):
+                        self._button_down_times[button] = event_timestamp_s
                 else:
                     if button not in self.mouse_buttons_down:
                         continue
                     self.mouse_buttons_down.remove(button)
+                    if getattr(self, "target_hwnd", None):
+                        self._button_down_times.pop(button, None)
 
                     # release 后允许该按钮下一次在目标应用中正常触发。
                     self.suppressed_mouse_buttons.discard(button)
@@ -691,25 +971,38 @@ class WindowsRawInputStatePoller:
                 and not self.suppressed_mouse_buttons
                 and drag_candidate
                 and capture_cursor is not None
-                and self.mouse_buttons_down
             ):
                 self._append_pending_state_event(
                     self._current_state_event(
                         timestamp_s=event_timestamp_s,
-                        capture_reason="mouse_drag",
+                        capture_reason="mouse_drag" if self.mouse_buttons_down else "mouse_move",
                         cursor=capture_cursor,
                     )
                 )
 
             # ------------------------------- 累计并排队滚轮事件 -------------------------------
+            # A delayed sub-detent from before a reset/control boundary must
+            # not combine with new-epoch input into a fabricated whole wheel
+            # event. Skip only this old packet; keep valid newer remainders.
+            if not input_excluded and (wheel_raw_delta_x or wheel_raw_delta_y):
+                sealed = getattr(self, "_sealed_input_cutoff_s", None)
+                epoch = getattr(self, "_input_epoch_started_s", None)
+                if sealed is not None and event_timestamp_s <= sealed:
+                    self._late_control_boundary_events_dropped = int(
+                        getattr(self, "_late_control_boundary_events_dropped", 0)
+                    ) + 1
+                    wheel_raw_delta_x = wheel_raw_delta_y = 0
+                elif epoch is not None and event_timestamp_s <= epoch:
+                    self._pre_epoch_events_dropped = int(
+                        getattr(self, "_pre_epoch_events_dropped", 0)
+                    ) + 1
+                    wheel_raw_delta_x = wheel_raw_delta_y = 0
             # 先把本包原始量加入有符号余数；不足 120 的部分继续等待后续 Raw Input 包。
-            if input_excluded:
+            if input_excluded and not self._target_blocked_at(event_timestamp_s):
                 # UI 滚轮不能和焦点切回后的目标应用滚轮余数合并。
                 self.wheel_raw_delta_x = 0
                 self.wheel_raw_delta_y = 0
-                wheel_raw_delta_x = 0
-                wheel_raw_delta_y = 0
-            else:
+            elif not input_excluded:
                 self.wheel_raw_delta_x += wheel_raw_delta_x
                 self.wheel_raw_delta_y += wheel_raw_delta_y
 
@@ -737,8 +1030,21 @@ class WindowsRawInputStatePoller:
             self.event_count += 1
             self.mouse_event_count += 1
 
-    def _foreground_process_is_excluded(self) -> bool:
+    def _foreground_process_is_excluded(self, *, event_timestamp_s: float | None = None) -> bool:
         """判断当前输入是否发往录制控制 UI，而非目标应用。"""
+
+        if getattr(self, "target_hwnd", None):
+            if self._target_blocked_at(event_timestamp_s):
+                return True
+            # At a known loss boundary the foreground has already changed.
+            # A still-open FIFO can nevertheless receive a pre-boundary DOWN.
+            if self._target_pause_started_s is not None and event_timestamp_s is not None:
+                return False
+            try:
+                if self.cursor_backend.foreground_window() != self.target_hwnd:
+                    return True
+            except (AttributeError, OSError):
+                return True
 
         # 未配置父进程 PID 的独立 CLI 录制不增加每个 Raw Input 包的前台窗口查询。
         excluded_process_ids = getattr(
@@ -759,12 +1065,22 @@ class WindowsRawInputStatePoller:
     def _mouse_input_is_excluded(
         self,
         cursor: tuple[int, int] | None,
+        *, event_timestamp_s: float | None = None,
     ) -> bool:
         """判断鼠标事件是否作用于录制控制 UI，而非目标应用。"""
 
         # 已经位于录制器前台时直接排除；键盘和后续鼠标包共享这条稳定判断。
-        if self._foreground_process_is_excluded():
+        if self._foreground_process_is_excluded(event_timestamp_s=event_timestamp_s):
             return True
+
+        if getattr(self, "target_hwnd", None):
+            if cursor is None:
+                return True
+            try:
+                if self.cursor_backend.root_window_at_point(*cursor) != self.target_hwnd:
+                    return True
+            except (AttributeError, OSError):
+                return True
 
         # 没有事件坐标或没有配置控制进程时，不增加窗口命中查询。
         excluded_process_ids = getattr(
@@ -796,11 +1112,10 @@ class WindowsRawInputStatePoller:
         wheel_delta_y: int = 0,
     ) -> RawInputStateEvent:
         # 调用方已经持有 _lock；这里把可变 set 冻结成稳定排序 tuple。
+        keys_down, mouse_buttons_down = self._recordable_holds_locked()
         return RawInputStateEvent(
-            keys_down=tuple(sorted(self.keys_down)),
-            mouse_buttons_down=tuple(
-                sorted(self.mouse_buttons_down, key=_mouse_button_sort_key)
-            ),
+            keys_down=keys_down,
+            mouse_buttons_down=mouse_buttons_down,
             timestamp_s=float(timestamp_s),
             capture_reason=str(capture_reason),
             cursor=cursor,
@@ -809,21 +1124,25 @@ class WindowsRawInputStatePoller:
         )
 
     def _append_pending_state_event(self, event: RawInputStateEvent) -> None:
-        # 连续拖拽移动尚未被消费时只保留最新端点；按钮/键盘/滚轮边缘绝不合并。
-        if (
-            event.capture_reason == "mouse_drag"
-            and self.pending_state_events
-            and self.pending_state_events[-1].capture_reason == "mouse_drag"
-            and self.pending_state_events[-1].keys_down == event.keys_down
-            and self.pending_state_events[-1].mouse_buttons_down
-            == event.mouse_buttons_down
-        ):
-            self.pending_state_events[-1] = event
-            event_condition = getattr(self, "_event_condition", None)
-            if event_condition is not None:
-                event_condition.notify_all()
+        # A callback has already updated physical held state before arriving
+        # here. Reject only its recording edge, without shifting its timestamp
+        # or making millisecond boundary ambiguity fatal to normal recording.
+        sealed = getattr(self, "_sealed_input_cutoff_s", None)
+        epoch = getattr(self, "_input_epoch_started_s", None)
+        if sealed is not None and event.timestamp_s <= sealed:
+            self._late_control_boundary_events_dropped = int(
+                getattr(self, "_late_control_boundary_events_dropped", 0)
+            ) + 1
             return
-
+        if epoch is not None and event.timestamp_s <= epoch:
+            self._pre_epoch_events_dropped = int(
+                getattr(self, "_pre_epoch_events_dropped", 0)
+            ) + 1
+            return
+        if self._target_blocked_at(event.timestamp_s):
+            return
+        # Preserve every observed path point. Backpressure is explicit below;
+        # silently replacing intermediate positions changes drag geometry.
         # 调用方已经持有 _lock；达到上限说明截图/磁盘流水线长期追不上输入边缘。
         if len(self.pending_state_events) >= MAX_PENDING_RAW_INPUT_EVENTS:
             # ctypes 窗口回调不能可靠向 C 边界外抛 Python 异常，因此保存错误并通知消息循环退出。
@@ -926,6 +1245,7 @@ class _MSG(ctypes.Structure):
         ("lParam", ctypes.wintypes.LPARAM),
         ("time", ctypes.wintypes.DWORD),
         ("pt", ctypes.wintypes.POINT),
+        ("lPrivate", ctypes.wintypes.DWORD),
     )
 
 
@@ -937,6 +1257,7 @@ def _run_raw_input_message_loop(
     visible_window: bool,
     on_keyboard,
     on_mouse,
+    pass_message_cursor: bool = False,
 ) -> None:
     # user32 负责窗口、消息和 Raw Input API；kernel32 用于获取当前模块句柄。
     user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -1035,27 +1356,8 @@ def _run_raw_input_message_loop(
     kernel32.GetModuleHandleW.argtypes = (ctypes.wintypes.LPCWSTR,)
     kernel32.GetModuleHandleW.restype = hmodule_type
 
-    # ctypes 不会把 Python callback 异常可靠传播出 WndProc；先保存在消息线程局部状态中。
-    callback_error: BaseException | None = None
-
     def wndproc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
-        nonlocal callback_error
-
-        # WM_INPUT 到达时读取 Raw Input 数据并分发给键盘/鼠标回调。
-        if msg == _WM_INPUT:
-            try:
-                _dispatch_raw_input(
-                    user32, lparam, on_keyboard=on_keyboard, on_mouse=on_mouse
-                )
-            except BaseException as exc:
-                # WndProc 必须正常返回给 Windows；消息循环随后在普通 Python 栈中重新抛出该异常。
-                if callback_error is None:
-                    callback_error = exc
-                stop_event.set()
-
-            # WM_INPUT 处理完仍交给 DefWindowProcW；前台 Raw Input 消息需要它完成系统侧清理。
-            return int(user32.DefWindowProcW(hwnd, msg, wparam, lparam))
-        # 其它消息交给系统默认窗口过程。
+        # Queued WM_INPUT has already been read. Windows still needs default processing.
         return int(user32.DefWindowProcW(hwnd, msg, wparam, lparam))
 
     # 必须保存 wndproc_ref 引用，否则 Python 回调可能被 GC。
@@ -1107,6 +1409,7 @@ def _run_raw_input_message_loop(
             user32.UpdateWindow(hwnd)
 
         # 设备注册成功后再标记 ready，调用方此时可以安全开始 snapshot。
+        clock = WindowsMessageClock()
         _register_raw_input_devices(user32, hwnd, devices=devices)
         devices_registered = True
         ready_event.set()
@@ -1116,20 +1419,8 @@ def _run_raw_input_message_loop(
         msg = _MSG()
         while not stop_event.is_set():
             while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, _PM_REMOVE):
-                user32.TranslateMessage(ctypes.byref(msg))
-                user32.DispatchMessageW(ctypes.byref(msg))
-
-                # 在 ctypes callback 返回后从普通 Python 调用栈报告错误，_message_thread 会把它发布给 snapshot。
-                if callback_error is not None:
-                    raise RuntimeError(
-                        "Raw Input window callback failed"
-                    ) from callback_error
-
-            # stop_event 可能由 callback 设置，而当前消息恰好是队列最后一条；仍需在退出循环前报告根因。
-            if callback_error is not None:
-                raise RuntimeError(
-                    "Raw Input window callback failed"
-                ) from callback_error
+                _dispatch_queued_message(user32, msg, hwnd, clock, on_keyboard, on_mouse,
+                                         pass_message_cursor=pass_message_cursor)
 
             # 轻微 sleep 避免空转占满 CPU。
             time.sleep(0.001)
@@ -1185,7 +1476,21 @@ def _unregister_raw_input_devices(user32, *, devices: tuple[str, ...]) -> None:
         )
 
 
-def _dispatch_raw_input(user32, lparam: int, *, on_keyboard, on_mouse) -> None:
+def _dispatch_queued_message(user32, msg, hwnd, clock, on_keyboard, on_mouse, *, pass_message_cursor=False) -> None:
+    """Use this exact dequeued MSG, not the most recent callback's wall time."""
+    try:
+        if msg.message == _WM_INPUT and msg.hwnd == hwnd:
+            # The cursor may have moved back to the game by callback time.
+            point = (int(msg.pt.x), int(msg.pt.y)) if pass_message_cursor else None
+            _dispatch_raw_input(user32, msg.lParam, event_timestamp_s=clock.to_perf_counter_s(msg.time),
+                                on_keyboard=on_keyboard, on_mouse=on_mouse, message_cursor=point)
+        user32.TranslateMessage(ctypes.byref(msg))
+    finally:
+        user32.DispatchMessageW(ctypes.byref(msg))
+
+
+def _dispatch_raw_input(user32, lparam: int, *, event_timestamp_s: float, on_keyboard, on_mouse,
+                        message_cursor: tuple[int, int] | None = None) -> None:
     # 第一次 GetRawInputData 只查询本次 Raw Input 包大小。
     size = ctypes.wintypes.UINT(0)
     header_size = ctypes.sizeof(_RAWINPUTHEADER)
@@ -1212,10 +1517,12 @@ def _dispatch_raw_input(user32, lparam: int, *, on_keyboard, on_mouse) -> None:
             return
         keyboard = _RAWKEYBOARD.from_buffer_copy(buffer, data_offset)
         on_keyboard(
+            event_timestamp_s=event_timestamp_s,
             vkey=int(keyboard.VKey),
             make_code=int(keyboard.MakeCode),
             flags=int(keyboard.Flags),
             message=int(keyboard.Message),
+            **({"message_cursor": message_cursor} if message_cursor is not None else {}),
         )
     elif header.dwType == _RIM_TYPEMOUSE:
         # 防御性检查，避免短包导致 from_buffer_copy 越界。
@@ -1224,12 +1531,14 @@ def _dispatch_raw_input(user32, lparam: int, *, on_keyboard, on_mouse) -> None:
         mouse = _RAWMOUSE.from_buffer_copy(buffer, data_offset)
         # usButtonData 是 unsigned short，滚轮需要按 signed short 解释。
         on_mouse(
+            event_timestamp_s=event_timestamp_s,
             dx=int(mouse.lLastX),
             dy=int(mouse.lLastY),
             button_flags=int(mouse.buttons.button_data.usButtonFlags),
             button_data=ctypes.c_short(
                 int(mouse.buttons.button_data.usButtonData)
             ).value,
+            **({"message_cursor": message_cursor} if message_cursor is not None else {}),
         )
 
 
@@ -1283,9 +1592,17 @@ def _raw_keyboard_physical_key_id(
 ) -> tuple[int, int, int]:
     """返回可区分左右修饰键、但对自动重复保持稳定的 Raw Input 物理键标识。"""
 
-    # VKey 区分显式 VK_L*/VK_R*，扫描码可区分都报告为 VK_SHIFT 的左右 Shift。
+    # Normalize explicit side VKs and generic/scancode forms to the same
+    # identity, including startup modifier entries whose scan code is unknown.
     raw_vkey = int(vkey)
     scan_code = int(make_code)
+
+    if 0xA0 <= raw_vkey <= 0xA5:
+        return raw_vkey, 0, 0
+    if raw_vkey == 0x10 and scan_code in (0x2A, 0x36):
+        return (0xA0 if scan_code == 0x2A else 0xA1), 0, 0
+    if raw_vkey in (0x11, 0x12):
+        return _MODIFIER_SIDE_VKS[raw_vkey][bool(int(flags) & _RI_KEY_E0)], 0, 0
 
     # Ctrl/Alt 等扩展键通过 E0/E1 区分左右侧；BREAK 标志不属于物理身份。
     extended_flags = int(flags) & (_RI_KEY_E0 | _RI_KEY_E1)

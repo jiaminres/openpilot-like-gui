@@ -15,7 +15,7 @@ import torch.nn.functional as F
 from torch import nn
 from transformers.activations import ACT2FN
 from transformers.cache_utils import DynamicCache
-from transformers.integrations.moe import use_experts_implementation
+from transformers.integrations.moe import grouped_mm_experts_forward
 from transformers.modeling_outputs import BaseModelOutputWithPooling
 
 from guipilot.models.qwen3_5_moe_runtime import qwen_create_causal_mask
@@ -103,6 +103,8 @@ class LocalQwen3_5MoeTextConfig(PretrainedConfig):
         self.payload = copy.deepcopy(payload)
         # PretrainedConfig 只接收通用字段，Qwen 私有字段由本类自己维护。
         super().__init__(**_pretrained_common_kwargs(payload))
+        self.model_type = str(payload.get("model_type", "qwen3_5_moe_text"))
+        self.feed_forward_kind = "dense" if self.model_type == "qwen3_5_text" else "moe"
 
         # ------------------------------- 文本主干基础结构 -------------------------------
 
@@ -110,6 +112,7 @@ class LocalQwen3_5MoeTextConfig(PretrainedConfig):
         self.vocab_size = int(payload["vocab_size"])
         # hidden_size 是语言模型主干 hidden 维度 D。
         self.hidden_size = int(payload["hidden_size"])
+        self.intermediate_size = int(payload.get("intermediate_size", payload["moe_intermediate_size"]))
         # num_hidden_layers 是 decoder layer 层数。
         self.num_hidden_layers = int(payload["num_hidden_layers"])
         # num_attention_heads 是 full attention 的 query head 数。
@@ -162,6 +165,9 @@ class LocalQwen3_5MoeTextConfig(PretrainedConfig):
         self.num_experts_per_tok = int(payload["num_experts_per_tok"])
         # num_experts 是全部路由专家数量 E。
         self.num_experts = int(payload["num_experts"])
+        if self.feed_forward_kind == "dense":
+            self.moe_intermediate_size = self.shared_expert_intermediate_size = 0
+            self.num_experts = self.num_experts_per_tok = 0
         # output_router_logits 控制是否导出 router logits。
         self.output_router_logits = bool(payload.get("output_router_logits", False))
         # router_aux_loss_coef 是 MoE 辅助 loss 系数。
@@ -190,6 +196,11 @@ class LocalQwen3_5MoeTextConfig(PretrainedConfig):
         output["_experts_implementation"] = self._experts_implementation
         # tuple 不能直接作为稳定 JSON 结构，导出时转为 list。
         output["layer_types"] = list(self.layer_types)
+        if self.feed_forward_kind == "dense":
+            output["intermediate_size"] = self.intermediate_size
+            for key in ("moe_intermediate_size", "shared_expert_intermediate_size", "num_experts",
+                        "num_experts_per_tok", "router_aux_loss_coef", "output_router_logits"):
+                output.pop(key, None)
         # 返回完整文本子配置。
         return output
 
@@ -294,6 +305,12 @@ class LocalQwen3_5MoeConfig(PretrainedConfig):
         # 未显式传入视觉配置时，从顶层 JSON payload 读取。
         if vision_config is None:
             vision_config = payload.get("vision_config", {})
+        architecture = str(payload.get("model_type", "qwen3_5_moe"))
+        if architecture not in ("qwen3_5_moe", "qwen3_5"):
+            raise ValueError(f"Unsupported Qwen architecture: {architecture!r}")
+        if architecture == "qwen3_5" and isinstance(text_config, dict):
+            text_config = dict(text_config)
+            text_config["model_type"] = "qwen3_5_text"
 
         # ------------------------------- 构造文本与视觉子配置 -------------------------------
 
@@ -317,6 +334,7 @@ class LocalQwen3_5MoeConfig(PretrainedConfig):
         self.payload = copy.deepcopy(payload)
         # 顶层只把通用字段交给 PretrainedConfig。
         super().__init__(**_pretrained_common_kwargs(payload))
+        self.model_type = architecture
 
         # ------------------------------- 同步多模态协议字段 -------------------------------
 
@@ -464,8 +482,8 @@ def _default_vision_payload() -> dict[str, Any]:
         "spatial_merge_size": 2,
         # temporal_patch_size=2 表示视频/图像时间维每 2 帧合成一个 3D patch；单图通常由预处理补齐。
         "temporal_patch_size": 2,
-        # out_hidden_size=3584 是 Qwen3.6 文本输入视觉 token 的 hidden 宽度。
-        "out_hidden_size": 3584,
+        # The fallback matches the 3.6 text width; loaded models provide their own value.
+        "out_hidden_size": 2048,
         # num_position_embeddings=2304，对应 48x48 二维视觉位置表。
         "num_position_embeddings": 2304,
         # initializer_range 是视觉塔新增参数初始化标准差。
@@ -620,9 +638,13 @@ def load_local_qwen3_5_moe_config(
     with config_path.open("r", encoding="utf-8") as handle:
         payload = json.load(handle)
 
-    # 当前本地构造路径只支持 qwen3_5_moe。
-    if payload.get("model_type") != "qwen3_5_moe":
+    # Dispatch by architecture, never by the model's marketing version string.
+    from guipilot.models.backbone import BACKBONE_ADAPTERS, ModelSpec
+    if payload.get("model_type") not in BACKBONE_ADAPTERS:
         raise ValueError(f"Unsupported Qwen model_type: {payload.get('model_type')!r}")
+    model_spec = ModelSpec.from_payload(payload)
+    payload = copy.deepcopy(payload)
+    payload["text_config"]["layer_types"] = list(model_spec.layer_types)
 
     # text_payload 必须存在并为对象。
     text_payload = payload.get("text_config")
@@ -1214,11 +1236,9 @@ class GuiPilotQwen3_5MoeGatedDeltaNet(nn.Module):
             )
 
         # norm 使用 flash-linear-attention 的 fused RMSNormGated，生产路径不提供本地 fallback。
-        norm_device = (
-            torch.device("cuda", torch.cuda.current_device())
-            if torch.cuda.is_available()
-            else None
-        )
+        # Follow the module's construction device. Explicitly choosing CUDA here
+        # would allocate real GPU weights even inside a meta-only shape audit.
+        norm_device = self.dt_bias.device
         norm_dtype = (
             _torch_dtype_from_config(config.dtype)
             if config.dtype is not None
@@ -1292,6 +1312,13 @@ class GuiPilotQwen3_5MoeGatedDeltaNet(nn.Module):
             else None
         )
 
+        # Prefix-VJP replay uses a functional cache: even a one-token delta
+        # must expose the updated conv state as an autograd output.  The normal
+        # inference/training fast path keeps using the in-place update kernel.
+        differentiable_transition_cache = bool(
+            getattr(cache_params, "differentiable_transition_cache", False)
+        )
+
         # use_precomputed_states 表示 cache 中已有本层 conv/recurrent 历史。
         use_precomputed_states = (
             cache_params is not None and cache_params.has_previous_state(self.layer_idx)
@@ -1328,7 +1355,11 @@ class GuiPilotQwen3_5MoeGatedDeltaNet(nn.Module):
         # ------------------------------- 更新 Causal Conv 历史 -------------------------------
 
         # 单 Token 且有历史时，使用 Conv State 增量更新路径。
-        if use_precomputed_states and seq_len == 1:
+        if (
+                use_precomputed_states
+                and seq_len == 1
+                and not differentiable_transition_cache
+        ):
             if conv_state is None:
                 raise RuntimeError("single-token linear update requires conv_state")
 
@@ -1414,7 +1445,11 @@ class GuiPilotQwen3_5MoeGatedDeltaNet(nn.Module):
         output_final_state = cache_params is not None and read_only_cache is None
 
         # 单 token 且有历史时走 recurrent kernel，只更新一个时间步。
-        if use_precomputed_states and seq_len == 1:
+        if (
+                use_precomputed_states
+                and seq_len == 1
+                and not differentiable_transition_cache
+        ):
             if recurrent_state is None:
                 raise RuntimeError(
                     "single-token linear update requires recurrent_state"
@@ -1431,6 +1466,10 @@ class GuiPilotQwen3_5MoeGatedDeltaNet(nn.Module):
             )
         else:
             # 多 token 训练/prefill 走 chunk kernel，可一次处理当前 suffix。
+            normalize_qk = getattr(cache_params, "normalize_linear_attention_qk", None)
+            use_kernel_norm = True
+            if callable(normalize_qk):
+                query, key, use_kernel_norm = normalize_qk(query, key)
             # FLA 仅凭 T < H 猜测 head-first；本路径已经显式构造 [B, T, H, D]，短 prefix 下该警告是误报。
             with warnings.catch_warnings():
                 warnings.filterwarnings(
@@ -1446,7 +1485,7 @@ class GuiPilotQwen3_5MoeGatedDeltaNet(nn.Module):
                     beta=beta,
                     initial_state=recurrent_state if use_precomputed_states else None,
                     output_final_state=output_final_state,
-                    use_qk_l2norm_in_kernel=True,
+                    use_qk_l2norm_in_kernel=use_kernel_norm,
                     cu_seqlens=None,
                 )
 
@@ -1468,7 +1507,13 @@ class GuiPilotQwen3_5MoeGatedDeltaNet(nn.Module):
         z = z.reshape(-1, self.head_v_dim)
 
         # gated RMSNorm 对 value head 输出做归一化和 gate 调制。
-        core_attn_out = self.norm(core_attn_out, z)
+        normalize_output = getattr(cache_params, "normalize_linear_attention_output", None)
+        if (callable(normalize_output) and FusedRMSNormGated is not None
+                and type(self.norm) is FusedRMSNormGated
+                and self.norm.activation in ("silu", "swish") and self.norm.bias is None):
+            core_attn_out = normalize_output(core_attn_out, z, self.norm)
+        else:
+            core_attn_out = self.norm(core_attn_out, z)
 
         # 恢复为 [B, T, value_dim]。
         core_attn_out = core_attn_out.reshape(batch_size, seq_len, -1)
@@ -1502,6 +1547,39 @@ class GuiPilotQwen3_5MoeGatedDeltaNet(nn.Module):
         if boundary_tokens <= 0:
             return
 
+        # Streaming cache commits exactly one canonical history row. Slice
+        # before the snapshot-only state calculation, not after a full-B FLA
+        # call. The main prediction tensors and their gradient path are never
+        # changed by these local views. Legacy caches retain the full-B API.
+        selected_row = getattr(cache, "boundary_capture_row", None)
+        if selected_row is not None:
+            batch_size = int(projected_qkv.shape[0])
+            if (
+                    isinstance(selected_row, bool)
+                    or not isinstance(selected_row, int)
+                    or not 0 <= selected_row < batch_size
+            ):
+                raise ValueError("boundary_capture_row must be an integer in [0,batch_size)")
+            if not callable(getattr(cache, "capture_selected_linear_attention_boundary", None)):
+                raise TypeError("selected-row boundary capture requires the selected callback")
+            if any(int(tensor.shape[0]) != batch_size for tensor in (query, key, value, g, beta)):
+                raise ValueError("selected-row boundary inputs must share the prediction batch")
+
+            def select_initial_state(state, name):
+                if state is None or int(state.shape[0]) == 1:
+                    return state
+                if int(state.shape[0]) != batch_size:
+                    raise ValueError(f"{name} boundary state batch must be 1 or prediction batch")
+                return state[selected_row:selected_row+1]
+
+            conv_state = select_initial_state(conv_state, "conv")
+            recurrent_state = select_initial_state(recurrent_state, "recurrent")
+            projected_qkv = projected_qkv[selected_row:selected_row+1, :, :boundary_tokens]
+            query, key, value, g, beta = (
+                tensor[selected_row:selected_row+1, :boundary_tokens]
+                for tensor in (query, key, value, g, beta)
+            )
+
         # Conv Boundary 需要包含旧 Prefix 窗口和当前待提交 Token，再保留末尾 kernel 个位置。
         boundary_conv_input = (
             projected_qkv[:, :, :boundary_tokens]
@@ -1518,6 +1596,11 @@ class GuiPilotQwen3_5MoeGatedDeltaNet(nn.Module):
 
         # CUDA 使用生产 FLA Kernel；CPU 单测使用等价 PyTorch 状态递推。
         if query.device.type == "cuda":
+            boundary_query, boundary_key = query[:, :boundary_tokens], key[:, :boundary_tokens]
+            normalize_qk = getattr(cache, "normalize_linear_attention_qk", None)
+            use_kernel_norm = True
+            if callable(normalize_qk):
+                boundary_query, boundary_key, use_kernel_norm = normalize_qk(boundary_query, boundary_key)
             with warnings.catch_warnings():
                 warnings.filterwarnings(
                     "ignore",
@@ -1525,8 +1608,8 @@ class GuiPilotQwen3_5MoeGatedDeltaNet(nn.Module):
                     category=UserWarning,
                 )
                 _, boundary_recurrent_state = self.chunk_gated_delta_rule(
-                    query[:, :boundary_tokens],
-                    key[:, :boundary_tokens],
+                    boundary_query,
+                    boundary_key,
                     value[:, :boundary_tokens],
                     g=g[:, :boundary_tokens],
                     beta=beta[:, :boundary_tokens],
@@ -1536,7 +1619,7 @@ class GuiPilotQwen3_5MoeGatedDeltaNet(nn.Module):
                         else recurrent_state.contiguous()
                     ),
                     output_final_state=True,
-                    use_qk_l2norm_in_kernel=True,
+                    use_qk_l2norm_in_kernel=use_kernel_norm,
                     cu_seqlens=None,
                 )
 
@@ -1556,11 +1639,19 @@ class GuiPilotQwen3_5MoeGatedDeltaNet(nn.Module):
             )
 
         # Wrapper 将选定样本的候选状态写入 Runtime 双槽中的非 Base 槽。
-        cache.capture_linear_attention_boundary(
-            layer_idx=self.layer_idx,
-            conv_states=boundary_conv_state,
-            recurrent_states=boundary_recurrent_state,
-        )
+        if selected_row is None:
+            cache.capture_linear_attention_boundary(
+                layer_idx=self.layer_idx,
+                conv_states=boundary_conv_state,
+                recurrent_states=boundary_recurrent_state,
+            )
+        else:
+            cache.capture_selected_linear_attention_boundary(
+                layer_idx=self.layer_idx,
+                selected_row=selected_row,
+                conv_states=boundary_conv_state,
+                recurrent_states=boundary_recurrent_state,
+            )
 
 
 def qwen_boundary_gated_delta_state(
@@ -2287,26 +2378,26 @@ class GuiPilotQwen3_5MoeAttention(nn.Module):
             query_states, key_states, cos, sin
         )
 
-        # KV cache 存在时，将当前 key/value 追加或写入本层 cache。
-        if past_key_values is not None:
-            key_states, value_states = past_key_values.update(
-                key_states, value_states, self.layer_idx
-            )
-
         # 本地 full attention 直接调用第三方 flash-attn，不再经过 HF attention registry。
         if not _is_flash_attention_configured(self.config):
             raise RuntimeError("Qwen full attention requires flash_attention_2")
-
-        # attn_output: [B, T, Hq, Dh]。
-        attn_output = _flash_attention_direct(
-            query_states,
-            key_states,
-            value_states,
-            attention_mask,
-            dropout=0.0 if not self.training else self.attention_dropout,
-            scaling=self.scaling,
-            causal=True,
-        )
+        dropout = 0.0 if not self.training else self.attention_dropout
+        # Cache-aware training reads one shared prefix and writes its delayed
+        # VJP into the leased gradient arena, without expand/cat or packed KV.
+        shared = getattr(past_key_values, "try_shared_prefix_attention", None)
+        attn_output = (shared(
+            query_states, key_states, value_states, layer_idx=self.layer_idx,
+            attention_mask=attention_mask, dropout=dropout, scaling=self.scaling,
+        ) if callable(shared) else None)
+        if attn_output is None:
+            # Native Flash remains the BF16 no-prefix/vision/general-cache path.
+            if past_key_values is not None:
+                key_states, value_states = past_key_values.update(
+                    key_states, value_states, self.layer_idx)
+            attn_output = _flash_attention_direct(
+                query_states, key_states, value_states, attention_mask,
+                dropout=dropout, scaling=self.scaling, causal=True,
+            )
         # 拼接所有 head，恢复到 [B, T, Hq*Dh]。
         attn_output = attn_output.reshape(*input_shape, -1).contiguous()
         # gate 通过 sigmoid 调制 attention 输出。
@@ -2348,7 +2439,6 @@ class GuiPilotQwen3_5MoeMLP(nn.Module):
         return self.down_proj(gate * up)
 
 
-@use_experts_implementation
 class GuiPilotQwen3_5MoeExperts(nn.Module):
     """路由专家权重集合，参数布局兼容 grouped-mm fast path。"""
 
@@ -2371,6 +2461,9 @@ class GuiPilotQwen3_5MoeExperts(nn.Module):
         )
         # act_fn 用于专家 gate 分支。
         self.act_fn = ACT2FN[config.hidden_act]
+        self.config = config
+        self.has_gate, self.has_bias = True, False
+        self.is_concatenated, self.is_transposed = True, False
 
     def forward(
         self,
@@ -2379,6 +2472,11 @@ class GuiPilotQwen3_5MoeExperts(nn.Module):
         top_k_weights: torch.Tensor,
     ) -> torch.Tensor:
         # hidden_states: [N, D]，top_k_index/top_k_weights: [N, top_k]。
+        if hasattr(self, "gate_up_lora_a"):
+            from guipilot.models.expert_lora import routed_expert_lora_forward
+            return routed_expert_lora_forward(self, hidden_states, top_k_index, top_k_weights)
+        if hidden_states.device.type == "cuda" and self.config._experts_implementation == "grouped_mm":
+            return grouped_mm_experts_forward(self, hidden_states, top_k_index, top_k_weights)
         # final_hidden_states: [N, D]，按 token 累加多个专家贡献。
         final_hidden_states = torch.zeros_like(hidden_states)
         # expert_mask 只用于路由索引，不需要梯度。
@@ -2563,7 +2661,9 @@ class GuiPilotQwen3_5MoeDecoderLayer(nn.Module):
             raise ValueError(f"Unsupported Qwen layer type: {self.layer_type}")
 
         # mlp 是 Qwen MoE block，attention 后每个 token 都会进入专家路由。
-        self.mlp = GuiPilotQwen3_5MoeSparseMoeBlock(config)
+        self.mlp = (GuiPilotQwen3_5MoeMLP(config, intermediate_size=config.intermediate_size)
+                    if config.feed_forward_kind == "dense"
+                    else GuiPilotQwen3_5MoeSparseMoeBlock(config))
 
         # input_layernorm 用于 attention 前 PreNorm。
         self.input_layernorm = GuiPilotQwen3_5MoeRMSNorm(
@@ -3073,16 +3173,28 @@ class GuiPilotQwen3_5MoeVisionModel(nn.Module):
         # position_embeddings 是 flash-attn RoPE 需要的 half-dim cos/sin。
         position_embeddings = (rotary_pos_emb.cos(), rotary_pos_emb.sin())
 
+        residency = getattr(self, "phase_residency", None)
+        if residency is not None and torch.is_grad_enabled():
+            last, merged = residency.run(hidden_states, cu_seqlens, position_embeddings)
+            return BaseModelOutputWithPooling(last_hidden_state=last, pooler_output=merged)
+
         # ------------------------------- 执行视觉 Transformer Blocks -------------------------------
 
         # 逐层执行视觉 Transformer block。
         for block in self.blocks:
             # 每层保持 packed 视觉 token 布局，并复用相同 cu_seqlens 和 RoPE。
-            hidden_states = block(
-                hidden_states,
-                cu_seqlens=cu_seqlens,
-                position_embeddings=position_embeddings,
-            )
+            if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
+                from torch.utils.checkpoint import checkpoint
+                # Pass the concrete block, not a late-bound loop closure. Visual
+                # weights in this non-streaming path remain resident during recompute.
+                hidden_states = checkpoint(block, hidden_states, cu_seqlens,
+                                           position_embeddings, use_reentrant=False)
+            else:
+                hidden_states = block(
+                    hidden_states,
+                    cu_seqlens=cu_seqlens,
+                    position_embeddings=position_embeddings,
+                )
 
         # ------------------------------- 合并 Patch 并投影到文本 Hidden 空间 -------------------------------
 
@@ -3506,11 +3618,12 @@ class GuiPilotQwen3_5MoeModel(nn.Module):
 
         # visual.last_hidden_state 形状为 [sum_i(S_i), D_vision]，保留空间合并前的全部 Patch Token。
         # visual.pooler_output 形状为 [sum_i(S_i / merge^2), D_qwen]，此时仍是跨媒体拼接的二维张量。
-        vision_output = self.visual(
-            pixel_values,
-            grid_thw=image_grid_thw,
-            return_dict=True,
-        )
+        residency = getattr(self.visual, "phase_residency", None)
+        if residency is not None:
+            with residency.phase():
+                vision_output = self.visual(pixel_values, grid_thw=image_grid_thw, return_dict=True)
+        else:
+            vision_output = self.visual(pixel_values, grid_thw=image_grid_thw, return_dict=True)
 
         # image_grid_thw.prod(-1) 得到每项 S_i=T_i*H_i*W_i，形状 [N_visual]。
         # split_sizes 是长度 N_visual 的 Python list，第 i 项为 S_i / spatial_merge_size^2。

@@ -152,6 +152,9 @@ class CpuAdamWStateStore:
 
         # _step 是 AdamW 的 optimizer step 计数。
         self._step = 0
+        self._parameter_steps = {name:0 for name in self.names}
+        self._parameter_last_global_update = {name:-1 for name in self.names}
+        self._named_step_scalars: dict[int, _CpuAdamWStepScalars] = {}
 
         # _bucket_exp_avg_flat 保存 bucket-aligned 一阶动量连续 storage，生产 fp32 master 路径会启用。
         self._bucket_exp_avg_flat: dict[int, torch.Tensor] = {}
@@ -203,12 +206,44 @@ class CpuAdamWStateStore:
             tensors[f"exp_avg_sq.{name}"] = self._exp_avg_sq[name]
         return tensors
 
-    def restore_step(self, step: int) -> None:
+    @property
+    def parameter_steps(self) -> dict[str, int]:
+        return dict(self._parameter_steps)
+
+    def restore_step(self, step: int, parameter_steps: dict[str, int] | None = None) -> None:
         # moment tensor 原位恢复完成后单独恢复 AdamW bias-correction step。
         resolved_step = int(step)
         if resolved_step < 0:
             raise ValueError("optimizer step cannot be negative")
+        resolved = ({name:resolved_step for name in self.names} if parameter_steps is None else dict(parameter_steps))
+        if (set(resolved) != set(self.names) or any(type(value) is not int or not 0 <= value <= resolved_step
+                for value in resolved.values())):
+            raise ValueError("per-parameter Adam steps must cover the active names within the global step")
         self._step = resolved_step
+        self._parameter_steps = resolved
+        self._parameter_last_global_update = {name:resolved_step if value else -1 for name,value in resolved.items()}
+        self._named_step_scalars.clear()
+
+    def _advance_parameter_steps(self, names, advance_step):
+        if advance_step:
+            self._step += 1
+            for name in names:
+                self._parameter_steps[name] += 1
+                self._parameter_last_global_update[name] = self._step
+        else:
+            # The legacy chunk API may supply different parameter tensors in
+            # separate calls belonging to one global optimizer update.
+            for name in names:
+                if self._parameter_last_global_update[name] != self._step:
+                    self._parameter_steps[name] += 1
+                    self._parameter_last_global_update[name] = self._step
+        self._named_step_scalars.clear()
+
+    def _parameter_scalars(self, name):
+        step = self._parameter_steps[name]
+        if step not in self._named_step_scalars:
+            self._named_step_scalars[step] = self._step_scalars(step=step)
+        return self._named_step_scalars[step]
 
     def apply_gradients(self, gradients: dict[str, torch.Tensor], *,
                         advance_step: bool = True) -> CpuAdamWUpdateSummary:
@@ -233,9 +268,7 @@ class CpuAdamWStateStore:
             _validate_finite_gradients(gradients)
 
         # 正常 optimizer step 需要先推进 step 计数，再计算偏置修正。
-        if advance_step:
-            # AdamW 的 bias correction 依赖更新后的 step。
-            self._step += 1
+        self._advance_parameter_steps(gradients, advance_step)
         # scalars 保存本 step 共享的学习率和偏置修正标量。
         scalars = self._step_scalars()
         # updated_tensors 统计本次实际应用梯度的参数张量数。
@@ -327,9 +360,7 @@ class CpuAdamWStateStore:
             updated_params += self._parameter_numels[name]
 
         # 需要推进 step 时，在并行任务创建前统一更新 step。
-        if advance_step:
-            # 所有参数共享同一个 Adam step 标量。
-            self._step += 1
+        self._advance_parameter_steps(prepared, advance_step)
         # scalars 保存本 step 所有 chunk 共享的偏置修正和衰减标量。
         scalars = self._step_scalars()
 
@@ -442,8 +473,7 @@ class CpuAdamWStateStore:
             prepared[name] = grad
             updated_params += self._parameter_numels[name]
 
-        if advance_step:
-            self._step += 1
+        self._advance_parameter_steps(prepared, advance_step)
         scalars = self._step_scalars()
 
         chunk = update_chunk_numel if update_chunk_numel is not None else self.config.update_chunk_numel
@@ -522,6 +552,8 @@ class CpuAdamWStateStore:
             self._thread_local = threading.local()
 
     def _can_apply_fused_cpu_adamw(self, gradients: dict[str, torch.Tensor]) -> bool:
+        if len({self._parameter_steps[name] for name in gradients}) != 1:
+            return False
         # 当前 fused C++ prototype 在本机 128M 参数热测慢于 PyTorch 多算子路径，默认不进入生产训练。
         if os.environ.get("GUIPILOT_CPU_ADAMW_FUSED") != "1":
             return False
@@ -552,6 +584,7 @@ class CpuAdamWStateStore:
     ) -> None:
         # 整组张量展平成 [P] 视图后一次传入 C++，减少 Python chunk 调度和多次算子启动。
         names = tuple(gradients)
+        scalars = self._parameter_scalars(names[0])
         parameters = [self._parameter_tensors[name].view(-1) for name in names]
         gradient_tensors = [gradients[name].view(-1) for name in names]
         exp_avgs = [self._exp_avg[name].view(-1) for name in names]
@@ -718,13 +751,14 @@ class CpuAdamWStateStore:
         # 返回按参数名索引的 m/v view 字典，外部逻辑无需关心底层是否 bucket 化。
         return exp_avg, exp_avg_sq
 
-    def _step_scalars(self) -> _CpuAdamWStepScalars:
+    def _step_scalars(self, *, step: int | None = None) -> _CpuAdamWStepScalars:
         # cfg 是当前 optimizer 超参数的局部引用。
         cfg = self.config
+        actual_step = self._step if step is None else step
         # bias_correction1 = 1 - beta1^step，用于一阶动量偏置修正。
-        bias_correction1 = 1 - cfg.beta1 ** self._step
+        bias_correction1 = 1 - cfg.beta1 ** actual_step
         # bias_correction2 = 1 - beta2^step，用于二阶动量偏置修正。
-        bias_correction2 = 1 - cfg.beta2 ** self._step
+        bias_correction2 = 1 - cfg.beta2 ** actual_step
         # 返回本 step 共享的标量，避免每个 chunk 重复计算幂运算。
         return _CpuAdamWStepScalars(
             step_size=cfg.learning_rate / bias_correction1,
@@ -780,6 +814,8 @@ class CpuAdamWStateStore:
             bucket_names: tuple[str, ...],
             gradient_bucket_storage: torch.Tensor,
     ) -> bool:
+        if len({self._parameter_steps[name] for name in bucket_names}) != 1:
+            return False
         # 参数、梯度和 moment 只有在完全连续且无 padding 的 FP32 布局下才能按整 bucket 展平更新。
         if bucket_index not in self._dense_fp32_bucket_indices:
             return False
@@ -805,6 +841,7 @@ class CpuAdamWStateStore:
             end: int,
             scalars: _CpuAdamWStepScalars,
     ) -> None:
+        scalars = self._parameter_scalars(self._bucket_managed_names[bucket_index][0])
         # parameter_flat 是当前 bucket 的 fp32 CPU master 连续视图。
         parameter_flat = self.parameter_store.bucket_storage(bucket_index).view(torch.float32)
         # 对 bucket 的 [start, end) 连续区域应用 AdamW。
@@ -826,6 +863,7 @@ class CpuAdamWStateStore:
             end: int,
             scalars: _CpuAdamWStepScalars,
     ) -> None:
+        scalars = self._parameter_scalars(name)
         # parameter_cpu 是 CPU master 参数张量，形状与模型参数一致。
         parameter_cpu = self._parameter_tensors[name]
         # exp_avg 是该参数的一阶动量，形状与参数一致。

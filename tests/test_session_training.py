@@ -6,7 +6,6 @@ import numpy as np
 import guipilot.data.session_training as session_training_mod
 from guipilot.capture import (
   GuiInputSnapshot,
-  RecordingSessionWriter,
   load_recording_session,
 )
 from guipilot.actions.parser import parse_gui_action_tokens
@@ -26,7 +25,6 @@ from guipilot.data import (
   inspect_session_training_sequence,
 )
 from guipilot.capture import QWEN_NATIVE_IMAGE_TOKEN_ID
-from guipilot.data.recording_session import normalized_axis_to_1024_bin, relative_delta_to_1024_bin
 from guipilot.inference.prompt import GUI_FRAME_MEMORY_PAD, GUI_TASK_BEGIN, GUI_TASK_END
 from guipilot.models.gui_tokens import (
   GUI_ACTION_STEP_BEGIN,
@@ -38,9 +36,6 @@ from guipilot.models.gui_tokens import (
 )
 from guipilot.data.session_training import (
   HistoryContextEntry,
-  HistoryContextEntryKind,
-  HistoryTurnAccumulator,
-  accumulated_history_action_token_ids,
   history_context_entries,
   history_visual_entries_from_offset,
   load_turns,
@@ -48,6 +43,8 @@ from guipilot.data.session_training import (
   streaming_shared_continuous_prefix_metadata,
   supervision_keyframe_for_transition,
 )
+
+from tests.canonical_recording_helpers import EventfulTestSessionWriter
 
 TEST_SYSTEM_PROMPT = "你是测试桌面操作助手。"
 
@@ -65,6 +62,8 @@ class DeterministicTextTokenizer:
 
     # 每个字符映射到稳定 id，保证测试不依赖 Qwen 词表文件。
     return [1000 + (ord(char) % 60_000) for char in text]
+
+
 
 
 def _sample_history_entries(sample):
@@ -114,16 +113,14 @@ def test_session_training_reader_concatenates_sessions_and_masks_excluded_loss(t
   cycler = build_session_training_cycler(
     [session_a, session_b],
     tokenizer=DeterministicTextTokenizer(),
-    config=SessionTrainingBuildConfig(max_context_tokens=512),
+    config=SessionTrainingBuildConfig(training_mode="joint", max_context_tokens=512),
   )
-  assert cycler.supervised_token_count_for_next_batches(2) == len(cycler.samples[1].target_ids)
-  excluded_batch = cycler.batch_for_step()
+  assert cycler.supervised_token_count_for_next_batches(2) == sum(len(s.target_ids) for s in cycler.samples)
   included_batch = cycler.batch_for_step()
-
-  assert int((excluded_batch.labels != -100).sum().item()) == 0
+  assert all(sample.turn.loss_enabled for sample in cycler.samples)
   assert int((included_batch.labels != -100).sum().item()) == included_batch.target_lengths[0]
   assert included_batch.history_clips is not None
-  assert included_batch.history_clips.shape[0:3] == (1, 1, 12)
+  assert included_batch.history_clips.shape[0:3] == (1, 1, 6)
   assert included_batch.history_clips.shape[-2:] == (384, 672)
   assert included_batch.frame_indices is not None
   assert included_batch.pixel_values is not None
@@ -138,7 +135,7 @@ def test_session_training_samples_require_explicit_tokenizer(tmp_path):
   try:
     build_session_training_samples(
       [session_dir],
-      config=SessionTrainingBuildConfig(max_context_tokens=1024),
+      config=SessionTrainingBuildConfig(training_mode="joint", max_context_tokens=1024),
     )
   except TypeError as exc:
     assert "tokenizer" in str(exc)
@@ -179,40 +176,16 @@ def test_session_training_samples_keep_action_text_in_history_after_excluded_tur
   samples = build_session_training_samples(
     [session_dir],
     tokenizer=DeterministicTextTokenizer(),
-    config=SessionTrainingBuildConfig(max_context_tokens=1024),
+    config=SessionTrainingBuildConfig(training_mode="joint", max_context_tokens=1024),
   )
 
-  assert samples[0].turn.loss_enabled is False
-  assert samples[1].turn.loss_enabled is True
-  assert samples[1].history_frame_count > 0
-  for token_id in samples[0].target_ids:
-    assert token_id in samples[1].context_ids
+  assert all(sample.turn.loss_enabled for sample in samples)
+  turns, _ = load_turns((session_dir,))
+  assert turns[0].loss_enabled is False
+  assert samples[0].history_frame_count > 0
+  assert _subsequence(samples[0].context_ids, turns[0].action_token_ids)
 
 
-def test_session_training_keyframe_policy_keeps_buffer_frames_in_history(tmp_path):
-  session_dir = _write_hold_session(tmp_path / "session")
-
-  all_samples = build_session_training_samples(
-    [session_dir],
-    tokenizer=DeterministicTextTokenizer(),
-    config=SessionTrainingBuildConfig(max_context_tokens=4096),
-  )
-  keyframe_samples = build_session_training_samples(
-    [session_dir],
-    tokenizer=DeterministicTextTokenizer(),
-    config=SessionTrainingBuildConfig(max_context_tokens=4096, supervision_policy="keyframes"),
-  )
-
-  assert [sample.turn.source_step for sample in keyframe_samples] == [0, 3]
-  assert keyframe_samples[0].turn.supervision_reason == "key_press+task_boundary"
-  assert keyframe_samples[1].turn.supervision_reason == "key_release"
-  assert _sample_history_frame_indices(keyframe_samples[1]) == (0, 1, 2)
-  assert keyframe_samples[1].context_ids.count(GUI_FRAME_MEMORY_PAD) == 3
-  assert _subsequence(keyframe_samples[1].context_ids, all_samples[1].target_ids)
-  assert _subsequence(keyframe_samples[1].context_ids, all_samples[2].target_ids)
-
-  batch = _build_production_session_batch(keyframe_samples, max_context_tokens=4096)
-  assert int((batch.labels != -100).sum().item()) == sum(len(sample.target_ids) for sample in keyframe_samples)
 
 
 def test_supervision_keyframe_marks_wheel_transition():
@@ -234,42 +207,6 @@ def test_supervision_keyframe_marks_wheel_transition():
   assert reason == "wheel"
 
 
-def test_supervision_keyframe_marks_only_moving_mouse_hold_as_drag():
-  # 同一按钮持续按住且坐标变化时，拖拽中间轨迹必须参与 keyframes loss。
-  keyframe, reason = supervision_keyframe_for_transition(
-    current_input_state={
-      "keys_down": [],
-      "mouse_buttons_down": ["left"],
-      "cursor": {"x": 100, "y": 200},
-    },
-    target_input_state={
-      "keys_down": [],
-      "mouse_buttons_down": ["left"],
-      "cursor": {"x": 112, "y": 196},
-    },
-    semantic_keyframe_reason="",
-  )
-
-  assert keyframe is True
-  assert reason == "mouse_drag"
-
-  # 静止按住不属于轨迹关键帧，仍可由 history_turn_sample_ratio 周期压缩。
-  stationary_keyframe, stationary_reason = supervision_keyframe_for_transition(
-    current_input_state={
-      "keys_down": [],
-      "mouse_buttons_down": ["left"],
-      "cursor": {"x": 100, "y": 200},
-    },
-    target_input_state={
-      "keys_down": [],
-      "mouse_buttons_down": ["left"],
-      "cursor": {"x": 100, "y": 200},
-    },
-    semantic_keyframe_reason="",
-  )
-
-  assert stationary_keyframe is False
-  assert stationary_reason == "buffer"
 
 
 def test_session_training_cycler_reports_last_batch_metrics(tmp_path):
@@ -277,7 +214,7 @@ def test_session_training_cycler_reports_last_batch_metrics(tmp_path):
   cycler = build_session_training_cycler(
     [session_dir],
     tokenizer=DeterministicTextTokenizer(),
-    config=SessionTrainingBuildConfig(max_context_tokens=1024),
+    config=SessionTrainingBuildConfig(training_mode="joint", max_context_tokens=1024),
   )
 
   cycler.batch_for_step()
@@ -305,7 +242,7 @@ def test_session_training_cycler_micro_batch_does_not_wrap_inside_epoch(tmp_path
   cycler = build_session_training_cycler(
     [session_dir],
     tokenizer=DeterministicTextTokenizer(),
-    config=SessionTrainingBuildConfig(max_context_tokens=2048),
+    config=SessionTrainingBuildConfig(training_mode="joint", max_context_tokens=2048),
     micro_batch_size=2,
   )
 
@@ -327,7 +264,7 @@ def test_session_training_sequence_uses_qwen_tool_response_and_native_current_im
   samples = build_session_training_samples(
     [session_dir],
     tokenizer=DeterministicTextTokenizer(),
-    config=SessionTrainingBuildConfig(max_context_tokens=1024),
+    config=SessionTrainingBuildConfig(training_mode="joint", max_context_tokens=1024),
   )
   sample = samples[0]
   marker_names = [marker.name for marker in inspect_session_training_sample_markers(sample)]
@@ -375,7 +312,7 @@ def test_session_training_wraps_intent_text_before_action_tokens(tmp_path):
   sample = build_session_training_samples(
     [session_dir],
     tokenizer=DeterministicTextTokenizer(),
-    config=SessionTrainingBuildConfig(max_context_tokens=1024),
+    config=SessionTrainingBuildConfig(training_mode="joint", max_context_tokens=1024),
   )[0]
   target = sample.target_ids
 
@@ -396,7 +333,7 @@ def test_session_training_omits_intention_tags_when_intent_is_unset(tmp_path):
   sample = build_session_training_samples(
     [session_dir],
     tokenizer=DeterministicTextTokenizer(),
-    config=SessionTrainingBuildConfig(max_context_tokens=1024),
+    config=SessionTrainingBuildConfig(training_mode="joint", max_context_tokens=1024),
   )[0]
 
   assert INTENTION_BEGIN_TOKEN_ID not in sample.target_ids
@@ -413,7 +350,7 @@ def test_session_training_wraps_empty_intent_when_explicitly_cleared(tmp_path):
   sample = build_session_training_samples(
     [session_dir],
     tokenizer=DeterministicTextTokenizer(),
-    config=SessionTrainingBuildConfig(max_context_tokens=1024),
+    config=SessionTrainingBuildConfig(training_mode="joint", max_context_tokens=1024),
   )[0]
   target = sample.target_ids
 
@@ -428,7 +365,7 @@ def test_session_training_history_is_interleaved_before_current_observation(tmp_
   samples = build_session_training_samples(
     [session_dir],
     tokenizer=DeterministicTextTokenizer(),
-    config=SessionTrainingBuildConfig(max_context_tokens=2048),
+    config=SessionTrainingBuildConfig(training_mode="joint", max_context_tokens=2048),
   )
   sample = samples[1]
   context = sample.context_ids
@@ -470,7 +407,7 @@ def test_session_training_stream_context_inserts_task_only_on_task_boundary(tmp_
   samples = build_session_training_samples(
     [session_dir],
     tokenizer=DeterministicTextTokenizer(),
-    config=SessionTrainingBuildConfig(max_context_tokens=4096),
+    config=SessionTrainingBuildConfig(training_mode="joint", max_context_tokens=4096),
   )
   boundary_sample = samples[2]
 
@@ -491,7 +428,7 @@ def test_session_training_history_ratio_does_not_apply_before_context_overflow(t
   samples = build_session_training_samples(
     [session_dir],
     tokenizer=DeterministicTextTokenizer(),
-    config=SessionTrainingBuildConfig(max_context_tokens=4096, history_context_ratio=0.01),
+    config=SessionTrainingBuildConfig(training_mode="joint", max_context_tokens=4096, history_context_ratio=0.01),
   )
   late_sample = samples[-1]
 
@@ -512,7 +449,7 @@ def test_session_training_non_compressed_segment_grows_from_previous_sample(tmp_
   samples = build_session_training_samples(
     [session_dir],
     tokenizer=DeterministicTextTokenizer(),
-    config=SessionTrainingBuildConfig(max_context_tokens=4096, history_context_ratio=0.01),
+    config=SessionTrainingBuildConfig(training_mode="joint", max_context_tokens=4096, history_context_ratio=0.01),
   )
 
   assert samples[0].base_context_ids == samples[1].base_context_ids == samples[2].base_context_ids
@@ -524,201 +461,44 @@ def test_session_training_non_compressed_segment_grows_from_previous_sample(tmp_
 
 
 def test_session_training_history_ratio_applies_after_context_overflow(tmp_path):
-  session_dir = _write_buffer_session(tmp_path / "session", steps=12)
+  session_dir = _write_session(tmp_path / "session", steps=12)
 
   samples = build_session_training_samples(
     [session_dir],
     tokenizer=DeterministicTextTokenizer(),
-    config=SessionTrainingBuildConfig(max_context_tokens=256, history_context_ratio=0.30),
+    config=SessionTrainingBuildConfig(training_mode="joint", max_context_tokens=256, history_context_ratio=0.30),
   )
   late_sample = samples[-1]
 
-  # source_step=0 是任务边界关键帧，本例预算足够所以优先保留；普通旧 turn 不再独立出现。
-  assert _subsequence(late_sample.context_ids, samples[0].target_ids)
-  assert not _subsequence(late_sample.context_ids, samples[1].target_ids)
-  assert _sample_history_frame_indices(late_sample) == (0, 9)
+  assert late_sample.continuous_segment_id > 0
+  indices = _sample_history_frame_indices(late_sample)
+  if indices:
+    assert indices == tuple(range(indices[0], indices[-1]+1))
+  assert 0 not in indices  # no special priority for the distant first decision
   assert late_sample.continuous_prefix_token_count + late_sample.current_context_suffix_token_count == len(
     late_sample.context_ids
   )
 
 
-def test_session_training_history_turn_sample_ratio_keeps_complete_aggregated_turns(tmp_path):
-  session_dir = _write_buffer_session(tmp_path / "session", steps=9)
-
-  samples = build_session_training_samples(
-    [session_dir],
-    tokenizer=DeterministicTextTokenizer(),
-    config=SessionTrainingBuildConfig(
-      max_context_tokens=4096,
-      history_context_ratio=1.0,
-      history_turn_sample_ratio=0.25,
-    ),
-  )
-
-  history_entries = tuple(
-    entry
-    for entry in _sample_history_entries(samples[-1])
-    if entry.entry_kind is HistoryContextEntryKind.TURN
-  )
-
-  assert _sample_history_frame_indices(samples[-1]) == (0, 4)
-  assert tuple(entry.frame_index for entry in history_entries) == (0, 4)
-  assert all(entry.frame_pair is not None for entry in history_entries)
 
 
-def test_session_training_history_turn_sample_ratio_keeps_marked_intention_history(tmp_path):
-  session_dir = _write_buffer_session(tmp_path / "session", steps=8)
-  payload = load_recording_session(session_dir)
-  payload["frame_intent_overrides"] = {"3": {"mode": "text", "text": "marked intent"}}
-  (session_dir / "session.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-  samples = build_session_training_samples(
-    [session_dir],
-    tokenizer=DeterministicTextTokenizer(),
-    config=SessionTrainingBuildConfig(
-      max_context_tokens=4096,
-      history_context_ratio=1.0,
-      history_turn_sample_ratio=0.25,
-    ),
-  )
-
-  assert _sample_history_frame_indices(samples[-1]) == (0, 3)
-  marked_entry = next(entry for entry in _sample_history_entries(samples[-1]) if entry.frame_index == 3)
-  assert marked_entry.force_keep
-  assert _subsequence(marked_entry.ids, (INTENTION_BEGIN_TOKEN_ID,))
 
 
-def test_session_training_empty_intention_does_not_force_keep_history(tmp_path):
-  session_dir = _write_buffer_session(tmp_path / "session", steps=8)
-  payload = load_recording_session(session_dir)
-  payload["frame_intent_overrides"] = {"3": {"mode": "empty", "text": "ignored"}}
-  (session_dir / "session.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-  samples = build_session_training_samples(
-    [session_dir],
-    tokenizer=DeterministicTextTokenizer(),
-    config=SessionTrainingBuildConfig(
-      max_context_tokens=4096,
-      history_context_ratio=1.0,
-      history_turn_sample_ratio=0.2,
-    ),
-  )
-
-  assert _sample_history_frame_indices(samples[-1]) == (0, 5)
-  # 显式空 intention 不会打断累计窗口，因此 source_step=3 不会形成独立历史 turn。
-  assert all(entry.frame_index != 3 for entry in _sample_history_entries(samples[-1]))
 
 
-def test_session_training_keyframes_ignore_history_turn_sampling_ratio(tmp_path):
-  session_dir = _write_session(tmp_path / "session", steps=8)
-
-  samples = build_session_training_samples(
-    [session_dir],
-    tokenizer=DeterministicTextTokenizer(),
-    config=SessionTrainingBuildConfig(
-      max_context_tokens=4096,
-      history_context_ratio=1.0,
-      history_turn_sample_ratio=0.0,
-    ),
-  )
-
-  # 最后一个样本尚未把自身写入历史，因此应看到此前全部关键 transition 0..5。
-  assert _sample_history_frame_indices(samples[-1]) == tuple(range(6))
-  assert all(
-    entry.force_keep
-    for entry in _sample_history_entries(samples[-1])
-    if entry.entry_kind is HistoryContextEntryKind.TURN
-  )
 
 
-def test_session_training_mouse_hold_keeps_periodic_buffer_turns(tmp_path):
-  session_dir = _write_mouse_hold_session(tmp_path / "session", move_cursor=False)
-
-  samples = build_session_training_samples(
-    [session_dir],
-    tokenizer=DeterministicTextTokenizer(),
-    config=SessionTrainingBuildConfig(
-      max_context_tokens=4096,
-      history_context_ratio=1.0,
-      history_turn_sample_ratio=0.25,
-    ),
-  )
-
-  # 0 是 mouse_press，4 是按住期间周期帧，7 是 mouse_release。
-  assert _sample_history_frame_indices(samples[-1]) == (0, 4, 7)
-  entries_by_frame = {
-    int(entry.frame_index): entry
-    for entry in _sample_history_entries(samples[-1])
-    if entry.entry_kind is HistoryContextEntryKind.TURN and entry.frame_index is not None
-  }
-  assert entries_by_frame[0].force_keep
-  assert not entries_by_frame[4].force_keep
-  assert entries_by_frame[7].force_keep
 
 
-def test_session_training_keyframe_policy_supervises_complete_mouse_drag_trajectory(tmp_path):
-  session_dir = _write_mouse_hold_session(tmp_path / "session", move_cursor=True)
-
-  samples = build_session_training_samples(
-    [session_dir],
-    tokenizer=DeterministicTextTokenizer(),
-    config=SessionTrainingBuildConfig(
-      max_context_tokens=4096,
-      history_context_ratio=1.0,
-      history_turn_sample_ratio=0.25,
-      supervision_policy="keyframes",
-    ),
-  )
-
-  # press、六个按住移动 transition 和 release 都必须产生监督样本。
-  assert [sample.turn.source_step for sample in samples] == list(range(8))
-  assert samples[0].turn.supervision_reason == "mouse_press+task_boundary"
-  assert all(sample.turn.supervision_reason == "mouse_drag" for sample in samples[1:7])
-  assert samples[7].turn.supervision_reason == "mouse_release"
 
 
-def test_session_training_aggregates_dt_and_relative_mouse_displacement(tmp_path):
-  session_dir = _write_buffer_session(tmp_path / "session", steps=26, action_space="relative_mouse")
-  turns, _boundaries = load_turns((session_dir,))
-
-  accumulator = HistoryTurnAccumulator.from_turn(turns[1])
-  for turn in turns[2:24]:
-    accumulator.append(turn)
-
-  action_ids = accumulated_history_action_token_ids(accumulator)
-  parsed = parse_gui_action_tokens(action_ids)
-
-  # 23 个 130ms transition 共 2990ms，可由新增 3000ms bucket 用一个 action step 表达。
-  assert [step.dt_ms for step in parsed.steps] == [3000]
-  assert parsed.steps[0].mode == "relative_mouse"
-
-  initial_cursor = turns[1].current_input_state["cursor"]
-  final_cursor = turns[23].target_input_state["cursor"]
-  expected_dx = relative_delta_to_1024_bin(
-    normalized_axis_to_1024_bin(
-      int(final_cursor["x"]), int(final_cursor["reference_width"])
-    )
-    - normalized_axis_to_1024_bin(
-      int(initial_cursor["x"]), int(initial_cursor["reference_width"])
-    )
-  )
-  expected_dy = relative_delta_to_1024_bin(
-    normalized_axis_to_1024_bin(
-      int(final_cursor["y"]), int(final_cursor["reference_height"])
-    )
-    - normalized_axis_to_1024_bin(
-      int(initial_cursor["y"]), int(initial_cursor["reference_height"])
-    )
-  )
-  assert parsed.steps[0].dx_bin == expected_dx
-  assert parsed.steps[0].dy_bin == expected_dy
 
 
 def test_session_training_preserves_long_event_driven_key_hold_duration(tmp_path):
   session_dir = tmp_path / "session"
   frame = np.zeros((8, 16, 3), dtype=np.uint8)
 
-  with RecordingSessionWriter(
+  with EventfulTestSessionWriter(
     session_dir,
     system_prompt=TEST_SYSTEM_PROMPT,
     capture_width=16,
@@ -758,18 +538,14 @@ def test_session_training_preserves_long_event_driven_key_hold_duration(tmp_path
 
   turns, _boundaries = load_turns((session_dir,))
 
-  assert [turn.dt_ms for turn in turns] == [10, 8_000]
-  assert [turn.supervision_reason for turn in turns] == [
-    "key_press+task_boundary",
-    "key_release",
-  ]
-
-  release_steps = parse_gui_action_tokens(turns[1].action_token_ids).steps
-  assert [step.dt_ms for step in release_steps] == [3_000, 3_000, 2_000]
-  assert [step.key_down_ids for step in release_steps] == [(7,), (7,), ()]
+  assert [turn.dt_ms for turn in turns] == [8_000, 1]
+  held_steps = parse_gui_action_tokens(turns[0].action_token_ids).steps
+  assert [step.dt_ms for step in held_steps] == [3_000, 3_000, 2_000]
+  assert [step.key_down_ids for step in held_steps] == [(7,), (7,), (7,)]
+  assert parse_gui_action_tokens(turns[1].action_token_ids).steps[0].key_down_ids == ()
 
 
-def test_session_training_truncation_keeps_far_key_history_before_recent_non_key():
+def test_session_training_truncation_keeps_near_contiguous_suffix_not_far_priority():
   entries = tuple(
     HistoryContextEntry(
       ids=(10_000 + index,),
@@ -789,8 +565,8 @@ def test_session_training_truncation_keeps_far_key_history_before_recent_non_key
   )
   context_ids = (1,) + tuple(token_id for entry in retained_entries for token_id in entry.ids) + (2,)
 
-  assert tuple(entry.frame_index for entry in retained_entries) == (1, 5)
-  assert context_ids == (1, 10_001, 10_005, 2)
+  assert tuple(entry.frame_index for entry in retained_entries) == (4, 5)
+  assert context_ids == (1, 10_004, 10_005, 2)
 
 
 def test_session_training_key_history_obeys_strict_history_ratio():
@@ -833,7 +609,7 @@ def test_session_training_sample_does_not_store_expanded_context_ids(tmp_path):
   samples = build_session_training_samples(
     [session_dir],
     tokenizer=DeterministicTextTokenizer(),
-    config=SessionTrainingBuildConfig(max_context_tokens=2048),
+    config=SessionTrainingBuildConfig(training_mode="joint", max_context_tokens=2048),
   )
 
   assert "context_ids" not in {field.name for field in fields(samples[1])}
@@ -846,7 +622,7 @@ def test_session_training_continuous_suffix_batch_keeps_current_image_and_drops_
   cycler = build_session_training_cycler(
     [session_dir],
     tokenizer=DeterministicTextTokenizer(),
-    config=SessionTrainingBuildConfig(max_context_tokens=2048),
+    config=SessionTrainingBuildConfig(training_mode="joint", max_context_tokens=2048),
   )
   cycler.batch_for_step()
   full_batch = cycler.batch_for_step()
@@ -872,7 +648,7 @@ def test_session_training_continuous_prefix_replay_batch_keeps_history_and_drops
   cycler = build_session_training_cycler(
     [session_dir],
     tokenizer=DeterministicTextTokenizer(),
-    config=SessionTrainingBuildConfig(max_context_tokens=2048),
+    config=SessionTrainingBuildConfig(training_mode="joint", max_context_tokens=2048),
   )
   cycler.batch_for_step()
   full_batch = cycler.batch_for_step()
@@ -884,8 +660,9 @@ def test_session_training_continuous_prefix_replay_batch_keeps_history_and_drops
   assert int((prefix_batch.labels != -100).sum().item()) == 0
   assert prefix_batch.context_lengths == (prefix_len,)
   assert prefix_batch.target_lengths == (0,)
-  assert prefix_batch.history_clips.untyped_storage().data_ptr() == full_batch.history_clips.untyped_storage().data_ptr()
-  assert prefix_batch.frame_indices.untyped_storage().data_ptr() == full_batch.frame_indices.untyped_storage().data_ptr()
+  assert prefix_batch.history_clips.untyped_storage().data_ptr() != full_batch.history_clips.untyped_storage().data_ptr()
+  assert prefix_batch.frame_indices.untyped_storage().data_ptr() != full_batch.frame_indices.untyped_storage().data_ptr()
+  assert prefix_batch.history_clips.untyped_storage().nbytes() == prefix_batch.history_clips.numel()*prefix_batch.history_clips.element_size()
   assert prefix_batch.pixel_values is None
   assert prefix_batch.image_grid_thw is None
   assert prefix_batch.mm_token_type_ids is not None
@@ -897,7 +674,7 @@ def test_session_training_batch_supports_multi_sample_shared_prefix(tmp_path):
   samples = build_session_training_samples(
     [session_dir],
     tokenizer=DeterministicTextTokenizer(),
-    config=SessionTrainingBuildConfig(max_context_tokens=2048),
+    config=SessionTrainingBuildConfig(training_mode="joint", max_context_tokens=2048),
   )
 
   batch = _build_production_session_batch(
@@ -923,7 +700,7 @@ def test_session_training_batch_supports_multi_sample_shared_prefix(tmp_path):
   assert batch.continuous_safe_commit_history_lengths == (0, 1)
   assert prefix_batch.history_clips is None
   assert suffix_batch.history_clips is not None
-  assert suffix_batch.history_clips.shape[0:3] == (2, 1, 12)
+  assert suffix_batch.history_clips.shape[0:3] == (2, 1, 6)
   assert suffix_batch.frame_indices is not None
   assert suffix_batch.frame_indices.tolist()[1] == [_sample_history_frame_indices(samples[1])[0]]
   assert batch.pixel_values is not None
@@ -937,11 +714,11 @@ def test_session_training_batch_supports_multi_sample_shared_prefix(tmp_path):
 
 
 def test_session_training_cycler_splits_batch_at_compact_boundary_and_drops_stale_loaded_history(tmp_path):
-  session_dir = _write_buffer_session(tmp_path / "session", steps=12)
+  session_dir = _write_session(tmp_path / "session", steps=12)
   samples = build_session_training_samples(
     [session_dir],
     tokenizer=DeterministicTextTokenizer(),
-    config=SessionTrainingBuildConfig(max_context_tokens=256, history_context_ratio=0.30),
+    config=SessionTrainingBuildConfig(training_mode="joint", max_context_tokens=256, history_context_ratio=0.30),
   )
   boundary_index = next(
     index
@@ -974,7 +751,7 @@ def test_session_training_batch_can_load_only_tail_history_slots(tmp_path):
   samples = build_session_training_samples(
     [session_dir],
     tokenizer=DeterministicTextTokenizer(),
-    config=SessionTrainingBuildConfig(max_context_tokens=4096),
+    config=SessionTrainingBuildConfig(training_mode="joint", max_context_tokens=4096),
   )
   selected = samples[2:4]
   loaded_start = selected[0].history_frame_count
@@ -998,12 +775,12 @@ def test_session_training_batch_can_load_only_tail_history_slots(tmp_path):
   assert torch_equal(tail.frame_indices[:, : tail.history_clips.shape[1]], full.frame_indices[:, loaded_start:])
 
 
-def test_history_batch_reuses_shared_frame_pair_conversion(monkeypatch, tmp_path):
+def test_history_batch_reuses_shared_frame_pair_and_single_frame_conversion(monkeypatch, tmp_path):
   session_dir = _write_session(tmp_path / "session", steps=6)
   samples = build_session_training_samples(
     [session_dir],
     tokenizer=DeterministicTextTokenizer(),
-    config=SessionTrainingBuildConfig(max_context_tokens=4096),
+    config=SessionTrainingBuildConfig(training_mode="joint", max_context_tokens=4096),
   )
   selected = samples[2:4]
   conversion_count = 0
@@ -1012,14 +789,14 @@ def test_history_batch_reuses_shared_frame_pair_conversion(monkeypatch, tmp_path
     del path
     return np.zeros((height, width, 3), dtype=np.uint8)
 
-  def fake_rgb_pair_to_yuv420_12ch(previous, current):
+  def fake_rgb_to_yuv420_6ch(rgb):
     nonlocal conversion_count
-    del previous, current
+    del rgb
     conversion_count += 1
-    return np.full((12, 384, 672), conversion_count, dtype=np.uint8)
+    return np.full((6, 384, 672), conversion_count, dtype=np.uint8)
 
   monkeypatch.setattr(session_training_mod, "load_history_rgb", fake_load_history_rgb)
-  monkeypatch.setattr(session_training_mod, "rgb_pair_to_yuv420_12ch", fake_rgb_pair_to_yuv420_12ch)
+  monkeypatch.setattr(session_training_mod, "rgb_to_yuv420_6ch", fake_rgb_to_yuv420_6ch)
 
   history_clips, frame_indices = session_training_mod.build_history_batch_tensors(
     selected,
@@ -1028,7 +805,10 @@ def test_history_batch_reuses_shared_frame_pair_conversion(monkeypatch, tmp_path
 
   assert history_clips is not None
   assert frame_indices is not None
-  assert conversion_count == selected[1].history_frame_count
+  unique_paths = {entry.frame_pair[0] for sample in selected
+                  for entry in history_visual_entries_from_offset(sample.history_state, 0)
+                  if entry.frame_pair is not None}
+  assert conversion_count == len(unique_paths)
   assert int(history_clips[0, 0, 0, 0, 0]) == 1
   assert int(history_clips[1, 0, 0, 0, 0]) == 1
   assert int(history_clips[1, -1, 0, 0, 0]) == conversion_count
@@ -1039,7 +819,7 @@ def test_session_training_batch_can_omit_committed_prefix_tokens(tmp_path):
   samples = build_session_training_samples(
     [session_dir],
     tokenizer=DeterministicTextTokenizer(),
-    config=SessionTrainingBuildConfig(max_context_tokens=4096),
+    config=SessionTrainingBuildConfig(training_mode="joint", max_context_tokens=4096),
   )
   selected = samples[2:4]
   committed_prefix_len = selected[0].continuous_prefix_token_count
@@ -1073,7 +853,7 @@ def test_session_training_cycler_can_omit_committed_prefix_tokens(tmp_path):
   samples = build_session_training_samples(
     [session_dir],
     tokenizer=DeterministicTextTokenizer(),
-    config=SessionTrainingBuildConfig(max_context_tokens=4096),
+    config=SessionTrainingBuildConfig(training_mode="joint", max_context_tokens=4096),
   )
   selected = samples[2:4]
   committed_prefix_len = selected[0].continuous_prefix_token_count
@@ -1142,7 +922,7 @@ def _write_session(
   system_prompt: str = TEST_SYSTEM_PROMPT,
 ):
   frame = np.zeros((8, 16, 3), dtype=np.uint8)
-  with RecordingSessionWriter(
+  with EventfulTestSessionWriter(
     path,
     system_prompt=system_prompt,
     capture_width=16,
@@ -1170,7 +950,7 @@ def _write_session(
 def _write_buffer_session(path, *, steps: int, action_space: str = "absolute_pointer"):
   # 该夹具只产生平滑鼠标轨迹，不制造键鼠按压边缘，便于验证非关键 turn 的周期抽样。
   frame = np.zeros((8, 16, 3), dtype=np.uint8)
-  with RecordingSessionWriter(
+  with EventfulTestSessionWriter(
     path,
     system_prompt=TEST_SYSTEM_PROMPT,
     capture_width=16,
@@ -1214,7 +994,7 @@ def _write_mouse_hold_session(path, *, move_cursor: bool):
     (),
     (),
   )
-  with RecordingSessionWriter(
+  with EventfulTestSessionWriter(
     path,
     system_prompt=TEST_SYSTEM_PROMPT,
     capture_width=16,
@@ -1248,7 +1028,7 @@ def _write_hold_session(path):
     ("KEY_D",),
     (),
   )
-  with RecordingSessionWriter(
+  with EventfulTestSessionWriter(
     path,
     system_prompt=TEST_SYSTEM_PROMPT,
     capture_width=16,

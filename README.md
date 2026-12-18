@@ -1,285 +1,205 @@
 # openpilot-like-gui
 
-**把一次真实的 Windows 操作，录成能回放、能标注、能断点续训的 GUI VLA 轨迹。**
+[简体中文](#简体中文) · [English](#english) · [安装与预演 / Quick start](#quick-start) · [文档 / Guides](#guides)
 
-这是一个面向 Windows 的桌面操作研究项目，包含录制、标注、训练和执行四个工作页。训练输入来自当前画面、历史截图、键鼠状态和任务描述，支持 Qwen3.6-35B-A3B 和 Qwen3.8-27B。
+**用自己的桌面操作训练 Windows 智能体，在单卡上探索 MXFP8 推理与 PRL 协同挖矿。**
 
-第一次使用，建议先打开[录制与标注手册](docs/recording.md)，采集一段短操作，再到[执行页](docs/execution-missions.md)用合成画面预演。录制和预演不需要下载 27B 模型。
+**Train a Windows agent from your own demonstrations and explore MXFP8 inference with PRL mining on a single GPU.**
 
-**当前动作协议**：用 Qwen 原生词表表示键鼠操作，每个短码由动作名和参数两个词元组成。密集动作默认按 500 ms 合并；长按期间没有新变化，就不反复生成样本。详见[样本时序](docs/prediction-windows.md)和[双词元速查表](docs/window_action_pairs.md)。
+## 简体中文
 
-**验证边界**：工作台默认只预演，不发送真实键鼠输入。真实执行需要兼容的训练产物、通过评估、指定目标窗口并显式确认。当前执行器等待完整回复通过校验；[按动作流式执行](docs/execution-missions.md#后续开发要求按动作流式执行)是后续开发要求，尚未实现。
+我的开发和训练环境是 **1 张 RTX 5090（32 GB 显存）+ 160 GB DDR5 内存**，不是最低配置。工作台包括录制、标注、训练和执行四页，支持 Qwen3.8-27B（稠密）和 Qwen3.6-35B-A3B（MoE）。没有模型也可以先[录一段操作或运行合成预演](#quick-start)。
 
-本仓库不分发模型权重、个人录制素材或训练检查点。请只采集有权使用的画面，并在分享前检查截图和输入事件中是否有隐私信息。
+### PRL 协同挖矿与 FP8 推理
 
-## 现在能做什么
+模型在看图、预测动作的同时，能不能用同一次矩阵乘法参与 **Pearl（PRL）V4** 的工作量证明？我把 PRL 的 FP8 计算接进了推理算子，测试时关闭了独立矿工。
 
-新训练采用冻结的原生输入、输出词表。旧的扩词表、输出头和分阶段训练配置按检查点恢复，不能直接套用到新协议。
+- **推理**：实验使用 QDA-Qwen3.8-27B-W4A8，文本权重以 4 位存放，采用 MXFP8 注意力和 FP8 KV 缓存。处理新画面（Prefill）时，视觉塔和文本主干中符合条件的投影会对输入加噪，执行 FP8 矩阵乘法并检测命中，再校正噪声对推理结果的影响。逐词解码、注意力计算和输出头不参与挖矿。
+- **训练**：默认 BF16。使用 RTX 5090 等 SM120 显卡和受支持的稠密基座时，可选 MXFP8 加速冻结投影的前向和输入梯度计算。训练器不挖矿，也不连接矿池。
+- **验证**：视觉和文本各有一份 V4 明文证明通过了本地验证。使用合成任务，未向矿池提交，不代表主网收益。联合推理是独立实验，不是工作台默认后端。
 
-| 模块 | 状态 | 当前能力 |
-| --- | --- | --- |
-| Windows 录制 | 模拟及本机短测 | 默认 120 FPS，选取最近的有效事前画面，显示实测偏差；续录可调整帧率、选区和缓冲大小 |
-| 标注工作台 | 可用 | 统一决策帧回看及合并动作摘要、任务/意图/include/exclude；活动训练素材只读，缓存外置 |
-| Session 数据 | 代码与模拟验证 | 按录制段构造动作组，保留拖拽轨迹与保持时长，区分已执行和已排队动作 |
-| Qwen3.6 / 3.8训练 | 分阶段验证 | 配置驱动MoE/dense、分组LoRA、CPU权威cache反传、单R驻留；旧合同实测不替代新合同验收 |
-| Checkpoint | 可用 | 完整模型、Optimizer、进度、数据指纹、发布校验和恢复 |
-| Action 工具链 | 可用 | Token 解析、离线回放、安全限制和 Windows 执行器测试 |
-| 单会话在线推理 | 代码与模拟验证 | Artifact装载、统一会话/native图像、增量生成、安全调度与目标窗口守卫；真实执行待验 |
+### 5090 能多快看图、出动作？
 
-## 它和普通录屏脚本的区别
+**按离线实测速度估算，RTX 5090 每秒能处理约 2 帧画面，并生成约 4 次完整按键所需的短码。** 一次按键包括按下和松开。下表从处理内存中的截图开始计时，列出各词元到达时间的中位数。
 
-**持续采集、严格事前决策图。** 画面进入有界缓冲，键鼠边缘独立记录；只有采集结束和输入采样都早于事件的真实图才能成为其决策图。选取其中最近的一张，只显示实测偏差；不改写真实时间、不改用事后图。快速down/up仍保存在事件流，结束时尝试采真实终帧，不再靠长间隔补帧制造训练位置。
+| 推理路径 | 首词元 | 第 2 个词元 | 第 9 个词元 |
+|---|---:|---:|---:|
+| MXFP8 推理 | 220.75 ms | 242.04 ms | 385.91 ms |
+| 仅文本主干参与 PRL | 271.65 ms | 292.95 ms | 436.92 ms |
+| 视觉塔和文本主干参与 PRL | 274.23 ms | 295.47 ms | 440.39 ms |
 
-**Session 不是一堆 PNG。** 系统提示词、局部任务、输入保持态、真实事件间隔、单帧意图和训练有效性都保存在同一条时间轴上。录完可以回看，可以修，也可以继续录。
-
-**轨迹完整不等于截图泛滥。** 高频悬停/拖拽点、滚轮与按下/释放全部按FIFO记录；区间内移动只扩展动作轨迹，不合并成最后端点，也不为每个点增加PNG。未消费事件超过有界积压上限会明确报错，不能以静默丢点维持速度。
-
-**训练不是把35B模型整块塞进显存。** 冻结主干按完整层布局进入固定GPU home槽，最多常驻R层，激活重算段宽同为R；槽空间按真实层参数布局建立，不再用独立GiB池预算。LoRA、视觉模块和其他可训练参数走resident路径。注意力状态由CPU底稿保存，GPU只有按R层分片的数值、梯度两块arena；新后端不再使用全层KV块池或独立Smax后缀工作池。
-
-**长跑要能恢复。** Artifact 同时保存模型、CPU AdamW 动量、Epoch 位置、训练配置和数据集指纹。Session 被改过、顺序换过或结构对不上时，恢复会明确失败，而不是从一个看似接近的位置继续。
-
-## 数据怎么走
+例如，半秒内按下 A、松开 A、按下 B、松开 B，每次变化后保持 125 ms：
 
 ```text
-Windows desktop
-├── current screenshot
-└── keyboard / mouse event
-        |
-        v
-Recorder Studio
-├── session.json
-├── events.jsonl             # 有序输入事件或注明来源的状态观察
-├── steps.jsonl
-├── frames/*.png
-└── annotation metadata
-        |
-        v
-Session training builder
-├── current frame ----------> Qwen native vision tower
-├── historical screenshots -> openpilot-like vision encoder
-├── system + local task ----> chat context
-└── ordered input events ---> GUI action chunks
-        |
-        v
-GuiVLAModel
-├── Qwen3.6 MoE / Qwen3.8 dense
-├── historical vision encoder
-├── VisualMemoryBridge
-└── text / vision LoRA adapters
-        |
-        v
-Verified training artifact
-├── full model weights
-├── tokenizer and config
-├── CPU AdamW state
-└── progress + dataset fingerprint
+·A|5|·a|5|·B|5|·b|5|EOS
 ```
 
-当前画面进入 Qwen 原生视觉塔。每张历史观察图单独转换为 `6 × 384 × 672` 的 YUV420 输入，经历史编码器和 VisualMemoryBridge 映射到主干空间。已安排但尚未执行的动作作为已知前缀，不计入本次损失。
+`|` 标出词元边界，`·` 表示前导空格，两者都不是额外词元。每次变化用 2 个词元，4 次变化加 1 个结束符，共 **9 个词元**。每秒两轮就是 8 次变化，即 4 次完整按键。坐标、拖拽和更复杂的组合会占用更多词元。
 
-## 快速开始
+视觉塔和文本主干同时参与 PRL 时，连续回放 20 轮，每轮生成 9 个词元，实测 **2.26 轮/秒**，最慢一轮 448.92 ms。这里测的是生成速度，未在游戏中实际发送按键。执行器目前要等完整回复通过校验，后续将改为[每个动作完整后立即校验入队、到点执行](docs/execution-missions.md#后续开发要求按动作流式执行)。
 
-### 1. 准备环境
+<details>
+<summary>测试条件与限制</summary>
 
-当前开发环境是 Windows、Python 3.12、NVIDIA CUDA GPU，以及仓库根目录下的 `.venv`。
+- 单张 RTX 5090，功耗上限 600 W，独立矿工关闭。复用同一张截图和 32,759 个历史词元，新增 734 个位置，其中 720 个是视觉词元。三组交替各测 20 次，另测 20 轮连续短回放。
+- 图像预处理、上传、视觉编码、主干推理和词元回读都计时。模型加载、首次编译、历史构建、实时抓屏、游戏渲染竞争、输入调度及命中后的证明提交不计入。旧标签样本的完整自由回复用了 28 个词元；9 词元是定长测速。
+- 视觉和文本联合组的首词延迟比基线增加 24.2%。20 次测试都在 320 ms 提前量内拿到了第 2 个词元，但没有一次能在这段时间内拿到第 9 个。每秒能完成两轮计算，不代表现有执行器能无缝衔接。
+- [测试脚本](tools/diagnostics/qwen38_pearl_prefill.py)使用固定输入校验，需要单独准备兼容的模型、历史素材和旋转矩阵。仓库不分发这些文件。参见 [Pearl 环境与验证](docs/pearl-training.md)。
+
+</details>
+
+### 从录制到训练
+
+1. **录制与标注**：默认以 120 FPS 为目标采集画面到有界缓冲，按事件保留关键截图和拖拽轨迹。按 F8 打开任务圆盘，Esc 退出。标注页可以复查操作、补充任务、排除错误片段。录制帧率不等于模型看图频率。
+2. **构建样本**：默认合并 500 ms 内的密集操作，尽量使用首个操作前 320 ms 的画面。已经排队的动作作为已知输入，不重复训练或执行。连续按住方向键 5 秒，不会产生 10 份相同的训练样本。
+3. **训练**：当前画面走 Qwen 原生视觉塔，历史截图由独立编码器逐张压缩，再由桥接器送入主干。原生输入和输出词表冻结，训练主干与视觉塔的 LoRA、历史编码器和桥接器。可监督全部新动作或仅监督坐标，参与损失的词元等权。
+4. **执行**：默认仅预演，不发送真实输入。控制真实窗口需要兼容的训练产物、匹配的评估报告、指定目标窗口和明确确认。真实执行时可用 F10 急停。
+
+### 训练与内存管理
+
+**训练、显存和主机内存管理的主要流程已完成基础验证，项目仍在持续开发。** CPU 保存参数主副本、优化器状态和历史缓存；GPU 只按需装入有限层的冻结主干，原生视觉塔按阶段整体装卸。全注意力共享历史前缀，参数更新后重建缓存。
+
+一次 [MXFP8 容量短测](docs/pearl-training.md#离线训练容量验证)使用微批 4、梯度累积 6 步、常驻 1 层，历史最长 32,768 个词元（含 5,312 个补长词元）。24 个样本完成一次参数更新，训练进程显存采样峰值约 **23.6 GiB**。这不是整卡总用量，也不能代替数周稳定性和模型收敛验证。
+
+### 用自己的数据做一个工具
+
+如果你有相近的硬件，可以先挑一个自己熟悉、能判断成败的小任务。例如，在允许自动化的游戏里测试背包拖拽，或在自营店铺后台核对商品规格、生成待审核草稿。先录一段成功示范，再留一段不参加训练的会话做评估。让 **Codex、Claude Code** 等编程智能体帮你读懂数据格式、写回放测试，再按自己的工作流改造执行器。
+
+如果 PRL 的 FP8 方案在主网落地，并且有兼容的矿池和提交接口，我希望个人开发者能让同一张显卡既运行自己的工具，又参与挖矿。先用自己的数据训练模型，再让推理产生的计算参与证明。即使不计挖矿，减少重复劳动、提供定制自动化服务，本身也可能创造价值。请只在获得授权且平台允许的场景使用，分享前检查截图和键鼠记录中的隐私信息。
+
+## English
+
+I develop and train this project on **one RTX 5090 with 32 GB of VRAM and 160 GB of DDR5 system memory**. That's my test machine, not a minimum requirement. The Windows workbench combines recording, annotation, training and execution. It supports Qwen3.8-27B (dense) and Qwen3.6-35B-A3B (MoE). You can [record a session or try the synthetic demo](#quick-start) without model weights.
+
+### FP8 inference with Pearl (PRL) mining
+
+Can the same GPU work that predicts a desktop action also contribute to proof of work? This experiment integrates **Pearl V4** into eligible matrix multiplications during inference. It does not run a separate miner alongside the model.
+
+- **Inference:** The benchmark uses QDA-Qwen3.8-27B-W4A8 with 4-bit text weights, MXFP8 attention and an FP8 KV cache. During prefill, eligible vision and language projections add noise to their inputs, run FP8 matrix multiplication, check for hits and correct for the noise in the model output. Single-token decoding, attention and the output head do not mine.
+- **Training:** BF16 is the default. On SM120 GPUs such as the RTX 5090, supported dense models can use MXFP8 for the forward and input-gradient passes of frozen projections. The trainer does not mine or connect to a pool.
+- **Validation:** One vision proof and one language proof passed local V4 plain-proof verification using a synthetic job. This is a standalone experiment, not the default desktop backend. No shares were submitted and no mainnet earnings were measured.
+
+### RTX 5090 latency and action budget
+
+**On an RTX 5090, our offline measurements leave enough time to process about two screenshots and generate the codes for four complete keystrokes per second.** Each keystroke is a press and a release. Times below are cumulative medians from an in-memory screenshot to the indicated output token.
+
+| Inference path | First token | Token 2 | Token 9 |
+|---|---:|---:|---:|
+| MXFP8 baseline | 220.75 ms | 242.04 ms | 385.91 ms |
+| PRL on language projections | 271.65 ms | 292.95 ms | 436.92 ms |
+| PRL on vision and language projections | 274.23 ms | 295.47 ms | 440.39 ms |
+
+For example, press A, release A, press B, then release B. Each change advances the clock by 125 ms:
+
+```text
+·A|5|·a|5|·B|5|·b|5|EOS
+```
+
+The bars mark token boundaries and the dots show leading spaces. Four state changes at two tokens each, plus one end token, cost **nine tokens per observation**. Two such observations cover four press–release pairs. Pointer coordinates and drag paths cost more tokens.
+
+In 20 consecutive nine-token replays, the combined path sustained **2.26 rounds/s**. The slowest round took 448.92 ms. This measures generation capacity, not successful live gameplay. The executor still validates a complete reply before accepting it. The next step is to validate and queue each complete action as it arrives and dispatch it when due.
+
+<details>
+<summary>Benchmark conditions and limitations</summary>
+
+- One RTX 5090, 600 W power limit, separate miner stopped. Same image and 32,759 cached history tokens, plus 734 new positions including 720 visual tokens. We interleaved 20 trials per path and ran 20 additional nine-token replays.
+- Timing includes preprocessing, upload, vision encoding, language inference and token readback. It excludes model loading, compilation, history construction, live capture, game rendering, input dispatch and proof submission. The original sample's unconstrained response used 28 tokens in the older format. Nine tokens was a fixed timing cutoff.
+- Joint prefill added 24.2% to first-token latency. Token 2 arrived within the 320 ms lookahead in all 20 trials. Token 9 arrived after that deadline in every trial. Two rounds per second does not guarantee gapless execution.
+- The [benchmark](tools/diagnostics/qwen38_pearl_prefill.py) checks a fixed fixture. It requires a compatible model, history sample and rotation matrix, none of which are distributed here. See [Pearl setup and checks](docs/pearl-training.md) (Chinese).
+
+</details>
+
+### How the workbench fits together
+
+1. **Record and annotate.** A bounded screen buffer targets 120 FPS. The recorder saves decision frames and preserves drag paths without a screenshot for every movement. Press F8 to label a task and Esc to return. Review actions, edit labels and exclude mistakes.
+2. **Build samples.** Dense events are grouped over 500 ms by default. The model sees the screen about 320 ms before the first event plus any queued actions. Queued actions are neither supervised nor dispatched twice. Holding a key for five seconds does not create ten duplicate samples.
+3. **Train.** Qwen processes the current screenshot. A separate encoder compresses past frames individually and a bridge maps them into the backbone. Train text and vision LoRA adapters, the history encoder and the bridge, leaving both vocabulary matrices frozen. Supervise all new actions or just coordinates with equal weight per supervised token.
+4. **Run.** Dry run is the default. Real input requires a compatible checkpoint, a matching evaluation report, a target window and explicit confirmation. F10 is the emergency stop during live execution.
+
+### Training and memory management
+
+**The core training and memory-management paths have passed initial validation. Development continues.** The CPU holds master parameters, optimizer state and historical caches. The GPU streams frozen language layers and loads the vision tower by phase. The model shares attention prefixes across samples and rebuilds them after weight updates.
+
+An [MXFP8 capacity test](docs/pearl-training.md#离线训练容量验证) completed one optimizer update over 24 samples with microbatch 4, six accumulation steps and one resident language layer. History reached 32,768 tokens, including 5,312 added for stress testing. The training process peaked at about **23.6 GiB of sampled VRAM**. This is not total board usage or evidence of convergence or weeks of stability.
+
+### Build something you would use
+
+With similar hardware, start with a small task you can score: an inventory drag in a game that allows automation, a product-variant check in your own store, or drafting a listing for review. Record successes and failures. Hold out a session for evaluation. Ask **Codex, Claude Code** or another coding agent to trace the data format, write a replay test and adapt the workflow to your application.
+
+If PRL brings FP8 to mainnet and compatible pool interfaces become available, you could train a model for your own workflows, then use its inference work to contribute proofs instead of dedicating the GPU solely to mining. Saving time or building custom automation for others can have value even without mining rewards. Only automate authorized workflows permitted by the platform, and review screenshots and input logs before sharing them.
+
+## Quick start
+
+### 1. 安装工作台 / Install the workbench
+
+在 Windows PowerShell 中运行。使用 Python 3.12 和项目虚拟环境。录制和合成预演不需要模型、Pearl 或矿池账户。
+
+Run in Windows PowerShell with Python 3.12. Recording and the synthetic demo need no model weights, Pearl installation or pool account.
 
 ```powershell
-git submodule update --init --recursive
-
+git clone https://github.com/jiaminres/openpilot-like-gui.git
+cd openpilot-like-gui
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
 .\.venv\Scripts\python.exe -m pip install -r requirements-win.txt
 .\.venv\Scripts\python.exe -m pip install -e . --no-deps
 ```
 
-`requirements-win.txt` 当前固定 PyTorch 2.11 + CUDA 13.0、Transformers 5.10、Triton Windows 和训练依赖。不要用全局 Python 启动大模型训练。
-
-可选 Windows 算子：
+### 2. 先预演，再录制 / Preview, then record
 
 ```powershell
-.\tools\windows\build_causal_conv1d.ps1
-.\tools\windows\build_flash_attention.ps1
+.\.venv\Scripts\guipilot-recorder.exe --start-tab execution
 ```
 
-它们不是打开录制数据或运行普通单元测试的前提。
+在「执行」页选择「演示脚本 + 合成测试画面 + 仅预演」，点击「开始预演」。要录制自己的任务，切到「录制」，选择新目录、填写系统提示词、取框并开始录制。结束后到「标注」页检查时间轴。
 
-### 2. 启动录制器
+On the Execution tab (执行), choose the demo script, synthetic screen and dry run, then click Start Preview (开始预演). To capture your own task, switch to Record (录制), choose a new directory, enter a system prompt and select the screen region. Review the timeline under Annotate (标注).
+
+### 3. 准备训练 / Prepare for training
+
+先列出模型架构，再把示例路径改为本地 Hugging Face 格式的模型目录。训练需要兼容的 NVIDIA GPU 和 CUDA 算子。
+
+List supported architectures, then replace the example path with your local Hugging Face model directory. Training requires a compatible NVIDIA GPU and CUDA kernels.
 
 ```powershell
-& .\.venv\Scripts\guipilot-recorder.exe
+.\.venv\Scripts\guipilot-train.exe --list-models
+.\.venv\Scripts\guipilot-preflight.exe --model-path "D:\Models\Qwen3.8-27B"
 ```
 
-目录直接在 GUI 里选择。开始前需要填写这个 Session 唯一的系统提示词，再用“桌面取框”选定真实捕获区域。
+- **开始训练 / Start**：在「训练」页选择模型、录制目录和独立的空输出目录。 Choose the model, recorded session and a separate empty output directory.
+- **继续训练 / Continue**：选原输出目录，从最新已验证检查点恢复。换数据集时需确认开启新阶段。 Use the existing output directory to resume the latest verified checkpoint. Confirm a new data phase before switching datasets.
 
-切换目录时，工作台会加载该会话的提示词和录制参数。续录时可以调整帧率、区域和缓冲大小。目标程序权限较高时，先检查录制器的权限提示。局部任务段与会话系统提示词分别管理。
+| 训练默认值 / Training defaults | 值 / Value |
+|---|---:|
+| 微批大小 / Microbatch size | 1 |
+| 梯度累积步数 / Accumulation steps | 1 |
+| 学习率 / Learning rate | `1e-5` |
+| 常驻主干层数 / Resident language layers | 2 |
+| 历史词元上限 / History token limit | 32,768 |
+| 完整保存间隔 / Checkpoint interval | 24 个有效累积窗口 / 24 supervised windows |
 
-完整流程见 [录制与标注手册](docs/recording.md)。
+<details>
+<summary>工程细节 / Engineering notes</summary>
 
-### 3. 准备本地模型
+- **数据 / Data**：`session.json` 保存配置和标注，`events.jsonl` 保存有序键鼠事件，`steps.jsonl` 索引 `frames/` 中的截图。每个事件不一定有独立截图。 The session stores metadata, an ordered event log and a frame index. A drag can include many events without a separate image for every point.
+- **历史 / History**：32,768 的限制不含当前画面和预测后缀。参数更新、录制段切换或历史压缩后重建缓存。 The history limit excludes the current image and prediction suffix. Weight updates, recording boundaries and context compaction invalidate the cache.
+- **保存 / Checkpoints**：完整检查点包含模型分片、优化器状态、样本进度和数据指纹。只有通过校验的检查点用于恢复。 Checkpoints include model shards, optimizer state, the sample cursor and dataset fingerprints. Only verified checkpoints are eligible for resume.
+- **算子 / Kernels**：需要源码编译时，先运行 `git submodule update --init --recursive third_party/causal-conv1d third_party/flash-attention`。 Initialize the two submodules before building. See [causal-conv1d](tools/windows/build_causal_conv1d.ps1) and [FlashAttention](tools/windows/build_flash_attention.ps1) for optional Windows builds. The latter produces a wheel; install it separately.
+- **测试 / Tests**：在虚拟环境中安装 Ruff 后，从仓库根目录运行 `.\tools\verify_renewal_cpu.ps1`。 Install Ruff in the virtual environment first, then run the CPU suite from the repository root. It does not replace GPU checks or live-window evaluation.
+- **命令行 / CLI**：在 `.venv\Scripts\` 下对 `guipilot-train`、`guipilot-run-agent` 等命令使用 `--help`。 All [console entry points](pyproject.toml) support `--help`. The [offline evaluator](guipilot/eval_cli.py) is available as `python -m guipilot.eval_cli` in the virtual environment.
 
-模型文件不随仓库分发。`--model-path` 需要指向 HuggingFace 风格目录：
+</details>
 
-```text
-Qwen3.6-35B-A3B/
-├── config.json
-├── tokenizer.json
-├── tokenizer_config.json
-├── model.safetensors.index.json
-└── model-*.safetensors
-```
+## Guides
 
-先执行环境检查：
+详细手册以中文为主。 Most detailed guides are in Chinese.
 
-```powershell
-& .\.venv\Scripts\guipilot-preflight.exe `
-  --model-path C:\path\to\Qwen3.6-35B-A3B `
-  --min-free-vram-gb 20
-```
+| 主题 / Topic | 文档与代码 / Documentation and code |
+|---|---|
+| 采集与标注 / Capture and review | [录制与标注](docs/recording.md) · [DNF 标注示例](docs/recorder/2026-06-12-dnf-annotation-guidelines-v0.1.md) · [Workbench](guipilot/recorder/) |
+| 动作协议 / Action format | [时序](docs/prediction-windows.md) · [短码速查](docs/window_action_pairs.md) · [Codec](guipilot/window_actions.py) |
+| 训练与恢复 / Training and resume | [训练手册](docs/training.md) · [MXFP8](docs/pearl-training.md) · [Trainer](guipilot/training/) |
+| 推理与执行 / Inference and execution | [长任务与预演](docs/execution-missions.md) · [Runtime](guipilot/mission/) · [PRL benchmark](tools/diagnostics/qwen38_pearl_prefill.py) |
+| 设计和实验 / Design and experiments | [文档导航](docs/README.md) · [Static W4 weights](docs/2026-12-15-pearl-static-weight.md) · [Checkpoint replay](docs/training/2026-12-15-history-replay-ab.md) |
 
-检查末尾应为：
-
-```text
-overall: ok
-```
-
-### 4. 启动训练
-
-训练既可以从工作台的“训练”页启动，也可以直接使用：
-
-```text
-guipilot-train
-```
-
-默认微批为 1，梯度累积为 1，学习率为 `1e-5`。每个样本的历史上限为 32,768 个词元，当前图片和预测后缀另计。冻结主干默认最多常驻 2 层，重算段宽与常驻层数一致。
-
-新训练可选择「全样本」或「仅训练坐标」，参与监督的词元使用等权交叉熵。预填的排队动作不重复计入损失。
-
-训练计算模式为 BF16 或 MXFP8，适用范围见 [MXFP8 训练与独立的 Pearl 验证](docs/pearl-training.md)。诊断脚本独立运行，训练器不连接矿池。
-
-**开始训练**需要独立的空输出目录。**继续训练**从原输出目录读取最新已验证检查点，保留样本进度。换数据集时，确认后才能开启新数据阶段。
-
-[训练与恢复手册](docs/training.md) 提供了当前开发机使用的完整 PowerShell 命令、内存口径、300 Step 观察方法和恢复示例。
-
-## Session 里保存什么
-
-```text
-D:\dnf-session\
-├── session.json
-├── events.jsonl             # 不要求每个事件都有独立图像
-├── steps.jsonl
-├── frames\
-│   └── frame_*.png
-└── thumbnails\
-    └── frame_*.png
-```
-
-`session.json`保存系统提示词、捕获区域、标注与采集策略，不再包含录制格式版本号。`events.jsonl`保存有序键鼠事件或注明来源的状态观察，`steps.jsonl`保存真实截图观察。训练从事件和决策边界派生区间，普通定时图不再各自成为等待样本，样本数不按截图数减一估算。两份旧DNF素材已离线迁移，截图未重录或复制；旧轮询观察不会冒充Raw Input，也不能补回当年漏录的事件。
-
-一个闭合决策区间构成监督样本。续录或暂停后恢复会开启独立录制段，历史与批次不跨段。最后一个动作的持续时间由停止时刻确定，结束图仅供回看：
-
-```text
-提前观察的画面 + 已完成历史 + 排队动作  ->  新动作 1、保持时间 1、新动作 2、保持时间 2、…
-```
-
-鼠标位置统一映射到 `1500 x 1500` 参考坐标系，训练时再编码成绝对指针、相对位移或滚轮 Action Token。
-
-## 训练实现摘要
-
-训练时冻结 Qwen decoder layer 的 base 参数，主要训练：
-
-- 文本主干的注意力、MLP 和适用的路由专家 LoRA。
-- 原生视觉塔的 LoRA，基础权重冻结。
-- openpilot-like 历史视觉编码器和 VisualMemoryBridge。
-
-冻结的文本主干按层装入 GPU，原生视觉塔按阶段整体装卸。CPU 保存可训练参数的 FP32 主副本和 AdamW 状态。原生输入嵌入和输出词表都不扩充。
-
-Cache只在参数版本一致时复用。Full层在CPU每层各维护一套追加式K/V数值bank和按词元累加的梯度bank，多个时间边界共享前缀，不复制每份完整历史；Linear层的卷积、递推状态及反馈仍按必要边界保存。GPU缓存只申请一个数值arena和另一个梯度arena，再按R个home切片，不是给每层分别分配CUDA存储；也没有全层GPU缓存池、独立Smax或B行持久后缀工作池。各样本当前图、QKV及反传激活仍有正常临时空间，双arena不是总显存上限。
-
-梯度累积按实际参与监督的词元归一化。遇到录制段、历史压缩或轮次边界时提前结束窗口，完成历史反传后再更新参数。整窗无监督时不更新，也不推进周期保存计数。
-
-## Checkpoint 与恢复
-
-完整Artifact采用HuggingFace风格分片，并在config的`guipilot_training`中保存架构/adapter/词表布局，另有生产manifest与Optimizer分片：
-
-```text
-step-000000100\
-├── config.json
-├── tokenizer.json
-├── model.safetensors.index.json
-├── model-00001-of-*.safetensors
-├── optimizer.safetensors.index.json
-├── optimizer-00001-of-*.safetensors
-└── guipilot_production_manifest.json
-```
-
-默认每 24 个有效累积窗口保存一次。先写入临时目录，校验通过后才发布。`--full-save-interval-windows 0` 仅关闭周期保存，正常结束仍会保存。
-
-客户端继续训练时选择已有输出目录；命令行的输入参数示例见[恢复训练](docs/training.md#恢复训练)。
-
-检查点保存样本协议、数据指纹和进度。旧协议的游标不能直接用于新数据，切换数据阶段需要明确确认。
-
-在线执行每段先安装目标键鼠状态，再保持DT，推理耗时不抵扣该DT。生产轨迹用消息EOS结束，`--action-steps`是最大动作段数而不是固定生成数量（默认64，范围1–512）；超上限报错，不静默截断。客户端执行和评估须使用相同输出模式、历史上限、动作段上限及当前样本合同，旧报告不能直接武装真实输入。
-
-## 命令入口
-
-| 命令 | 用途 |
-| --- | --- |
-| `guipilot-recorder` | 录制、标注、训练与执行工作台 |
-| `guipilot-train` | 唯一生产训练入口 |
-| `guipilot-preflight` | 模型、环境、CUDA 与算子检查 |
-| `guipilot-training-metrics` | 汇总训练耗时和瓶颈 |
-| `guipilot-export-session` | 导出 Session 动作 |
-| `guipilot-decode-actions` | 解码 GUI Action Token |
-| `guipilot-replay-actions` | 离线回放动作 |
-| `guipilot-run-agent` | 单会话在线/dry-run；native须评估门禁、显式武装、viewport与目标HWND，真实执行仍待验收 |
-
-执行 `命令 --help` 可以查看当前参数。带日期的旧文档如果与 `--help` 冲突，以当前代码和测试为准。
-
-## 代码目录
-
-```text
-guipilot/
-├── capture/       屏幕、Raw Input、Session Writer 和图像预处理
-├── recorder/      录制、标注、训练与执行工作台
-├── data/          Session 读取、样本构造、Batch 和数据指纹
-├── models/        Qwen 本地实现、GUI VLA、视觉模块和 Token 协议
-├── training/      参数驻留、Continuous Cache、CPU AdamW 和 Checkpoint
-├── actions/       Action Parser、Decoder 与 Adapter
-├── executor/      Dry-run 与 Windows 键鼠执行器
-├── inference/     模型装载、会话构造与在线推理
-├── mission/       长任务、执行时间轴与救场顾问
-├── controls/      控制协议和安全限制
-└── quant/         量化、MXFP8 投影与独立 Pearl 工具
-```
-
-## 文档
-
-- [文档导航](docs/README.md)
-- [录制与标注](docs/recording.md)
-- [训练与恢复](docs/training.md)
-- [执行页与长任务](docs/execution-missions.md)
-- [录制到训练的动作协议](docs/prediction-windows.md)
-- [DNF 标注规范](docs/recorder/2026-06-12-dnf-annotation-guidelines-v0.1.md)
-- [训练代码审计交接](docs/2026-07-10-training-audit-handoff.md)
-
-`docs/` 中带日期和版本号的文件保留了设计演进，不会为了匹配今天的接口而改写历史结论。
-
-## 验证
-
-```powershell
-.\tools\verify_renewal_cpu.ps1
-```
-
-单元测试通过不能替代目标机器上的 Preflight 和真实短步训练。实际训练会加载数十亿参数、申请锁页内存，并在结束时写出完整模型 Artifact。
-
-较早缓存后端的1090项CPU结果和FlashAttention/FLA微型梯度对照保留在阶段审计中，不作为新采样合同的通过数量。当前合同的CPU回归、真实窗口、CUDA算子和整模型续训应分别记录；跳过项不算GPU通过，微型算子分配量不等于整卡峰值。
-
-## 还没做完
-
-- Qwen3.6修整后的整模型训练回归，以及Qwen3.8满上下文、数百微步以上的稳定性与显存/提交余量优化。
-- 原生连续采图时延/FPS和武装后的Win32安全执行验收。
-- 多客户端独立 Cache、请求隔离和故障恢复。
-- 支持反向传播的 paged full attention；当前 committed KV 仍会按算子需要物化为 dense K/V。
-- 面向真实桌面的长期安全评估与部署标准。
-
-单会话闭环已有实现和CPU/fake对照，但真实硬件通过与长期服务能力必须分别验证。
+模型、个人录制素材和训练检查点不随仓库分发。 Model weights, private recordings and training checkpoints are not included.

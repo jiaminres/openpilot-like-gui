@@ -108,7 +108,7 @@ def test_completed_pair_enters_only_next_prediction_not_its_own_input(held_recor
     assert all('frame_000002' not in p for e in first_history for p in e.frame_pair)
 
 
-def test_pointer_path_stays_in_one_response_without_intermediate_visual_slots(tmp_path):
+def test_pointer_path_uses_intermediate_edge_pictures_in_raw_review(tmp_path):
     path = timeline(tmp_path/'drag',
         [row(0), row(20, ('KEY_A',), ('MOUSE_LEFT',), 1, 1),
          row(70, ('KEY_A',), ('MOUSE_LEFT',), 2, 1),
@@ -118,16 +118,16 @@ def test_pointer_path_stays_in_one_response_without_intermediate_visual_slots(tm
          row(60, ('KEY_A',), ('MOUSE_LEFT',), 2, 1),
          row(110, ('KEY_A',), ('MOUSE_LEFT',), 2, 2), row(160)])
     turns, _ = load_turns((path,))
-    assert len(turns) == 2 and turns[0].raw_input_event_count == 3
-    plan = parse_gui_action_tokens(turns[0].action_token_ids).steps
+    assert len(turns) == 4 and [t.raw_input_event_count for t in turns] == [1, 1, 1, 1]
+    plan = [step for t in turns[:3] for step in parse_gui_action_tokens(t.action_token_ids).steps]
     assert len(plan) == 3 and [s.dt_ms for s in plan] == [50, 50, 50]
     assert all(s.key_down_ids == (0,) and s.mouse_buttons_down == ('left',) for s in plan)
     assert plan[0].abs_x_bin < plan[1].abs_x_bin == plan[2].abs_x_bin
     assert plan[0].abs_y_bin == plan[1].abs_y_bin < plan[2].abs_y_bin
     samples = build_session_training_samples((path,), tokenizer=Tokenizer(), config=config())
-    assert len(samples) == 2 and samples[1].history_frame_count == 1
+    assert len(samples) == 4 and samples[1].history_frame_count == 1
     pair = next(e.frame_pair for e in history_context_entries(samples[1].history_state) if e.frame_pair)
-    assert pair == ('frames/frame_000000.png', 'frames/frame_000004.png')
+    assert pair == ('frames/frame_000000.png', 'frames/frame_000001.png')
 
 
 def test_transient_press_release_without_picture_remains_multiple_steps(tmp_path):

@@ -141,6 +141,15 @@ class RecordingQualityPanel:
                 text = f"截图提前 {previous[old].age_us / 1000:.3f} ms  ·  先前录制"
             else:
                 text = "截图提前 —"
+        panel = getattr(self.app, "window_review", None)
+        if panel and getattr(panel, "training_image", None) and panel.current.image_timestamp_us is not None:
+            from .window_review import window_clock
+            pos = panel.card_position()
+            origin = panel.timeline.cards[pos].origin if pos is not None else ""
+            kind = f"{origin}图 · 训练图" if origin else "训练图"
+            text = f"{kind} · {window_clock(panel.current.image_timestamp_us)}  ·  第 {panel.index+1:,} 组"
+        elif text != "截图提前 —":
+            text = "原始帧 · " + text
         self.position.configure(text=text)
         if not self.nav.winfo_manager():
             self.nav.pack(side="right", before=self.app.review_read_only_banner, padx=(6, 0))
@@ -159,11 +168,6 @@ class RecordingQualityPanel:
     def open_review(self):
         if not self._current() or self.directory != self.app.review_state.session_dir:
             return
-        windows = getattr(self.app, "window_review", None)
-        if windows is not None and windows.active:
-            windows.switch(False, reuse_loaded=True)
-            if windows.active:
-                return
         self.app.switch_page("review")
         if self.sources:
             self._jump(self.sources[0])

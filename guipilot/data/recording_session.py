@@ -125,19 +125,36 @@ def iter_recording_session_action_records(
     history: list[tuple[int, ...]] = []
     active_segment = None
     for turn in turns:
-        if active_segment != turn.recording_segment_index:
+        if active_segment != turn.history_key:
             history.clear()
-            active_segment = turn.recording_segment_index
+            active_segment = turn.history_key
+        prior_history = tuple(value for chunk in history for value in chunk) if include_action_history else ()
+        if include_action_history:
+            history.append(tuple(turn.action_token_ids))
+            if max_history_token_count > 0:
+                total, first = 0, len(history)
+                for index in range(len(history)-1, -1, -1):
+                    if total + len(history[index]) > max_history_token_count:
+                        break
+                    first, total = index, total + len(history[index])
+                history = history[first:]
+        # A downstream JSONL consumer may ignore exclusion metadata. Never
+        # export a silent turn as a target, even though its actions are history.
+        if turn.training_mode.source == "context_only":
+            continue
         source = steps[turn.source_step]
         intent_override = frame_intent_override_for_step(
             session, turn.annotation_step if turn.annotation_step is not None else turn.source_step)
         native = native_current_image_metadata(source["frame"]) if include_native_current_image else None
         validity = training_validity_for_step(session, turn.annotation_step
                                              if turn.annotation_step is not None else turn.source_step)
+        intent = resolved_assistant_intent(frame_intent_override=intent_override)
+        if turn.assistant_intent_text and (not intent or intent["text"] != turn.assistant_intent_text):
+            intent = dict(mode="text", source="subtask", text=turn.assistant_intent_text)
         yield RecordingSessionActionRecord(
             step_index=turn.source_step, target_step_index=turn.target_step,
             task_token_ids=task_ids, target_action_ids=turn.action_token_ids,
-            action_history_ids=tuple(value for chunk in history for value in chunk) if include_action_history else (),
+            action_history_ids=prior_history,
             current_image_ids=((QWEN_NATIVE_IMAGE_TOKEN_ID,) * int(native["image_token_count"])
                                if native is not None else ()),
             native_current_image=native,
@@ -148,7 +165,7 @@ def iter_recording_session_action_records(
                 frame_path=turn.current_frame_path, target_frame_path=turn.result_frame_path,
                 task_segment=segment_for_step(session["task_segments"], turn.annotation_step
                                              if turn.annotation_step is not None else turn.source_step),
-                assistant_intent=resolved_assistant_intent(frame_intent_override=intent_override),
+                user_task_id=turn.task_id, user_instruction=turn.task_text, assistant_intent=intent,
                 frame_intent_override=intent_override, training_validity=validity,
                 exclude_from_loss=not turn.loss_enabled, keep_in_context=True,
                 training_action_space=turn.action_space, input_state=turn.current_input_state,
@@ -160,15 +177,6 @@ def iter_recording_session_action_records(
                 decision_start_us=turn.decision_start_us, decision_end_us=turn.decision_end_us,
                 post_event_observation_delay_ms=(None if turn.result_observation_us is None
                                                  else turn.post_event_observation_delay_ms)))
-        if include_action_history:
-            history.append(tuple(turn.action_token_ids))
-            if max_history_token_count > 0:
-                total, first = 0, len(history)
-                for index in range(len(history)-1, -1, -1):
-                    if total + len(history[index]) > max_history_token_count:
-                        break
-                    first, total = index, total + len(history[index])
-                history = history[first:]
 
 
 def export_recording_session_gui_action_jsonl(

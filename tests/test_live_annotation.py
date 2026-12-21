@@ -453,10 +453,10 @@ def test_live_intent_presets_do_not_implicitly_copy_task_history():
         ],
     }
 
-    assert parse_live_intent_presets(session) == ("进图刷怪", "接取主线")
+    assert parse_live_intent_presets(session) == ("", "", "", "")
 
 
-def test_radial_actions_use_four_presets_then_custom_unlabeled_and_end():
+def test_radial_actions_use_four_presets_then_custom_and_new_unnamed_segment():
     overlay = LiveRecordingOverlay.__new__(LiveRecordingOverlay)
     overlay.pending_intent_presets = None
     overlay.snapshot = LiveRecordingSnapshot(
@@ -476,7 +476,7 @@ def test_radial_actions_use_four_presets_then_custom_unlabeled_and_end():
         "preset",
         "custom",
         "unlabeled",
-        "end",
+        "context_only",
     )
     assert tuple(action.user_instruction for action in actions[:4]) == (
         "进图刷怪",
@@ -484,7 +484,8 @@ def test_radial_actions_use_four_presets_then_custom_unlabeled_and_end():
         "城镇补给",
         "整理背包",
     )
-    assert actions[-1].enabled is False
+    assert actions[-2].label == "未命名段" and actions[-1].label == "静默"
+    assert all(a.enabled and not a.active and not a.user_instruction for a in actions[-2:])
 
 
 def test_radial_keyboard_selection_cycles_only_enabled_actions():

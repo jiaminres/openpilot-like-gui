@@ -17,6 +17,7 @@ import numpy as np
 from guipilot.capture.continuous import ContinuousCaptureConfig
 from guipilot.capture.input_state import GuiInputSnapshot
 from guipilot.config_defaults import DEFAULT_CONTINUOUS_CAPTURE_FPS
+from guipilot.task_hierarchy import task_roles
 from guipilot.window_policy import PREDICTION_LEAD_MS, validate_prediction_window
 
 # 单一录制结构：独立观察帧与事件流，不再按历史版本分支。
@@ -116,6 +117,8 @@ class RecordingInputEvent:
     input_state: dict[str, Any]
     timestamp_source: str | None = None
     prediction_observation: dict[str, Any] | None = None
+    # 录制者的学习/探索操作。只用作后续历史，不是模型的监督目标。
+    context_only: bool = False
 
 
 class RecordingStepCommitError(RuntimeError):
@@ -160,6 +163,8 @@ class RecordingSessionWriter:
             title: str = "",
             description: str = "",
             system_prompt: str,
+            initial_task: str | None = None,
+            continue_history: bool = False,
             source: str = "screen",
             capture_width: int | None = None,
             capture_height: int | None = None,
@@ -176,6 +181,14 @@ class RecordingSessionWriter:
             time_fn: Callable[[], float] | None = None,
             wall_time_fn: Callable[[], datetime] | None = None,
     ) -> None:
+        # None lets a headless caller resume an interrupted task; "" explicitly starts a blank one.
+        if initial_task is not None and not isinstance(initial_task, str):
+            raise ValueError("initial_task must be a string or None")
+        self._initial_task = initial_task.strip() if initial_task is not None else None
+        if type(continue_history) is not bool:
+            raise ValueError("continue_history must be a boolean")
+        self._first_step_pending = True
+
         # ------------------------------- 校验图像输出参数 -------------------------------
 
         # thumbnail_max_side 控制可选逐帧缩略图的最长边，必须是真实正整数。
@@ -411,7 +424,7 @@ class RecordingSessionWriter:
                     "app": dict(self.app),
                     "keymap": dict(keymap or default_recording_keymap()),
                 },
-                # task_segments 是人工任务标注区间，不再由生产录制器自动创建或封口。
+                # 第一帧提交时同时发布初始任务。未命名段也有独立 ID。
                 "task_segments": [],
                 # 即使槽位为空也要显式保存，避免标注页的逐帧意图变成快捷任务。
                 "annotation": {"task_presets": [""] * TASK_PRESET_COUNT},
@@ -510,9 +523,18 @@ class RecordingSessionWriter:
         self.prediction_observation_count = 0
         self.prediction_new_image_count = 0
         closed = self._session_payload["session"]["recorder"].get("recording_segments", ())
+        # Never infer continuity for unsealed/crashed material. In-session
+        # pauses seal the input timeline but keep completed history.
+        self._continue_history = bool(
+            continue_history and closed and self._valid_step_count
+            and closed[-1]["end_step"] == self._valid_step_count
+            and closed[-1]["end_event"] == self._valid_event_count
+        )
         if closed and (closed[-1]["end_step"] > self._valid_step_count
                        or closed[-1]["end_event"] > self._valid_event_count):
             raise ValueError("recording_segments exceed the committed timeline")
+        tasks = self._session_payload["task_segments"]
+        validate_task_coverage(tasks, self._valid_step_count)
 
         # 续录配置与首条成功写入的帧/事件一起发布。仅打开目录、修改标注或采集启动
         # 失败都不能改变上一次实际使用的参数及会话级提示词。
@@ -615,7 +637,7 @@ class RecordingSessionWriter:
         segments = self._session_payload["session"]["recorder"].get("recording_segments", ())
         return segments[-1]["end_us"] if segments else None
 
-    def finish_recording_segment(self, *, end_us: int) -> None:
+    def finish_recording_segment(self, *, end_us: int, link_next: bool = False) -> None:
         """Seal only flushed rows. The stop clock is independent of the optional final image."""
         self.ensure_open()
         if type(end_us) is not int or end_us < 0:
@@ -633,6 +655,7 @@ class RecordingSessionWriter:
             "end_step": self.step_count,
             "end_event": self.event_count,
             "end_us": end_us,
+            "history_break": not self._continue_history,
         })
         try:
             self.write_session()
@@ -642,6 +665,7 @@ class RecordingSessionWriter:
                 del recorder["recording_segments"]
             raise
         self._segment_start_step, self._segment_start_event = self.step_count, self.event_count
+        self._continue_history = link_next
         self._prediction_images.clear()
 
     @property
@@ -813,10 +837,13 @@ class RecordingSessionWriter:
             input_state: Mapping[str, Any] | None = None,
             prediction_frame: np.ndarray | None = None,
             prediction_capture_us: int | None = None,
+            context_only: bool = False,
     ) -> RecordingInputEvent:
         """Append one input edge independently from captured frames."""
 
         self.ensure_open()
+        if type(context_only) is not bool:
+            raise ValueError("context_only must be a boolean")
         # Like write_step(), reject paused writes before allocating a prediction
         # PNG or reopening the just-sealed recording span with a stray event.
         if self._pause_started_wall_time is not None:
@@ -918,6 +945,7 @@ class RecordingSessionWriter:
             input_state=state,
             timestamp_source=input_snapshot.timestamp_source if input_snapshot is not None else None,
             prediction_observation=prediction,
+            context_only=context_only,
         )
         assert self._events_handle is not None
         try:
@@ -957,15 +985,8 @@ class RecordingSessionWriter:
 
         # task_id 按当前记录数量生成稳定递增编号。
         task_id = next_id("task", self._session_payload["task_segments"], "task_id")
-        segment = {
-            "task_id": task_id,
-            "start_step": self._valid_step_count,
-            "end_step": None,
-            "user_instruction": user_instruction.strip(),
-            "status": "active",
-            "color": color,
-            "notes": notes,
-        }
+        segment = _task_segment(task_id, self._valid_step_count,
+                                instruction=user_instruction.strip(), color=color, notes=notes)
 
         # task 起点是当前 step_count，end_step 在 finish_task 时补齐。
         self._session_payload["task_segments"].append(segment)
@@ -976,6 +997,7 @@ class RecordingSessionWriter:
             # 持久化失败时回滚内存列表，调用方可以修复 I/O 后安全重试。
             self._session_payload["task_segments"].pop()
             raise
+        self._initial_task = None
         return dict(segment)
 
     def switch_task(
@@ -1014,15 +1036,8 @@ class RecordingSessionWriter:
                 current["end_step"] = boundary_step
                 current["status"] = "achieved"
 
-            new_segment = {
-                "task_id": next_id("task", segments, "task_id"),
-                "start_step": boundary_step,
-                "end_step": None,
-                "user_instruction": user_instruction.strip(),
-                "status": "active",
-                "color": color,
-                "notes": notes,
-            }
+            new_segment = _task_segment(next_id("task", segments, "task_id"), boundary_step,
+                                        instruction=user_instruction.strip(), color=color, notes=notes)
             segments.append(new_segment)
 
         # ------------------------------- 提交或回滚 Session -------------------------------
@@ -1033,6 +1048,7 @@ class RecordingSessionWriter:
             segments[:] = previous_segments
             raise
 
+        self._initial_task = None
         return dict(new_segment)
 
     def finish_active_task(self, *, status: str = "achieved") -> dict[str, Any] | None:
@@ -1112,8 +1128,8 @@ class RecordingSessionWriter:
             *,
             left_task_id: str | None = None,
             right_task_id: str | None = None,
-    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-        """移动相邻任务的共享边界，或调整单个任务靠近空白区的一侧边界。"""
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """只允许移动两段的共享边界，不能通过单边拖动留下无归属的帧。"""
 
         # ------------------------------- 校验边界请求 -------------------------------
 
@@ -1122,8 +1138,8 @@ class RecordingSessionWriter:
             raise ValueError("boundary_step must be an integer")
         if not 0 <= boundary_step <= self._valid_step_count:
             raise ValueError("boundary_step must be within the committed timeline")
-        if left_task_id is None and right_task_id is None:
-            raise ValueError("at least one task id is required")
+        if left_task_id is None or right_task_id is None:
+            raise ValueError("只能调整相邻任务段之间的共同边界")
 
         segments = self._session_payload["task_segments"]
         index_by_id = {
@@ -1131,47 +1147,20 @@ class RecordingSessionWriter:
             for index, segment in enumerate(segments)
         }
 
-        left_index = None if left_task_id is None else index_by_id.get(left_task_id)
-        right_index = None if right_task_id is None else index_by_id.get(right_task_id)
-        if left_task_id is not None and left_index is None:
+        left_index = index_by_id.get(left_task_id)
+        right_index = index_by_id.get(right_task_id)
+        if left_index is None:
             raise ValueError(f"unknown left task_id: {left_task_id}")
-        if right_task_id is not None and right_index is None:
+        if right_index is None:
             raise ValueError(f"unknown right task_id: {right_task_id}")
-        if left_index is not None and right_index is not None and right_index != left_index + 1:
+        left, right = segments[left_index], segments[right_index]
+        if right_index != left_index + 1 or left["end_step"] != right["start_step"]:
             raise ValueError("shared task boundary requires adjacent tasks")
-
-        left = None if left_index is None else segments[left_index]
-        right = None if right_index is None else segments[right_index]
+        right_end = self.step_count if right["end_step"] is None else right["end_step"]
+        if not left["start_step"] < boundary_step < right_end:
+            raise ValueError("调整边界后两个任务段都应至少保留一帧")
         previous_segments = json.loads(json.dumps(segments, ensure_ascii=False))
-
-        # ------------------------------- 校验并移动左侧结束边界 -------------------------------
-
-        if left is not None:
-            if left.get("status") == "active":
-                raise ValueError("an active task has no movable end boundary")
-            if boundary_step < int(left["start_step"]):
-                raise ValueError("boundary cannot move before the left task start")
-            if right is None and left_index + 1 < len(segments):
-                next_start = int(segments[left_index + 1]["start_step"])
-                if boundary_step > next_start:
-                    raise ValueError("left task boundary would overlap the next task")
-            left["end_step"] = boundary_step
-
-        # ------------------------------- 校验并移动右侧开始边界 -------------------------------
-
-        if right is not None:
-            right_end = (
-                self._valid_step_count
-                if right.get("end_step") is None
-                else int(right["end_step"])
-            )
-            if boundary_step > right_end:
-                raise ValueError("boundary cannot move after the right task end")
-            if left is None and right_index > 0:
-                previous_end = segments[right_index - 1].get("end_step")
-                if previous_end is None or boundary_step < int(previous_end):
-                    raise ValueError("right task boundary would overlap the previous task")
-            right["start_step"] = boundary_step
+        left["end_step"] = right["start_step"] = boundary_step
 
         # ------------------------------- 提交或回滚 Session -------------------------------
 
@@ -1181,10 +1170,7 @@ class RecordingSessionWriter:
             segments[:] = previous_segments
             raise
 
-        return (
-            None if left is None else dict(left),
-            None if right is None else dict(right),
-        )
+        return dict(left), dict(right)
 
     def set_task_presets(self, values: Sequence[str]) -> tuple[str, ...]:
         """Update only the four task shortcuts; never replace per-frame intent history."""
@@ -1437,12 +1423,42 @@ class RecordingSessionWriter:
             raise
         self._pending_append = None
 
+    def _commit_step_metadata(self) -> None:
+        """Publish first-frame ownership in the same rollback scope as the frame and capture settings."""
+        previous = self._session_payload["task_segments"]
+        if not self._first_step_pending and previous and previous[-1]["status"] == "active":
+            return
+        start = self._valid_step_count
+        segments = [dict(item) for item in previous]
+        current = active_task(segments)
+        if current is not None and self._initial_task is not None:
+            if current["start_step"] == start:
+                current["user_instruction"] = self._initial_task
+            else:
+                # A crashed run is not evidence of successfully completing the old task.
+                current.update(end_step=start, status="aborted")
+                current = None
+        if current is None:
+            segments.append(_task_segment(next_id("task", segments, "task_id"), start,
+                                          instruction=self._initial_task or ""))
+        self._session_payload["task_segments"] = segments
+        try:
+            if self._pending_append is not None:
+                self._commit_append_metadata()
+            elif segments != previous:
+                self.write_session()
+        except BaseException:
+            self._session_payload["task_segments"] = previous
+            raise
+        self._first_step_pending = False
+        self._initial_task = None
+
     def append_step(self, step: RecordingStep) -> None:
         append_jsonl_payload_transactionally(
             self._steps_handle,
             step_to_dict(step),
             description=f"recording step {step.step_index}",
-            after_flush=self._commit_append_metadata,
+            after_flush=self._commit_step_metadata,
         )
 
     def scan_input_events(self) -> tuple[int, int | None, int | None]:
@@ -2122,7 +2138,6 @@ def normalize_input_observation(value: Mapping[str, Any]) -> dict[str, Any]:
         "terminal_snapshot",
         "event_primary",
         "late_interval_observation",
-        "migrated_snapshot",
     }:
         raise ValueError(
             f"input_observation.strategy is unsupported: {strategy!r}"
@@ -2167,7 +2182,6 @@ def normalize_input_observation(value: Mapping[str, Any]) -> dict[str, Any]:
         "task_boundary",
         "resume_snapshot",
         "terminal_snapshot",
-        "migrated_snapshot",
     }:
         raise ValueError("input_observation.frame_role is unsupported")
 
@@ -2571,6 +2585,7 @@ def step_to_dict(
 
 def input_event_to_dict(event: RecordingInputEvent) -> dict[str, Any]:
     return {
+        **({"context_only": True} if event.context_only else {}),
         **({"prediction_observation": event.prediction_observation}
            if event.prediction_observation is not None else {}),
         **({"timestamp_source": event.timestamp_source} if event.timestamp_source is not None else {}),
@@ -2684,7 +2699,7 @@ def _validate_capture_segments(recorder: Mapping[str, Any], capture: Mapping[str
 
 
 def _validate_recording_segments(recorder: Mapping[str, Any]) -> None:
-    """Half-open row ranges may leave gaps for legacy or interrupted recordings."""
+    """Only interrupted runs may leave unsealed gaps. Never guess a saved history choice."""
     if "recording_segments" not in recorder:
         return
     segments = recorder["recording_segments"]
@@ -2692,10 +2707,14 @@ def _validate_recording_segments(recorder: Mapping[str, Any]) -> None:
         raise ValueError("recording_segments must be a non-empty list")
     fields = {"start_step", "start_event", "end_step", "end_event", "end_us"}
     previous_step = previous_event = previous_us = 0
-    for item in segments:
-        if (not isinstance(item, Mapping) or set(item) != fields
-                or any(type(value) is not int or value < 0 for value in item.values())):
-            raise ValueError("invalid recording_segments fields")
+    for index, item in enumerate(segments):
+        if (not isinstance(item, Mapping) or set(item) != fields | {"history_break"}
+                or any(type(item[k]) is not int or item[k] < 0 for k in fields)
+                or type(item["history_break"]) is not bool):
+            raise ValueError("invalid recording_segments fields: 每段必须有布尔值 history_break")
+        if not item["history_break"] and (not index or item["start_step"] != previous_step
+                                          or item["start_event"] != previous_event):
+            raise ValueError("recording_segments cannot continue history across an unsealed gap")
         if (not previous_step <= item["start_step"] <= item["end_step"]
                 or not previous_event <= item["start_event"] <= item["end_event"]
                 or item["end_us"] < previous_us
@@ -2715,6 +2734,8 @@ def validate_recording_input_event_payload(
 ) -> tuple[int, int]:
     if not isinstance(payload, Mapping):
         raise ValueError(f"{source}: input event must be an object")
+    if "context_only" in payload and type(payload["context_only"]) is not bool:
+        raise ValueError(f"{source}: input event context_only must be a boolean")
     event_index = payload.get("event_index")
     if (
             isinstance(event_index, bool)
@@ -2820,6 +2841,7 @@ def validate_session_payload(payload: Mapping[str, Any]) -> None:
         "schema",
         "session",
         "window_annotations",
+        "supervision_ranges_us",
         "task_segments",
         "training_segments",
         "frame_training_overrides",
@@ -2836,6 +2858,8 @@ def validate_session_payload(payload: Mapping[str, Any]) -> None:
             "recording session contains unsupported fields: "
             f"{sorted(unexpected_session_fields)}"
         )
+    from guipilot.supervision_ranges import validate_ranges
+    validate_ranges(payload.get("supervision_ranges_us", []))
     annotations = payload.get("window_annotations", {})
     if not isinstance(annotations, Mapping):
         raise ValueError("window_annotations must be an object")
@@ -3042,8 +3066,8 @@ def validate_session_payload(payload: Mapping[str, Any]) -> None:
             raise ValueError(f"recording task status must be one of {sorted(TASK_STATUSES)}")
 
         # 存储顺序就是时间顺序；重叠或 active 后继续追加段会让同一 step 的任务归属不唯一。
-        if active_task_seen or start_step < previous_task_end:
-            raise ValueError("recording task segments must be ordered and non-overlapping")
+        if active_task_seen or start_step != previous_task_end:
+            raise ValueError("recording task segments must be continuous, ordered and non-overlapping")
 
         # 任务文本字段允许为空，但必须保持 JSON 字符串类型。
         for field_name in ("user_instruction", "color", "notes"):
@@ -3065,6 +3089,7 @@ def validate_session_payload(payload: Mapping[str, Any]) -> None:
 
     if active_task_count > 1:
         raise ValueError("recording session cannot contain more than one active task")
+    task_roles(payload["task_segments"])
 
     # ------------------------------- 训练区间和暂停区间 -------------------------------
     training_segment_ids: set[str] = set()
@@ -3180,6 +3205,24 @@ def validate_session_payload(payload: Mapping[str, Any]) -> None:
     action_space = training.get("action_space", "absolute_pointer")
     if action_space not in {"absolute_pointer", "relative_mouse"}:
         raise ValueError("recording training.action_space must be absolute_pointer or relative_mouse")
+
+
+def _task_segment(task_id: str, start: int, *,
+                  instruction: str = "", color: str = "", notes: str = "") -> dict[str, Any]:
+    return dict(task_id=task_id, start_step=start, end_step=None, user_instruction=instruction,
+                status="active", color=color, notes=notes)
+
+
+def validate_task_coverage(segments: Sequence[Mapping[str, Any]], step_count: int) -> None:
+    """Check the original frame ranges. An unnamed task is valid, a gap is not."""
+    cursor = 0
+    for segment in segments:
+        end = segment["end_step"] if segment["end_step"] is not None else step_count
+        if segment["start_step"] != cursor or not cursor <= end <= step_count:
+            raise ValueError("任务段必须从首帧连续覆盖，不得重叠、缺失或越界")
+        cursor = end
+    if cursor != step_count:
+        raise ValueError("任务段必须覆盖至录制的最后一帧")
 
 
 def active_task(segments: Sequence[dict[str, Any]]) -> dict[str, Any] | None:

@@ -22,6 +22,8 @@ from guipilot.capture import (
     recording_output_lock,
     validate_recording_step_payload,
 )
+from guipilot.recording_segments import recording_input_event_timestamp_us, recording_spans
+from guipilot.capture.session_recording import validate_task_coverage
 
 from .constants import MOUSE_BUTTON_ORDER
 from .recording_quality import AlignmentReview
@@ -46,10 +48,12 @@ class DesktopReviewState:
 
     # steps_file_version 绑定载入时 steps.jsonl 的 size/mtime，保存旧编辑时用于拒绝覆盖新版本。
     steps_file_version: tuple[int, int]
+    history_markers: tuple[tuple[int, bool], ...] = ()
     decision_projection: Any | None = None
     read_only: bool = False
     source_versions: dict[str, list[int]] | None = None
     alignment: AlignmentReview | None = None
+    window_review: Any | None = None
     navigation_steps: tuple[int, ...] = field(init=False, default=())
     decision_by_source: dict[int, Any] = field(init=False, default_factory=dict, repr=False, compare=False)
     screenshot_by_source: dict[int, Any] = field(init=False, default_factory=dict, repr=False, compare=False)
@@ -223,7 +227,10 @@ def load_desktop_review_state(
 
     # ------------------------------- 构造审核状态 -------------------------------
 
-    # stats 只扫描已经冻结的内存 steps，不再访问可能变化的磁盘文件。
+    validate_task_coverage(session["task_segments"], len(steps))
+    spans = recording_spans(session, steps, tuple(map(recording_input_event_timestamp_us, input_events)))
+    # Physical starts are visible even if the run has no supervised decisions.
+    markers = tuple((s.start_step, s.history_break) for s in spans if s.end_step > s.start_step)
     return DesktopReviewState(
         # session_dir 是当前状态绑定的会话根目录。
         session_dir=root,
@@ -236,6 +243,7 @@ def load_desktop_review_state(
         stats={**_stats(steps), "raw_event_count": len(input_events)},
         # steps_file_version 用于拒绝异步编辑覆盖已变化文件。
         steps_file_version=steps_file_version,
+        history_markers=markers,
         read_only=review_source_is_locked(root) if allow_locked_read else False,
         source_versions=before,
     )
@@ -351,10 +359,9 @@ def raw_event_action_preview_for_step(
             if event_index not in anchored_event_indices
             else ""
         )
-        source_suffix = "〔轮询观察〕" if event.get("event_type") == "legacy_polled_state" else ""
         for line in event_lines:
             output.append(
-                f"+{delta_ms:.1f} ms · #{event_index} · {line}{source_suffix}{missing_suffix}"
+                f"+{delta_ms:.1f} ms · #{event_index} · {line}{missing_suffix}"
             )
         previous_state = event_state
     return tuple(output)

@@ -62,7 +62,7 @@ def test_paused_edges_are_discarded_not_replayed_as_recorded_input():
     assert poller.drain_pending_events_through(.3) == ()
 
 
-def _run_boundary_session(tmp_path, *, task=False, idle=False, first_event=False, noop_task=False,
+def _run_boundary_session(tmp_path, *, task=False, idle=False, first_event=False, unnamed=False,
                           missing_terminal=False):
     root = tmp_path / "session"
     snapshots = [GuiInputSnapshot(0., 0, 0)]
@@ -79,7 +79,7 @@ def _run_boundary_session(tmp_path, *, task=False, idle=False, first_event=False
         poller.discard_calls += 1
         return original_discard()
     poller.discard_pending_events = discard
-    clock = [.1 if noop_task else 10.04 if first_event else 10. if idle else .12 if task else .110]
+    clock = [.1 if unnamed else 10.04 if first_event else 10. if idle else .12 if task else .110]
 
     class Sampler:
         def __init__(self, *, timeline, **kwargs):
@@ -106,12 +106,12 @@ def _run_boundary_session(tmp_path, *, task=False, idle=False, first_event=False
 
     controls = deque([recorder.RecorderControlCommand("task_switch", {"user_instruction": "next"}),
                       recorder.RecorderControlCommand("finish")]) if task else deque([recorder.RecorderControlCommand("finish")])
-    if noop_task:
-        controls.appendleft(recorder.RecorderControlCommand("task_end"))
+    if unnamed:
+        controls.appendleft(recorder.RecorderControlCommand("task_switch", {"user_instruction": ""}))
     def command(*_args, **_kwargs):
         if task and len(controls) == 1:
             clock[0] = .25
-        if noop_task and len(controls) == 1:
+        if unnamed and len(controls) == 1:
             clock[0] = 10.
         return controls.popleft()
     args = _args(root, overwrite=True)
@@ -132,13 +132,9 @@ def test_finish_saves_queued_down_up_before_cutoff_and_not_future_input(tmp_path
     assert [event["input_state"]["keys_down"] for event in events] == [["KEY_A"], []]
     assert poller.index == 3  # KEY_B at 125ms remains after the 110ms stop cutoff.
     assert poller.discard_calls == 1  # Only the initial pre-recording reset.
-    # The stop at 110ms takes the 111ms frame, not a delayed observation
-    # shifted to 115ms by the last edge (105ms) plus a quality threshold.
-    terminal = tuple(iter_recording_steps(root))[-1]["input_observation"]
-    assert terminal["frame_role"] == "terminal_snapshot"
-    assert terminal["capture_ended_us"] == 111_000
+    assert [s["timestamp_ms"] for s in iter_recording_steps(root)] == [95, 102]
     assert load_recording_session(root)["session"]["recorder"]["recording_segments"] == [
-        dict(start_step=0, end_step=4, start_event=0, end_event=2, end_us=110_000)]
+        dict(start_step=0, end_step=2, start_event=0, end_event=2, end_us=110_000, history_break=True)]
 
 
 def test_task_boundary_preserves_future_fifo_and_does_not_duplicate_same_frame(tmp_path):
@@ -149,37 +145,37 @@ def test_task_boundary_preserves_future_fifo_and_does_not_duplicate_same_frame(t
     assert poller.discard_calls == 1
     frame_ids = [step["input_observation"]["frame_id"] for step in steps]
     assert len(set(frame_ids)) == len(frame_ids)
-    assert [step["timestamp_ms"] for step in steps] == [1, 95, 102, 120, 260]
-    assert steps[-1]["input_observation"]["frame_role"] == "terminal_snapshot"
-    assert load_recording_session(root)["task_segments"][0]["user_instruction"] == "next"
+    assert [step["timestamp_ms"] for step in steps] == [95, 102, 120]
+    assert all(s["input_observation"]["frame_role"] == "event_primary" for s in steps)
+    first, following = load_recording_session(root)["task_segments"]
+    assert first["user_instruction"] == "" and first["start_step"] == 0
+    assert first["end_step"] == following["start_step"] == 2
+    assert following["user_instruction"] == "next" and following["end_step"] == len(steps)
 
 
-def test_idle_finish_saves_only_real_terminal_without_dummy_input_or_late_observation(tmp_path):
+def test_idle_finish_saves_no_pictures_or_dummy_input(tmp_path):
     root, _poller, payload = _run_boundary_session(tmp_path, idle=True)
     steps = tuple(iter_recording_steps(root))
-    assert [step["timestamp_ms"] for step in steps] == [1, 10010]
-    assert steps[-1]["input_observation"]["frame_role"] == "terminal_snapshot"
-    assert "event_index" not in steps[-1]["input_observation"]
+    assert not steps and not list((root / "frames").glob("*.png"))
     assert list(iter_recording_input_events(root)) == []
     assert payload["event_count"] == 0
-    assert payload["recording_metrics"]["terminal_observation_available"] is True
+    assert "terminal_frame_missing" not in payload["recording_metrics"]
 
 
 def test_initial_loading_ready_before_first_click_is_kept(tmp_path):
     root, _poller, payload = _run_boundary_session(tmp_path, idle=True, first_event=True)
     steps = tuple(iter_recording_steps(root))
-    assert [step["timestamp_ms"] for step in steps] == [1, 9950, 10050]
-    observation = steps[1]["input_observation"]
+    assert [step["timestamp_ms"] for step in steps] == [9950]
+    observation = steps[0]["input_observation"]
     assert observation["frame_role"] == "event_primary"
     assert observation["event_index"] == 0
     assert observation["pre_event_frame_age_us"] == 50_000
     assert "pre_event_window_met" not in observation
     assert "pre_event_target_window_us" not in observation
-    assert steps[-1]["input_observation"]["frame_role"] == "terminal_snapshot"
     # Frame2 is the actual ready screen, not the post-click frame3. It appears
     # only when the click opens a decision, never as an extra idle sample.
     from PIL import Image
-    with Image.open(root / steps[1]["frame"]["path"]) as image:
+    with Image.open(root / steps[0]["frame"]["path"]) as image:
         assert np.asarray(image)[0, 0].tolist() == [2, 2, 2]
     events = tuple(iter_recording_input_events(root))
     assert len(events) == 1 and events[0]["timestamp_us"] == 10_000_000
@@ -190,43 +186,35 @@ def test_missing_terminal_uses_real_timeout_not_a_frozen_frame_clock(tmp_path):
     root, _poller, payload = _run_boundary_session(
         tmp_path, idle=True, first_event=True, missing_terminal=True)
     steps = tuple(iter_recording_steps(root))
-    assert [step["timestamp_ms"] for step in steps] == [1, 9950]
+    assert [step["timestamp_ms"] for step in steps] == [9950]
     assert all(step["input_observation"]["frame_role"] != "terminal_snapshot" for step in steps)
-    assert payload["recording_metrics"]["terminal_observation_available"] is False
-    assert payload["recording_metrics"]["terminal_frame_missing"] is True
+    assert "terminal_frame_missing" not in payload["recording_metrics"]
     assert [event["timestamp_us"] for event in iter_recording_input_events(root)] == [10_000_000]
     previous, = load_recording_session(root)["session"]["recorder"]["recording_segments"]
-    assert previous == dict(start_step=0, end_step=2, start_event=0, end_event=1, end_us=10_040_000)
+    assert previous == dict(start_step=0, end_step=1, start_event=0, end_event=1, end_us=10_040_000, history_break=True)
     # The next run starts after the stop, not the earlier last saved frame/event.
     run_test_recording_session(
         _args(root), frame_source=FakeFrameSource(width=16, height=8),
-        input_poller=SequenceInputPoller([GuiInputSnapshot(0., 0, 0)]))
+        input_poller=SequenceInputPoller([GuiInputSnapshot(0., 0, 0),GuiInputSnapshot(.05, 1, 0)]))
     first, second = load_recording_session(root)["session"]["recorder"]["recording_segments"]
-    assert first == previous and second["start_step"] == 2 and second["start_event"] == 1
-    initial = tuple(iter_recording_steps(root))[2]["input_observation"]
+    assert first == previous and second["start_step"] == 1 and second["start_event"] == 1
+    initial = tuple(iter_recording_steps(root))[1]["input_observation"]
     assert initial["capture_ended_us"] > first["end_us"]
 
 
-def test_failed_terminal_grab_keeps_stop_clock_and_propagates_capture_error(tmp_path):
-    original = ContinuousFrameTimeline.acquire_earliest_frame
-
-    def fail_on_terminal(self, **options):
-        if options["started_at_s"] > 0:
-            raise RuntimeError("terminal capture failed")
-        return original(self, **options)
-
-    with patch.object(ContinuousFrameTimeline, "acquire_earliest_frame", fail_on_terminal):
-        with pytest.raises(RuntimeError, match="terminal capture failed"):
-            _run_boundary_session(tmp_path)
-    root = tmp_path / "session"
+def test_open_and_finish_do_not_request_extra_grabs(tmp_path):
+    with patch.object(ContinuousFrameTimeline, "acquire_earliest_frame",
+                      side_effect=AssertionError("unexpected standalone picture")):
+        root, _, _ = _run_boundary_session(tmp_path)
     segment, = load_recording_session(root)["session"]["recorder"]["recording_segments"]
-    assert segment == dict(start_step=0, end_step=3, start_event=0, end_event=2, end_us=110_000)
-    assert len(tuple(iter_recording_steps(root))) == 3
+    assert segment == dict(start_step=0, end_step=2, start_event=0, end_event=2, end_us=110_000, history_break=True)
+    assert len(tuple(iter_recording_steps(root))) == 2
 
 
-def test_task_end_without_active_task_does_not_destroy_initial_wait_span(tmp_path):
-    root, _poller, _payload = _run_boundary_session(tmp_path, idle=True, noop_task=True)
-    assert [step["timestamp_ms"] for step in iter_recording_steps(root)] == [1,10010]
+def test_switch_without_any_input_does_not_fabricate_frames(tmp_path):
+    root, _poller, _payload = _run_boundary_session(tmp_path, idle=True, unnamed=True)
+    assert not tuple(iter_recording_steps(root))
+    assert not load_recording_session(root)["task_segments"]
     assert tuple(iter_recording_input_events(root)) == ()
 
 
@@ -288,22 +276,21 @@ def test_full_pause_boundary_saves_before_pause_but_not_paused_edges(tmp_path, f
     events = tuple(iter_recording_input_events(root))
     session = load_recording_session(root)
     segments = session["session"]["recorder"]["recording_segments"]
-    assert segments[0] == dict(start_step=0, end_step=3, start_event=0, end_event=2, end_us=120_126)
+    assert segments[0] == dict(start_step=0, end_step=2, start_event=0, end_event=2, end_us=120_126, history_break=True)
     assert session["pause_segments"][0]["duration_ms"] == 80
     if finish_while_paused:
         assert len(segments) == 1
-        assert len(tuple(iter_recording_steps(root))) == 3
+        assert len(tuple(iter_recording_steps(root))) == 2
         assert [event["timestamp_us"] for event in events] == [100_000, 105_000]
         return
     # Do not round away the 126us remainder when the pause is excluded.
     assert segments[1:] == [
-        dict(start_step=3, end_step=6, start_event=2, end_event=3, end_us=270_126)]
+        dict(start_step=2, end_step=3, start_event=2, end_event=3, end_us=270_126, history_break=False)]
     assert [event["timestamp_us"] for event in events] == [100_000,105_000,220_126]
     assert [event["input_state"]["keys_down"] for event in events] == [["KEY_A"],[],["KEY_B","KEY_C"]]
     steps = tuple(iter_recording_steps(root))
-    assert [step["timestamp_ms"] for step in steps] == [1,95,102,130,215,280]
-    assert steps[3]["input_observation"]["frame_role"] == "resume_snapshot"
-    assert steps[-1]["input_observation"]["frame_role"] == "terminal_snapshot"
+    assert [s["timestamp_ms"] for s in steps] == [95,102,215]
+    assert all(s["input_observation"]["frame_role"] == "event_primary" for s in steps)
     assert poller.index == 5 and poller.snapshots[poller.index].timestamp_s == .5
 
 

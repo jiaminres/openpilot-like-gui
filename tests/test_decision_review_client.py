@@ -70,21 +70,17 @@ def test_appended_review_keeps_each_final_action_and_only_actual_terminal_pictur
     projection = build_decision_review(root)
     state = replace(raw, decision_projection=projection)
     first, down, up = projection.decisions
-    assert first.source_step == 1 and first.hold_ms == 40
+    assert first.task_id and down.task_id == up.task_id and first.task_id != down.task_id
+    assert first.source_step == 0 and first.hold_ms == 40
     assert first.decision_start_us == 10_000_000 and first.decision_end_us == 10_040_000
     assert not review_step_is_read_only(state, first.source_step)
     assert review_annotation_step(state, first.source_step) == first.source_step
     assert review_visual_state(state, first.source_step)["keys_down"] == ["KEY_B"]
-    assert down.source_step == (3 if missing_terminal else 4)
-    assert up.result_step == len(raw.steps) - 1
-    assert review_step_is_read_only(state, up.result_step)
-    if missing_terminal:
-        assert first.result_step is None and first.result_image is None
-        assert review_frame_indices(state) == (1, 3, 4, 5)
-    else:
-        assert first.result_step == 2 and first.result_image == raw.steps[2]["frame"]["path"]
-        assert review_step_is_read_only(state, 2)
-        assert review_frame_indices(state) == (1, 2, 4, 5, 6)
+    assert down.source_step == 1 and up.source_step == 2
+    assert down.result_step == up.source_step
+    assert first.result_step is None and first.result_image is None and up.result_step is None
+    assert review_frame_indices(state) == (0, 1, 2)
+    assert all(s.role == "decision_source" for s in projection.screenshots)
 
     owner = SimpleNamespace(review_state=state, selected_step=first.source_step,
         render_keyboard=Mock(), render_mouse=Mock(), hide_mouse_warning_tooltip=Mock(),
@@ -92,8 +88,8 @@ def test_appended_review_keeps_each_final_action_and_only_actual_terminal_pictur
         effective_intent_label=Mock(), effective_intent_for_step=lambda _: ("", ""))
     ReviewGalleryMixin.render_inspector(owner)
     assert "按键：B" in owner.action_text.insert.call_args.args[1]
-    label = owner.effective_training_label.configure.call_args.kwargs["text"]
-    assert ("本段无结束图" in label) == missing_terminal
+    assert first.result_step is None
+    owner.effective_training_label.configure.assert_not_called()
 
 
 def test_idle_recording_with_only_a_start_image_is_not_a_result_or_an_action(tmp_path):
@@ -158,7 +154,7 @@ def test_normal_inspector_shows_merged_hold_release_and_read_only_result_not_raw
     owner.selected_step = 7
     ReviewGalleryMixin.render_inspector(owner)
     assert "没有待执行动作" in owner.action_text.insert.call_args.args[1]
-    assert "不作为动作样本" in owner.effective_training_label.configure.call_args.kwargs["text"]
+    owner.effective_training_label.configure.assert_not_called()
 
 
 def test_read_only_snapshot_works_with_training_lock_without_any_source_write(tmp_path):

@@ -1256,7 +1256,7 @@ def test_next_session_metadata_updated_at_advances_when_clock_stalls_or_moves_ba
     )
 
 
-def test_normalize_task_ranges_covers_full_timeline(tmp_path):
+def test_normalize_task_ranges_never_guesses_a_missing_task(tmp_path):
     session_dir = _write_session(tmp_path)
     session = load_recording_session(session_dir)
     session["task_segments"] = [
@@ -1271,14 +1271,17 @@ def test_normalize_task_ranges_covers_full_timeline(tmp_path):
         }
     ]
 
-    ranges = app.normalize_task_ranges(session, 3)
+    with pytest.raises(ValueError, match="任务段"):
+        app.normalize_task_ranges(session, 3)
 
-    assert [(item["start_step"], item["end_step"]) for item in ranges] == [
-        (0, 1),
-        (1, 2),
-        (2, 3),
-    ]
-    assert ranges[1]["user_instruction"] == "中间任务"
+
+@pytest.mark.parametrize("ranges", [[], [(1, 3)], [(0, 2)], [(0, 1), (2, 3)], [(0, 2), (1, 3)], [(0, 4)]])
+def test_task_editor_rejects_missing_or_duplicate_ownership(tmp_path, ranges):
+    session_dir = _write_session(tmp_path)
+    before = (session_dir / "session.json").read_bytes()
+    with pytest.raises(ValueError, match="任务段"):
+        app.write_task_ranges(session_dir, [dict(start_step=a, end_step=b) for a, b in ranges])
+    assert (session_dir / "session.json").read_bytes() == before
 
 
 def test_normalize_task_ranges_preserves_active_task_for_crash_resume(tmp_path):

@@ -27,6 +27,7 @@ class RecordingFocus:
             pass
         self.manual = False
         self.closed = False
+        self.has_recorded = False
         self.pauses = 0
         self._sent = None
         self._pending = None
@@ -46,12 +47,16 @@ class RecordingFocus:
                 pass
 
     def publish(self, state, reason=""):
+        if state == "recording":
+            self.has_recorded = True
         if self._sent == (state, reason):
             return
         if self.path is None:
             print(f"录制焦点 {self.target}: {state} {reason}", file=sys.stderr, flush=True)
         else:
-            data = dict(generation=self.generation, state=state, reason=reason, target=self.target)
+            # The UI can miss a very short "recording" interval before a pause.
+            data = dict(generation=self.generation, state=state, reason=reason, target=self.target,
+                        has_recorded=self.has_recorded)
             tmp = None
             try:
                 self.path.parent.mkdir(parents=True, exist_ok=True)

@@ -11,7 +11,6 @@ from guipilot.recorder.record_session import RecorderControlCommand, apply_live_
 from guipilot.recorder.review_metadata import (
     remove_intent_text_preset,
     upsert_intent_text_preset,
-    write_recording_session_metadata,
 )
 
 
@@ -31,16 +30,13 @@ def test_new_sessions_keep_four_independent_slots_even_after_history_updates(tmp
     assert parse_live_intent_presets(data) == ("", "", "", "进图")
 
 
-def test_old_session_fallback_is_read_only_and_control_preserves_all_history(tmp_path):
+def test_task_controls_never_copy_or_replace_assistant_intentions(tmp_path):
     history = [f"历史文字 {i}" for i in range(100)]
     with RecordingSessionWriter(tmp_path, system_prompt="test") as writer:
         writer.set_intent_text_presets(history)
-    old = load_recording_session(tmp_path)
-    del old["annotation"]["task_presets"]
-    write_recording_session_metadata(tmp_path, old)
     before = (tmp_path / "session.json").read_bytes()
     reader = LiveRecordingSessionReader(tmp_path)
-    assert reader.refresh().intent_text_presets == tuple(history[:4])
+    assert reader.refresh().intent_text_presets == ("", "", "", "")
     assert (tmp_path / "session.json").read_bytes() == before
     with RecordingSessionWriter(tmp_path, system_prompt="test") as writer:
         command = RecorderControlCommand("set_intent_presets", {"values": ["", "补给", "", "清理背包"]})
@@ -62,7 +58,7 @@ def test_normalization_preserves_holes_and_first_occurrence():
     assert normalize_task_presets([" 城镇 ", "城镇", " 摆摊 ", ""]) == ("城镇", "", "摆摊", "")
     assert normalize_task_presets(["", "  "]) == ("", "", "", "")
     assert parse_live_intent_presets({"annotation": {
-        "intent_text_presets": ["A", "A ", "B", "C", "D", "E"]}}) == ("A", "B", "C", "D")
+        "intent_text_presets": ["A", "A ", "B", "C", "D", "E"]}}) == ("", "", "", "")
 
 
 @pytest.mark.parametrize("invalid", [None, 1, "single", b"text", {"x": 1}, ["ok", None], ["x"]*5])

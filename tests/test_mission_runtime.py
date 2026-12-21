@@ -127,7 +127,8 @@ def test_real_tiny_gpu_cache_matches_full_rebuild(joint, request):
             assert h.cache.get_seq_length() == h.length
 
 
-def test_window_history_matches_training_including_explicit_slots_and_current_prefix():
+@pytest.mark.parametrize("intent", [None, "回城交付任务"])
+def test_window_history_matches_training_including_explicit_slots_and_current_prefix(intent):
     from guipilot.capture.preprocess import rgb_to_yuv420_6ch, rgb_frame_to_qwen_native_image_features
     from guipilot.data.session_training import (
         history_entry_from_completed_turn, task_history_entry, message_start_ids,
@@ -141,11 +142,14 @@ def test_window_history_matches_training_including_explicit_slots_and_current_pr
     a, b = np.zeros((64, 96, 3), dtype=np.uint8), np.full((64, 96, 3), 33, dtype=np.uint8)
     cut = example()
     h.observe(a, 0, Cut())
+    if intent:
+        h.previous_intention_ids = tuple(cfg.tokenizer.encode(f"<intention>{intent}</intention>"))
     h.observe(b, 1, cut)
+    assert not h.previous_intention_ids
     provider = h.provider(lambda **kwargs: None, b, cut)
     tok = cfg.tokenizer
     turn = SimpleNamespace(current_frame_path="a", result_frame_path="b", prediction_window_ms=500, task_text=cfg.task_text,
-                           sequence_index=0, executed_history_ids=cut.executed_ids)
+                           sequence_index=0, executed_history_ids=cut.executed_ids, assistant_intent_text=intent)
     trained = history_entry_from_completed_turn(tok, turn, include_visual_memory=True,
                                                  action_representation=NATIVE_TEXT_V1)
     base = (system_message_ids(tok, cfg.system_prompt)
@@ -205,6 +209,26 @@ def test_short_stream_does_not_authorize_partial_execution():
     with pytest.raises(InvalidReply):
         decode_pairs(lambda request: torch.tensor([1.]), Tokenizer(), Cut(), config(),
                      check=Mock(), telemetry=metrics)
+
+
+def test_subtask_text_is_emitted_once_and_cannot_trigger_input():
+    class TextTokens(Tokenizer):
+        def decode(self, ids, **kwargs):
+            return "".join({115: "<int", 116: "ention>", 117: " A5 a2", 118: "</intention>"}
+                           .get(i, "?") for i in ids)
+
+    metrics = Telemetry(Mock())
+    metrics.begin(1, 0)
+    tokens = [115, 116, 117, 118, 357, 20, WINDOW_END_ID]
+    def provider(request):
+        logits = torch.zeros(WINDOW_END_ID+1)
+        logits[tokens[len(request.prefix_token_ids)]] = 1
+        return logits
+    groups, _ = decode_pairs(provider, TextTokens(), Cut(), config(), check=Mock(), telemetry=metrics)
+    assert metrics.intention_ids == (115, 116, 117, 118)
+    assert [c.kwargs["text"] for c in metrics.emit.call_args_list if c.args[0] == "intent"] == ["A5 a2"]
+    assert len(groups) == 1 and groups[0].duration_ms == 125
+    assert len(groups[0].events) == 1 and groups[0].events[0].kind == "key_down"
 
 
 def test_mission_demo_and_events_are_real_dry_run(capsys):

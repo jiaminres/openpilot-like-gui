@@ -16,7 +16,7 @@ from tests.test_decision_sample_contract import Tokenizer, config
 from tests.test_record_session import FakeFrameSource, SequenceInputPoller, _args
 
 
-def _session(root, commands, *, release=200, press_b=5400, finish=5500):
+def _session(root, commands, *, release=200, press_b=5400, finish=5500, selected=None):
     """Times below are raw milliseconds from a nonzero perf_counter origin."""
     def stamp(ms):
         return 20 + ms / 1000
@@ -48,6 +48,8 @@ def _session(root, commands, *, release=200, press_b=5400, finish=5500):
             payload["boundary_perf_ns"] = round(stamp(sent) * 1_000_000_000)
         if name == "task_switch":
             payload["user_instruction"] = "整理背包"
+        if name == "wheel_close" and selected is not None:
+            payload["task"] = selected
         return recorder.RecorderControlCommand(name, payload)
 
     stamps = sorted({1, 95, 195, 295, 310, 1200, 1205, 2000, 2005, 5299, 5304, 5395, finish + 5})
@@ -105,10 +107,10 @@ def test_wheel_subtracts_only_visible_time_and_preserves_one_history(tmp_path, o
     assert rec.frozen_us == 5_000_000
     assert [e["timestamp_us"] for e in rec.events] == [100_000, 200_000, 400_000]
     assert rec.segment["end_us"] == 500_000
-    assert [s["timestamp_ms"] for s in rec.steps] == [1, 95, 195, 395, 505]
-    assert rec.physical_frames == [1, 95, 195, 5395, 5505]
-    assert rec.observations[-2]["pre_event_frame_age_us"] == 5000
-    assert rec.observations[-1]["frame_role"] == "terminal_snapshot"
+    assert [s["timestamp_ms"] for s in rec.steps] == [95, 195, 395]
+    assert rec.physical_frames == [95, 195, 5395]
+    assert rec.observations[-1]["pre_event_frame_age_us"] == 5000
+    assert all(o["frame_role"] == "event_primary" for o in rec.observations)
     turns, bounds = load_turns((tmp_path,))
     assert bounds[0].omitted_event_count == 0
     assert [turn.dt_ms for turn in turns] == [100, 200, 100]
@@ -140,12 +142,26 @@ def test_task_switch_during_wheel_never_uses_covered_pixels_or_counts_editing(tm
         ("wheel_close", 5300, 0),
     ])
     assert all(ms < 300 or ms >= 5300 for ms in rec.physical_frames)
-    assert [o["capture_ended_us"] for o in rec.observations if o["frame_role"] == "task_boundary"] == [304_000]
+    assert [o["capture_ended_us"] for o in rec.observations if o["frame_role"] == "task_boundary"] == []
     assert rec.events[-1]["timestamp_us"] == 400_000
     turns, _ = load_turns((tmp_path,))
     assert turns[0].task_text == "" and turns[-1].task_text == "整理背包"
     assert turns[-1].decision_start_us == 400_000
     assert all(t.dt_ms <= 200 for t in turns)
+
+
+@pytest.mark.parametrize("selected", [None, "", "进入副本"])
+def test_wheel_commit_one_boundary_only_for_explicit_final_choice(tmp_path, selected):
+    rec = _session(tmp_path, [("wheel_open", 300, 0), ("wheel_close", 5300, 0)], selected=selected)
+    tasks = load_recording_session(tmp_path)["task_segments"]
+    assert len(tasks) == 1 + int(selected is not None)
+    boundaries = [o for o in rec.observations if o["frame_role"] == "task_boundary"]
+    assert not boundaries
+    if selected is not None:
+        assert tasks[-1]["user_instruction"] == selected
+        assert tasks[-1]["start_step"] == 2 and rec.observations[2]["capture_ended_us"] == 395_000
+    assert rec.events[-1]["timestamp_us"] == 400_000
+    assert all(ms < 300 or ms >= 5300 for ms in rec.physical_frames)
 
 
 def test_real_game_release_during_wheel_still_ends_hold_at_frozen_time(tmp_path):

@@ -53,7 +53,7 @@ def test_review_after_append_and_manual_recheck(tmp_path, monkeypatch):
         app.recording_finished(folder, 0, process_output=json.dumps(receipt, indent=2))
         loaded()
         panel = app.quality_panel
-        assert panel.sources == (5, 6)
+        assert panel.sources == (2, 3)
         assert panel.report.run and "本次已保存" in panel.caption.cget("text")
         assert "P95" in panel.caption.cget("text")
         assert panel.open.winfo_ismapped() and panel.open.find_withtag("button")
@@ -73,25 +73,25 @@ def test_review_after_append_and_manual_recheck(tmp_path, monkeypatch):
         root.update()
         panel.open._command()
         root.update()
-        assert app.current_page == "review" and app.selected_step == 5
+        assert app.current_page == "review" and app.selected_step == 2
         assert panel.nav.winfo_ismapped() and "1 / 2" in panel.position.cget("text")
         assert "截图提前 5.000 ms" in panel.position.cget("text")
         assert "目标" not in panel.position.cget("text")
         app.select_step(1)
         assert "先前录制" in panel.position.cget("text")
-        app.select_step(5)
+        app.select_step(2)
         app.playing = True
         panel.move(1)
-        assert not app.playing and app.selected_step == 6
+        assert not app.playing and app.selected_step == 3
         assert "2 / 2" in panel.position.cget("text")
         panel.move(1)
-        assert app.selected_step == 5
+        assert app.selected_step == 2
         panel.move(-1)
-        assert app.selected_step == 6
+        assert app.selected_step == 3
         app.switch_page("record")
         panel.check._command()
         loaded()
-        assert panel.report.run is None and panel.sources == (1, 2, 5, 6)
+        assert panel.report.run is None and panel.sources == (0, 1, 2, 3)
         app.output_dir.set(str(tmp_path / "other"))
         assert not panel.card.winfo_manager()
         panel.open_review()
@@ -106,13 +106,13 @@ def test_review_after_append_and_manual_recheck(tmp_path, monkeypatch):
         app.load_session()
         loaded()
         assert not panel.card.winfo_manager()
-        assert panel.nav.winfo_ismapped() and app.selected_step == 1
+        assert panel.nav.winfo_ismapped() and app.selected_step == 0
         assert "截图提前 5.000 ms" in panel.position.cget("text")
         assert "1 / 4" in panel.position.cget("text")
         app.output_dir.set(str(tmp_path / "another"))
         assert panel.nav.winfo_ismapped() and not panel.card.winfo_manager()
         app.select_step(app.review_state.navigation_steps[-1])
-        assert panel.position.cget("text") == "截图提前 —"
+        assert panel.position.cget("text")  .endswith("4 / 4")
         assert not errors
     finally:
         if app is not None:

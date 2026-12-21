@@ -55,20 +55,19 @@ def test_projection_uses_exact_canonical_decisions_and_hides_polling_middle_with
     assert not list(root.glob('*lock*'))
 
 
-def test_pointer_trajectory_and_release_remain_complete_without_intermediate_review_images(tmp_path):
+def test_pointer_trajectory_and_release_remain_complete_with_intermediate_review_images(tmp_path):
     root=timeline(tmp_path/'drag',
         [row(0),row(20,('KEY_A',),('MOUSE_LEFT',),1,1),row(70,('KEY_A',),('MOUSE_LEFT',),2,1),
          row(120,('KEY_A',),('MOUSE_LEFT',),2,2),row(150,('KEY_A',),('MOUSE_LEFT',),2,2),row(170),row(220)],
         [row(10,('KEY_A',),('MOUSE_LEFT',),1,1),row(60,('KEY_A',),('MOUSE_LEFT',),2,1),
          row(110,('KEY_A',),('MOUSE_LEFT',),2,2),row(160)])
     result=build_decision_review(root)
-    first=result.decisions[0]
-    assert len(first.action_segments)==3
-    assert [part.dt_ms for part in first.action_segments]==[50,50,50]
-    assert all(part.target_keys==('A',) and part.mouse_buttons==('left',) for part in first.action_segments)
-    assert first.action_segments[0].abs_x_bin<first.action_segments[1].abs_x_bin==first.action_segments[2].abs_x_bin
-    assert '左键' in first.human_action_text and 'gui_key' not in first.human_action_text
-    assert [screen.source_step for screen in result.screenshots]==[0,4,6]
+    parts=[d.action_segments[0] for d in result.decisions[:3]]
+    assert [part.dt_ms for part in parts]==[50,50,50]
+    assert all(p.target_keys==("A",) and p.mouse_buttons==("left",) for p in parts)
+    assert parts[0].abs_x_bin < parts[1].abs_x_bin == parts[2].abs_x_bin
+    assert all("左键" in d.human_action_text and "gui_key" not in d.human_action_text for d in result.decisions[:3])
+    assert [s.source_step for s in result.screenshots]==[0,1,2,4,6]
 
 
 def test_semantic_annotation_without_pending_action_remains_a_boundary_not_fake_decision(tmp_path):
@@ -126,7 +125,7 @@ def test_end_timestamp_can_close_the_last_action_without_a_result_reference(tmp_
     assert load_decision_review(cache) == projection
 
 
-def test_idle_segment_terminal_is_visible_read_only_even_at_an_annotation_boundary(tmp_path):
+def test_idle_segment_creates_no_extra_observation_or_terminal_on_append(tmp_path):
     from tests.test_recorder_control_boundaries import _run_boundary_session
     from tests.test_recording_quality import _record
 
@@ -136,9 +135,9 @@ def test_idle_segment_terminal_is_visible_read_only_even_at_an_annotation_bounda
     session["frame_intent_overrides"] = {"1": {"mode": "empty", "text": ""}}
     projection = build_decision_review(root, session=session)
     screens = {screen.source_step: screen for screen in projection.screenshots}
-    assert screens[1].role == "final_result" and screens[1].decision_index is None
-    assert screens[5].role == "final_result" and screens[5].decision_index is None
-    assert [d.source_step for d in projection.decisions] == [3, 4]
+    assert list(screens)==[0,1]
+    assert all(screen.role == "decision_source" for screen in screens.values())
+    assert [d.source_step for d in projection.decisions] == [0,1]
 
 
 def test_projection_does_not_decode_images_or_hide_excluded_focus_boundary(tmp_path,monkeypatch):

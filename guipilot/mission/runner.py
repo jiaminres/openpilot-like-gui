@@ -21,7 +21,7 @@ from guipilot.mission.history import History
 from guipilot.mission.timeline import PlanClock, describe_group
 from guipilot.models.gui_tokens import INTENTION_BEGIN_TOKEN_ID, INTENTION_END_TOKEN_ID
 from guipilot.window_actions import (
-    WINDOW_END_ID, WindowActionDecoder, display_key_name,
+    WINDOW_END_ID, WindowReplyDecoder, display_key_name,
 )
 from guipilot.mission.policy import STOP_HOTKEY
 
@@ -88,6 +88,7 @@ class Telemetry:
         self.first = self.last = None
         self.calls = 0
         self.stream_ids = []
+        self.intention_ids = ()
         self.metrics_sent = False
 
     def arrived(self):
@@ -108,7 +109,7 @@ class Telemetry:
 
 
 def decode_pairs(provider, tokenizer, cut, config, *, check, telemetry):
-    decoder = WindowActionDecoder(initial_state=cut.state)
+    decoder = WindowReplyDecoder(tokenizer, initial_state=cut.state)
     raw, groups = [], []
     for _ in range(config.max_native_new_tokens):
         check()
@@ -124,6 +125,9 @@ def decode_pairs(provider, tokenizer, cut, config, *, check, telemetry):
             group = decoder.feed(token)
         except ValueError as exc:
             raise InvalidReply(f"动作格式不完整：{exc}") from exc
+        if decoder.intention_text and not telemetry.intention_ids:
+            telemetry.intention_ids = tuple(decoder.intention_ids)
+            telemetry.emit("intent", step=telemetry.step, text=decoder.intention_text[:500])
         if group is not None:
             groups.append(group)
             if len(groups) > config.decode_config.max_steps:
@@ -255,6 +259,7 @@ class Mission:
         descriptions = tuple(describe_group(g) for g in groups)
         self.progress.check(self.frame, descriptions)
         late = self.timer.submit(groups, self.step)
+        self.history.previous_intention_ids = self.metrics.intention_ids
         self.metrics.result(late_ms=late, reused=self.history.reused)
         self.recent.append("；".join(descriptions)[:180])
 

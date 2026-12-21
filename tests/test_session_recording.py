@@ -472,6 +472,58 @@ def test_recording_session_writer_updates_live_task_segments_atomically(tmp_path
   ]
 
 
+def test_initial_task_is_transactional_and_cannot_relabel_interrupted_frames(tmp_path, monkeypatch):
+  image = np.zeros((8, 16, 3), dtype=np.uint8)
+  snap = GuiInputSnapshot(0., 5, 2)
+  with RecordingSessionWriter(tmp_path, initial_task="旧任务") as writer:
+    assert not writer.session_payload["task_segments"]
+    writer.write_step(image, timestamp_ms=0, input_snapshot=snap)
+    old, = load_recording_session(tmp_path)["task_segments"]
+    assert old["status"] == "active" and old["user_instruction"] == "旧任务"
+  before = (tmp_path / "session.json").read_bytes()
+  with RecordingSessionWriter(tmp_path, initial_task="新任务"):
+    pass
+  assert (tmp_path / "session.json").read_bytes() == before
+  with RecordingSessionWriter(tmp_path, initial_task="") as writer:
+    def fail():
+      raise OSError("metadata failure")
+    with monkeypatch.context() as context:
+      context.setattr(writer, "write_session", fail)
+      with pytest.raises(session_recording_module.RecordingStepCommitError, match="metadata failure"):
+        writer.write_step(image, timestamp_ms=5, input_snapshot=snap)
+    assert (tmp_path / "session.json").read_bytes() == before
+    assert writer.step_count == 1 and writer.session_payload["task_segments"] == [old]
+    assert len(tuple(iter_recording_steps(tmp_path))) == 1
+    writer.write_step(image, timestamp_ms=5, input_snapshot=snap)
+    writer.finish_active_task()
+  previous, current = load_recording_session(tmp_path)["task_segments"]
+  assert previous == dict(old, status="aborted", end_step=1)
+  assert current["start_step"] == 1 and current["end_step"] == 2
+  assert current["user_instruction"] == "" and current["task_id"] != previous["task_id"]
+
+
+def test_shared_task_boundary_cannot_leave_an_unowned_frame(tmp_path):
+  image = np.zeros((8, 16, 3), dtype=np.uint8)
+  snap = GuiInputSnapshot(0., 5, 2)
+  with RecordingSessionWriter(tmp_path, initial_task="任务甲") as writer:
+    writer.write_step(image, timestamp_ms=1, input_snapshot=snap)
+    writer.switch_task("")
+    writer.write_step(image, timestamp_ms=2, input_snapshot=snap)
+    writer.write_step(image, timestamp_ms=3, input_snapshot=snap)
+    a, b = writer.session_payload["task_segments"]
+    for step, left, right in [(1, None, a), (2, a, None), (0, a, b), (3, a, b)]:
+      with pytest.raises(ValueError):
+        writer.move_task_boundary(step, left_task_id=left and left["task_id"], right_task_id=right and right["task_id"])
+    assert writer.session_payload["task_segments"] == [a, b]
+    writer.move_task_boundary(2, left_task_id=a["task_id"], right_task_id=b["task_id"])
+    writer.finish_active_task()
+    # A low-level caller writing more frames cannot accidentally create an orphan either.
+    writer.write_step(image, timestamp_ms=4, input_snapshot=snap)
+    writer.finish_active_task()
+  segments = load_recording_session(tmp_path)["task_segments"]
+  assert [(s["start_step"], s["end_step"]) for s in segments] == [(0, 2), (2, 3), (3, 4)]
+
+
 def test_recording_session_writer_accepts_live_task_boundary_observation(tmp_path):
   output_dir = tmp_path / "session"
   frame = np.zeros((8, 16, 3), dtype=np.uint8)
@@ -1171,8 +1223,8 @@ def test_sealed_ranges_exclude_interrupted_or_unsealed_rows_and_preserve_clocks(
   session = load_recording_session(folder)
   segments = session["session"]["recorder"]["recording_segments"]
   assert segments == [
-    dict(start_step=1, end_step=2, start_event=0, end_event=1, end_us=15_012),
-    dict(start_step=2, end_step=3, start_event=1, end_event=1, end_us=22_998),
+    dict(start_step=1, end_step=2, start_event=0, end_event=1, end_us=15_012, history_break=True),
+    dict(start_step=2, end_step=3, start_event=1, end_event=1, end_us=22_998, history_break=True),
   ]
   original = segments[1]
   for changes in (dict(start_step=1), dict(start_event=0), dict(end_us=14_999), dict(end_step=2),
@@ -1432,13 +1484,13 @@ def test_sealed_pause_drops_no_extra_rows_and_never_bridges_input_states(tmp_pat
   assert session["pause_segments"][0]["resume_step"] == 1
   assert session["pause_segments"][0]["duration_ms"] == 90000
   segments = session["session"]["recorder"]["recording_segments"]
-  assert segments[0] == dict(start_step=0, end_step=1, start_event=0, end_event=1, end_us=600125)
+  assert segments[0] == dict(start_step=0, end_step=1, start_event=0, end_event=1, end_us=600125, history_break=True)
   rows = build_window_samples(session, root)
   assert len(rows) == len(segments) == (2 if after_pause == "resume_record" else 1)
   assert rows[0].target_end_us == 600125 and rows[0].final_state["keys_down"] == ["KEY_A"]
   if after_pause == "resume_record":
     assert tuple(iter_recording_steps(root))[1]["timestamp_ms"] == 610
-    assert segments[1] == dict(start_step=1, end_step=2, start_event=1, end_event=2, end_us=950000)
+    assert segments[1] == dict(start_step=1, end_step=2, start_event=1, end_event=2, end_us=950000, history_break=True)
     assert rows[1].history_break and rows[1].source_step == 1 and rows[1].duration_ms == 200
     assert rows[1].initial_state["keys_down"] == []
     assert [(event.kind, event.value) for event in rows[1].target_changes] == [("key_down", "B")]

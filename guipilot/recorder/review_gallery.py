@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from pathlib import Path
 import tkinter as tk
 from typing import TYPE_CHECKING, Mapping
@@ -11,10 +12,8 @@ from PIL import Image, ImageTk
 if TYPE_CHECKING:
     from .desktop_controller import GuiRecorderDesktopApp
 
-from .constants import TRAINING_MODE_EXCLUDE
 from .desktop_widgets import softened_hex_color
-from .theme import ACCENT, INK, MUTED, SUBTLE, SURFACE, TEAL, TEXT
-from .review_metadata import resolved_training_validity
+from .theme import ACCENT, MUTED, SUBTLE, SURFACE, TEAL, TEXT
 from .review_steps import (
     action_preview_for_step,
     format_ms,
@@ -22,13 +21,25 @@ from .review_steps import (
     review_action_preview,
     review_visual_state,
     review_nearest_step,
-    review_annotation_step,
     review_step_is_read_only,
 )
 
 
 _JADE = TEAL
 _VIOLET = ACCENT
+
+
+def _gallery_count(app):
+    timeline = getattr(getattr(app, "window_review", None), "timeline", None)
+    return len(timeline.cards) if timeline else len(app.gallery_keyframes)
+
+
+def _current_card(app):
+    panel = getattr(app, "window_review", None)
+    timeline = getattr(panel, "timeline", None)
+    if timeline:
+        return panel.card_position()
+    return gallery_keyframe_index_for_step(app.gallery_keyframes, app.selected_step)
 
 
 class ReviewGalleryMixin:
@@ -47,6 +58,7 @@ class ReviewGalleryMixin:
 
         # 边界命中框必须和本轮绘制坐标同步重建。
         self.progress_boundary_hitboxes = []
+        self.progress_history_markers = {}
 
         # ------------------------------- 计算进度轨几何 -------------------------------
 
@@ -94,6 +106,17 @@ class ReviewGalleryMixin:
 
         # PhotoImage 引用保存到控制器字段，防止 Tk 提前回收手柄图像。
         self._draw_progress_handle(canvas, handle_x, y, "progress_handle_photo")
+        panel = getattr(self, "window_review", None)
+        if panel is not None and panel.draw_history(canvas, left, right):
+            return
+        for start, reset in getattr(self.review_state, "history_markers", ()):
+            x = left + round((right - left) * start / max(1, count - 1))
+            self.progress_history_markers[x] = (start, reset)
+            if reset:
+                canvas.create_polygon(x-5, 1, x+5, 1, x+5, 6, x, 11, x-5, 6,
+                                      fill="#C35412", tags="history_start")
+            else:
+                canvas.create_oval(x-4, 1, x+4, 9, outline=TEAL, fill=SURFACE, width=2, tags="history_link")
 
     def on_progress_click(
         self: GuiRecorderDesktopApp,
@@ -106,6 +129,24 @@ class ReviewGalleryMixin:
         # 没有时间轴时进度条点击不产生导航。
         if self.review_state is None or not self.review_state.steps:
             return
+
+        panel = getattr(self, "window_review", None)
+        if panel is not None and panel.hit_history(event.x, event.y):
+            return
+        markers = getattr(self, "progress_history_markers", {})
+        if markers and event.y <= 11:
+            x = min(markers, key=lambda p: abs(p - event.x))
+            if abs(x - event.x) <= 6:
+                step, reset = markers[x]
+                self.pause_playback()
+                indices = getattr(self.review_state, "navigation_steps", ())
+                if indices:
+                    at = bisect_left(indices, step)
+                    if at < len(indices):
+                        step = indices[at]
+                self.select_step(step, redraw_gallery=False, clear_gallery_selection=True, sync_gallery_view=True)
+                self.status.set("历史起点" if reset else "接续上次历史")
+                return
 
         # ------------------------------- 优先命中任务边界 -------------------------------
 
@@ -221,7 +262,7 @@ class ReviewGalleryMixin:
 
         # ------------------------------- 处理空会话或空关键帧 -------------------------------
 
-        if self.review_state is None or not self.gallery_keyframes:
+        if self.review_state is None or not _gallery_count(self):
             # viewport_left 是当前 Canvas 横向视口的内容坐标起点。
             viewport_left = int(canvas.canvasx(0))
 
@@ -302,11 +343,10 @@ class ReviewGalleryMixin:
         count = len(self.review_state.steps)
 
         # scrollregion 至少覆盖当前视口，并为每个关键帧保留固定步长。
-        content_width = max(width, 20 + len(self.gallery_keyframes) * item_stride)
+        content_width = max(width, 20 + _gallery_count(self) * item_stride)
 
         # 高度固定为标题、进度轨、卡片和时间标签所需空间。
         canvas.configure(scrollregion=(0, 0, content_width, 162))
-
         # 外部请求同步时先把选中关键帧移动到视口附近。
         if sync_to_selected:
             self._sync_gallery_view_to_selected_step()
@@ -317,7 +357,7 @@ class ReviewGalleryMixin:
         canvas.coords(title_item, viewport_left + 14, 10)
         if not cache_building and cache_done >= cache_total:
             selection_count = len(self.gallery_selection)
-            status = f"已选 {selection_count} 帧" if selection_count else f"共 {len(self.gallery_keyframes)} 帧"
+            status = f"已选 {selection_count} 帧" if selection_count else f"共 {_gallery_count(self)} 帧"
             canvas.create_text(viewport_right - 14, 10, text=status, anchor="ne",
                                fill=_JADE if selection_count else MUTED,
                                font=("Microsoft YaHei UI", 9, "bold"))
@@ -412,14 +452,18 @@ class ReviewGalleryMixin:
 
         # 右边界额外包含一个缓冲卡片，横向滚动时不会短暂空白。
         last_visible_index = min(
-            len(self.gallery_keyframes),
+            _gallery_count(self),
             max(first_visible_index + 1, (viewport_right - 10) // item_stride + 2),
         )
 
         # 只复制当前视口及缓冲区会访问的少量路径，render 成本与可见卡片数而不是总帧数相关。
-        visible_step_indices = self.gallery_keyframes[
-            first_visible_index:last_visible_index
-        ]
+        panel = getattr(self, "window_review", None)
+        timeline = getattr(panel, "timeline", None)
+        visible = slice(first_visible_index, last_visible_index)
+        visible_step_indices = ([c.raw_step for c in timeline.cards[visible] if c.raw_step is not None]
+                                if timeline else self.gallery_keyframes[visible])
+        active_card = _current_card(self)
+        missing = []
 
         # cache_paths 只复制当前可见 Step 对应的小型路径表。
         with self.gallery_cache_lock:
@@ -436,14 +480,10 @@ class ReviewGalleryMixin:
             # x 由全局关键帧下标计算，虚拟化不会改变点击命中和滚动坐标。
             x = 10 + index * item_stride
 
-            # step_index 映射回完整录制时间轴。
-            step_index = self.gallery_keyframes[index]
-
-            # step 提供时间戳和源帧路径。
-            step = self.review_state.steps[step_index]
-
-            # task 提供卡片所属任务及颜色。
-            task = self._task_for_step(step_index)
+            card = timeline.cards[index] if timeline else None
+            group = panel.gallery_group(card) if card else None
+            step_index = card.raw_step if card else self.gallery_keyframes[index]
+            task = self._task_for_step(panel.doc.row(group).annotation_step if group is not None else step_index)
 
             # 缺失任务颜色时使用中性灰。
             color = task.get("color") or "#CBD5E1"
@@ -455,7 +495,7 @@ class ReviewGalleryMixin:
             selected = index in self.gallery_selection
 
             # 选中描边使用产品主色。
-            current = step_index == self.selected_step
+            current = index == active_card
             selected_outline = _JADE
 
             # 外层圆角矩形提供卡片底色和默认描边。
@@ -506,16 +546,16 @@ class ReviewGalleryMixin:
             # ------------------------------- 取得卡片缩略图 -------------------------------
 
             try:
-                photo = self._gallery_photo_for_step(
-                    # 真实 Step 下标。
-                    step_index,
-                    # item_w 是卡片缩略图允许使用的最大宽度。
-                    item_w=item_w,
-                    # item_h 是卡片缩略图允许使用的最大高度。
-                    item_h=item_h,
-                    # 当前视口缓存路径快照。
-                    cache_paths=cache_paths,
-                )
+                if step_index is None:
+                    key = (card.path, item_w - 20, item_h - 12)
+                    photo = self.gallery_photo_cache.get(key)
+                    if key not in self.gallery_photo_cache:
+                        missing.append(key)
+                    else:
+                        self.gallery_photo_cache.move_to_end(key)
+                else:
+                    photo = self._gallery_photo_for_step(step_index, item_w=item_w,
+                                                        item_h=item_h, cache_paths=cache_paths)
             except MemoryError:
                 # 一个可见卡片分配失败后立即终止本轮绘制，避免对其余卡片重复触发内存分配。
                 self.handle_image_memory_pressure(source="关键帧画廊")
@@ -573,60 +613,20 @@ class ReviewGalleryMixin:
                     tags=(f"gallery_{index}",),
                 )
 
-            # ------------------------------- 绘制训练排除状态 -------------------------------
-
-            if self.review_step_is_excluded(review_annotation_step(self.review_state, step_index)):
-                # 灰色斜纹覆盖被排除训练的卡片。
-                self._draw_training_exclusion_card_overlay(
-                    # canvas 是关键帧画廊画布。
-                    canvas,
-                    # 第二个参数是蒙层左边界。
-                    x - 4,
-                    # 第三个参数是蒙层上边界。
-                    y - 4,
-                    # 第四个参数是蒙层右边界。
-                    x + item_w,
-                    # 第五个参数是蒙层下边界。
-                    y + item_h,
-                    # tags 让卡片重绘或删除时可按索引统一操作。
-                    tags=f"gallery_{index}",
-                )
-
-                # 排除蒙层覆盖原描边后，选中卡片重新绘制蓝色边框。
-                if selected:
-                    self._draw_round_rect(
-                        # canvas 是关键帧画廊绘图面。
-                        canvas,
-                        # x1 位于卡片内容左侧 1 像素。
-                        x - 1,
-                        # y1 位于卡片内容顶部 1 像素。
-                        y - 1,
-                        # x2 位于卡片右边缘内侧 3 像素。
-                        x + item_w - 3,
-                        # y2 位于卡片下边缘内侧 3 像素。
-                        y + item_h - 3,
-                        # radius=8 与卡片外层圆角一致。
-                        8,
-                        # fill 为空，只重画选中边界而不覆盖斜纹。
-                        fill="",
-                        # outline 使用选中状态品牌蓝。
-                        outline=selected_outline,
-                        # tags 把重画边界绑定到当前卡片点击目标。
-                        tags=f"gallery_{index}",
-                    )
-
-            # ------------------------------- 绘制卡片时间 -------------------------------
-
-            # ts 是当前录制 Step 的毫秒时间戳。
-            ts = int(step["timestamp_ms"])
+            ts = card.time_us // 1000 if card else int(self.review_state.steps[step_index]["timestamp_ms"])
             caption = format_ms(ts)
-            if self.review_state.decision_projection is not None:
-                screen = self.review_state.screenshot_by_source[step_index]
-                if screen.role == "decision_source":
-                    kind = f"决策 {screen.decision_index + 1}"
-                else:
-                    kind = {"final_result": "结果", "observation": "观察", "semantic_boundary": "语义边界"}[screen.role]
-                caption = f"{kind} · {caption}"
+            if group is not None:
+                kind, ink = panel.gallery_status(group)
+                caption = f"{kind} {group+1} · {caption}"
+            else:
+                ink = MUTED
+                caption = "原图 · " + caption
+            if card and card.origin:
+                badge_w = 14 + 12 * len(card.origin)
+                canvas.create_rectangle(x+4, y+3, x+4+badge_w, y+23, fill="#263759", outline="",
+                                        tags=f"gallery_{index}")
+                canvas.create_text(x+4+badge_w//2, y+13, text=card.origin, fill=SURFACE,
+                                   font=("Microsoft YaHei UI", -12, "bold"), tags=f"gallery_{index}")
 
             # 时间文本放在卡片下方。
             canvas.create_text(
@@ -639,7 +639,7 @@ class ReviewGalleryMixin:
                 # text 是当前 Step 毫秒时间格式化后的显示值。
                 text=caption,
                 # fill 是卡片时间的次级文字颜色。
-                fill=_JADE if selected else _VIOLET if current else TEXT,
+                fill=_JADE if selected else _VIOLET if current else ink,
                 # font 使用画廊卡片紧凑字号。
                 font=("Microsoft YaHei UI", -12, "bold" if current else "normal"),
                 # tags 把时间文字绑定到当前卡片点击目标。
@@ -650,80 +650,8 @@ class ReviewGalleryMixin:
 
         # scrollregion 始终表示全部关键帧，不受当前可见卡片数量影响。
         canvas.configure(scrollregion=(0, 0, content_width, 162))
-
-    def _draw_training_exclusion_card_overlay(
-        self: GuiRecorderDesktopApp,
-        canvas: tk.Canvas,
-        x1: int,
-        y1: int,
-        x2: int,
-        y2: int,
-        *,
-        tags: str,
-    ) -> None:
-        """用灰色斜纹覆盖一张被排除训练的画廊卡片。"""
-
-        # ------------------------------- 绘制排除底色 -------------------------------
-
-        # 排除卡片使用灰底和斜线纹理，不能只依赖颜色表达训练状态。
-        self._draw_round_rect(
-            # canvas 是关键帧画廊绘图面。
-            canvas,
-            # x1 是排除蒙层左边缘。
-            x1,
-            # y1 是排除蒙层上边缘。
-            y1,
-            # x2 是排除蒙层右边缘。
-            x2,
-            # y2 是排除蒙层下边缘。
-            y2,
-            # radius=8 与卡片自身圆角一致。
-            8,
-            # fill 是训练排除状态的中性灰底。
-            fill="#D8DEE8",
-            # outline 与填充一致，完整覆盖原卡片边框。
-            outline="#D8DEE8",
-            # tags 沿用卡片标签，保持统一命中和删除行为。
-            tags=tags,
-        )
-
-        # ------------------------------- 绘制斜纹图案 -------------------------------
-
-        # step 是相邻斜纹的水平间距。
-        step = 9
-
-        # diag 是单条斜纹的水平投影长度。
-        diag = 12
-
-        # 从卡片左侧外开始，确保圆角边缘也有连续纹理。
-        sx = x1 - diag
-
-        while sx <= x2:
-            # ax/bx 把当前斜纹裁剪到卡片水平范围。
-            ax = max(x1, sx)
-            bx = min(x2, sx + diag)
-
-            if bx > ax:
-                # 斜线从卡片底部向右上方延伸。
-                canvas.create_line(
-                    # x1=ax 是裁剪后的斜纹左端。
-                    ax,
-                    # y1=y2 位于卡片底边。
-                    y2,
-                    # x2=bx 是裁剪后的斜纹右端。
-                    bx,
-                    # y2=y1 位于卡片顶边。
-                    y1,
-                    # fill 是排除斜纹的高对比颜色。
-                    fill=INK,
-                    # width=1 保持纹理细密。
-                    width=1,
-                    # tags 沿用卡片标签，便于统一清理。
-                    tags=tags,
-                )
-
-            # 推进到下一条斜纹。
-            sx += step
+        if missing:
+            panel.load_thumbnails(missing)
 
     def _gallery_photo_for_step(
         self: GuiRecorderDesktopApp,
@@ -855,12 +783,8 @@ class ReviewGalleryMixin:
                 self.gallery_selection.clear()
                 self.render_gallery()
             return
-        if self.review_state is not None and review_step_is_read_only(self.review_state, self.selected_step):
-            self.gallery_drag_mode = self.gallery_drag_start = None
-            self.select_step(self.gallery_keyframes[index], redraw_gallery=False, clear_gallery_selection=True)
-            self.render_gallery()
-            return
-
+        panel = getattr(self, "window_review", None)
+        timeline = getattr(panel, "timeline", None)
         # selection 模式后续拖动扩展连续卡片范围。
         self.gallery_drag_mode = "selection"
 
@@ -868,10 +792,17 @@ class ReviewGalleryMixin:
         self.gallery_drag_start = index
 
         # 单击先切换该卡片的多选状态。
-        self._toggle_gallery_selection(index)
+        if self.review_state.read_only:
+            self.gallery_drag_mode = self.gallery_drag_start = None
+            self.gallery_selection.clear()
+        else:
+            self._toggle_gallery_selection(index)
 
         # 主播放器跳转到该关键帧，但本次统一在末尾重绘画廊。
-        self.select_step(self.gallery_keyframes[index], redraw_gallery=False)
+        if timeline:
+            panel.select_card(index, from_gallery=True)
+        else:
+            self.select_step(self.gallery_keyframes[index], redraw_gallery=False)
 
         # 立即更新卡片选择边框和进度手柄。
         self.render_gallery()
@@ -891,7 +822,7 @@ class ReviewGalleryMixin:
 
         # ------------------------------- 校验卡片选择拖动 -------------------------------
 
-        if self.review_state is not None and review_step_is_read_only(self.review_state, self.selected_step):
+        if self.review_state is not None and self.review_state.read_only:
             self.gallery_drag_start = self.gallery_drag_mode = None
             return
         if self.gallery_drag_start is None:
@@ -1012,7 +943,7 @@ class ReviewGalleryMixin:
         local = (canvas_x - start) % (item_w + gap)
 
         # 允许卡片右侧少量选择边框区域，但不把完整 gap 算作卡片。
-        if 0 <= index < len(self.gallery_keyframes) and local <= item_w + 4:
+        if 0 <= index < _gallery_count(self) and local <= item_w + 4:
             return int(index)
 
         # 其它位置属于卡片间隙或 scrollregion 空白。
@@ -1029,8 +960,6 @@ class ReviewGalleryMixin:
             self.render_keyboard(set())
             self.render_mouse(set())
             self.mouse_label.configure(text="鼠标位置：—", foreground=_JADE, background="#ECF9F7")
-            self.effective_training_label.configure(text="未选择画面", background=SUBTLE, foreground=MUTED)
-            self.effective_intent_label.configure(text="未选择画面", background=SUBTLE, foreground=MUTED)
 
             # 动作文本短暂解锁后清空，再恢复只读状态。
             self.action_text.configure(state="normal")
@@ -1122,42 +1051,10 @@ class ReviewGalleryMixin:
         self.action_text.yview_moveto(0)
         self.action_text.configure(state="disabled")
 
-        # ------------------------------- 展示训练有效性 -------------------------------
-
-        # training 已应用单帧覆盖、后写区间和默认值优先级。
-        training = resolved_training_validity(
-            self.review_state.session,
-            review_annotation_step(self.review_state, self.selected_step),
-        )
-
-        # 界面将协议值转换为用户可读状态。
-        training_status = (
-            "废弃训练" if training["mode"] == TRAINING_MODE_EXCLUDE else "参与训练"
-        )
-
-        # label 同时显示状态来源，例如“单帧覆盖”或“区间覆盖”。
-        role = (self.review_state.screenshot_by_source[self.selected_step].role
-                if self.review_state.decision_projection is not None else "decision_source")
-        if self.review_state.decision_projection is not None:
-            decision = self.review_state.decision_by_source.get(self.selected_step)
-            if decision is not None and getattr(decision, "result_step", None) is None:
-                training_status += " · 本段无结束图"
-        excluded = training["mode"] == TRAINING_MODE_EXCLUDE
-        self.effective_training_label.configure(
-            text=("结果画面：只读，不作为动作样本" if role == "final_result" else
-                  "观察画面：只读，不作为动作样本" if role == "observation" else
-                  "任务／意图边界（非动作）" if role == "semantic_boundary" else
-                  f"{training['label']}：{training_status}"),
-            foreground=MUTED if role != "decision_source" else "#AA392E" if excluded else TEAL,
-            background=SUBTLE if role != "decision_source" else "#FDEFEF" if excluded else "#EAF6F3",
-        )
-
-        # ------------------------------- 展示有效意图 -------------------------------
-
-        # text/source 区分文字覆盖、显式置空和未标注。
-        text, source = self.effective_intent_for_step(self.selected_step)
-        self.effective_intent_label.configure(text=f"{source}：{text or '—'}",
-            foreground=_VIOLET if text else MUTED, background="#F2EEFC" if text else SUBTLE)
+        # All supervision indicators come from the current training projection.
+        panel = getattr(self, "window_review", None)
+        if panel is not None:
+            panel.paint(force=True)
 
     def _inspector_visual_scale(self: GuiRecorderDesktopApp, width: int) -> float:
         # 只缩放键鼠几何尺寸，文字字号保持固定；窄检查器也能完整容纳最右侧按键。
@@ -1283,11 +1180,7 @@ class ReviewGalleryMixin:
 
             # ------------------------------- 绑定目标状态切换 -------------------------------
 
-            canvas.tag_bind(
-                tag,
-                "<Button-1>",
-                lambda _event, name=button: self.toggle_target_mouse_button_down(name),
-            )
+            # Read-only projection. Do not leak Tcl callbacks on each playback tick.
 
         # ------------------------------- 绘制五个鼠标按钮 -------------------------------
 
@@ -1510,13 +1403,7 @@ class ReviewGalleryMixin:
 
             # ------------------------------- 绑定目标状态切换 -------------------------------
 
-            if key:
-                # 点击规范键切换当前 target step 的保持状态。
-                canvas.tag_bind(
-                    f"target_key_{key}",
-                    "<Button-1>",
-                    lambda _event, name=key: self.toggle_target_key_down(name),
-                )
+            # Read-only: key highlights are driven by the replay clock.
 
         def draw_key(
             label: str,
@@ -1827,6 +1714,9 @@ class ReviewGalleryMixin:
 
         # previous_step 用于判断延迟画廊重绘是否确有状态变化。
         previous_step = self.selected_step
+        panel = getattr(self, "window_review", None)
+        if panel is not None and not getattr(panel, "_selecting", False):
+            panel.reset_view()
 
         # 目标下标裁剪到真实时间轴范围。
         self.selected_step = review_nearest_step(self.review_state, int(index))
@@ -1916,14 +1806,11 @@ class ReviewGalleryMixin:
         # ------------------------------- 定位当前关键帧 -------------------------------
 
         # 只有当前帧本身属于画廊关键帧时才需要移动横向视口。
-        if self.review_state is None or not self.gallery_keyframes:
+        if self.review_state is None or not _gallery_count(self):
             return
 
         # keyframe_index 是 selected_step 在稀疏关键帧序列中的精确位置。
-        keyframe_index = gallery_keyframe_index_for_step(
-            self.gallery_keyframes,
-            self.selected_step,
-        )
+        keyframe_index = _current_card(self)
 
         # 普通非关键帧播放不强制滚动画廊。
         if keyframe_index is None:
@@ -1948,7 +1835,7 @@ class ReviewGalleryMixin:
         # content_width 至少等于视口宽度，避免短画廊产生负滚动范围。
         content_width = max(
             viewport_width,
-            20 + len(self.gallery_keyframes) * (item_w + gap),
+            20 + _gallery_count(self) * (item_w + gap),
         )
 
         # max_left 是视口左边界能够达到的最大内容坐标。
@@ -1959,4 +1846,7 @@ class ReviewGalleryMixin:
 
         # ------------------------------- 应用 Canvas 滚动比例 -------------------------------
 
-        canvas.xview_moveto(target_left / max_left)
+        # Tk expects a fraction of the entire scroll region, not of the
+        # maximum offset. The latter hides the active card near the right.
+        canvas.configure(scrollregion=(0, 0, content_width, 162))
+        canvas.xview_moveto(target_left / content_width)

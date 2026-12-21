@@ -41,6 +41,7 @@ from .desktop_widgets import AutoHideScrollbar, RoundedDropdown
 from .aurora import set_panel_heading
 from .theme import ACCENT, BORDER, CANVAS, FIELD_EDGE, FONT, INK, MUTED, SUBTLE, SURFACE, TEXT, TINT, glyph
 from .live_annotation import LiveRecordingOverlay
+from .prompt_templates import RECORDING_PROMPT_TEMPLATES
 from .recording_quality import read_saved_run
 from .recording_quality_ui import RecordingQualityPanel
 from .processes import terminate_process_tree, write_recorder_control_command
@@ -209,8 +210,8 @@ class RecordingPageMixin:
         self.record_wheel_button.configure(background=SUBTLE, foreground=ACCENT, highlightbackground=BORDER)
         self.record_wheel_button.pack(side="right")
         self._wheel_icon = ImageTk.PhotoImage(glyph("keyboard", MUTED, 19), master=wheel_bar)
-        tk.Label(wheel_bar, text="  任务标注", image=self._wheel_icon, compound="left",
-                 font=(FONT, 10), foreground=TEXT, background=SURFACE).pack(side="left")
+        tk.Label(wheel_bar, text="  F7 新段   ·   圆盘", image=self._wheel_icon, compound="left",
+                 font=(FONT, 9), foreground=TEXT, background=SURFACE).pack(side="left")
         key_shell, key = self._rounded_container(wheel_bar, width=48, height=29, pad=3,
                                                  bg=SURFACE, fill=SUBTLE, border=BORDER, radius=6)
         key_shell.pack(side="left", padx=7)
@@ -281,10 +282,31 @@ class RecordingPageMixin:
 
         prompt_header = tk.Frame(rail_content, background=SURFACE)
         prompt_header.pack(fill="x", pady=(7, 3) if compact else (12, 6))
+        # A command, not a persistent mode: editing or switching sessions must
+        # never reapply a preset or suggest that an edited prompt is still linked.
+        template_label = "模板" if compact else "套用模板"
+        self.record_template_label = template_label
+        prompt_choice = tk.StringVar(master=prompt_header, value=template_label)
+
+        def select_template():
+            name = prompt_choice.get()
+            prompt_choice.set(template_label)
+            self._apply_prompt_template(name)
+
+        self.record_prompt_templates = RoundedDropdown(
+            prompt_header, prompt_choice, choices=tuple(RECORDING_PROMPT_TEMPLATES),
+            command=select_template,
+        )
+        self.record_prompt_templates.configure(
+            width=int(self.root.tk.call("font", "measure", (FONT, 10), template_label)) + 44,
+            height=max(30, int(self.root.tk.call("font", "metrics", (FONT, 10), "-linespace")) + 7),
+        )
+        self.record_prompt_templates.pack(side="right")
         tk.Label(prompt_header, text="系统提示词", font=(FONT, 10), background=SURFACE,
                  foreground=TEXT, padx=0, pady=0).pack(side="left")
-        count = tk.Label(prompt_header, font=(FONT, 9), foreground=MUTED, background=SURFACE, pady=0)
-        count.pack(side="right")
+        count = tk.Label(prompt_header, font=(FONT, 8 if compact else 9), foreground=MUTED, background=SURFACE, pady=0)
+        if dpi <= 2.8:
+            count.pack(side="left", padx=(5, 0))
         prompt_shell, prompt_body = self._rounded_container(
             rail_content, height=106, bg=SURFACE, border=FIELD_EDGE, radius=9, pad=7)
         prompt_shell.pack(fill="x")
@@ -293,14 +315,18 @@ class RecordingPageMixin:
                          relief="flat", bd=0, highlightthickness=0, padx=5, pady=3,
                          insertbackground=ACCENT, selectbackground=TINT, selectforeground=INK)
         prompt.pack(fill="both", expand=True)
-        hint = tk.Label(prompt, text="描述助手的角色与目标…", foreground="#8692AD",
+        prompt_bar = AutoHideScrollbar(prompt_body, orient="vertical", width=9, command=prompt.yview,
+                                       relief="flat", bd=0, highlightthickness=0)
+        prompt_bar.pack(side="right", fill="y", before=prompt)
+        prompt.configure(yscrollcommand=prompt_bar.set)
+        hint = tk.Label(prompt, text="填写提示词或选模板" if compact else "填写角色与目标，或套用模板", foreground="#8692AD",
                         font=(FONT, 10), background=SURFACE, anchor="nw", padx=0, pady=0)
         hint.bind("<Button-1>", lambda _e: prompt.focus_set())
 
         def sync_hint(_event=None):
             value = self.system_prompt.get()
-            count.configure(text=f"{len(value)} 字" if value else "必填")
-            if value or prompt.focus_get() == prompt:
+            count.configure(text=f"{len(value)} 字" if value.strip() else "必填")
+            if value.strip() or prompt.focus_get() == prompt:
                 hint.place_forget()
             else:
                 hint.place(x=5, y=3, relwidth=1, width=-10)
@@ -310,6 +336,8 @@ class RecordingPageMixin:
             if value != prompt.get("1.0", "end-1c"):
                 prompt.delete("1.0", "end")
                 prompt.insert("1.0", value)
+                prompt.mark_set("insert", "1.0")
+                prompt.yview_moveto(0)
                 prompt.edit_reset()
                 prompt.edit_modified(False)
             sync_hint()
@@ -567,6 +595,19 @@ class RecordingPageMixin:
                 window_ms = initial.recording_prediction_window_ms
             if "recording_capture_max_buffer_mib" in overrides:
                 buffer_mib = initial.recording_capture_max_buffer_mib
+            if getattr(initial, "recording_region", None) is not None:
+                left, top, width, height = initial.recording_region
+                rect = (left, top, left + width, top + height)
+                bounds = virtual_screen_bounds(self.root)
+                if (width > 0 and height > 0 and
+                        clamp_desktop_rectangle(rect, bounds, minimum_width=1, minimum_height=1) == rect):
+                    self.desktop_viewport_rect = rect
+                    self._record_region_unavailable = False
+                    notice = "已预填录制区域，请核对目标窗口"
+                else:
+                    self.desktop_viewport_rect = None
+                    self._record_region_unavailable = True
+                    notice = "录制区域无效，请重新取框"
         self.system_prompt.set(prompt)
         self.recording_continuous_capture_fps.set(str(fps))
         self.recording_prediction_window_ms.set(str(window_ms))
@@ -576,6 +617,21 @@ class RecordingPageMixin:
         self.render_record_viewport()
         self.status.set(notice or ("就绪" if initial is not None else "已切换录制目录"))
         return True
+
+    def _apply_prompt_template(self: GuiRecorderDesktopApp, name: str) -> None:
+        """Fill only the active directory's draft. Writing still requires a recording."""
+        self._restore_recording_directory()
+        value = RECORDING_PROMPT_TEMPLATES[name]
+        old = self.record_prompt_text.get("1.0", "end-1c")
+        if old.strip() and old != value and not messagebox.askyesno(
+            "替换系统提示词",
+            f"用「{name}」替换输入框中的文字？\n已有录制文件不会立即更改。",
+            default=messagebox.NO, parent=self.root,
+        ):
+            return
+        self.system_prompt.set(value)
+        self.record_prompt_text.focus_set()
+        self.status.set(f"已套用「{name}」，可继续编辑。新训练时自动附加键鼠短码表。")
 
     def _confirm_recording_prompt(self: GuiRecorderDesktopApp, config) -> bool:
         """Check the on-disk prompt before hiding the UI or launching a writer."""
@@ -673,6 +729,96 @@ class RecordingPageMixin:
             self._record_target_name = report.program
         return True
 
+    def _ask_initial_task(self: GuiRecorderDesktopApp, *, append_to: Path | None = None) -> tuple[str, bool] | None:
+        """Choose the first task and, independently, whether to retain saved history."""
+        result = None
+        saved = load_recording_session(append_to) if append_to else None
+        spans = saved["session"]["recorder"].get("recording_segments", ()) if saved else ()
+        can_link = bool(spans and spans[-1]["end_step"] and
+                        not any(t["status"] == "active" for t in saved["task_segments"]))
+        dialog = tk.Toplevel(self.root, background=SURFACE)
+        dialog.withdraw()
+        dialog.title("初始任务")
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        body = tk.Frame(dialog, bg=SURFACE, padx=22, pady=20)
+        body.pack(fill="both", expand=True)
+        set_panel_heading(body, "这次录制从什么任务开始？", "record").pack(anchor="w")
+        tk.Label(body, text="可先填长目标，录制时按 F7 分段，再到标注页编排任务。",
+                 fg=MUTED, bg=SURFACE, font=(FONT, 10)).pack(anchor="w", pady=(9, 12))
+        name = tk.StringVar(dialog)
+        field = self._record_entry(body, name)
+        field.pack(fill="x")
+        linked = tk.BooleanVar(dialog, value=can_link)
+        if append_to:
+            tk.Label(body, text="续录历史", fg=INK, bg=SURFACE, font=(FONT, 10, "bold")).pack(
+                anchor="w", pady=(16, 6))
+            if can_link:
+                modes = tk.Frame(body, bg=SURFACE)
+                modes.pack(fill="x")
+                modes.columnconfigure((0, 1), weight=1, uniform="history")
+                hint = tk.Label(body, fg=MUTED, bg=SURFACE, font=(FONT, 9))
+                hint.pack(anchor="w", pady=(6, 0))
+
+                def choose_history(keep):
+                    linked.set(keep)
+                    for button, selected in ((join, keep), (reset, not keep)):
+                        button.configure(background=TINT if selected else SURFACE,
+                                         foreground=ACCENT if selected else TEXT,
+                                         highlightbackground=ACCENT if selected else FIELD_EDGE)
+                    hint.configure(text=("保留上次操作，不计入停录时间。" if keep else
+                                         "保留原素材，本次从零开始积累历史。"))
+
+                join = self.record_button(modes, "接续上次历史", lambda: choose_history(True), primary=False)
+                reset = self.record_button(modes, "从新历史开始", lambda: choose_history(False), primary=False)
+                join.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+                reset.grid(row=0, column=1, sticky="ew", padx=(4, 0))
+                choose_history(True)
+            else:
+                tk.Label(body, text="上次没有完整保存的录制段，本次从新历史开始。",
+                         fg=MUTED, bg=SURFACE, font=(FONT, 9)).pack(anchor="w")
+        actions = tk.Frame(body, bg=SURFACE)
+        actions.pack(fill="x", pady=(18, 0))
+
+        def accept(value):
+            nonlocal result
+            result = (value, linked.get())
+            dialog.destroy()
+
+        def submit(_event=None):
+            if name.get().strip():
+                accept(name.get().strip())
+            return "break"
+
+        self.record_button(actions, "取消", dialog.destroy, primary=False).pack(side="left")
+        start = self.record_button(actions, "开始录制", submit, primary=True)
+        start.pack(side="right")
+        unnamed = self.record_button(actions, "以未命名段开始", lambda: accept(""), primary=False)
+        unnamed.pack(side="right", padx=(16, 8))
+
+        def sync_buttons(*_):
+            filled = bool(name.get().strip())
+            start.configure(state="normal" if filled else "disabled")
+            unnamed.configure(state="disabled" if filled else "normal")
+
+        name.trace_add("write", sync_buttons)
+        sync_buttons()
+        field.entry.bind("<Return>", submit)
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        try:
+            dialog.update_idletasks()
+            x = self.root.winfo_rootx() + (self.root.winfo_width() - dialog.winfo_reqwidth()) // 2
+            y = self.root.winfo_rooty() + (self.root.winfo_height() - dialog.winfo_reqheight()) // 2
+            dialog.geometry(f"+{x}+{y}")
+            dialog.deiconify()
+            dialog.grab_set()
+            field.entry.focus_set()
+            self.root.wait_window(dialog)
+        finally:
+            if dialog.winfo_exists():
+                dialog.destroy()
+        return result
+
     def start_recording(self: GuiRecorderDesktopApp) -> None:
         """校验录制参数，隐藏主窗口并启动唯一录制子进程。"""
 
@@ -721,6 +867,12 @@ class RecordingPageMixin:
         try:
             # values 只包含录制页输入框的原始字符串值。
             values = self._record_values()
+            if not values["system_prompt"].strip():
+                self.status.set("请填写系统提示词，或选择一个场景模板")
+                self.record_prompt_text.focus_set()
+                label = self.record_template_label
+                messagebox.showerror("缺少系统提示词", f"请填写系统提示词，或点击「{label}」选择一个场景。")
+                return
 
             # 输出目录用于生成本次录制独立的原子控制文件路径。
             output_dir = Path(values["output_dir"])
@@ -731,16 +883,12 @@ class RecordingPageMixin:
             # config 完成字符串解析、范围校验和路径规范化。
             config = build_launch_config_from_values(values)
             if self._record_region_unavailable:
-                raise ValueError("上次的录制区域已超出当前桌面，请先点击「桌面取框」重新选择。")
+                raise ValueError("录制区域无效或超出当前桌面，请先点击「桌面取框」重新选择。")
             if not self._confirm_recording_prompt(config):
                 return
 
             # viewport 是当前已提交的物理像素录制区域。
             viewport = self._selected_viewport_geometry()
-
-            # argv 是交给录制模块子进程的完整命令行。
-            argv = build_record_session_argv(config, viewport)
-            argv.append("--json")
         except Exception as exc:
             # 所有配置解析错误都在启动任何窗口或子进程之前反馈。
             messagebox.showerror("配置错误", str(exc))
@@ -770,6 +918,19 @@ class RecordingPageMixin:
         # The child inherits our integrity level. Check again on every launch
         # before opening any controller window, file or recording process.
         if not self._confirm_capture_access(viewport):
+            return
+        try:
+            appending = config.output_mode == RECORDER_OUTPUT_MODE_CONTINUE and self._record_session_id is not None
+            choice = self._ask_initial_task(append_to=config.output_dir if appending else None)
+            if choice is None:
+                self.status.set("已取消录制，未修改会话")
+                return
+            initial_task, continue_history = choice
+            argv = build_record_session_argv(config, viewport, initial_task=initial_task,
+                                             continue_history=continue_history)
+            argv.append("--json")
+        except Exception as exc:
+            messagebox.showerror("录制启动失败", str(exc), parent=self.root)
             return
         if getattr(self, "_record_target", None) is not None:
             hwnd, pid = self._record_target
@@ -1315,7 +1476,7 @@ class RecordingPageMixin:
         if overlay is not None and getattr(overlay, "_focus_path", None) is not None:
             if overlay.finishing or overlay.closed:
                 return False
-            if not overlay._has_recorded and command not in ("pause", "resume", "finish"):
+            if not overlay._has_recorded and command not in ("pause", "resume", "finish", "set_intent_presets"):
                 overlay.set_status("请先切回目标窗口开始录制")
                 return False
 

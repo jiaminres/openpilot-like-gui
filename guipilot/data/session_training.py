@@ -29,6 +29,7 @@ from guipilot.capture import (
     load_recording_session,
 )
 from guipilot.capture.preprocess import qwen_smart_resize, rgb_to_yuv420_6ch
+from guipilot.capture.session_recording import validate_task_coverage
 from guipilot.data.recording_segments import is_terminal, recording_spans
 from guipilot.data.recording_session import (
     input_event_sequence_action_token_ids,
@@ -62,6 +63,7 @@ from guipilot.models.gui_tokens import (
 )
 from guipilot.sample_contract import current_sample_contract
 from guipilot.window_policy import validate_prediction_window
+from guipilot.task_hierarchy import task_roles
 from guipilot.model_training_mode import ACTION_ONLY, JOINT, history_images_enabled, normalize_training_mode
 from guipilot.action_protocol import (ActionProtocol,build_action_protocol,compose_system_prompt,
     has_full_mouse_coordinate_protocol,validate_action_protocol_for_schema,validate_coordinate_system_prompt_budget)
@@ -211,10 +213,15 @@ class SessionTrainingTurn:
     executed_history_ids: tuple[int, ...] = ()
     window_coordinate_positions: tuple[int, ...] = ()
     window_chain: int = 0
+    archived_at_stop: bool = False
+    linked_history_index: int | None = None
 
     @property
     def history_key(self) -> tuple[int, int]:
-        return self.session_index, (self.window_chain if self.prediction_window_ms else self.recording_segment_index)
+        if self.prediction_window_ms:
+            return self.session_index, self.window_chain
+        return self.session_index, (self.recording_segment_index if self.linked_history_index is None
+                                    else self.linked_history_index)
 
     @property
     def loss_enabled(self) -> bool:
@@ -644,7 +651,8 @@ class LazySessionTrainingInputPlan(Sequence[SessionTrainingSample]):
         while True:
             restored = retained
             if retained and retained[0].entry_kind != HistoryContextEntryKind.TASK:
-                restored = (self._tasks[retained[0].task_text or sample.turn.task_text],)+retained
+                first_task = retained[0].task_text
+                restored = (self._tasks[sample.turn.task_text if first_task is None else first_task],)+retained
             last_task = next((entry for entry in reversed(restored)
                               if entry.entry_kind == HistoryContextEntryKind.TASK), None)
             if last_task is None or last_task.task_text != sample.turn.task_text:
@@ -2174,6 +2182,8 @@ def _session_training_fingerprints(
             frame_pair = history_cursor.entry.frame_pair
             if frame_pair is not None:
                 for relative_path in frame_pair:
+                    if relative_path is None:
+                        continue
                     image_path = (turn.session_dir / relative_path).resolve(
                         strict=False
                     )
@@ -2238,9 +2248,9 @@ class HistoryContextEntry:
     # ids 是该历史 turn 写入文本上下文的 token 序列。
     ids: tuple[int, ...]
 
-    # (A source, B observed result) closes a causal transition. Pixels encode
-    # ONLY A as YUV6; B is provenance/availability, never part of this token.
-    frame_pair: tuple[str, str] | None = None
+    # Only the source supplies pixels. An explicit stop can close a turn
+    # without a result picture; never invent one from a later run.
+    frame_pair: tuple[str, str | None] | None = None
 
     # frame_index 是历史 observation/action 条目对应的 source_step；纯文本消息为 None。
     frame_index: int | None = None
@@ -2258,6 +2268,12 @@ class HistoryContextEntry:
     visual_memory_positions: tuple[int, ...] = ()
 
 
+def _window_intention_ids(tokenizer, turn) -> tuple[int, ...]:
+    """Ordinary Qwen text, not part of the pair codec or the known action prefix."""
+    text = getattr(turn, "assistant_intent_text", None)
+    return encode_raw_text(tokenizer, f"<intention>{text}</intention>") if text else ()
+
+
 def history_entry_from_completed_turn(
         tokenizer: PreTrainedTokenizerBase,
         turn: SessionTrainingTurn,
@@ -2265,10 +2281,12 @@ def history_entry_from_completed_turn(
         include_visual_memory: bool,
         action_representation: str = GUI_TOKENS_V1,
 ) -> HistoryContextEntry:
-    """Archive an observed result only after its next decision picture exists."""
-    if not turn.result_frame_path:
+    """Archive a closed turn; an explicit stop never borrows the following run's image."""
+    if not turn.result_frame_path and not getattr(turn, "archived_at_stop", False):
         raise ValueError("a completed history transition needs a real result picture")
     if include_visual_memory:
+        # Only the first path supplies pixels. A missing stop picture stays
+        # local to the old run, with no new image or cross-run dependency.
         pair = (turn.current_frame_path, turn.result_frame_path)
         content=history_observation_content_ids(tokenizer,action_representation=action_representation)
         observation = tool_response_message_ids(tokenizer,content)
@@ -2284,9 +2302,10 @@ def history_entry_from_completed_turn(
         pair, index = None, None
         observation = ()
         memory_positions=()
-    if turn.prediction_window_ms and not turn.executed_history_ids:
+    if (turn.prediction_window_ms and not turn.executed_history_ids
+            and getattr(turn, "result_observation_us", None) != getattr(turn, "source_observation_us", -1)):
         raise ValueError("missing executed actions at the next observation boundary")
-    response = (turn.executed_history_ids + message_end_ids(tokenizer)
+    response = (_window_intention_ids(tokenizer, turn) + turn.executed_history_ids + message_end_ids(tokenizer)
                 if turn.prediction_window_ms else
                 assistant_target_ids(tokenizer, turn.assistant_intent_text, turn.action_token_ids,
                                      action_representation=action_representation))
@@ -2716,7 +2735,8 @@ def build_session_training_samples(
     encodings=(tuple(encode_assistant_target(tokenizer,action_token_ids=turn.action_token_ids,
         intention_text=turn.assistant_intent_text) for turn in turns)
         if config.action_representation==NATIVE_TEXT_V1 and config.prediction_window_ms is None else None)
-    targets = (tuple(turn.action_token_ids+(QWEN_IM_END_TOKEN_ID,) for turn in turns)
+    targets = (tuple(_window_intention_ids(tokenizer, turn) + turn.action_token_ids
+                     + (QWEN_IM_END_TOKEN_ID,) for turn in turns)
         if config.prediction_window_ms else
         tuple(encoding.token_ids for encoding in encodings) if encodings is not None else
         tuple(assistant_target_ids(tokenizer, turn.assistant_intent_text, turn.action_token_ids) for turn in turns))
@@ -2741,7 +2761,8 @@ def build_session_training_samples(
         if previous is not None:
             # The result picture is observable now, never in the previous
             # sample's own input. Archive one whole completed decision.
-            if previous.result_observation_us is None or previous.result_observation_us > turn.source_observation_us:
+            closed_us = previous.decision_end_us if previous.archived_at_stop else previous.result_observation_us
+            if closed_us is None or closed_us > turn.source_observation_us:
                 raise ValueError("completed transition result would leak a future picture")
             history = append_history_context_state(
                 history, history_entry_from_completed_turn(
@@ -2770,10 +2791,14 @@ def build_session_training_samples(
                 ordered_data_fingerprint=identity, program_separator_token_ids=program_separator,
                 training_mode=config.training_mode, uncropped_history_state=history,
                 has_uncropped_history_metadata=True,action_representation=config.action_representation,
-                coordinate_target_positions=(turn.window_coordinate_positions if encodings is None
-                                             else encodings[turn_index].coordinate_positions)))
+                coordinate_target_positions=(
+                    tuple(i + len(target) - len(turn.action_token_ids) - 1 for i in turn.window_coordinate_positions)
+                    if config.prediction_window_ms else () if encodings is None
+                    else encodings[turn_index].coordinate_positions)))
         previous = turn
     if not samples:
+        if all(turn.training_mode.source == "context_only" for turn in turns):
+            raise ValueError("所有可用操作组都已静默，没有监督样本。请恢复部分操作组的监督，或接续录制正常操作。")
         raise ValueError("selected sessions contain no effective decision samples")
     return LazySessionTrainingInputPlan(tuple(samples),config)
 
@@ -3421,7 +3446,7 @@ def resolve_system_prompt(session: Mapping[str, Any]) -> str:
 
 
 def resolve_assistant_intent_text(session: Mapping[str, Any], step_index: int) -> str | None:
-    # 单帧意图覆盖是唯一 assistant 意图来源。
+    # 原始帧的意图覆盖；长任务在按段构造训练样本时另行投影。
     override = frame_intent_override_for_step(session, step_index)
 
     # 存在覆盖时，根据 mode 决定显式置空或使用覆盖文本。
@@ -3467,12 +3492,17 @@ def _turns_in_recording_span(
             input_state_set(previous_state, "keys_down") != input_state_set(state, "keys_down")
             or input_state_set(previous_state, "mouse_buttons_down") != input_state_set(state, "mouse_buttons_down"))
         focus = previous_state.get("focus") != state.get("focus")
-        if (not started or edge or focus) and times:
+        wheel = state.get("wheel_delta", {})
+        impulse = bool(wheel.get("dx") or wheel.get("dy"))
+        motion = (event.get("event_type") in ("mouse_move", "mouse_drag")
+                  or state.get("cursor") != previous_state.get("cursor"))
+        if (not started or edge or focus or impulse or motion) and times:
             frame = bisect_left(times, timestamp) - 1
             while frame >= 0 and available_times[frame] >= timestamp:
                 frame -= 1
             if frame >= 0 and timestamp < stop_us:
-                candidate(timestamp, frame, "input_edge" if edge else "focus" if focus else "first_input",
+                candidate(timestamp, frame, "input_edge" if edge else "focus" if focus else
+                          "wheel" if impulse else "pointer_motion" if motion else "first_input",
                           hard=focus)
                 started = True
         previous_state = state
@@ -3486,15 +3516,17 @@ def _turns_in_recording_span(
                   step["input_state"].get("focus"))
         intent = frame_intent_override_for_step(session, step_id)
         changed = previous_policy is not None and policy != previous_policy
-        if intent is not None or changed:
+        # An event-owned frame at a task boundary is not an additional
+        # observation-only action. The event itself starts the new task.
+        is_edge_frame = (step.get("input_observation") or {}).get("strategy") == "event_primary"
+        if (intent is not None or changed) and not is_edge_frame:
             candidate(available_times[index], index, "annotation_boundary", hard=True, annotation=index)
         previous_policy = policy
 
     ordered = sorted(candidates.values(), key=lambda item: item["time"])
     if ordered:
         current = ordered[0]
-        # A sealed stop closes the action even if the optional result
-        # capture failed. Never reuse the action's source as its result.
+        # A sealed stop closes the action without a final picture.
         final_index = len(steps) - 1 if recorded_stop_us is None or is_terminal(steps[-1]) else None
         terminal = dict(time=stop_us, frame=final_index, hard=True)
         for following in [*ordered[1:], terminal]:
@@ -3540,6 +3572,8 @@ def _turns_in_recording_span(
                 errors = (quantized_action_dt_ms(duration) - duration,)
                 effective_start = start_us
             mode = resolve_training_mode(session, annotation_id)
+            if mode.source == "default" and any(event.get("context_only", False) for event in interval):
+                mode = TrainingMode("exclude", "context_only", "静默录制")
             task_segment = segment_for_step(session.get("task_segments", ()), annotation_id)
             if (not bool(initial_state.get("focus", {}).get("focused", True))
                     or any(not bool(event["input_state"].get("focus", {}).get("focused", True))
@@ -3584,9 +3618,7 @@ def load_window_turns(session_dirs: tuple[Path, ...], window_ms: int, *,
                       action_protocol=None, training_mode: str = JOINT
                       ) -> tuple[tuple[SessionTrainingTurn, ...], tuple[SessionBoundary, ...]]:
     """Build one decision per cluster of input edges, never per elapsed tick."""
-    from guipilot.window_samples import (
-        build_window_samples, executed_between_observations,
-    )
+    from guipilot.window_samples import build_window_samples
 
     validate_prediction_window(window_ms)
     policy = json.dumps(current_sample_contract(training_mode, window_ms), sort_keys=True)
@@ -3601,35 +3633,33 @@ def load_window_turns(session_dirs: tuple[Path, ...], window_ms: int, *,
         chain = -1
         prev = None
         for row in rows:
-            if not row.loss_enabled:
+            if not row.keep_in_context:
                 prev = None
                 continue
             if not row.image_path or not row.target_ids or row.target_ids[-1] != QWEN_IM_END_TOKEN_ID:
                 raise ValueError(f"窗口 {row.window_id} 缺少有效画面或动作结束符")
-            if (not prev or row.history_break or prev.recording_segment_index != row.recording_segment_index
-                    or prev.target_end_us != row.target_start_us or prev.task_text != row.task_text):
+            if not prev or row.history_break:
                 chain += 1
+            elif row.continued_history:
+                # The old run ends at its own stop; the new picture is not
+                # a result image of the old action, even with a shared history.
+                turns[-1] = replace(turns[-1], executed_history_ids=prev.executed_history_ids,
+                                    archived_at_stop=True)
             else:
-                try:
-                    executed = executed_between_observations(prev, row)
-                except ValueError as exc:
-                    # A sub-ms burst may not fit between observations. Reset
-                    # history instead of using the entire plan as a fallback.
-                    LOG.warning("无法安全归档已执行区间，重新建立历史 | %s | %s", row.window_id, exc)
-                    chain += 1
-                else:
-                    turns[-1] = replace(turns[-1], target_step=row.source_step,
-                                        result_frame_path=row.image_path, result_observation_us=row.observation_us,
-                                        executed_history_ids=executed)
+                turns[-1] = replace(turns[-1], target_step=row.source_step,
+                                    result_frame_path=row.image_path, result_observation_us=row.observation_us,
+                                    executed_history_ids=prev.executed_history_ids)
             turns.append(SessionTrainingTurn(
                 sequence_index=len(turns), session_index=session_index, session_dir=root,
                 session_id=session_id(session), system_prompt=prompt, source_step=row.source_step,
                 target_step=None, timestamp_ms=row.observation_us//1000,
                 sequence_position_ms=base_ms+(row.observation_us-origin)//1000, dt_ms=row.duration_ms,
-                task_text=row.task_text, task_id=row.task_id, assistant_intent_text=None,
+                task_text=row.task_text, task_id=row.parent_task_id or row.task_id,
+                assistant_intent_text=row.subtask_intent,
                 current_input_state=row.initial_state, target_input_state=row.final_state,
                 action_space=row.action_space, action_token_ids=tuple(row.target_ids[:-1]),
-                training_mode=TrainingMode(mode="include", source="prediction_window"),
+                training_mode=(TrainingMode("exclude", "context_only", "静默录制") if row.context_only
+                               else TrainingMode("include", "prediction_window")),
                 current_frame_path=row.image_path, previous_frame_path=row.image_path,
                 current_image_token_count=current_image_token_count(
                     dict(width=row.image_width, height=row.image_height)),
@@ -3643,8 +3673,12 @@ def load_window_turns(session_dirs: tuple[Path, ...], window_ms: int, *,
             prev = row
         end_ms = base_ms + max(0, (stop-origin)//1000)
         valid = sum(row.loss_enabled for row in rows)
-        LOG.info("事件触发 | session=%s | 合并=%d ms | 总组数=%d | 有效=%d | 跳过=%d",
-                 root, window_ms, len(rows), valid, len(rows)-valid)
+        silent = sum(row.context_only for row in rows)
+        LOG.info("事件触发 | session=%s | 合并=%d ms | 总组数=%d | 监督=%d | 静默=%d | 跳过=%d | 历史起点=%d",
+                 root, window_ms, len(rows), valid, silent, len(rows)-valid-silent, chain + 1)
+        for i, row in enumerate(rows):
+            if row.history_break and row.keep_in_context and row.history_reason not in ("会话开始", "录制段指定重置"):
+                LOG.warning("训练历史重新开始 | 组=%d | 原因=%s", i+1, row.history_reason)
         boundaries.append(SessionBoundary(session_index=session_index, session_dir=root,
             session_id=session_id(session), start_ms=base_ms, end_ms=end_ms,
             step_count=len(rows), transition_count=valid))
@@ -3657,6 +3691,7 @@ def load_turns(
         session_dirs: tuple[Path, ...],
         *, action_protocol: ActionProtocol | Mapping[str, Any] | None = None,
         training_mode: str = ACTION_ONLY,
+        raw_task_labels: bool = False,
 ) -> tuple[tuple[SessionTrainingTurn, ...], tuple[SessionBoundary, ...]]:
     """Derive closed decisions from real events and already available pictures.
 
@@ -3673,6 +3708,7 @@ def load_turns(
         session = load_recording_session(root)
         prompt = compose_system_prompt(resolve_system_prompt(session), protocol=action_protocol)
         steps = tuple(iter_recording_steps(root))
+        validate_task_coverage(session["task_segments"], len(steps))
         events = tuple(iter_recording_input_events(root, recording_session=session))
         times = tuple(recording_observation_timestamp_us(step) for step in steps)
         available_times = tuple(recording_observation_available_timestamp_us(step) for step in steps)
@@ -3682,7 +3718,10 @@ def load_turns(
         local_turns: list[SessionTrainingTurn] = []
         used_events: set[int] = set()
         spans = recording_spans(session, steps, event_times)
+        history_index = 0
         for segment_index, span in enumerate(spans):
+            if span.history_break:
+                history_index = segment_index
             pictures = slice(span.start_step, span.end_step)
             inputs = slice(span.start_event, span.end_event)
             batch = _turns_in_recording_span(
@@ -3692,12 +3731,31 @@ def load_turns(
                 times=times[pictures], available_times=available_times[pictures],
                 event_times=event_times[inputs], recorded_stop_us=span.end_us,
             )
+            if history_index != segment_index and batch:
+                if local_turns and local_turns[-1].history_key == (session_index, history_index):
+                    local_turns[-1] = replace(local_turns[-1], archived_at_stop=True)
+                    batch = [replace(t, linked_history_index=history_index) for t in batch]
+                else:
+                    history_index = segment_index
+            if not batch and span.start_event < span.end_event:
+                history_index = segment_index
             local_turns.extend(batch)
             for turn in batch:
                 used_events.update(turn.raw_input_event_indices)
         omitted = len(events) - len(used_events)
         if omitted:
             LOG.warning("无有效前图或段内结束依据的事件未用于监督 | session=%s | omitted=%d", root, omitted)
+        if not raw_task_labels and any(t.get("is_parent") for t in session["task_segments"]):
+            # The single-decision training path must not treat a child answer as
+            # another user instruction. Raw annotation keeps the source labels.
+            roles = task_roles(session["task_segments"])
+            emitted = set()
+            for i, turn in enumerate(local_turns):
+                role = roles[turn.task_id]
+                if role.parent_id is not None:
+                    intent = role.take_intention(emitted, supervised=turn.loss_enabled)
+                    local_turns[i] = replace(turn, task_id=role.parent_id, task_text=role.instruction,
+                                             assistant_intent_text=intent or turn.assistant_intent_text)
         turns.extend(local_turns)
         last_stop = max((span.end_us or 0 for span in spans), default=0)
         duration_ms = max(0, int((max(times[-1], last_stop) - times[0])/1000)) if times else 0
@@ -4032,7 +4090,8 @@ def compress_stream_history_for_context_budget(
     while True:
         restored = retained
         if retained and retained[0].entry_kind != HistoryContextEntryKind.TASK:
-            restored = (task_history_entry(tokenizer, retained[0].task_text or current_task_text),) + retained
+            first_task = retained[0].task_text
+            restored = (task_history_entry(tokenizer, current_task_text if first_task is None else first_task),) + retained
         last_task = next((entry for entry in reversed(restored)
                           if entry.entry_kind == HistoryContextEntryKind.TASK), None)
         if last_task is None or last_task.task_text != current_task_text:

@@ -9,12 +9,11 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .desktop_controller import GuiRecorderDesktopApp
 
-from .constants import TRAINING_MODE_EXCLUDE, TRAINING_MODE_INCLUDE
 from .desktop_widgets import AutoHideScrollbar, RoundedDropdown
 from guipilot.config_defaults import resolve_gui_path
 from .review_steps import review_step_is_read_only
 from .aurora import set_panel_heading
-from .theme import ACCENT, ACCENT_HOVER, BORDER, CANVAS, INK, MUTED, SUBTLE, SURFACE, TEXT
+from .theme import ACCENT, ACCENT_HOVER, BORDER, CANVAS, FONT, INK, MUTED, SUBTLE, SURFACE, TEXT
 
 _DEEP = "#07695F"
 _MINT = "#E6F7F2"
@@ -39,7 +38,8 @@ class ReviewPageMixin:
     def _refresh_review_edit_controls(self) -> None:
         """Keep read-only state visible independently of transient status text."""
         state = getattr(self, "review_state", None)
-        pending = bool(getattr(self, "review_load_pending_dir", None))
+        panel = getattr(self, "window_review", None)
+        pending = bool(getattr(self, "review_load_pending_dir", None) or (panel and panel.busy))
         reason = ""
         if state is None:
             reason = "尚未载入素材 · 标注操作暂不可用"
@@ -52,13 +52,30 @@ class ReviewPageMixin:
                 reason = "观察画面只读 · 本图没有待执行动作"
             else:
                 reason = "结果画面只读 · 仅供观察，不构成待执行动作"
-        else:
+        elif not getattr(panel, "timeline", None):
             selected = getattr(self, "_gallery_selected_steps", None)
             if callable(selected) and any(review_step_is_read_only(state, index) for index in selected()):
                 reason = "所选范围包含只读画面 · 请先取消该画面的选择"
+        ranges = getattr(self, "review_range_widgets", ())
+        selection = getattr(self, "gallery_selection", ())
+        timeline = getattr(panel, "timeline", None)
+        range_ready = bool(timeline and state and not state.read_only and selection and not pending
+                           and panel.doc and not panel.doc.read_only and panel._same_source())
         for widget in getattr(self, "review_edit_widgets", ()):
             target = getattr(widget, "entry", widget)
-            target.configure(state="disabled" if reason else "normal")
+            enabled = range_ready if widget in ranges else not reason
+            target.configure(state="normal" if enabled else "disabled")
+        if hasattr(self, "review_range_hint"):
+            hint = "拖选下方缩略图，按截图时间设置"
+            if selection and timeline:
+                from .window_review import window_clock
+                spans = timeline.selected_spans(selection)
+                if len(spans) == 1:
+                    start, end = spans[0]
+                    hint = f"{window_clock(start)}  至  {window_clock(end)}"
+                else:
+                    hint = f"已选 {len(selection)} 张 · {len(spans)} 个时间范围"
+            self.review_range_hint.configure(text=hint)
         banner = getattr(self, "review_read_only_banner", None)
         if banner is not None:
             banner.configure(text=reason or "可编辑标注 · 修改将保存到当前素材",
@@ -72,13 +89,7 @@ class ReviewPageMixin:
         # ------------------------------- 校验页面与时间轴 -------------------------------
 
         # 快捷键只服务已经载入时间轴的标注页。
-        panel = getattr(self, "window_review", None)
-        if self.current_page != "review":
-            return False
-        if panel is not None and panel.active:
-            if not panel.can_navigate:
-                return False
-        elif self.review_state is None or not self.review_state.steps:
+        if self.current_page != "review" or self.review_state is None or not self.review_state.steps:
             return False
 
         # ------------------------------- 读取当前焦点控件 -------------------------------
@@ -128,10 +139,7 @@ class ReviewPageMixin:
             return None
 
         # 导航成功后返回 break，停止 Tk 继续传播同一按键。
-        if getattr(getattr(self, "window_review", None), "active", False):
-            self.window_review.move(-1)
-        else:
-            self.previous_frame()
+        self.previous_frame()
         return "break"
 
     def on_review_next_frame_key(
@@ -152,10 +160,7 @@ class ReviewPageMixin:
             return None
 
         # 导航成功后停止事件继续传播。
-        if getattr(getattr(self, "window_review", None), "active", False):
-            self.window_review.move(1)
-        else:
-            self.next_frame()
+        self.next_frame()
         return "break"
 
     def on_review_previous_input_down_key(
@@ -171,10 +176,7 @@ class ReviewPageMixin:
             return None
 
         # 执行预计算输入边缘导航。
-        if getattr(getattr(self, "window_review", None), "active", False):
-            self.window_review.move(-1, changed_only=True)
-        else:
-            self.previous_input_down_frame()
+        self.previous_input_down_frame()
         return "break"
 
     def on_review_next_input_down_key(
@@ -190,10 +192,7 @@ class ReviewPageMixin:
             return None
 
         # 执行预计算输入边缘导航。
-        if getattr(getattr(self, "window_review", None), "active", False):
-            self.window_review.move(1, changed_only=True)
-        else:
-            self.next_input_down_frame()
+        self.next_input_down_frame()
         return "break"
 
     def _build_review_tab(self: GuiRecorderDesktopApp) -> None:
@@ -204,7 +203,7 @@ class ReviewPageMixin:
         # root 是标注页的全尺寸背景容器。
         from .window_review_page import WindowReviewPanel
         self.window_review = WindowReviewPanel(self)
-        root = ttk.Frame(self.window_review.legacy, style="App.TFrame", padding=(20, 14))
+        root = ttk.Frame(self.review_tab, style="App.TFrame", padding=(18, 12))
 
         # root 填满导航栏下方全部可用空间。
         root.pack(fill="both", expand=True)
@@ -223,7 +222,7 @@ class ReviewPageMixin:
 
         # ------------------------------- 左侧配置栏外壳 -------------------------------
 
-        # 左侧滚动栏保存 session、任务、训练有效性和意图批量操作。
+        # 左栏只编辑任务段和截图时间范围。
         left_shell, left = self._rounded_container(
             # 左栏与播放器工作区并列放入 root。
             root,
@@ -356,7 +355,7 @@ class ReviewPageMixin:
         # ------------------------------- 标注配置标题 -------------------------------
 
         # config_title 标识左栏当前职责。
-        config_title = set_panel_heading(left_inner, "原始素材标注", "review", size=12)
+        config_title = set_panel_heading(left_inner, "素材与训练样本", "review", size=12)
 
         # 标题左对齐，并与第一个目录字段保留间距。
         config_title.pack(anchor="w", pady=(0, 10))
@@ -418,6 +417,7 @@ class ReviewPageMixin:
         )
 
         rebuild_gallery_button.pack(side="left", fill="x", expand=True, padx=(6, 0))
+        self.window_review.build_navigation(left_inner)
 
         # ------------------------------- 训练坐标空间 -------------------------------
 
@@ -513,7 +513,9 @@ class ReviewPageMixin:
         delete_task_button.pack(fill="x", pady=(6, 0), ipady=1)
 
         # 当前任务标签说明可编辑文本字段。
-        self._record_label(task_box, "当前任务")
+        self.review_task_heading = tk.StringVar(task_box, value="任务指令")
+        tk.Label(task_box, textvariable=self.review_task_heading, bg=SURFACE,
+                 fg=TEXT, font=(FONT, 10)).pack(anchor="w", pady=(6, 4))
 
         # current_task_text 与当前选中 Step 所属任务段双向同步。
         task_text_entry = self._record_entry(task_box, self.current_task_text)
@@ -543,109 +545,18 @@ class ReviewPageMixin:
         # 与任务工具组保持统一间距。
         training_box.pack(fill="x", pady=(8, 6))
 
-        # training_title 标识该组操作的是训练有效性。
-        training_title = set_panel_heading(training_box, "选中范围 · 训练有效性", "settings", size=10)
-
-        # 标题左对齐，并为首个命令保留间距。
-        training_title.pack(anchor="w", pady=(0, 4))
+        set_panel_heading(training_box, "选中范围 · 监督", "settings", size=10).pack(anchor="w", pady=(0, 4))
         range_row = tk.Frame(training_box, background=SURFACE)
         range_row.pack(fill="x", pady=(4, 0))
-
-        # exclude_range_button 把当前画廊选择映射为废弃区间。
-        exclude_range_button = self.record_button(
-            # 按钮位于训练有效性工具组。
-            range_row,
-            # 文本明确操作范围来自画廊选择。
-            "设为废弃",
-            # 回调写入 exclude 训练区间。
-            self.apply_gallery_training_exclude,
-            # 范围覆盖属于次级标注操作。
-            primary=False,
-        )
-
+        exclude_range_button = self.record_button(range_row, "设为静默", self.apply_gallery_training_exclude, primary=False)
+        include_range_button = self.record_button(range_row, "参与监督", self.apply_gallery_training_include, primary=False)
         _review_action(exclude_range_button, warning=True)
-        exclude_range_button.pack(side="left", fill="x", expand=True, padx=(0, 6))
-
-        # include_range_button 把当前画廊选择显式设为参与训练。
-        include_range_button = self.record_button(
-            # 与废弃按钮共享工具组。
-            range_row,
-            # 文本说明会覆盖已有废弃范围。
-            "设为使用",
-            # 回调写入 include 训练区间。
-            self.apply_gallery_training_include,
-            # 使用与废弃相同的次级样式。
-            primary=False,
-        )
-
         _review_action(include_range_button, soft=True)
+        exclude_range_button.pack(side="left", fill="x", expand=True, padx=(0, 6))
         include_range_button.pack(side="left", fill="x", expand=True)
-
-        # clear_training_range_button 删除当前选择范围内的显式覆盖。
-        clear_training_range_button = self.record_button(
-            # 按钮仍位于同一训练工具组。
-            training_box,
-            # 文本说明恢复上层默认或区间继承。
-            "清除范围覆盖",
-            # 回调删除相交的显式训练区间。
-            self.clear_gallery_training_validity,
-            # 清除是次级命令。
-            primary=False,
-        )
-
-        # 清除按钮位于工具组底部。
-        clear_training_range_button.pack(fill="x", pady=(6, 0), ipady=1)
-
-        # ------------------------------- 批量意图标注工具 -------------------------------
-
-        # intent_box 聚合画廊选择的意图输入和批量命令。
-        tk.Frame(left_inner, background=BORDER, height=1).pack(fill="x", pady=(8, 12))
-        intent_box = tk.Frame(left_inner, background=SURFACE)
-
-        # 意图组横向铺满，不增加额外底部滚动空间。
-        intent_box.pack(fill="x")
-
-        # gallery_intent_title 标识输入框服务画廊选择。
-        gallery_intent_title = set_panel_heading(intent_box, "选中范围 · 批量意图", "gallery", size=10)
-
-        # 标题左对齐。
-        gallery_intent_title.pack(anchor="w", pady=(0, 4))
-
-        # gallery_intent_text 保存即将应用到选中关键帧的文本。
-        gallery_intent_entry = self._record_entry(intent_box, self.gallery_intent_text)
-        gallery_intent_entry.pack(
-            fill="x", pady=(6, 8)
-        )
-
-        # apply_gallery_intent_button 把输入文本写入全部选中关键帧。
-        apply_gallery_intent_button = self.record_button(
-            # 按钮位于意图输入框下方。
-            intent_box,
-            # 文本明确批量作用对象。
-            "应用到选中缩略图",
-            # apply_gallery_intent 负责离散 Step 映射和元数据写入。
-            self.apply_gallery_intent,
-            # 应用是该组主命令。
-            primary=True,
-        )
-
-        # 主命令横向铺满。
-        apply_gallery_intent_button.pack(fill="x", ipady=1)
-
-        # clear_gallery_intent_button 删除选中关键帧上的显式意图。
-        clear_gallery_intent_button = self.record_button(
-            # 按钮与应用命令共享意图组。
-            intent_box,
-            # 文本明确清除范围。
-            "清除选中意图",
-            # clear_gallery_intent 只清除显式 Step 覆盖。
-            self.clear_gallery_intent,
-            # 清除是次级命令。
-            primary=False,
-        )
-
-        # 清除按钮位于应用按钮下方。
-        clear_gallery_intent_button.pack(fill="x", pady=(6, 0), ipady=1)
+        self.review_range_hint = tk.Label(training_box, bg=SURFACE, fg=MUTED, anchor="w", justify="left",
+                                          font=(FONT, -12), text="拖选下方缩略图，按截图时间设置")
+        self.review_range_hint.pack(fill="x", pady=(8, 0))
 
         # ------------------------------- 递归绑定左栏滚轮 -------------------------------
 
@@ -845,6 +756,7 @@ class ReviewPageMixin:
 
         # 进度条横向铺满播放器。
         self.progress_canvas.pack(side="bottom", fill="x", pady=(5, 0))
+        self.window_review.build_player(player_panel)
         self.player_canvas.pack(fill="both", expand=True)
 
         # 宽度变化时根据新像素范围重绘全部轨道。
@@ -997,7 +909,7 @@ class ReviewPageMixin:
 
         # ------------------------------- 右侧检查器纵向滚动 -------------------------------
 
-        # 右侧检查器在窄高窗口中仍包含键盘、鼠标、训练和意图四组控件，提供固定纵向滚动条。
+        # 右栏只读，显示选中操作组、键鼠和实际监督状态。
         right_scrollbar = AutoHideScrollbar(
             # 滚动条与 Canvas 共享检查器父容器。
             right,
@@ -1086,7 +998,7 @@ class ReviewPageMixin:
         # ------------------------------- 当前帧输入检查 -------------------------------
 
         # inspector_title 标识右侧面板展示当前选中 Step。
-        inspector_title = set_panel_heading(right, "动作检查", "keyboard", size=11)
+        inspector_title = set_panel_heading(right, "动作回放", "keyboard", size=11)
 
         # 标题左对齐。
         inspector_title.pack(fill="x")
@@ -1154,6 +1066,7 @@ class ReviewPageMixin:
         # 标签横向铺满检查器。
         self.mouse_label.configure(background="#ECF9F7", padx=9, pady=5)
         self.mouse_label.pack(fill="x")
+        self.window_review.build_inspector(right)
 
         # 指针进入标签时显示完整越界说明。
         self.mouse_label.bind("<Enter>", self.show_mouse_warning_tooltip)
@@ -1174,7 +1087,7 @@ class ReviewPageMixin:
             # 标题放在鼠标摘要下方。
             right,
             # 文本保持简短。
-            text="操作",
+            text="原始操作 · 逐帧释义",
             # 背景与检查器一致。
             background=SURFACE,
             # 深色粗体建立小节层级。
@@ -1239,247 +1152,6 @@ class ReviewPageMixin:
 
         # 操作预览由录制状态派生，禁止用户在未持久化的 Text 控件内直接修改。
         self.action_text.configure(state="disabled")
-
-        # ------------------------------- 单帧训练有效性覆盖 -------------------------------
-
-        # frame_training_title 标识下方命令只影响当前 Step。
-        frame_training_title = tk.Label(
-            # 标题位于操作预览下方。
-            right,
-            # 文本区分左栏的批量范围操作。
-            text="当前帧训练",
-            # 背景与检查器一致。
-            background=SURFACE,
-            # 深色粗体建立小节层级。
-            foreground=INK,
-            # 字体与“操作”标题一致。
-            font=("Microsoft YaHei UI", 9, "bold"),
-        )
-
-        # 标题左对齐。
-        frame_training_title.pack(anchor="w", pady=(10, 5))
-
-        # training_shell 提供单帧训练状态和命令的浅红工具卡。
-        training_shell, training_frame = self._rounded_container(
-            # 卡片位于检查器内容中。
-            right,
-            # 固定高度容纳状态标签和三列按钮。
-            height=104,
-            # 浅红背景提示该组会改变训练样本有效性。
-            fill=SURFACE,
-            # 圆角外部仍使用白色。
-            bg=SURFACE,
-            # 10 像素圆角。
-            radius=10,
-            # 红灰边框加强语义分组。
-            border=BORDER,
-            # 为内部控件预留空间。
-            pad=10,
-        )
-
-        # 训练卡片横向铺满检查器。
-        training_shell.pack(fill="x")
-
-        # effective_training_label 显示当前 Step 最终解析后的训练模式。
-        self.effective_training_label = tk.Label(
-            # 标签只在选中真实决策时显示训练状态。
-            training_frame,
-            text="未选择画面",
-            background=SUBTLE,
-            # 深色文字保证可读性。
-            foreground=INK,
-            # 9pt 字号适配单行状态。
-            font=("Microsoft YaHei UI", 9),
-            # 状态文本居中。
-            anchor="center",
-            # 增加垂直点击区与视觉高度。
-            pady=6,
-        )
-
-        # 状态标签横向铺满卡片。
-        self.effective_training_label.pack(fill="x", pady=(4, 7))
-
-        # training_commands 并排承载三种当前帧覆盖命令。
-        training_commands = tk.Frame(training_frame, background=SURFACE)
-
-        # 命令行横向铺满卡片。
-        training_commands.pack(fill="x")
-        training_commands.columnconfigure((0, 1, 2), weight=1, uniform="actions")
-
-        # force_include_button 显式让当前帧参与训练。
-        force_include_button = self.record_button(
-            # 按钮位于三列命令行左侧。
-            training_commands,
-            # 文本说明会覆盖继承结果。
-            "强制使用",
-            # 回调写入 include Step 覆盖。
-            lambda: self.set_current_frame_training_override(TRAINING_MODE_INCLUDE),
-            # 三个命令保持同级次要样式。
-            primary=False,
-        )
-
-        # 左列均分可用宽度。
-        _review_action(force_include_button, soft=True)
-        force_include_button.grid(row=0, column=0, sticky="ew", padx=0)
-
-        # force_exclude_button 显式废弃当前帧。
-        force_exclude_button = self.record_button(
-            # 按钮位于命令行中间。
-            training_commands,
-            # 文本说明目标模式。
-            "强制废弃",
-            # 回调写入 exclude Step 覆盖。
-            lambda: self.set_current_frame_training_override(TRAINING_MODE_EXCLUDE),
-            # 保持同级样式。
-            primary=False,
-        )
-
-        # 中列均分宽度并与右列留出间隔。
-        _review_action(force_exclude_button, warning=True)
-        force_exclude_button.grid(row=0, column=1, sticky="ew", padx=4)
-
-        # inherit_training_button 删除当前帧显式覆盖。
-        inherit_training_button = self.record_button(
-            # 按钮位于命令行右侧。
-            training_commands,
-            # 文本说明恢复任务/范围默认。
-            "恢复继承",
-            # 回调清除当前 Step override。
-            self.clear_current_frame_training_override,
-            # 保持同级样式。
-            primary=False,
-        )
-
-        # 右列均分剩余宽度。
-        inherit_training_button.grid(row=0, column=2, sticky="ew", padx=0)
-
-        # ------------------------------- 单帧意图覆盖 -------------------------------
-
-        # frame_intent_title 标识下方命令只影响当前 Step 的意图。
-        frame_intent_title = tk.Label(
-            # 标题位于训练卡片下方。
-            right,
-            # 文本保持简短。
-            text="当前帧意图",
-            # 背景与检查器一致。
-            background=SURFACE,
-            # 深色粗体建立小节层级。
-            foreground=INK,
-            # 字体与其他小节标题一致。
-            font=("Microsoft YaHei UI", 9, "bold"),
-        )
-
-        # 标题左对齐。
-        frame_intent_title.pack(anchor="w", pady=(10, 5))
-
-        # intent_shell 提供当前帧意图状态和三种覆盖命令。
-        intent_shell, intent_frame = self._rounded_container(
-            # 卡片位于检查器内容中。
-            right,
-            # 固定高度与训练卡片一致。
-            height=104,
-            # 内部使用白色。
-            fill=SURFACE,
-            # 圆角外部同样为白色。
-            bg=SURFACE,
-            # 10 像素圆角。
-            radius=10,
-            # 浅灰边框分隔意图工具。
-            border=BORDER,
-            # 预留内部边距。
-            pad=10,
-        )
-
-        # 意图卡片横向铺满检查器。
-        intent_shell.pack(fill="x")
-
-        # effective_intent_label 显示继承或覆盖后的最终意图。
-        self.effective_intent_label = tk.Label(
-            # 标签位于意图卡片顶部。
-            intent_frame,
-            # 数据载入前显示未标注。
-            text="未标注：-",
-            # 浅绿色底区分于训练有效性状态。
-            background=SUBTLE,
-            # 深色文字保证可读性。
-            foreground=INK,
-            # 9pt 字号适配单行摘要。
-            font=("Microsoft YaHei UI", 9),
-            # 状态文本居中。
-            anchor="center",
-            # 增加垂直留白。
-            pady=6,
-        )
-
-        # 状态标签横向铺满卡片。
-        self.effective_intent_label.pack(fill="x", pady=(4, 7))
-
-        # intent_commands 并排承载文字覆盖、显式置空和恢复继承。
-        intent_commands = tk.Frame(intent_frame, background=SURFACE)
-
-        # 命令行横向铺满卡片。
-        intent_commands.pack(fill="x")
-        intent_commands.columnconfigure((0, 1, 2), weight=1, uniform="actions")
-
-        # text_override_button 打开单帧意图编辑对话框。
-        text_override_button = self.record_button(
-            # 按钮位于命令行左侧。
-            intent_commands,
-            # 文本说明会写入显式文字。
-            "文字覆盖",
-            # 回调读取对话框并保存 Step override。
-            self.save_frame_intent_override,
-            # 三个命令保持同级样式。
-            primary=False,
-        )
-
-        # 左列均分宽度。
-        _review_action(text_override_button, soft=True)
-        text_override_button.grid(row=0, column=0, sticky="ew", padx=0)
-
-        # empty_intent_button 写入显式空意图，区别于没有标注。
-        empty_intent_button = self.record_button(
-            # 按钮位于命令行中间。
-            intent_commands,
-            # 文本明确语义是显式置空。
-            "显式置空",
-            # 回调写入空字符串 override。
-            self.set_frame_intent_empty,
-            # 保持同级样式。
-            primary=False,
-        )
-
-        # 中列均分宽度。
-        empty_intent_button.grid(row=0, column=1, sticky="ew", padx=4)
-
-        # inherit_intent_button 删除当前帧显式意图。
-        inherit_intent_button = self.record_button(
-            # 按钮位于命令行右侧。
-            intent_commands,
-            # 文本说明恢复任务或上游意图。
-            "恢复继承",
-            # 回调清除 Step override。
-            self.clear_frame_intent_override,
-            # 保持同级样式。
-            primary=False,
-        )
-
-        # 右列均分剩余宽度。
-        inherit_intent_button.grid(row=0, column=2, sticky="ew", padx=0)
-
-        # 长意图及高 DPI 下的状态摘要可换行，右栏整体滚动，避免遮住下方命令。
-        def fit_summary(label, commands, shell):
-            def resize_summary(_event):
-                available = max(64, label.winfo_width() - 14)
-                if label.winfo_pixels(label.cget("wraplength")) != available:
-                    label.configure(wraplength=available)
-                desired = max(104, label.winfo_reqheight() + commands.winfo_reqheight() + 34)
-                if shell.winfo_pixels(shell.cget("height")) != desired:
-                    shell.configure(height=desired)
-            label.bind("<Configure>", resize_summary, add="+")
-
-        fit_summary(self.effective_training_label, training_commands, training_shell)
-        fit_summary(self.effective_intent_label, intent_commands, intent_shell)
 
         # ------------------------------- 递归绑定检查器滚轮 -------------------------------
 
@@ -1565,10 +1237,8 @@ class ReviewPageMixin:
         bind_panel_wheel(left_inner, on_left_mousewheel)
         bind_panel_wheel(right_inner, on_right_mousewheel)
         self.review_edit_widgets.extend((insert_task_button, delete_task_button, save_task_button,
-            task_text_entry, exclude_range_button, include_range_button, clear_training_range_button,
-            gallery_intent_entry, apply_gallery_intent_button, clear_gallery_intent_button,
-            force_include_button, force_exclude_button, inherit_training_button,
-            text_override_button, empty_intent_button, inherit_intent_button))
+                                         task_text_entry, exclude_range_button, include_range_button))
+        self.review_range_widgets = (exclude_range_button, include_range_button)
         self._refresh_review_edit_controls()
 
     def choose_session_dir(self: GuiRecorderDesktopApp) -> None:

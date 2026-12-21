@@ -1,5 +1,4 @@
-"""Production recording -> ordered samples, with a fresh history for every run."""
-import json
+"""Production recording -> ordered samples, with explicit segment history flags."""
 
 import numpy as np
 import pytest
@@ -14,9 +13,12 @@ from tests.test_record_session import (
 )
 
 
-def _record(path, key, press):
+def _record(path, key, press, *, link=False, task=None):
+    args = _args(path, overwrite=False)
+    args.continue_history = link
+    args.initial_task = task
     return run_test_recording_session(
-        _args(path, overwrite=False),
+        args,
         frame_source=FakeFrameSource(width=16, height=8),
         input_poller=SequenceInputPoller([
             GuiInputSnapshot(0., 0, 0),
@@ -26,35 +28,110 @@ def _record(path, key, press):
     )
 
 
-def _legacy(path):
-    meta = load_recording_session(path)
-    del meta["session"]["recorder"]["recording_segments"]
-    (path / "session.json").write_text(json.dumps(meta), encoding="utf-8")
+@pytest.mark.parametrize("value", [None, "false", 0, False])
+def test_first_recording_requires_explicit_history_break(tmp_path, value):
+    from guipilot.capture import validate_session_payload
+    _record(tmp_path, "KEY_A", .5)
+    session = load_recording_session(tmp_path)
+    first = session["session"]["recorder"]["recording_segments"][0]
+    if value is None:
+        del first["history_break"]
+    else:
+        first["history_break"] = value
+    with pytest.raises(ValueError, match="recording_segments"):
+        validate_session_payload(session)
 
 
-@pytest.mark.parametrize("legacy", [False, True])
-def test_append_after_five_seconds_does_not_change_previous_action(tmp_path, legacy):
+def test_explicit_links_carry_history_only_and_review_marks_true_starts(tmp_path, monkeypatch):
+    from guipilot.data.session_training import load_window_turns
+    from guipilot.recorder.review_steps import load_desktop_review_state
+    from guipilot.recorder.window_review import load_window_review
+    from guipilot.window_actions import WINDOW_END_ID, decode_window_actions
+    from tests.test_window_training_integration import _build
+
+    root = tmp_path / "history"
+    _record(root, "KEY_A", .5, task="打怪")
+    original = load_window_review(root, 500).rows[0]
+    _record(root, "KEY_B", 5., link=True, task="整理背包")
+    _record(root, "KEY_C", .5, link=False, task="重新开始")
+    _record(root, "KEY_D", .5, link=True, task="")
+    session = load_recording_session(root)
+    spans = session["session"]["recorder"]["recording_segments"]
+    assert [s["history_break"] for s in spans] == [True, False, True, False]
+    assert all("history_break" not in t for t in session["task_segments"])
+    assert "window_annotations" not in session
+    raw = load_desktop_review_state(root)
+    assert raw.history_markers == ((0, True), (2, False), (4, True), (6, False))
+    review = load_window_review(root, 500)
+    assert review.history_starts == (0, 2) and review.history_links == (1, 3)
+    a, b, c, d = review.rows
+    assert (a.target_ids, a.duration_ms, a.target_end_us) == (original.target_ids, original.duration_ms, original.target_end_us)
+    assert [w.task_text for w in (a, b, c, d)] == ["打怪", "整理背包", "重新开始", ""]
+    assert not b.queued_events and not b.initial_state["keys_down"]
+    assert b.image_path != a.image_path and b.image_timestamp_us > a.target_end_us
+    executed = decode_window_actions(a.executed_history_ids + (WINDOW_END_ID,), initial_state=a.source_state)
+    assert sum(g.duration_ms for g in executed) == (a.target_end_us - a.observation_us) // 1000
+    assert [e.value for g in executed for e in g.events] == ["A", "A"]
+    turns, _ = load_window_turns((root,), 500)
+    assert turns[0].result_frame_path is None and turns[0].target_step is None
+    assert turns[0].archived_at_stop and not turns[1].archived_at_stop
+    assert [s.history_key for s in turns] == [(0, 0), (0, 0), (0, 1), (0, 1)]
+    plan = _build(root, 500, monkeypatch)
+    assert [s.history_frame_count for s in plan] == [0, 1, 0, 1]
+    assert [s.continuous_segment_id for s in plan] == [0, 0, 1, 1]
+    history = history_context_entries(plan[1].history_state)
+    assert [e.task_text for e in history] == ["打怪", "打怪", "整理背包"]
+    assert history[1].frame_pair == (a.image_path, None)
+    assert not any(e.task_text == "打怪" for e in history_context_entries(plan[3].history_state))
+    old_turns, _ = load_turns((root,))
+    assert [turn.history_key[1] for turn in old_turns] == [0, 0, 0, 0, 2, 2, 2, 2]
+    legacy_plan = build_session_training_cycler(
+        [root], tokenizer=Tokenizer(), config=SessionTrainingBuildConfig(
+            training_mode="joint", max_history_prefix_tokens=4096)).samples
+    assert [s.history_frame_count for s in legacy_plan] == [0, 1, 2, 3, 0, 1, 2, 3]
+
+
+def test_silent_run_can_feed_later_supervision_without_carrying_held_keys(tmp_path, monkeypatch):
+    from tests.test_recording_window_observations import _record as simulate
+    from tests.test_window_training_integration import _build
+    from guipilot.recorder.window_review import load_window_review
+    from guipilot.window_actions import decode_window_actions, WINDOW_END_ID
+
+    simulate(tmp_path, stamps=[5, 25, 50, 170, 222, 395, 595, 725],
+             controls=[("wheel_open", 20, 20), ("set_context_only", 40, True),
+                       ("wheel_close", 120, 120), ("finish", 720)],
+             events=[GuiInputSnapshot(.6, 0, 0, keys_down=("KEY_A",), capture_reason="key_press")])
+    with pytest.raises(ValueError, match="静默"):
+        _build(tmp_path, 500, monkeypatch)
+    _record(tmp_path, "KEY_B", 3., link=True, task="继续操作")
+    doc = load_window_review(tmp_path, 500)
+    silent, normal = doc.rows
+    assert silent.context_only and normal.loss_enabled and normal.continued_history
+    assert not normal.queued_events and not normal.source_state["keys_down"]
+    assert silent.final_state["keys_down"] == ["KEY_A"]
+    groups = decode_window_actions(silent.executed_history_ids + (WINDOW_END_ID,), initial_state=silent.source_state)
+    assert sum(g.duration_ms for g in groups) == 120
+    assert [e.value for g in groups for e in g.events] == ["A"]
+    sample, = _build(tmp_path, 500, monkeypatch)
+    assert sample.turn.window_id == normal.window_id and sample.history_frame_count == 1
+    assert not sample.turn.current_input_state["keys_down"]
+
+
+def test_append_after_five_seconds_does_not_change_previous_action(tmp_path):
     path = tmp_path / "two"
     _record(path, "KEY_A", .100)
-    if legacy:
-        _legacy(path)
     before, _ = load_turns((path,))
     _record(path, "KEY_B", 5.)
     after, bounds = load_turns((path,))
     assert len(after) == 4 and after[:2] == before
     assert bounds[0].omitted_event_count == 0
-    assert after[1].dt_ms == (40 if legacy else 30)
-    assert after[1].decision_end_us == (240_000 if legacy else 230_000)
-    assert after[1].result_observation_us == 240_000
-    assert [item.target_step for item in after] == [2, 3, 6, 7]
+    assert after[1].dt_ms == 30
+    assert after[1].decision_end_us == 230_000
+    assert after[1].result_observation_us is None
+    assert [item.target_step for item in after] == [1, None, 3, None]
     assert [item.recording_segment_index for item in after] == [0, 0, 1, 1]
     assert after[2].previous_frame_path == after[2].current_frame_path
     assert after[2].raw_input_event_indices == (2,)
-    if legacy:
-        # An all-legacy folder also works without a sealed segment anywhere.
-        _legacy(path)
-        old_both, _ = load_turns((path,))
-        assert old_both[:2] == before and old_both[-1].dt_ms == 40
 
 
 @pytest.mark.parametrize("mode", ["joint", "action_only"])

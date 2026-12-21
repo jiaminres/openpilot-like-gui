@@ -14,7 +14,7 @@ from pathlib import Path, PurePosixPath
 import tempfile
 from typing import Any
 
-DECISION_REVIEW_RECIPE = "canonical_decision_review_v2"
+DECISION_REVIEW_RECIPE = "canonical_decision_review_v4"
 
 
 def _integer(value: Any, name: str, *, minimum: int = 0) -> int:
@@ -66,6 +66,7 @@ class DecisionReviewDecision:
     action_token_ids: tuple[int, ...]
     action_segments: tuple[DecisionReviewActionSegment, ...]
     human_action_text: str
+    context_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,8 +101,9 @@ def decision_review_source_versions(session_dir: str | Path) -> dict[str, list[i
 def decision_review_cache_key(session_dir: str | Path) -> str:
     root = Path(session_dir).resolve()
     package = Path(__file__).parent
-    producers = (Path(__file__), package/"data/session_training.py", package/"data/recording_session.py",
-                 package/"data/recording_segments.py", package/"models/gui_tokens.py", package/"executor/keymap.py")
+    producers = (Path(__file__), package/"capture/session_recording.py",
+                 package/"data/session_training.py", package/"data/recording_session.py",
+                 package/"recording_segments.py", package/"models/gui_tokens.py", package/"executor/keymap.py")
     payload = dict(recipe=DECISION_REVIEW_RECIPE, root=str(root), sources=decision_review_source_versions(root),
         producers={str(path.relative_to(package)): [path.stat().st_size, path.stat().st_mtime_ns]
                    for path in producers})
@@ -143,7 +145,8 @@ def _load_decision_review(path: str | Path) -> DecisionReviewProjection:
         if decision.result_step is not None:
             _integer(decision.result_step, "result_step", minimum=decision.source_step + 1)
             _relative(decision.result_image)
-        if type(decision.included) is not bool or not segments:
+        if (type(decision.included) is not bool or type(decision.context_only) is not bool
+                or decision.included and decision.context_only or not segments):
             raise ValueError("review decision needs inclusion state and full action segments")
         if (not isinstance(decision.task_text,str) or not isinstance(decision.task_id,str)
                 or decision.intention_text is not None and not isinstance(decision.intention_text,str)):
@@ -243,7 +246,7 @@ def build_decision_review(session_dir: str | Path, *, turns=None, steps=None, se
     else:
         steps = tuple(steps)
     if turns is None:
-        turns,_ = load_turns((root,))
+        turns,_ = load_turns((root,), raw_task_labels=True)
     positions = {int(step["step_index"]): index for index,step in enumerate(steps)}
     if len(positions)!=len(steps):
         raise ValueError("recording steps must have unique indices")
@@ -265,7 +268,8 @@ def build_decision_review(session_dir: str | Path, *, turns=None, steps=None, se
             _relative(turn.result_frame_path) if result is not None else None,
             turn.task_id,turn.task_text,turn.assistant_intent_text,turn.loss_enabled,
             turn.decision_start_us,turn.decision_end_us,turn.dt_ms,sum(part.dt_ms for part in segments),
-            tuple(turn.action_token_ids),segments,"\n".join(part.human_summary for part in segments)))
+            tuple(turn.action_token_ids),segments,"\n".join(part.human_summary for part in segments),
+            context_only=turn.training_mode.source == "context_only"))
     screenshots = {item.source_step: DecisionReviewScreenshot(item.source_step,"decision_source",index,
         item.task_text,item.intention_text) for index,item in enumerate(decisions)}
     for item in decisions:
@@ -280,6 +284,12 @@ def build_decision_review(session_dir: str | Path, *, turns=None, steps=None, se
         policy = ("" if task is None else task.get("task_id",""),resolve_task_text(session,key),
                   resolve_training_mode(session,key).mode,step["input_state"].get("focus"))
         intent = frame_intent_override_for_step(session,key)
+        # An appended run owns a fresh initial task. Its warm-up screenshot
+        # alone is not an extra decision between the old stop and the first action.
+        observation = step.get("input_observation") or {}
+        initial = observation.get("frame_role") == "initial" or observation.get("strategy") == "initial_snapshot"
+        changed = previous is not None and (policy[1:] != previous[1:] or (
+            policy[0] != previous[0] and not initial))
         # Include every real terminal, even for an idle segment. Task/intent
         # changes at a stop must not turn that picture into an editable action.
         if is_terminal(step):
@@ -287,11 +297,15 @@ def build_decision_review(session_dir: str | Path, *, turns=None, steps=None, se
                 raise ValueError("a terminal snapshot cannot be the start of a new action")
             screenshots[index] = DecisionReviewScreenshot(index,"final_result",None,policy[1],
                 resolve_assistant_intent_text(session,key))
-        elif (intent is not None or previous is not None and policy!=previous
+        elif (intent is not None or changed
                 or step_is_segment_boundary(session.get("pause_segments",()),key)):
             if index not in screenshots or screenshots[index].role!="decision_source":
                 screenshots[index] = DecisionReviewScreenshot(index,"semantic_boundary",None,policy[1],
                     resolve_assistant_intent_text(session,key))
+        if initial or observation.get("strategy") == "event_primary":
+            # Starting a recording is an observation even if a closer
+            # edge picture wins. A training window may still use it.
+            screenshots.setdefault(index, DecisionReviewScreenshot(index, "observation", None, policy[1], None))
         previous = policy
     if steps:
         last = len(steps)-1

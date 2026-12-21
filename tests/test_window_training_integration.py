@@ -30,6 +30,210 @@ def _build(root, ms, monkeypatch):
     )
 
 
+def _task_material(root):
+    import numpy as np
+    from guipilot.capture import GuiInputSnapshot, RecordingSessionWriter
+    from guipilot.recorder.window_review import load_window_review
+
+    with RecordingSessionWriter(root, system_prompt="游戏助手", capture_width=16,
+                                capture_height=8, overwrite=True) as writer:
+        for n, label in enumerate(("选择未满级的阿修罗，跟随主线，直到疲劳耗尽", "进入副本刷图",
+                                   "完成城镇任务，与 NPC 交谈", "换角色继续升级", "", "结束前整理")):
+            now = 3000 * n
+            if n:
+                writer.switch_task(label)
+            else:
+                writer.start_task(label)
+            writer.write_step(np.zeros((8, 16, 3), dtype=np.uint8), timestamp_ms=now,
+                              input_snapshot=GuiInputSnapshot(now/1000, 0, 0))
+            if n == 5:
+                continue
+            for delay, keys in ((400, ("KEY_A",)), (1200, ()), (2100, ("KEY_B",)), (2200, ())):
+                t = now + delay
+                writer.write_input_event(timestamp_ms=t, timestamp_us=t*1000, event_type="fixture_input",
+                                         input_snapshot=GuiInputSnapshot(t/1000, n + 1, 2, keys_down=keys))
+        writer.finish_task(status="achieved")
+    return load_window_review(root, 500)
+
+
+@pytest.mark.parametrize("ms", [500, 750, 1000])
+def test_user_goal_once_and_child_intention_only_at_first_supervised_response(tmp_path, monkeypatch, ms):
+    from guipilot.recorder.window_review import load_window_review, save_task_plan
+    doc = _task_material(tmp_path)
+    segments = doc.session["task_segments"]
+    saved = save_task_plan(doc, {segments[i]["task_id"]: (segments[i]["user_instruction"], True)
+                                 for i in (0, 3)})
+    assert saved.rows == doc.rows and all(not r.subtask_intent for r in doc.rows)
+    reloaded = load_window_review(tmp_path, ms)
+    plan = _build(tmp_path, ms, monkeypatch)
+    assert len(plan) == len(reloaded.rows)
+    tokenizer = DeterministicTextTokenizer()
+    seen = set()
+    child_count = 0
+    for i, sample in enumerate(plan):
+        row = reloaded.row(i)
+        segment = next(j for j, seg in enumerate(segments) if seg["task_id"] == row.task_id)
+        goal = segments[0 if segment < 3 else 3]
+        assert sample.turn.task_id == row.parent_task_id == goal["task_id"]
+        assert sample.turn.task_text == row.task_text == goal["user_instruction"]
+        intent = segments[segment]["user_instruction"] if segment in (1, 2) and segment not in seen else None
+        assert row.subtask_intent == sample.turn.assistant_intent_text == intent
+        assert sample.current_suffix_ids == (
+            training.tool_response_message_ids(tokenizer, training.current_observation_content_ids(
+                sample.turn.current_image_token_count))
+            + training.message_start_ids(tokenizer, "assistant") + row.prefix_ids)
+        tag = tuple(tokenizer.encode(f"<intention>{intent}</intention>")) if intent else ()
+        assert sample.target_ids == tag + row.target_ids
+        assert sample.turn.action_token_ids == row.target_ids[:-1]
+        assert sample.coordinate_target_positions == tuple(
+            len(tag)+p for p, value in enumerate(row.coordinate_mask) if value)
+        labels = training.session_training_target_labels(sample, supervision_scope=MOUSE_COORDINATES_ONLY)
+        assert all(label == -100 for label in labels[:len(tag)])
+        history = training.history_context_entries(sample.history_state)
+        assert [entry.task_text for entry in history if entry.entry_kind.value == "task"] == [
+            segments[j]["user_instruction"] for j in (0, 3) if j <= segment]
+        if intent:
+            child_count += 1
+            assert not any(tag == entry.ids[k:k+len(tag)] for entry in history for k in range(len(entry.ids)))
+            after = training.history_context_entries(plan[i+1].history_state)
+            assert any(tag == after[-1].ids[k:k+len(tag)] for k in range(len(after[-1].ids)))
+            assert row.response_text == f"<intention>{intent}</intention>" + row.target_text
+        seen.add(segment)
+    assert child_count == 2 and seen == set(range(5))
+
+
+def test_parent_editor_reprojects_after_silencing_and_never_mutates_raw_data(tmp_path):
+    from guipilot.recorder.window_review import save_task_plan, save_supervision_ranges
+    original = _task_material(tmp_path)
+    inputs = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.suffix in (".jsonl", ".png")}
+    a, b, c, d, e, _ = original.session["task_segments"]
+    edited = save_task_plan(original, {a["task_id"]: ("长指令", True), b["task_id"]: ("刷图", False)})
+    i = next(i for i, row in enumerate(edited.rows) if row.task_id == b["task_id"])
+    assert edited.row(i).subtask_intent == "刷图"
+    # Every group in this child uses the same exposure; muting it must
+    # affect all of them, never just one width-specific group.
+    t = edited.row(i).image_timestamp_us
+    quiet = save_supervision_ranges(edited, [(t, t+1)], "exclude")
+    assert all(row.context_only and not row.subtask_intent for row in quiet.effective
+               if row.task_id == b["task_id"])
+    assert [quiet.row(i).subtask_intent for i in range(len(quiet.rows)) if quiet.row(i).subtask_intent] == [
+        c["user_instruction"], d["user_instruction"]]
+    assert all(quiet.row(i).task_text == "长指令" for i in range(len(quiet.rows)))
+    with pytest.raises(RuntimeError, match="变化"):
+        save_task_plan(original, {a["task_id"]: ("旧快照", True)})
+    with pytest.raises(ValueError, match="长任务"):
+        save_task_plan(quiet, {e["task_id"]: (" ", True)})
+    with pytest.raises(ValueError, match="标签"):
+        save_task_plan(quiet, {c["task_id"]: ("</intention>", False)})
+    flat = save_task_plan(quiet, {a["task_id"]: ("长指令", False)})
+    assert flat.row(i).task_text == "刷图" and flat.row(i+1).task_text == "刷图"
+    assert all(p.read_bytes() == data for p, data in inputs.items())
+
+
+def test_capture_range_reprojects_child_intention_in_real_training_plan(tmp_path, monkeypatch):
+    import numpy as np
+    from guipilot.capture import GuiInputSnapshot, RecordingSessionWriter
+    from guipilot.recorder.window_review import load_window_review, save_task_plan, save_supervision_ranges
+
+    with RecordingSessionWriter(tmp_path, system_prompt="测试", initial_task="持续跟随主线",
+                                capture_width=16, capture_height=8) as writer:
+        for ms in range(0, 5200, 100):
+            if ms == 1000:
+                writer.switch_task("进入副本")
+            writer.write_step(np.full((8, 16, 3), ms//100, dtype=np.uint8), timestamp_ms=ms,
+                              input_snapshot=GuiInputSnapshot(ms/1000, 0, 0))
+        for t, keys in [(500, ("KEY_A",)), (600, ()), (1400, ("KEY_B",)), (1470, ()),
+                        (2010, ("KEY_C",)), (2100, ()), (2250, ("KEY_D",)), (2280, ()),
+                        (2630, ("KEY_E",)), (2700, ()), (3950, ("KEY_F",)), (4050, ())]:
+            writer.write_input_event(timestamp_ms=t, event_type="fixture",
+                                     input_snapshot=GuiInputSnapshot(t/1000, 0, 0, keys_down=keys))
+        writer.finish_active_task()
+
+    doc = load_window_review(tmp_path, 500)
+    first, child = doc.session["task_segments"]
+    doc = save_task_plan(doc, {first["task_id"]: (first["user_instruction"], True)})
+    doc = save_supervision_ranges(doc, [(1_000_000, 1_600_000)], "exclude")
+    starts = []
+    for ms in (500, 750, 1000):
+        review = load_window_review(tmp_path, ms)
+        rows = [r for r in review.effective if r.task_id == child["task_id"]]
+        assert rows[0].context_only and not rows[0].history_break and not rows[0].subtask_intent
+        assert rows[1].loss_enabled and rows[1].subtask_intent == "进入副本"
+        assert rows[1].response_text.startswith("<intention>进入副本</intention>")
+        assert all(not r.subtask_intent for r in rows[2:])
+        starts.append(rows[1].image_timestamp_us)
+        plan = _build(tmp_path, ms, monkeypatch)
+        assert [s.turn.window_id for s in plan] == [r.window_id for r in review.effective if r.loss_enabled]
+        assert [s.turn.assistant_intent_text for s in plan if s.turn.assistant_intent_text] == ["进入副本"]
+        assert all(s.turn.task_text == "持续跟随主线" for s in plan)
+        assert plan[1].history_frame_count == 2
+    assert len(set(starts)) == 3
+    resumed = save_supervision_ranges(doc, [(1_000_000, 1_600_000)], "include")
+    assert resumed.row(1).subtask_intent == "进入副本" and not resumed.row(2).subtask_intent
+
+
+def test_task_plan_dialog_and_training_batch_roundtrip(tmp_path, monkeypatch):
+    import tkinter as tk
+    from guipilot.recorder.desktop_widgets import DesktopUiMixin
+    from guipilot.recorder.prompt_templates import DNF_TASK_PRESETS
+    from guipilot.recorder.task_plan_dialog import TaskPlanDialog
+    from guipilot.recorder.window_review import save_task_plan
+    from guipilot.data.recording_session import iter_recording_session_action_records
+
+    doc = _task_material(tmp_path)
+    segments = doc.session["task_segments"]
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("Tk display unavailable")
+    root.withdraw()
+    app = DesktopUiMixin()
+    app.root = root
+    result = []
+    try:
+        dialog = TaskPlanDialog(app, doc, 0, lambda d, e, i: result.append((e, i)))
+        root.update()
+        assert len(dialog.tree.get_children()) == 6
+        assert dialog.tree.item("5", "values")[-1] == "无有效操作"
+        dialog.toggle_parent()
+        assert "用户" in dialog.tree.item("0", "values")[1]
+        assert "意图" in dialog.tree.item("1", "values")[1]
+        dialog.tree.selection_set("1")
+        root.update()
+        dialog.preset(0)
+        dialog.tree.selection_set("2")
+        root.update()
+        dialog.preset(2)
+        dialog.apply()
+        edits, index = result[0]
+        assert set(edits) == {seg["task_id"] for seg in segments[:3]}
+        saved = save_task_plan(doc, edits)
+        assert saved.row(index).subtask_intent == DNF_TASK_PRESETS[2]
+        assert saved.row(index).response_text.startswith(f"<intention>{DNF_TASK_PRESETS[2]}</intention>")
+    finally:
+        root.destroy()
+    plan = _build(tmp_path, 500, monkeypatch)
+    cycler = training.SessionTrainingBatchCycler.from_samples(
+        plan, max_history_prefix_tokens=32768, micro_batch_size=len(plan),
+        action_protocol=plan.config.action_protocol, training_mode=JOINT)
+    batch = cycler.batch_for_step()
+    assert batch.labels.shape[0] == len(plan)
+    assert plan[index].turn.assistant_intent_text == DNF_TASK_PRESETS[2]
+    for i, sample in enumerate(plan):
+        assert (batch.labels[i, :batch.context_lengths[i]] == -100).all()
+        assert tuple(batch.labels[i][batch.labels[i] != -100].tolist()) == sample.target_ids
+    turns, _ = training.load_turns((tmp_path,))
+    raw, _ = training.load_turns((tmp_path,), raw_task_labels=True)
+    assert {t.task_text for t in turns} == {segments[0]["user_instruction"]}
+    assert [t.assistant_intent_text for t in turns if t.assistant_intent_text][:2] == [
+        DNF_TASK_PRESETS[0], DNF_TASK_PRESETS[2]]
+    assert DNF_TASK_PRESETS[2] in {t.task_text for t in raw}
+    records = list(iter_recording_session_action_records(tmp_path))
+    assert {rec.metadata["user_instruction"] for rec in records} == {segments[0]["user_instruction"]}
+    assert [rec.metadata["assistant_intent"]["text"] for rec in records if rec.metadata["assistant_intent"]][:2] == [
+        DNF_TASK_PRESETS[0], DNF_TASK_PRESETS[2]]
+
+
 def test_window_training_protocol_contract_is_explicit():
     contract = current_sample_contract(JOINT, 500)
     assert validate_sample_contract(contract) == contract
@@ -125,7 +329,7 @@ def test_window_samples_align_review_history_masks_and_token_clock(
         assert WINDOW_END_ID not in row.prefix_ids
         assert 113165 not in sample.current_suffix_ids
         assert sample.turn.decision_start_us - row.observation_us == row.actual_lead_us
-        assert row.actual_lead_us == 320000 or row.warmup
+        assert row.actual_lead_us in (0, 320000) or row.warmup
         assert sample.turn.decision_end_us == row.target_end_us
         assert sample.turn.dt_ms == row.duration_ms
         assert decode_window_actions(
@@ -165,7 +369,7 @@ def test_window_samples_align_review_history_masks_and_token_clock(
         assert batch.labels[i, split+len(sample.target_ids)-1] == WINDOW_END_ID
 
 
-def test_excluded_window_breaks_context_and_timing_changes_identity(
+def test_excluded_window_preserves_earlier_context_and_timing_changes_identity(
     tmp_path, monkeypatch
 ):
     root = _write_session(tmp_path / "source", steps=35)
@@ -176,8 +380,8 @@ def test_excluded_window_breaks_context_and_timing_changes_identity(
     after = _build(root, 500, monkeypatch)
     assert after[1].turn.window_id == before[2].turn.window_id
     assert (
-        after[1].history_frame_count == 0
-        and after[1].continuous_segment_id != after[0].continuous_segment_id
+        after[1].history_frame_count == before[2].history_frame_count == 2
+        and after[1].continuous_segment_id == after[0].continuous_segment_id
     )
     other = _build(root, 750, monkeypatch)
     assert (
@@ -185,6 +389,91 @@ def test_excluded_window_breaks_context_and_timing_changes_identity(
         != after[0].ordered_data_fingerprint
         != other[0].ordered_data_fingerprint
     )
+
+
+@pytest.mark.parametrize("ms", [500, 750, 1000])
+def test_silent_actions_and_pixels_are_context_only_in_training_and_review(tmp_path, monkeypatch, ms):
+    import numpy as np
+    from guipilot.capture import GuiInputSnapshot, RecordingSessionWriter
+    from guipilot.recorder.recording_quality import training_pictures
+    from guipilot.recorder.window_review import load_window_review, save_supervision_ranges
+
+    # Deliberately use three different observed images. B is fully executed
+    # before C's observation, so it must occur in history, not in the queue.
+    root = tmp_path / "quiet"
+    with RecordingSessionWriter(root, system_prompt="测试", initial_task="整理背包",
+                                capture_width=16, capture_height=8) as writer:
+        for timestamp in (0, 450, 1175, 1450, 2175, 2450, 2900):
+            writer.write_step(np.full((8, 16, 3), timestamp % 250, dtype=np.uint8),
+                              timestamp_ms=timestamp, input_snapshot=GuiInputSnapshot(timestamp / 1000, 0, 0))
+        for t, keys in [(500, ("KEY_A",)), (580, ()), (1500, ("KEY_B",)),
+                        (1580, ()), (2500, ("KEY_C",)), (2580, ())]:
+            writer.write_input_event(timestamp_ms=t, event_type="fixture", context_only=1500 <= t < 2500,
+                                     input_snapshot=GuiInputSnapshot(t/1000, 0, 0, keys_down=keys))
+        writer.finish_active_task()
+
+    review = load_window_review(root, ms)
+    a, b, c = review.rows
+    assert b.context_only and b.skip_reason == "" and not c.history_break
+    assert not any(e.get("context_only") for e in c.queued_events)
+    report = training_pictures(review.rows, ms)
+    assert (report.used, report.context_only, report.skipped) == (2, 1, 0)
+    assert "静默 1 组" in report.summary()
+    summary = training.inspect_session_training_sequence([root], prediction_window_ms=ms)
+    assert (summary.turn_count, summary.included_turn_count, summary.excluded_turn_count) == (3, 2, 1)
+    plan = _build(root, ms, monkeypatch)
+    assert [s.turn.window_id for s in plan] == [a.window_id, c.window_id]
+    assert plan[0].continuous_segment_id == plan[1].continuous_segment_id
+    assert plan[1].history_frame_count == 2
+    history = training.history_context_entries(plan[1].history_state)
+    assert [entry.frame_pair for entry in history if entry.frame_pair] == [
+        (a.image_path, b.image_path), (b.image_path, c.image_path)]
+    archived = executed_between_observations(b, c)
+    assert archived in [tuple(entry.ids[-len(archived)-2:-2]) for entry in history]
+    assert ("key_down", "B") in [(e.kind, e.value) for g in decode_window_actions(
+        archived + (WINDOW_END_ID,), initial_state=b.source_state) for e in g.events]
+    cycler = training.SessionTrainingBatchCycler.from_samples(
+        plan, max_history_prefix_tokens=32768, micro_batch_size=2,
+        action_protocol=plan.config.action_protocol, training_mode=JOINT)
+    batch = cycler.batch_for_step()
+    assert int(batch.history_memory_mask.sum()) == 2
+    assert int((batch.labels != -100).sum()) == len(a.target_ids) + len(c.target_ids)
+    assert (batch.labels[1, :batch.context_lengths[1]] == -100).all()
+    span = [(b.image_timestamp_us, b.image_timestamp_us+1)]
+    edited = save_supervision_ranges(review, span, "include")
+    assert not edited.row(1).context_only and edited.row(1).loss_enabled and not edited.row(2).history_break
+    assert len(_build(root, ms, monkeypatch)) == 3
+    excluded = save_supervision_ranges(edited, span, "exclude")
+    assert excluded.row(1).keep_in_context and excluded.row(1).context_only and not excluded.row(2).history_break
+    quiet_again = _build(root, ms, monkeypatch)
+    assert len(quiet_again) == 2 and quiet_again[1].history_frame_count == 2
+    assert training.history_context_token_ids(quiet_again[1].history_state) == training.history_context_token_ids(plan[1].history_state)
+    restored = save_supervision_ranges(excluded, span, "exclude")
+    assert restored is excluded
+    assert restored.row(1).context_only and _build(root, ms, monkeypatch)[1].history_frame_count == 2
+
+
+def test_switch_task_during_dense_inputs_keeps_both_tasks_but_separates_targets(tmp_path, monkeypatch):
+    from tests.test_recorder_wheel_clock import _session
+    from guipilot.recorder.window_review import load_window_review
+
+    _session(tmp_path, [("wheel_open", 300, 0), ("task_switch", 1200, 0), ("wheel_close", 5300, 0)])
+    review = load_window_review(tmp_path, 500)
+    a, b = review.rows
+    assert a.task_id != b.task_id and b.task_text == "整理背包"
+    assert (a.target_start_us, a.target_end_us, b.target_start_us) == (100000, 400000, 400000)
+    assert b.observation_us == 395000 and b.actual_lead_us == 5000
+    assert not b.history_break and a.keep_in_context and b.loss_enabled
+    assert [e.value for e in a.target_changes] == ["A", "A"]
+    assert [e.value for e in b.target_changes] == ["B"]
+    plan = _build(tmp_path, 500, monkeypatch)
+    assert len(plan) == 2 and plan[1].history_frame_count == 1
+    entries = training.history_context_entries(plan[1].history_state)
+    assert [e.task_text for e in entries] == ["", "", "整理背包"]
+    assert [e.entry_kind.value for e in entries] == ["task", "turn", "task"]
+    assert plan[0].continuous_segment_id == plan[1].continuous_segment_id
+    assert a.target_ids == plan[0].target_ids and b.target_ids == plan[1].target_ids
+    assert "整理背包" not in [e.task_text for e in training.history_context_entries(plan[0].history_state)]
 
 
 @pytest.mark.parametrize("held_ms", [3000, 5000])

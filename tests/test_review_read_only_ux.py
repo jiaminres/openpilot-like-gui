@@ -57,7 +57,7 @@ def test_writable_reload_reenables_edits_and_bulk_result_selection_disables_them
     assert "所选范围" in app.review_read_only_banner.options["text"]
 
 
-def test_all_sixteen_annotation_mutators_are_registered_not_session_load_or_navigation():
+def test_only_task_and_two_range_mutators_are_registered_not_session_load_or_navigation():
     tree = ast.parse(inspect.getsource(ReviewPageMixin))
     calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute) and node.func.attr == "extend"
@@ -65,10 +65,7 @@ def test_all_sixteen_annotation_mutators_are_registered_not_session_load_or_navi
     assert len(calls) == 1
     names = {node.id for node in calls[0].args[0].elts}
     assert names == {"insert_task_button", "delete_task_button", "save_task_button", "task_text_entry",
-        "exclude_range_button", "include_range_button", "clear_training_range_button", "gallery_intent_entry",
-        "apply_gallery_intent_button", "clear_gallery_intent_button", "force_include_button",
-        "force_exclude_button", "inherit_training_button", "text_override_button", "empty_intent_button",
-        "inherit_intent_button"}
+        "exclude_range_button", "include_range_button"}
 
 
 def test_read_only_progress_does_not_create_task_boundary_hitareas_but_still_seeks():

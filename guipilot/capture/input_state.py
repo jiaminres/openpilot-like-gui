@@ -909,10 +909,8 @@ class WindowsRawInputStatePoller:
         # Motion is recorded independently of screenshots, including hover and
         # camera movement without a pressed button.
         capture_cursor: tuple[int, int] | None = None
-        drag_candidate = (
-            bool(dx or dy) and not button_events
-        )
-        if button_events or wheel_raw_delta_x or wheel_raw_delta_y or drag_candidate:
+        motion = bool(dx or dy) and not button_events
+        if button_events or wheel_raw_delta_x or wheel_raw_delta_y or motion:
             try:
                 # 每个 Raw Input 包只查询一次坐标，同包内全部事件共享同一物理时刻。
                 capture_cursor = message_cursor if message_cursor is not None else self.cursor_backend.cursor_pos()
@@ -964,12 +962,11 @@ class WindowsRawInputStatePoller:
                         )
                     )
 
-            # ------------------------------- 保存按住移动事件 -------------------------------
-            # 拖拽过程中至少保留一个按钮仍按下的移动状态，训练端才能区分 drag 与单纯 release 端点。
+            # Each raw movement is a recording edge, including free motion.
             if (
                 not input_excluded
                 and not self.suppressed_mouse_buttons
-                and drag_candidate
+                and motion
                 and capture_cursor is not None
             ):
                 self._append_pending_state_event(

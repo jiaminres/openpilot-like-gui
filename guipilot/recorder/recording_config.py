@@ -101,6 +101,8 @@ def build_record_session_argv(
     capture_region: Mapping[str, int],
     *,
     python_executable: str = sys.executable,
+    initial_task: str | None = None,
+    continue_history: bool = False,
 ) -> list[str]:
     """构造统一客户端启动生产录制模块的命令。"""
 
@@ -179,6 +181,12 @@ def build_record_session_argv(
     ]
 
     # ------------------------------- 可选录制参数 -------------------------------
+
+    # 空串也是明确选择。用等号传参，避免以短横线开头的任务被当成选项。
+    if initial_task is not None:
+        argv.append("--initial-task=" + initial_task.strip())
+    if continue_history and config.output_mode == RECORDER_OUTPUT_MODE_CONTINUE:
+        argv.append("--continue-history")
 
     # GUI 启动时传入父进程 PID；独立 CLI 录制保持 None，不执行前台进程过滤。
     if config.controller_process_id is not None:

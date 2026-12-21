@@ -16,15 +16,18 @@ def _polar(diameter, degrees, radius):
 def test_dead_zone_outer_limit_and_clockwise_sectors(diameter):
     center = diameter // 2
     dead = round(diameter * .223)
-    assert wheel.pick(center, center, diameter, 7) is None
-    assert wheel.pick(center, center - dead, diameter, 7) is None
-    assert wheel.pick(center, center - dead - 1, diameter, 7) == 0
-    assert wheel.pick(0, 0, diameter, 7) == -1
+    assert wheel.pick(center, center, diameter, 6) is None
+    assert wheel.pick(center, center - dead, diameter, 6) is None
+    assert wheel.pick(center, center - dead - 1, diameter, 6) == 0
+    assert wheel.pick(0, 0, diameter, 6) == -1
+    for i in range(6):
+        angle = i * 60
+        for offset in (-29, 0, 29):
+            assert wheel.pick(*_polar(diameter, angle + offset, .35 * diameter), diameter, 6) == i
+        assert wheel.pick(*_polar(diameter, angle, .50 * diameter), diameter, 6) == -1
     for i in range(7):
-        angle = i * 360 / 7
-        for offset in (-23, 0, 23):
-            assert wheel.pick(*_polar(diameter, angle + offset, .35 * diameter), diameter, 7) == i
-        assert wheel.pick(*_polar(diameter, angle, .50 * diameter), diameter, 7) == -1
+        for offset in (-24, 0, 24):
+            assert wheel.pick(*_polar(diameter, i * 360/7 + offset, .35 * diameter), diameter, 7) == i
 
 
 def test_placement_stays_in_viewport_when_it_fits_and_on_monitor_otherwise():
@@ -81,8 +84,7 @@ def test_only_artwork_is_cached_and_labels_match_actual_hit_zones(monkeypatch):
     monkeypatch.setattr(wheel.ImageTk, "PhotoImage", lambda image, master: (image, master))
     actions = [wheel.RadialAction(name, "preset", name, active=i == 1)
                for i, name in enumerate(("跑图", "接任务", "整理背包", "拾取"))]
-    actions += [wheel.RadialAction("自定义", "custom"), wheel.RadialAction("未命名", "unlabeled"),
-                wheel.RadialAction("结束", "end", enabled=False)]
+    actions += [wheel.RadialAction("手写任务", "custom"), wheel.RadialAction("未命名段", "unlabeled")]
     first, second = _Canvas(), _Canvas()
     before = wheel.draw_wheel(first, actions, 0, 384)
     assert before is first.photo and before[1] is first
@@ -91,13 +93,20 @@ def test_only_artwork_is_cached_and_labels_match_actual_hit_zones(monkeypatch):
     assert before[0].getpixel((192, 192))[3] == 255
     for index, action in enumerate(actions):
         x, y = next((x, y) for x, y, text in first.labels if text == action.label)
-        assert wheel.pick(x, y, 384, 7) == index
+        assert wheel.pick(x, y, 384, len(actions)) == index
     actions[0] = wheel.RadialAction("回城", "preset", "返回城镇")
     after = wheel.draw_wheel(second, actions, 0, 384)
     assert after[0] is before[0] and after[1] is second
     texts = {text for _, _, text in second.labels}
     assert {"回城", "返回城镇"} <= texts and "跑图" not in texts
     assert wheel.draw_wheel(second, actions, 1, 384)[0] is not after[0]
-    assert "当前任务" in [text for _, _, text in second.labels]
+    assert "已选 · 再按取消" in [text for _, _, text in second.labels]
+    wheel.draw_wheel(second, actions, 5, 384)
+    assert "切换任务段" in [text for _, _, text in second.labels]
+    assert any(text.replace("\n", "") == "新开一段，稍后补名" for _, _, text in second.labels)
+    actions.append(wheel.RadialAction("恢复监督", "context_only", active=True))
     wheel.draw_wheel(second, actions, 6, 384)
-    assert "暂无任务" in [text for _, _, text in second.labels]
+    labels = {text: (x, y) for x, y, text in second.labels}
+    assert "静默中" in labels and "再次确认恢复监督" in labels
+    assert wheel.pick(*labels["恢复监督"], 384, 7) == 6
+    assert wheel.pick(*labels["未命名段"], 384, 7) == 5

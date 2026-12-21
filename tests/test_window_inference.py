@@ -68,6 +68,41 @@ def case(monkeypatch):
     return sample, Script(target.token_ids), prompt
 
 
+@pytest.mark.parametrize("body, ok", [
+    ("<intention>进图</intention>", True),
+    ("<intention>进图", False), ("<intention></intention>", False),
+    ("<intention>进图<|im_end|></intention>", False),
+    ("<intention>进图<intention>再来</intention>", False),
+    ("<intention>进图</intention><intention>继续</intention>", False),
+    ("进图", False),
+])
+def test_intention_is_optional_and_must_close_before_the_first_new_pair(case, body, ok):
+    from guipilot.inference.window_action import compare_window_prediction
+    sample, _, _ = case
+    class Bpe(Tokenizer):
+        def decode(self, ids, **kwargs):
+            return "".join(chr(i-1000) if 1000 < i < 100000 else "!" for i in ids)
+    pieces = tuple(ord(ch) + 1000 for ch in body)
+    tokens = pieces + sample.target_ids
+    def predict(request):
+        logits = torch.zeros(WINDOW_END_ID + 1)
+        logits[tokens[len(request.prefix_token_ids)]] = 1.
+        return logits
+    result = generate_window_unconstrained(predict, Bpe(), window_ms=750, initial_state=sample.turn.current_input_state,
+                                           assistant_prefix_ids=sample.turn.assistant_prefix_ids)
+    assert result["strict_parse_ok"] is ok
+    if ok:
+        assert result["intention_text"] == "进图"
+        assert result["action_token_ids"] == list(sample.turn.action_token_ids)
+        assert result["assembled_token_ids"] == [*sample.turn.assistant_prefix_ids, *tokens]
+        sample.turn.assistant_intent_text = "进图"
+        sample.target_ids = tokens
+        comparison = compare_window_prediction(sample, result)
+        assert comparison["token_exact_match"] and comparison["control_exact_match"] and comparison["intention_exact_match"]
+    else:
+        assert not result["action_token_ids"] and not result["parsed_action_steps"]
+
+
 def test_initial_held_state_is_used_and_only_context_reaches_free_generation(case):
     sample, model, prompt = case
     result = inspect_cli.inspect_session_sample(model, sample, Tokenizer(), device="cpu",

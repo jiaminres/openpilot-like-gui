@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Mapping, cast
 
 from guipilot.capture import load_recording_session
-from guipilot.capture.session_recording import TASK_PRESET_COUNT, normalize_task_presets
+from guipilot.capture.session_recording import normalize_task_presets, validate_task_coverage
 
 from .constants import DEFAULT_RECORDER_ANNOTATION_HOTKEY
 from .recording_config import normalize_recorder_annotation_hotkey
@@ -52,7 +52,7 @@ class LiveRecordingSnapshot:
     # frame_paths 与 Step 下标一一对应，路径已经解析为会话目录下的绝对路径。
     frame_paths: tuple[Path, ...]
 
-    # task_segments 保留 session.json 中的真实区间，不自动填充未标注空洞。
+    # 只显示已提交的真实任务段，等待首帧事务发布时不推测任务名。
     task_segments: tuple[LiveTaskSegment, ...]
 
     # 保留客户端字段名；值为录制页任务槽，不是标注页的逐帧意图列表。
@@ -249,7 +249,12 @@ class LiveRecordingSessionReader:
 
         # ------------------------------- 构造不可变 UI 快照 -------------------------------
 
-        task_segments = parse_live_task_segments(self._session_payload)
+        tasks = self._session_payload["task_segments"]
+        if self._step_timestamps_ms and (not tasks or (
+                tasks[-1]["end_step"] is not None and tasks[-1]["end_step"] < len(self._step_timestamps_ms))):
+            # A first step can be flushed just before session.json is atomically replaced.
+            return None
+        task_segments = parse_live_task_segments(self._session_payload, step_count=len(self._step_timestamps_ms))
         intent_presets = parse_live_intent_presets(self._session_payload)
         # 返回 tuple 副本，下一次 refresh 追加列表时不会改变正在绘制的当前快照。
         return LiveRecordingSnapshot(
@@ -342,6 +347,7 @@ class LiveRecordingSessionReader:
 
 def parse_live_task_segments(
     session: Mapping[str, object],
+    *, step_count: int | None = None,
 ) -> tuple[LiveTaskSegment, ...]:
     """把已校验 session task_segments 转成覆盖层专用不可变对象。"""
 
@@ -350,6 +356,8 @@ def parse_live_task_segments(
     raw_segments = session.get("task_segments")
     if not isinstance(raw_segments, list):
         raise ValueError("live recording task_segments must be a list")
+    if step_count is not None:
+        validate_task_coverage(raw_segments, step_count)
 
     # ------------------------------- 复制绘制字段 -------------------------------
 
@@ -389,33 +397,10 @@ def parse_live_task_segments(
 def parse_live_intent_presets(
     session: Mapping[str, object],
 ) -> tuple[str, ...]:
-    """按固定槽位读取快捷任务；仅旧素材缺少独立槽时回读前四个意图。"""
-
-    # ------------------------------- 读取显式预设 -------------------------------
-
+    """录制快捷任务与助手意图独立，始终按四个固定槽位读取。"""
     annotation = session.get("annotation", {})
-    annotation_mapping = annotation if isinstance(annotation, Mapping) else {}
-    if "task_presets" in annotation_mapping:
-        return normalize_task_presets(annotation_mapping["task_presets"])
+    return normalize_task_presets(annotation.get("task_presets", ()) if isinstance(annotation, Mapping) else ())
 
-    # 旧会话的兼容读取不回写原数据，且不将旧任务历史当成预设。
-    raw_presets = annotation_mapping.get("intent_text_presets", [])
-
-    # output/seen 保留用户顺序并稳定去重。
-    output: list[str] = []
-    seen: set[str] = set()
-
-    if isinstance(raw_presets, list):
-        for raw_value in raw_presets:
-            if not isinstance(raw_value, str):
-                continue
-            value = raw_value.strip()
-            if value and value not in seen:
-                seen.add(value)
-                output.append(value)
-
-    # 圆盘和左侧快捷栏固定显示四个槽；历史任务不会悄悄改写用户维护的快捷列表。
-    return tuple(output[:TASK_PRESET_COUNT])
 
 
 def task_boundary_timestamp_ms(

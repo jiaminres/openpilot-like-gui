@@ -1,0 +1,494 @@
+"""Arrange user goals and assistant intentions without rewriting recorded segments."""
+from __future__ import annotations
+
+import tkinter as tk
+from tkinter import font, messagebox, ttk
+
+from PIL import ImageTk
+
+from guipilot.task_hierarchy import task_parent_indices, task_roles
+from .aurora import silk
+from .desktop_geometry import desktop_monitor_rectangles
+from .desktop_widgets import RoundedButton
+from .intent_wheel import fit
+from .prompt_templates import DNF_TASK_PRESETS
+from .quick_tasks import TaskTextField
+from .theme import ACCENT, BORDER, CANVAS, FONT, INK, MUTED, SUBTLE, SURFACE, TEAL, TEXT, TINT, glyph
+from .window_review import WindowReview
+
+_MINT = "#E0F6F1"
+_WARNING = "#A84712"
+_PEACH = "#FFF0E0"
+_PURPLE = "#5145B8"
+
+
+def _label(parent, text="", *, size=13, bold=False, fg=TEXT, **kw):
+    return tk.Label(parent, text=text, fg=fg, bg=parent.cget("bg"), bd=0, anchor="w",
+                    padx=0, pady=0, font=(FONT, -size, "bold" if bold else "normal"), **kw)
+
+
+def _geometry(root):
+    """Keep the whole dialog on its owner's monitor, including a negative-coordinate one."""
+    x, y = root.winfo_rootx() + root.winfo_width()//2, root.winfo_rooty() + root.winfo_height()//2
+    monitors = desktop_monitor_rectangles(root)
+    left, top, right, bottom = next((m for m in monitors if m[0] <= x < m[2] and m[1] <= y < m[3]),
+                                    monitors[0])
+    width = min(1180, right-left-40, max(964, round(root.winfo_width()*.74)))
+    height = min(820, bottom-top-94, max(662, round(root.winfo_height()*.76)))
+    x = min(right-width-12, max(left+12, x-width//2))
+    y = min(bottom-height-58, max(top+34, y-height//2))
+    return width, height, x, y
+
+
+class TaskPlanDialog:
+    def __init__(self, app, doc: WindowReview, current: int, on_apply):
+        self.doc = doc
+        self.on_apply = on_apply
+        self.originals = doc.session["task_segments"]
+        self.tasks = [dict(task) for task in self.originals]
+        self.first, self.supervised = {}, {}
+        for i, row in enumerate(doc.rows):
+            self.first.setdefault(row.task_id, i)
+            if doc.row(i).loss_enabled:
+                self.supervised.setdefault(row.task_id, i)
+        self.selected = None
+        self.busy = False
+        self._changing = False
+        self._refresh_id = None
+        top = self.window = tk.Toplevel(app.root, bg=CANVAS)
+        top.withdraw()
+        top.title("任务编排  ·  GuiPilot")
+        top.transient(app.root)
+        top.workbench_page = "review"
+        width, height, x, y = _geometry(app.root)
+        top.geometry(f"{width}x{height}+{x}+{y}" if app.root.winfo_viewable() else f"{width}x{height}")
+        top.minsize(min(width, 900), min(height, 604))
+        top.protocol("WM_DELETE_WINDOW", self.close)
+        top.bind("<Escape>", lambda _: self.close())
+        top.bind("<Control-s>", self._save_key)
+        top.bind("<Destroy>", self._destroy)
+        self.header = tk.Canvas(top, height=62, bg="#111735", highlightthickness=0, bd=0)
+        self.header.pack(fill="x")
+        self.header.bind("<Configure>", self._paint_header)
+        self._logo = ImageTk.PhotoImage(glyph("brand", SURFACE, 33), master=top)
+        self._header_count = ""
+        footer = tk.Frame(top, bg=SURFACE, padx=20, pady=9)
+        footer.pack(side="bottom", fill="x")
+        self.submit = RoundedButton(footer, "定位" if doc.read_only else "保存并定位", self.apply,
+                                    primary=True, font_px=14)
+        self.submit.configure(width=max(125, self.submit.winfo_reqwidth()), height=36)
+        self.submit.pack(side="right")
+        self.cancel = RoundedButton(footer, "关闭" if doc.read_only else "取消", self.close,
+                                    primary=False, font_px=14)
+        self.cancel.configure(height=36)
+        self.cancel.pack(side="right", padx=8)
+        self.notice = _label(footer, fg=MUTED)
+        self.notice.pack(side="left", fill="x", expand=True)
+        body = tk.Frame(top, bg=CANVAS)
+        body.pack(fill="both", expand=True, padx=14, pady=12)
+        body.rowconfigure(0, weight=1)
+        body.columnconfigure(0, weight=61, uniform="content")
+        body.columnconfigure(1, weight=39, uniform="content")
+        list_shell, left = app._rounded_container(body, pad=14)
+        list_shell.grid(row=0, column=0, sticky="nsew", padx=(0, 5))
+        form_shell, right = app._rounded_container(body, pad=18)
+        form_shell.grid(row=0, column=1, sticky="nsew", padx=(5, 0))
+        self._build_list(left)
+        self._build_form(right)
+        focus = doc.rows[current].task_id if doc.rows else None
+        initial = next((i for i, seg in enumerate(self.tasks) if seg["task_id"] == focus), 0)
+        self._select_index(initial)
+        top.deiconify()
+        top.grab_set()
+        self.tree.focus_set()
+        self.tree.after_idle(self._reveal)
+
+    def _paint_header(self, _event=None):
+        strip = self.header
+        w, h = strip.winfo_width(), strip.winfo_height()
+        if w < 4 or h < 4:
+            return
+        if getattr(self, "_last_size", None) != (w, h):
+            self._last_size = w, h
+            self._ribbon = ImageTk.PhotoImage(silk(w, h, "header"), master=strip)
+            strip.delete("all")
+            strip.create_image(0, 0, image=self._ribbon, anchor="nw")
+            strip.create_image(36, h//2, image=self._logo)
+            strip.create_text(66, h//2, text="任务编排", fill=SURFACE, font=(FONT, -21, "bold"), anchor="w")
+            strip.create_line(169, 22, 169, h-22, fill="#4C547E")
+            strip.create_text(189, h//2, fill="#CCDBFF", font=(FONT, -14), anchor="w", tags="counts")
+            strip.create_text(w-22, h//2, fill="#F2F4FF", font=(FONT, -13, "bold"), anchor="e",
+                              text="只读浏览" if self.doc.read_only else "Ctrl + ↑ ↓  切换任务段     ·     Ctrl + S  保存")
+        strip.itemconfigure("counts", text=self._header_count)
+
+    def _build_list(self, parent):
+        title = tk.Frame(parent, bg=SURFACE)
+        title.pack(fill="x", padx=6, pady=(3, 12))
+        _label(title, "录制顺序", size=16, bold=True, fg=INK).pack(side="left")
+        if not self.doc.read_only:
+            _label(title, "双击「文字用途」可切换长任务起点", size=12, fg=MUTED).pack(side="right")
+        self._hint = _label(parent, fg=MUTED, size=12)
+        self._hint.pack(side="bottom", fill="x", padx=6, pady=(9, 1))
+        scrollbar = ttk.Scrollbar(parent, orient="vertical")
+        scrollbar.pack(side="right", fill="y")
+        style = ttk.Style(self.window)
+        style.layout("TaskPlan.Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
+        style.configure("TaskPlan.Treeview", font=(FONT, -14), rowheight=42,
+                        fieldbackground=SURFACE, background=SURFACE, foreground=INK,
+                        borderwidth=0, relief="flat", lightcolor=SURFACE, darkcolor=SURFACE)
+        style.configure("TaskPlan.Treeview.Heading", foreground="#506085", background=SUBTLE,
+                        lightcolor=SUBTLE, darkcolor=SUBTLE, bordercolor=SUBTLE, relief="flat",
+                        padding=(1, 8), font=(FONT, -12, "bold"))
+        style.map("TaskPlan.Treeview.Heading", background=[("active", SUBTLE)])
+        style.map("TaskPlan.Treeview", background=[("selected", "#DDE6FF")],
+                  foreground=[("selected", "#213F93")])
+        self.tree = ttk.Treeview(parent, columns=("n", "role", "text", "group"), show="headings",
+                                 style="TaskPlan.Treeview", selectmode="browse", yscrollcommand=scrollbar.set)
+        scrollbar.configure(command=self.tree.yview)
+        self._text_font = font.Font(root=self.tree, family=FONT, size=-14)
+        self._bold_font = font.Font(root=self.tree, family=FONT, size=-14, weight="bold")
+        role_width = max(136, self._text_font.measure(f"   ↳ 仅动作 · 第 {len(self.tasks)} 段")+10)
+        for col, name, size in (("n", "段号", max(48, self._text_font.measure(str(len(self.tasks)))+22)),
+                                ("role", "文字用途", role_width), ("text", "任务文字", 156),
+                                ("group", "首个监督组", 102)):
+            anchor = "center" if col in ("n", "group") else "w"
+            self.tree.heading(col, text=name, anchor=anchor)
+            self.tree.column(col, width=size, minwidth=45, anchor=anchor, stretch=col == "text")
+        self.tree.tag_configure("parent", foreground=_PURPLE, background="#F1F0FF", font=(FONT, -14, "bold"))
+        self.tree.tag_configure("child", foreground=TEAL)
+        self.tree.tag_configure("blank", foreground=MUTED)
+        self.tree.tag_configure("missing", foreground=_WARNING, background=_PEACH)
+        self.tree.tag_configure("even", background="#F8FAFF")
+        self.tree.pack(side="left", fill="both", expand=True)
+        self.tree.bind("<<TreeviewSelect>>", self.select)
+        self.tree.bind("<Double-Button-1>", self._double_click)
+        self.tree.bind("<Configure>", self._resize_list)
+        self.tree.bind("<ButtonRelease-1>", self._resize_list, add="+")
+        self.tree.bind("<Return>", lambda _: self.editor.focus_set())
+        for i in range(len(self.tasks)):
+            self.tree.insert("", "end", iid=str(i))
+
+    def _build_form(self, parent):
+        self.form = parent
+        title = tk.Frame(parent, bg=SURFACE)
+        title.pack(fill="x", pady=(0, 8))
+        self.segment = _label(title, size=17, bold=True, fg=INK)
+        self.segment.pack(side="left")
+        self.role = _label(title, size=13, bold=True)
+        self.role.configure(padx=10, pady=4)
+        self.role.pack(side="right")
+        self.range = _label(parent, size=13, bold=True)
+        self.range.pack(fill="x")
+        self.description = _label(parent, size=13, fg=MUTED, justify="left", wraplength=278)
+        self.description.pack(fill="x", pady=(4, 8))
+        self.toggle = RoundedButton(parent, "设为长任务起点", self.toggle_parent, primary=False, font_px=14)
+        self.toggle.configure(height=36)
+        self.toggle.pack(fill="x", pady=(0, 9))
+        tk.Frame(parent, bg=BORDER, height=1).pack(fill="x")
+        self._preview = tk.Frame(parent, bg=SUBTLE, padx=12, pady=8)
+        self._preview.pack(side="bottom", fill="x", pady=(9, 0))
+        self.preview_title = _label(self._preview, fg=TEAL, size=12, bold=True)
+        self.preview_title.pack(fill="x")
+        self.preview = _label(self._preview, fg=INK, size=13, justify="left", wraplength=258)
+        self.preview.pack(fill="x", pady=(4, 0))
+        self._preview_font = font.Font(root=parent, font=self.preview.cget("font"))
+        self.preset_bar = tk.Frame(parent, bg=SURFACE)
+        self.preset_bar.pack(side="bottom", fill="x", pady=(10, 0))
+        self.templates = []
+        for n, label in enumerate(("主线副本", "连续刷图", "城镇交互", "整理补给")):
+            button = RoundedButton(self.preset_bar, label, lambda n=n: self.preset(n), primary=False, font_px=13)
+            button.configure(width=1, height=32, background=SUBTLE, foreground=_PURPLE,
+                             activebackground=TINT, highlightbackground=SUBTLE)
+            self.templates.append(button)
+        self._cols = None
+        self._set_columns(4)
+        bar = tk.Frame(parent, bg=SURFACE)
+        bar.pack(fill="x", pady=(12, 7))
+        self.field_title = _label(bar, "任务文字", size=14, bold=True, fg=INK)
+        self.field_title.pack(side="left")
+        self.counter = _label(bar, size=12, fg=MUTED)
+        self.counter.pack(side="right")
+        self.field = TaskTextField(parent, "", self.apply, changed=self._typing)
+        self.field.pack(fill="both", expand=True)
+        self.editor = self.field.text
+        self.editor.bind("<Control-Up>", lambda _: self._step(-1))
+        self.editor.bind("<Control-Down>", lambda _: self._step(1))
+        parent.bind("<Configure>", self._resize_form)
+
+    def _resize_form(self, event):
+        self.description.configure(wraplength=max(100, event.width-3))
+        self._set_columns(4 if event.width >= 270 else 2)
+        if self.selected is not None:
+            self._explain()
+
+    def _set_columns(self, cols):
+        if self._cols == cols:
+            return
+        self._cols = cols
+        for i in range(4):
+            self.preset_bar.columnconfigure(i, weight=int(i < cols), uniform="buttons" if i < cols else "")
+        for i, button in enumerate(self.templates):
+            button.grid(row=i//cols, column=i%cols, sticky="ew",
+                        padx=(3 if i%cols else 0, 3 if i%cols != cols-1 else 0), pady=(4 if i >= cols else 0, 0))
+
+    def _resize_list(self, _event):
+        if self._refresh_id is None:
+            self._refresh_id = self.tree.after_idle(self._redraw_rows)
+
+    def _redraw_rows(self):
+        self._refresh_id = None
+        for i in range(len(self.tasks)):
+            self._update_row(i)
+
+    def _destroy(self, event):
+        if event.widget is self.window and self._refresh_id is not None:
+            self.window.after_cancel(self._refresh_id)
+            self._refresh_id = None
+
+    def _reveal(self):
+        if self.selected is not None:
+            self.tree.see(str(self.selected))
+
+    def _step(self, delta):
+        i = self.selected + delta
+        if 0 <= i < len(self.tasks) and not self.busy:
+            self._select_index(i)
+            self._reveal()
+        return "break"
+
+    def _select_index(self, index):
+        self.tree.selection_set(str(index))
+        self.tree.focus(str(index))
+        self.select()
+
+    def _save_key(self, _event):
+        self.apply()
+        return "break"
+
+    def _stash(self):
+        if self.selected is not None and not self.busy and not self.doc.read_only:
+            task = self.tasks[self.selected]
+            value = self.field.value()
+            if task.get("user_instruction", "").strip() != value:
+                task["user_instruction"] = value
+
+    def _typing(self):
+        if self._changing or self.busy or self.doc.read_only or self.selected is None:
+            return
+        self._stash()
+        self._update_row(self.selected)
+        self._explain()
+        self._summary()
+
+    def _update_row(self, i):
+        task = self.tasks[i]
+        key = task["task_id"]
+        text = task.get("user_instruction", "").strip()
+        parent = self._parents[i]
+        group = self.supervised.get(key)
+        if i == parent:
+            label, tag = "◆  用户长指令", "parent" if text else "missing"
+        elif parent is not None:
+            kind = "意图" if text else "仅动作"
+            if group is None:
+                kind = "子任务"
+            label = f"   ↳ {kind} · 第 {parent+1} 段"
+            tag = "child" if text and group is not None else "blank"
+        else:
+            label, tag = "独立用户指令", "" if text else "blank"
+        where = (f"第 {group+1} 组" if group is not None else
+                 "无监督组" if key in self.first else "无有效操作")
+        empty = "请填写长指令" if i == parent else ("未填写意图" if parent is not None else "未命名段")
+        metric = self._bold_font if tag == "parent" else self._text_font
+        caption = fit(text or empty, metric, max(24, self.tree.column("text", "width")-8))
+        tags = [tag] if tag else []
+        if i % 2 and tag not in ("parent", "missing"):
+            tags.append("even")
+        number = f"{i+1:02}" + (" •" if task != self.originals[i] else "")
+        self.tree.item(str(i), values=(number, label, caption, where), tags=tags)
+
+    def _summary(self):
+        pending = sum(t.get("is_parent", False) and not t.get("user_instruction", "").strip() for t in self.tasks)
+        changes = len(self._edits())
+        self._header_count = f"{len(self.tasks)} 个任务段    /    {len(self._starts)} 个长任务"
+        self._paint_header()
+        if self.busy:
+            status = "正在保存…" if changes else "正在定位…"
+        elif self.doc.read_only:
+            status = "只读模式 · 可定位查看，不能修改"
+        elif pending:
+            missing = next(i+1 for i in self._starts if not self.tasks[i].get("user_instruction", "").strip())
+            status = f"第 {missing} 段缺少长任务指令，请填写或取消起点"
+            if pending > 1:
+                status += f"（共 {pending} 处）"
+        elif changes:
+            status = f"已修改 {changes} 段  ·  保存后生效"
+        else:
+            status = "选中任务段后，可定位到它的首个监督组"
+        self.notice.configure(text=status, fg=_WARNING if pending else TEAL if changes else MUTED)
+        self._hint.configure(text="◆  长任务起点      ↳  子任务      •  未保存的修改" if not self.doc.read_only
+                             else "◆  长任务起点      ↳  子任务")
+
+    def _explain(self):
+        i = self.selected
+        task = self.tasks[i]
+        text = task.get("user_instruction", "").strip()
+        parent = self._parents[i]
+        group = self.supervised.get(task["task_id"])
+        self.segment.configure(text=f"第 {i+1} 段")
+        self.counter.configure(text=f"{len(text)} 字")
+        marked = parent == i
+        available = max(260, self.form.winfo_width()-4)
+        intention = False
+        if parent is None:
+            color, bg = ACCENT, TINT
+            role, label = "user  ·  用户输入", "独立用户指令"
+            span = "仅用于当前任务段"
+            help_text = "这段文字作为用户指令输入模型，不是模型要生成的答案。"
+            title = "用户输入  /  user"
+            body = text or "未命名，不会把“未命名段”写入训练文本。"
+        else:
+            end = self._ends[parent]
+            scope = f"第 {parent+1}–{end} 段" if end > parent+1 else f"第 {end} 段"
+            if marked:
+                color, bg = _PURPLE, TINT
+                role, label = "user  ·  用户输入", "长任务指令"
+                span = f"长任务  ·  覆盖{scope}"
+                help_text = ("本段和后续子任务共用这条用户指令。模型生成动作，不复述指令。" if end > parent+1
+                             else "这条用户指令只覆盖本段，目前没有后续子任务。")
+                title = "用户输入  /  user"
+                body = text or "请填写长任务指令，或取消此起点。"
+                if not text:
+                    color, bg = _WARNING, _PEACH
+            else:
+                color, bg = TEAL, _MINT
+                role, label = "assistant  ·  模型输出", "子任务意图"
+                span = f"属于第 {parent+1} 段的长任务"
+                goal = self.tasks[parent].get("user_instruction", "").strip()
+                help_text = "用户指令：" + (goal or "尚未填写，请先补全长任务。")
+                title = f"输出示意  ·  仅第 {group+1} 组附加意图" if group is not None else "本段不生成意图"
+                if group is None:
+                    role = "无监督组"
+                    color, bg = MUTED, SUBTLE
+                    body = "本段没有可监督的操作组，意图不会移到下一段。"
+                elif text:
+                    # Shorten only the draft body. Never make a valid example
+                    # look like the model produced an unclosed tag.
+                    snippet = fit(text, self._preview_font, available-34)
+                    body = f"<intention>{snippet}</intention>  +  动作"
+                    intention = True
+                else:
+                    role = "assistant  ·  仅动作"
+                    title = f"输出示意  ·  第 {group+1} 组"
+                    body = "只生成动作。填写意图后，仅在本段首个监督组输出一次。"
+        if group is None and (parent is None or marked):
+            body = "本段无监督组。" + body
+        self.role.configure(text=role, bg=bg, fg=color)
+        self.range.configure(text=span, fg=color)
+        self.description.configure(text=fit(help_text, self._preview_font, available, 2))
+        self.field_title.configure(text=label)
+        self._preview.configure(bg=bg)
+        self.preview_title.configure(text=title, bg=bg, fg=color)
+        self.preview.configure(text=body if intention else fit(body, self._preview_font, available-22, 3),
+                               wraplength=available-18, bg=bg)
+        self.toggle.configure(text="取消长任务起点" if marked else "设为长任务起点",
+                              background=TINT if marked else SURFACE, foreground=_PURPLE,
+                              highlightbackground="#D5D4FB", activebackground="#E0DFFF")
+
+    def _refresh(self):
+        self._starts = [i for i, task in enumerate(self.tasks) if task.get("is_parent")]
+        self._parents = task_parent_indices(self.tasks)
+        self._ends = {parent: i+1 for i, parent in enumerate(self._parents) if parent is not None}
+        for i in range(len(self.tasks)):
+            self._update_row(i)
+        self._summary()
+        self._explain()
+        state = "disabled" if self.doc.read_only or self.busy else "normal"
+        for widget in (self.editor, self.toggle, *self.templates):
+            widget.configure(state=state)
+        self.cancel.configure(state="disabled" if self.busy else "normal")
+        self.tree.state(["disabled" if self.busy else "!disabled"])
+
+    def select(self, _event=None):
+        if self.busy or not self.tree.selection():
+            return
+        index = int(self.tree.selection()[0])
+        if index == self.selected:
+            return
+        self._stash()
+        self.selected = index
+        self._changing = True
+        self.editor.configure(state="normal")
+        self.editor.delete("1.0", "end")
+        self.editor.insert("1.0", self.tasks[index].get("user_instruction", ""))
+        self.editor.mark_set("insert", "1.0")
+        self.editor.yview_moveto(0)
+        self.editor.edit_reset()
+        self.editor.edit_modified(False)
+        self._changing = False
+        self._refresh()
+
+    def _double_click(self, event):
+        row = self.tree.identify_row(event.y)
+        if row and self.tree.identify_column(event.x) == "#2" and not self.busy and not self.doc.read_only:
+            self._select_index(int(row))
+            self.toggle_parent()
+            return "break"
+
+    def toggle_parent(self):
+        if self.doc.read_only or self.busy:
+            return
+        self._stash()
+        task = self.tasks[self.selected]
+        if task.get("is_parent"):
+            task.pop("is_parent")
+        else:
+            task["is_parent"] = True
+        self._refresh()
+        if not task.get("user_instruction"):
+            self.editor.focus_set()
+
+    def preset(self, index):
+        if self.doc.read_only or self.busy:
+            return
+        self.editor.replace("1.0", "end-1c", DNF_TASK_PRESETS[index])
+        self._stash()
+        self._refresh()
+
+    def _edits(self):
+        return {t["task_id"]: (t.get("user_instruction", ""), t.get("is_parent", False))
+                for t, orig in zip(self.tasks, self.originals, strict=True) if t != orig}
+
+    def close(self):
+        if self.busy:
+            return
+        self._stash()
+        if self._edits() and not messagebox.askyesno("任务编排", "放弃尚未保存的任务修改？", parent=self.window):
+            return
+        self.window.destroy()
+
+    def apply(self):
+        if self.busy:
+            return
+        self._stash()
+        try:
+            task_roles(self.tasks)
+        except ValueError as exc:
+            missing = next((i for i in self._starts if not self.tasks[i].get("user_instruction", "").strip()), None)
+            if missing is not None:
+                self._select_index(missing)
+                self._reveal()
+                self.editor.focus_set()
+            messagebox.showwarning("任务编排", str(exc), parent=self.window)
+            return
+        key = self.tasks[self.selected]["task_id"]
+        self.busy = True
+        self._refresh()
+        self.submit.configure(state="disabled")
+        self.on_apply(self, self._edits(), self.supervised.get(key, self.first.get(key)))
+
+    def failed(self, error):
+        self.busy = False
+        self.submit.configure(state="normal")
+        self._refresh()
+        messagebox.showerror("任务编排", str(error), parent=self.window)

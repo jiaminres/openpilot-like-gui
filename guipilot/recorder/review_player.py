@@ -32,6 +32,41 @@ from .review_steps import (
 )
 
 
+def _nav_size(canvas) -> int:
+    return max(40, min(56, round(canvas.winfo_fpixels("1i") * 40 / 96)))
+
+
+def _nav_art(size: int, direction: int, hover: bool = False) -> Image.Image:
+    """Supersample the circular rim and rounded chevron together."""
+    scale = 6
+    pixels = size * scale
+    unit = pixels / 40
+    image = Image.new("RGBA", (pixels, pixels))
+    draw = ImageDraw.Draw(image)
+    draw.ellipse((unit, unit, pixels-unit-1, pixels-unit-1),
+                 fill=(32, 95, 125, 246) if hover else (29, 49, 81, 234),
+                 outline=(122, 233, 223, 240) if hover else (148, 186, 227, 163),
+                 width=round(unit * 1.15))
+    points = [(unit * (20 + x * direction), unit * y) for x, y in ((-2.5, 14), (3.5, 20), (-2.5, 26))]
+    line = round(unit * 2.5)
+    draw.line(points, fill="white", width=line, joint="curve")
+    for x, y in points:
+        draw.ellipse((x-line/2, y-line/2, x+line/2, y+line/2), fill="white")
+    return image.resize((size, size), Image.Resampling.LANCZOS)
+
+
+def _step_gallery(app, direction: int) -> bool:
+    panel = getattr(app, "window_review", None)
+    if not getattr(panel, "timeline", None):
+        return False
+    position = panel.card_position()
+    if position is not None:
+        if app.playing:
+            app.pause_playback()
+        panel.select_card(position + direction)
+    return True
+
+
 def _review_art(width: int, height: int) -> Image.Image:
     """Compose the preview artwork once per viewport size, never on real frames."""
     base = silk(width, height, "review").convert("RGB")
@@ -73,6 +108,9 @@ class ReviewPlayerMixin:
         # ------------------------------- 刷新核心帧视图 -------------------------------
 
         # 当前帧切换会同步刷新播放器、时间轴、检查器、任务字段和时间标签。
+        panel = getattr(self, "window_review", None)
+        if panel is not None:
+            panel.sync()
         self.render_player()
         self.render_progress()
         self.render_inspector()
@@ -171,14 +209,17 @@ class ReviewPlayerMixin:
         max_w = max(100, width - 30)
         max_h = max(100, height - 30)
 
+        panel = getattr(self, "window_review", None)
+        model_image = panel.training_image if panel is not None else None
         try:
-            photo, image_size = self._player_photo_for_step(
-                # 当前完整时间轴 Step。
-                self.selected_step,
-                # 等比缩放目标框。
-                max_w=max_w,
-                max_h=max_h,
-            )
+            if model_image:
+                root = self.review_state.session_dir.resolve()
+                path = (root / model_image).resolve()
+                if not path.is_relative_to(root):
+                    raise ValueError("训练图路径超出会话目录")
+                photo, image_size = self._player_photo_for_path(path, max_w, max_h)
+            else:
+                photo, image_size = self._player_photo_for_step(self.selected_step, max_w=max_w, max_h=max_h)
         except MemoryError:
             # 清理播放器和画廊的 Tcl/Pillow 图像引用，避免 MemoryError 逃出 Tk 回调后继续预载图片。
             self.handle_image_memory_pressure(source="播放器")
@@ -263,14 +304,15 @@ class ReviewPlayerMixin:
         marker_state = review_visual_state(self.review_state, self.selected_step)
 
         # 绘制目标光标并保存中心、半径供拖动命中。
-        self.player_cursor_marker = self._draw_player_cursor_marker(
-            canvas, marker_state, image_bounds
-        )
+        if model_image:
+            panel.paint_cursor()
+        else:
+            self.player_cursor_marker = self._draw_player_cursor_marker(canvas, marker_state, image_bounds)
 
         # 临时倍率提示绘制在画面中央。
         self._draw_speed_overlay(canvas, cx, cy)
 
-        # 播放暂停时显示两侧逐帧和输入边缘导航。
+        # 暂停时只显示一对翻图按钮。
         if not self.playing:
             self._draw_player_nav_controls(canvas, width, cy)
 
@@ -302,6 +344,9 @@ class ReviewPlayerMixin:
 
         # path 绑定当前会话根目录。
         path = self.review_state.session_dir / step["frame"]["path"]
+        return self._player_photo_for_path(path, max_w, max_h)
+
+    def _player_photo_for_path(self, path, max_w, max_h):
 
         # ------------------------------- 查询 PhotoImage LRU -------------------------------
 
@@ -511,27 +556,13 @@ class ReviewPlayerMixin:
         # 半径随图片短边轻微缩放，但保持 7 到 14 像素的可操作范围。
         radius = max(7, min(14, int(min(right - left, bottom - top) * 0.018)))
 
-        # ------------------------------- 绘制原生 Canvas 标记 -------------------------------
-
-        # Canvas 原生椭圆不创建临时 RGBA/PhotoImage；逐帧回放时不会反复分配 Tcl 图像对象。
-        canvas.create_oval(
-            # x1 是光标标记中心左侧一个半径。
-            marker_x - radius,
-            # y1 是光标标记中心上方一个半径。
-            marker_y - radius,
-            # x2 是光标标记中心右侧一个半径。
-            marker_x + radius,
-            # y2 是光标标记中心下方一个半径。
-            marker_y + radius,
-            # fill 是目标光标标记内部颜色。
-            fill="#64748B",
-            # outline 用浅色保证标记在深浅图片上都清晰。
-            outline="#F8FAFC",
-            # width 随半径缩放并至少保持 2 像素。
-            width=max(2, radius // 4),
-            # tags 用于后续命中测试和统一重绘。
-            tags="cursor_marker",
-        )
+        # Top-left tip is the exact hit point. A contrasting rim keeps the
+        # arrow visible on light UI surfaces as well as dark game scenes.
+        factor = radius / 10
+        arrow = [(0, 0), (1, 22), (6, 17), (11, 27), (16, 24), (11, 15), (19, 14)]
+        points = [z for x, y in arrow for z in (marker_x+x*factor, marker_y+y*factor)]
+        canvas.create_polygon(*points, fill="#5CE3CC" if state.get("mouse_buttons_down") else "#FFFFFF",
+                              outline="#101A35", width=2, joinstyle="round", tags="cursor_marker")
 
         # 返回几何供鼠标按下命中和拖动编辑使用。
         return marker_x, marker_y, radius
@@ -632,30 +663,21 @@ class ReviewPlayerMixin:
         self.speed_overlay_after_id = None
         self.render_player()
 
-    def _draw_player_nav_controls(
-        self: GuiRecorderDesktopApp,
-        canvas: tk.Canvas,
-        width: int,
-        cy: int,
-    ) -> None:
-        """在暂停状态绘制播放器左右四个导航命令。"""
-
-        if width < 180:
+    def _draw_player_nav_controls(self, canvas, width: int, cy: int) -> None:
+        """One antialiased control per side; image objects are kept per Tk interpreter."""
+        if width < 120 or cy < 24:
             return
-
-        # Align with the existing 48/90 px hit zones. A dark surround keeps
-        # both directions legible over light game scenes and letterboxing.
-        for x, direction, jump, tag in (
-            (28, -1, True, "jump_prev_press"), (68, -1, False, "prev_frame"),
-            (width-68, 1, False, "next_frame"), (width-28, 1, True, "jump_next_press"),
-        ):
-            canvas.create_oval(x-14, cy-14, x+14, cy+14, fill="#142943",
-                               outline="#7DC9CE" if not jump else "#61829B", tags=tag)
-            for offset in ((-3, 3) if jump else (0,)):
-                pivot = x + offset
-                canvas.create_line(pivot-2*direction, cy-5, pivot+2*direction, cy,
-                                   pivot-2*direction, cy+5, fill=SURFACE, width=2,
-                                   capstyle="round", joinstyle="round", tags=tag)
+        size = _nav_size(canvas)
+        if getattr(self, "_nav_photo_size", None) != size:
+            self._nav_photos = {
+                (direction, hover): ImageTk.PhotoImage(_nav_art(size, direction, hover), master=canvas)
+                for direction in (-1, 1) for hover in (False, True)
+            }
+            self._nav_photo_size = size
+        margin = size // 2 + 14
+        for x, direction, tag in ((margin, -1, "prev_frame"), (width-margin, 1, "next_frame")):
+            canvas.create_image(x, cy, image=self._nav_photos[direction, False],
+                                activeimage=self._nav_photos[direction, True], tags=(tag, "frame_nav"))
 
     def on_player_mouse_down(
         self: GuiRecorderDesktopApp,
@@ -672,13 +694,10 @@ class ReviewPlayerMixin:
 
         # ------------------------------- 命中光标标记 -------------------------------
 
-        if self._event_hits_cursor_marker(event):
-            self.status.set("合并操作只读显示；可以审核任务与意图")
+        if self._handle_player_nav_click(event.x, event.y):
             return
-
-        # ------------------------------- 处理导航命中 -------------------------------
-
-        self._handle_player_nav_click(event.x)
+        if self._event_hits_cursor_marker(event):
+            self.status.set("键鼠回放只读 · 可在左栏编辑任务和监督时间范围")
 
     def on_player_mouse_drag(self: GuiRecorderDesktopApp, event) -> None:
         # 只有从有效 cursor marker 开始的拖拽才更新内存预览。
@@ -720,28 +739,18 @@ class ReviewPlayerMixin:
         self.cursor_drag_moved = False
         self.cursor_drag_target_index = None
 
-    def _handle_player_nav_click(self: GuiRecorderDesktopApp, x: int) -> None:
-        """把播放器左右命中区映射到四种导航命令。"""
-
-        # ------------------------------- 读取播放器宽度 -------------------------------
-
-        # 画布左右各两级命中区分别对应普通逐帧和按下边缘跳转。
-        width = self.player_canvas.winfo_width()
-
-        # ------------------------------- 分派导航命令 -------------------------------
-
-        if x < 48:
-            # 最左 48 像素跳到上一输入按下边缘。
-            self.previous_input_down_frame()
-        elif x < 90:
-            # 左侧内层跳到上一帧。
-            self.previous_frame()
-        elif x > width - 48:
-            # 最右 48 像素跳到下一输入按下边缘。
-            self.next_input_down_frame()
-        elif x > width - 90:
-            # 右侧内层跳到下一帧。
-            self.next_frame()
+    def _handle_player_nav_click(self, x: int, y: int) -> bool:
+        """Do not turn empty margins or the entire height of the image into buttons."""
+        canvas = self.player_canvas
+        for tag, action in (("prev_frame", self.previous_frame), ("next_frame", self.next_frame)):
+            bounds = canvas.bbox(tag)
+            if bounds is None:
+                continue
+            x0, y0, x1, y1 = bounds
+            if (x - (x0+x1)/2)**2 + (y - (y0+y1)/2)**2 <= ((x1-x0)/2)**2:
+                action()
+                return True
+        return False
 
     def _event_hits_cursor_marker(
         self: GuiRecorderDesktopApp,
@@ -1102,12 +1111,16 @@ class ReviewPlayerMixin:
             self._post_ui_callback(done)
 
     def previous_frame(self: GuiRecorderDesktopApp) -> None:
+        if _step_gallery(self, -1):
+            return
         # 普通上一帧导航不立即重绘整套画廊。
         target = review_adjacent_step(self.review_state, self.selected_step, -1) if self.review_state else None
         if target is not None:
             self.select_step(target, redraw_gallery=False, clear_gallery_selection=True)
 
     def next_frame(self: GuiRecorderDesktopApp) -> None:
+        if _step_gallery(self, 1):
+            return
         # 普通下一帧导航与上一帧保持相同轻量路径。
         target = review_adjacent_step(self.review_state, self.selected_step, 1) if self.review_state else None
         if target is not None:
@@ -1172,6 +1185,11 @@ class ReviewPlayerMixin:
         # 已处于播放状态时不创建第二条 after 链。
         if self.playing:
             return
+        panel = getattr(self, "window_review", None)
+        if panel is not None:
+            panel.reset_view()
+            panel.sync()
+            self.render_inspector()
 
         # ------------------------------- 发布播放状态 -------------------------------
 

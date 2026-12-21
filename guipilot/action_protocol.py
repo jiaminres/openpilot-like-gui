@@ -217,7 +217,7 @@ def build_window_action_protocol(window_ms: int, *, schema=None) -> ActionProtoc
             "这是合并范围，不是定时采样。长按和等待只写一次，末状态维持到下一次操作，可超过合并范围。"
             "历史图后的动作记录到下一观察时刻。当前回复开头的动作由程序预填，"
             "表示已经安排但尚未执行的操作。沿用其结束时的按住状态，从已有短码后续写。"
-            "不要重复已有动作、思考或解释，全组只在最后结束一次。\n"
+            "不要重复已有动作，全组只在最后结束一次。\n"
             + window_system_prompt() + "\n" + ACTION_PROTOCOL_END)
     protocol = ActionProtocol(text, _digest(resolved.to_dict()))
     validate_action_protocol_for_schema(protocol, resolved)

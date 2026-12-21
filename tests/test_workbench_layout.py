@@ -22,7 +22,7 @@ def test_artwork_is_independent_of_real_captures_and_reusable():
         assert art.getpixel((130, 115))[3] == 255
 
 
-@pytest.mark.parametrize("scaling", (4/3, 2.0))
+@pytest.mark.parametrize("scaling", (4/3, 2.0, 8/3))
 def test_workbench_fields_navigation_and_execution_status(tmp_path, monkeypatch, scaling):
     try:
         root = tk.Tk()
@@ -55,6 +55,18 @@ def test_workbench_fields_navigation_and_execution_status(tmp_path, monkeypatch,
         app.system_prompt.set("从目录回填")
         root.update()
         assert app.record_prompt_text.get("1.0", "end-1c") == "从目录回填"
+        app.system_prompt.set("")
+        picker = app.record_prompt_templates
+        picker._menu.invoke(0)
+        root.update()
+        assert picker.winfo_ismapped() and picker.winfo_width() == picker.winfo_reqwidth()
+        assert all(w.winfo_width() == w.winfo_reqwidth() for w in picker.master.pack_slaves())
+        assert app.record_prompt_text.yview()[0] == 0 and app.record_prompt_text.yview()[1] < 1
+        # Tk estimates fractional lines until wrapped paragraphs are laid out.
+        # Check that the end of the text is actually visible.
+        app.record_prompt_text.see("end-1c")
+        root.update()
+        assert app.record_prompt_text.bbox("end-1c") is not None
         assert app.start_button.winfo_width() > 180
         path = tk.StringVar(root, value="D:/" + "long-name/"*10 + "checkpoint")
         editor = RoundedEntry(root, path, path_field=True)
@@ -71,20 +83,20 @@ def test_workbench_fields_navigation_and_execution_status(tmp_path, monkeypatch,
         app.switch_page("review")
         root.update_idletasks()
         windows = app.window_review
-        assert windows.active and windows.body.winfo_ismapped()
-        assert windows.canvas.winfo_width() > 400 and windows.canvas.winfo_height() > 250
-        assert windows.details.winfo_width() > 260 and windows.details.winfo_height() > 100
-        assert windows.save.winfo_ismapped() and windows.toggle.winfo_ismapped()
-        assert not app.player_canvas.winfo_ismapped()
-        windows.source_button._command()
-        root.update_idletasks()
-        assert not windows.active and not windows.body.winfo_ismapped()
-        assert app.player_canvas.winfo_width() > 300
+        assert not hasattr(windows, "source_button") and not hasattr(windows, "windows_button")
+        assert app.player_canvas.winfo_width() > 300 and app.player_canvas.winfo_height() > 210
+        assert windows.details.winfo_width() > 240 and windows.details.winfo_height() > 100
+        assert windows.plan_button.winfo_ismapped() and windows.status.winfo_ismapped()
+        assert [widget.cget("text") for widget in app.review_range_widgets] == ["设为静默", "参与监督"]
+        assert not hasattr(windows, "quiet") and not hasattr(app, "effective_intent_label")
+        assert windows.track.winfo_ismapped() and windows.play.winfo_ismapped()
+        assert app.keyboard_canvas.winfo_ismapped() and app.mouse_canvas.winfo_ismapped()
         assert app.gallery_canvas.winfo_width() > 500
-        windows.windows_button._command()
+        windows.toggle_codes()
         root.update()
-        assert windows.active and windows.canvas.winfo_ismapped()
-        assert not app.player_canvas.winfo_ismapped()
+        assert windows.codes.winfo_ismapped() and windows.prefix.entry.winfo_ismapped()
+        assert app.player_canvas.winfo_ismapped() and app.gallery_canvas.winfo_ismapped()
+        windows.toggle_codes()
         app.switch_page("execution")
         root.update_idletasks()
         assert app.execution_log.winfo_width() > 200

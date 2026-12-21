@@ -172,8 +172,9 @@ def window_system_prompt() -> str:
                      for axis, table in zip(_AXES, _GRID))
     return (
         "根据任务、历史、当前画面、按住状态和排队动作，预测排队结束后的下一组操作。"
-        "合并间隔只用于组合密集动作，不限制按住、等待或拖拽的时长。"
-        "只输出动作流和一个回复结束符，不输出说明、意图或换行。以操作起点状态为准，未提及的键保持不变。\n"
+        "首组无排队动作，直接输出。移动和拖动都属于操作，保持时长可跨合并间隔。"
+        "通常直接输出新动作；开始子任务时可在预填动作之后、新动作之前写一次<intention>当前目标与依据</intention>，"
+        "紧接动作流，最后只写一个回复结束符。以操作起点状态为准，未提及的键保持不变。\n"
         "每单元两个词元：带一个前导空格的动作名，再接参数。按下用首字母大写，松开用全小写；"
         "只写变化，不重复按住。字母键 A 至 Z，数字键 Zero One Two Three Four Five Six Seven Eight Nine，"
         "F1至F12依次 FA FB FC FD FE FF FG FH FI FX FK FL，小键盘0至9依次 NA NB NC ND NE NF NG NH NI NJ。"
@@ -459,6 +460,49 @@ class WindowActionDecoder:
             self._failed = True
             raise ValueError("missing or invalid window end")
         return tuple(self._groups)
+
+
+class WindowReplyDecoder:
+    """A response may start with one native-text intention; only pairs reach the action codec."""
+
+    def __init__(self, tokenizer, *, initial_state=None):
+        self.tokenizer = tokenizer
+        self.actions = WindowActionDecoder(initial_state=initial_state)
+        self.intention_ids: list[int] = []
+        self.intention_text: str | None = None
+        self._in_actions = False
+
+    def feed(self, token_id: int) -> WindowGroup | None:
+        token = _integer(token_id, "token_id")
+        if self._in_actions or (not self.intention_ids and token in _HEADS):
+            self._in_actions = True
+            return self.actions.feed(token)
+        if token == WINDOW_END_ID:
+            raise ValueError("missing actions or incomplete intention")
+        self.intention_ids.append(token)
+        # Qwen can split a tag or a Chinese character over several BPE pieces.
+        # Decode the whole prefix only in the uncommon intention path.
+        text = self.tokenizer.decode(self.intention_ids, skip_special_tokens=False)
+        opening, closing = "<intention>", "</intention>"
+        if opening.startswith(text):
+            return None
+        if not text.startswith(opening):
+            raise ValueError("expected an action head or an intention")
+        body = text[len(opening):]
+        if opening in body or "<|" in body:
+            raise ValueError("nested tags or control tokens in intention")
+        if closing in body:
+            value, _, extra = body.partition(closing)
+            if extra or not value.strip() or "\ufffd" in value:
+                raise ValueError("malformed intention")
+            self.intention_text = value.strip()
+            self._in_actions = True
+        return None
+
+    def finish(self) -> tuple[WindowGroup, ...]:
+        if self.intention_ids and self.intention_text is None:
+            raise ValueError("unterminated intention")
+        return self.actions.finish()
 
 
 def decode_window_actions(ids: Iterable[int], *, window_ms: int | None = None, initial_state=None) -> tuple[WindowGroup, ...]:

@@ -42,8 +42,8 @@ def test_shared_picture_for_simultaneous_edges_counts_once(tmp_path, monkeypatch
     projection = build_decision_review(root)
     report = check_alignment(state, projection, _receipt(payload, root, "first"))
     assert report.run is not None and report.supported
-    assert (report.frames, report.events, report.checked) == (3, 2, 1)
-    assert report.measurements == (AlignmentMeasurement(1, 5_000),)
+    assert (report.frames, report.events, report.checked) == (1, 2, 1)
+    assert report.measurements == (AlignmentMeasurement(0, 5_000),)
     assert report.mean_age_us == report.p95_age_us == report.max_age_us == 5_000
     assert report.before_first == report.after_last == 0
     assert report.run.matches(state)
@@ -84,12 +84,12 @@ def test_receipt_scopes_only_the_new_append_and_rejects_stale_bounds(tmp_path, m
     state = load_desktop_review_state(root, allow_locked_read=True)
     projection = build_decision_review(root)
     assert second is not None and first is not None
-    assert (second.first_step, second.first_event) == (first.steps, first.events) == (4, 2)
+    assert (second.first_step, second.first_event) == (first.steps, first.events) == (2, 2)
     report = check_alignment(state, projection, second)
     assert report.run == second
-    assert (report.frames, report.events, report.checked) == (4, 2, 2)
-    assert [i.source for i in report.measurements] == [5, 6]
-    assert [i.source for i in report.earlier] == [1, 2]
+    assert (report.frames, report.events, report.checked) == (2, 2, 2)
+    assert [i.source for i in report.measurements] == [2, 3]
+    assert [i.source for i in report.earlier] == [0, 1]
     whole = check_alignment(state, projection)
     assert whole.run is None and whole.checked == 4 and whole.events == 4
     for invalid in (first, replace(second, session_id="other"), replace(second, first_step=5)):
@@ -117,6 +117,7 @@ def test_actual_source_time_ignores_legacy_targets_and_selection_flags(pair):
     # frame. Its timing has no per-event metadata.
     down = replace(down, source_step=0, annotation_step=1)
     steps = list(state.steps)
+    steps[0] = {**steps[0], "input_observation": {"capture_ended_us": 100}}
     obs = dict(steps[up.source_step]["input_observation"],
                pre_event_target_window_us=5_000, pre_event_window_met=False,
                pre_event_frame_age_us=300_000, capture_watermark_reached=False)
@@ -125,7 +126,7 @@ def test_actual_source_time_ignores_legacy_targets_and_selection_flags(pair):
                              replace(projection, decisions=(down, up)))
     assert report.checked == 2
     assert report.max_age_us == 99_900
-    assert report.measurements == (AlignmentMeasurement(0, 99_900), AlignmentMeasurement(2, 5_000))
+    assert report.measurements == (AlignmentMeasurement(0, 99_900), AlignmentMeasurement(1, 5_000))
     assert report.mean_age_us == 52_450 and report.p95_age_us == 99_900
     assert "平均 52.450 ms" in report.summary()
     assert "P95 99.900 ms" in report.summary()
@@ -153,12 +154,16 @@ def test_p95_uses_nearest_rank_not_maximum_or_interpolation(pair):
 def test_unpaired_events_and_annotations_do_not_count_as_checked_decisions(pair):
     state, projection = pair
     initial = state.steps[0]["input_observation"]["capture_ended_us"]
-    terminal = state.steps[-1]["input_observation"]["capture_ended_us"]
+    terminal = state.session["session"]["recorder"]["recording_segments"][0]["end_us"]
     down, up = state.input_events
     events = (dict(down, timestamp_us=initial), down, up, dict(up, timestamp_us=terminal))
     first, second = projection.decisions
     semantic = replace(second, decision_start_us=second.decision_start_us+1)
-    report = check_alignment(replace(state, input_events=events),
+    metadata = state.session["session"]
+    recorder = {**metadata["recorder"], "recording_segments": [
+        {**metadata["recorder"]["recording_segments"][0], "end_event": len(events)}]}
+    session = {**state.session, "session": {**metadata, "recorder": recorder}}
+    report = check_alignment(replace(state, input_events=events, session=session),
                              replace(projection, decisions=(first, semantic)))
     assert (report.before_first, report.after_last) == (1, 1)
     assert report.checked == 1
@@ -177,14 +182,14 @@ def test_old_material_has_no_pre_event_verdict(pair, timing):
     assert not report.measurements and report.checked == 0
     assert report.mean_age_us is report.p95_age_us is report.max_age_us is None
     assert "平均" not in report.summary()
-    assert report.frames == 4 and report.events == 2
+    assert report.frames == 2 and report.events == 2
 
 
 def test_capture_rates_are_measured_per_run_and_never_assumed_for_manual_review(pair):
     state, projection = pair
     metrics = dict(run_start_step=0, run_start_event=0)
     payload = dict(ok=True, control_generation="first", output_dir=str(state.session_dir),
-                   session_id=state.session["session"]["session_id"], step_count=4,
+                   session_id=state.session["session"]["session_id"], step_count=2,
                    event_count=2, recording_metrics=metrics)
 
     def report():

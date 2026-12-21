@@ -12,8 +12,8 @@ from .live_annotation_hotkey import radial_sector_index
 from .theme import FONT, glyph
 
 SHELL = "#10152D"
-ACCENTS = ("#60F1D1", "#BBA6FF", "#7FC5FF", "#FFD192", "#81E3F6", "#A0B4E1", "#FF9EAE")
-WASHES = ("#164559", "#43316C", "#203E6A", "#4D3552", "#1E3C55", "#2D3554", "#482942")
+ACCENTS = ("#60F1D1", "#BBA6FF", "#7FC5FF", "#FFD192", "#81E3F6", "#BBCDF7", "#F2A7DE")
+WASHES = ("#164559", "#43316C", "#203E6A", "#4D3552", "#1E3C55", "#2D3554", "#512E58")
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,13 +59,13 @@ def _mix(a, b, frac):
                  for x, y in zip(bytes.fromhex(a[1:]), bytes.fromhex(b[1:])))
 
 
-def _point(n, i):
-    angle = math.radians(360 * i / 7 - 90)
+def _point(n, i, count):
+    angle = math.radians(360 * i / count - 90)
     return (round(n * (.5 + .349 * math.cos(angle))), round(n * (.5 + .349 * math.sin(angle))))
 
 
 @lru_cache(maxsize=18)
-def artwork(diameter, selected, enabled, active):
+def artwork(diameter, selected, enabled, active, silent=False):
     """Cache only the painted surface. Session text and Tk photos are never global."""
     scale = 3
     n = diameter * scale
@@ -77,10 +77,13 @@ def artwork(diameter, selected, enabled, active):
         return a, a, n-a-1, n-a-1
 
     pen.ellipse(circle(.494), fill=SHELL, outline="#384464", width=scale)
-    for i, accent in enumerate(ACCENTS):
+    count = len(enabled)
+    half_sector = 180 / count
+    for i in range(count):
+        accent = ACCENTS[i]
         focus = selected == i and enabled[i]
-        angle = i * 360 / 7 - 90
-        start, end = angle - 180/7 + .62, angle + 180/7 - .62
+        angle = i * 360 / count - 90
+        start, end = angle - half_sector + .62, angle + half_sector - .62
         base = WASHES[i] if enabled[i] else "#232B40"
         pen.pieslice(circle(.477), start, end, fill=base)
         # A narrow rim identifies a sector even against a game with a busy background.
@@ -91,32 +94,29 @@ def artwork(diameter, selected, enabled, active):
             tone = (_mix(accent, "#FFFFFF", .04 + .32 * band / 44) if focus else
                     _mix(base, SHELL, .03 + .53 * band / 44))
             pen.arc(circle(radius), start, end, fill=tone, width=math.ceil(n * .0065))
-        cx, cy = _point(n, i)
+        cx, cy = _point(n, i, count)
         cy -= round(n * .033)
         color = SHELL if focus else accent if enabled[i] else "#A0AAC2"
         size = round(n * .066)
         r = size // 2
         box = (cx-r, cy-r, cx+r, cy+r)
-        if i < 4:
+        if i < 4 or i == 6:
             pen.rounded_rectangle(box, radius=round(size*.30), fill=color)
-            if i == active:
-                bx, by = cx + r, cy - r
-                br = max(3, round(n*.015))
-                pen.ellipse((bx-br, by-br, bx+br, by+br), fill="#46E7AE", outline=SHELL, width=scale)
-                pen.line([(bx-br//2, by), (bx-1, by+br//3), (bx+br//2, by-br//3)],
-                         fill=SHELL, width=scale, joint="curve")
-        elif i == 6:
-            pen.ellipse(box, outline=color, width=scale*2)
-            pen.rounded_rectangle((cx-r*.4, cy-r*.4, cx+r*.4, cy+r*.4), radius=scale, fill=color)
         else:
             icon = glyph("review" if i == 4 else "folder", color, size)
             image.alpha_composite(icon, (cx-r, cy-r))
+        if i == active or (i == 6 and silent):
+            bx, by = cx + r, cy - r
+            br = max(3, round(n*.015))
+            pen.ellipse((bx-br, by-br, bx+br, by+br), fill="#46E7AE", outline=SHELL, width=scale)
+            pen.line([(bx-br//2, by), (bx-1, by+br//3), (bx+br//2, by-br//3)],
+                     fill=SHELL, width=scale, joint="curve")
 
     pen.ellipse(circle(.225), fill=SHELL)
     highlight = ACCENTS[selected] if selected is not None and enabled[selected] else "#7D8DD0"
     pen.ellipse(circle(.211), fill="#171E3B", outline=_mix(highlight, SHELL, .38), width=scale)
     if selected is not None:
-        mid = selected * 360 / 7 - 90
+        mid = selected * 360 / count - 90
         pen.arc(circle(.216), mid-18, mid+18, fill=highlight, width=scale*3)
     else:
         icon = glyph("brand", "#FFFFFF", int(n * .075))
@@ -154,8 +154,9 @@ def fit(text, font, width, lines=1):
 def draw_wheel(canvas, actions, selected, diameter):
     n = diameter
     enabled = tuple(a.enabled for a in actions)
-    active = next((i for i, a in enumerate(actions) if a.active), None)
-    photo = ImageTk.PhotoImage(artwork(n, selected, enabled, active), master=canvas)
+    active = next((i for i, a in enumerate(actions) if a.active and a.action != "context_only"), None)
+    silent = any(a.action == "context_only" and a.active for a in actions)
+    photo = ImageTk.PhotoImage(artwork(n, selected, enabled, active, silent), master=canvas)
     canvas.delete("all")
     canvas.create_image(0, 0, anchor="nw", image=photo)
     fonts = {}
@@ -171,27 +172,34 @@ def draw_wheel(canvas, actions, selected, diameter):
         canvas.create_text(x, y, text=caption, fill=color, font=font, justify="center")
 
     for i, action in enumerate(actions):
-        x, y = _point(n, i)
+        x, y = _point(n, i, len(actions))
         focus = i == selected and action.enabled
-        if i < 4:
-            write(x, y-round(.033*n), str(i+1), 16, ACCENTS[i] if focus else SHELL)
+        if i < 4 or action.action == "context_only":
+            digit = "5" if action.action == "context_only" else str(i+1)
+            write(x, y-round(.033*n), digit, 16, ACCENTS[i] if focus else SHELL)
         write(x, y+round(.037*n), action.label, 15,
               SHELL if focus else "#F7F8FF" if action.enabled else "#A3AFC6", .195)
 
     cx = n//2
     if selected is None:
-        write(cx, .498*n, "任务圆盘", 19, "#FFFFFF")
+        title = ("待切换" if active is not None else "静默中" if silent else "未选择")
+        write(cx, .498*n, title, 19, "#F2A7DE" if silent else "#FFFFFF")
         write(cx, .566*n, "↑ ↓ 选择 · 回车确认", 13, "#9CB5EA")
-        write(cx, .622*n, "Esc 退出", 12, "#A3ACC9", bold=False)
+        write(cx, .622*n, "Esc 生效" if active is not None else "Esc 原样返回", 12, "#A3ACC9", bold=False)
     else:
         action = actions[selected]
-        lead = {"preset": "当前任务" if action.active else "切换任务",
-                "custom": "自定义任务", "unlabeled": "新建任务", "end": "结束任务",
+        lead = {"preset": "切换任务",
+                "custom": "自定义任务", "unlabeled": "切换任务段",
+                "context_only": "静默中" if silent else "开启静默",
                 "empty": "设置快捷任务"}[action.action]
-        detail = {"empty": f"填写槽位 {selected+1}", "end": "只结束本段" if action.enabled else "暂无任务",
-                  "custom": "输入任务内容", "unlabeled": "暂不命名"}.get(action.action, action.user_instruction)
+        detail = {"empty": f"填写槽位 {selected+1}", "custom": "输入任务内容",
+                  "context_only": "再次确认恢复监督" if silent else "只留上下文\n不作训练目标",
+                  "unlabeled": "新开一段，稍后补名"}.get(action.action, action.user_instruction)
+        if action.active and action.action != "context_only":
+            lead = "已选 · 再按取消"
+            detail = action.user_instruction or "未命名段"
         write(cx, .366*n, lead, 13, ACCENTS[selected])
-        write(cx, .5*n, detail, 15, "#FFFFFF", .345, 3)
-        hint = "Esc 退出"
+        write(cx, .5*n, detail, 15, "#FFFFFF", None if action.action == "context_only" else .345, 3)
+        hint = ("Esc 生效" if active is not None else "Esc 退出") + (" · 静默" if silent else "")
         write(cx, .633*n, hint, 12, "#BDC9E3", bold=False)
     return photo

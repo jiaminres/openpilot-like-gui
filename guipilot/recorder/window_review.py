@@ -1,7 +1,8 @@
 """Window review snapshots. A screenshot index must never identify an edit."""
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from bisect import bisect_right
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from guipilot.capture import (
@@ -9,8 +10,10 @@ from guipilot.capture import (
     recording_output_lock, validate_session_payload,
 )
 from guipilot.window_actions import decode_window_actions
-from guipilot.window_samples import WindowSample, apply_window_annotation, build_window_samples
-from .review_metadata import write_recording_session_metadata_under_lock
+from guipilot.task_hierarchy import TaskRole, task_roles
+from guipilot.supervision_ranges import CaptureSupervision
+from guipilot.window_samples import WindowSample, build_window_samples, project_window_annotations
+from .review_metadata import _renumber_task_ranges, write_recording_session_metadata_under_lock
 from .review_steps import review_source_is_locked
 
 
@@ -21,14 +24,8 @@ def _versions(root, session):
         path = (root / relative).resolve()
         if not path.is_relative_to(root):
             raise ValueError("素材路径超出会话目录")
-        try:
-            info = path.stat()
-        except FileNotFoundError:
-            if relative != session["events_path"]:
-                raise
-            result[relative] = None  # Migrated, snapshot-only session.
-        else:
-            result[relative] = (info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        info = path.stat()
+        result[relative] = (info.st_size, info.st_mtime_ns, info.st_ctime_ns)
     return result
 
 
@@ -37,57 +34,165 @@ class WindowReview:
     root: Path
     window_ms: int
     session: dict
-    rows: tuple[WindowSample, ...]  # Base rows before window-specific edits.
+    rows: tuple[WindowSample, ...]  # Base rows before capture ranges and task roles.
     versions: dict
     read_only: bool
+    history_starts: tuple[int, ...] = field(init=False)
+    history_links: tuple[int, ...] = field(init=False)
+    _effective: tuple[WindowSample, ...] = field(init=False, repr=False)
+    task_numbers: dict[str, int] = field(init=False, repr=False)
+    roles: dict[str, TaskRole] = field(init=False, repr=False)
+    starts: tuple[int, ...] = field(init=False, repr=False)
+    samples: tuple[int | None, ...] = field(init=False, repr=False)
+    positions: dict[str, int] = field(init=False, repr=False)
 
-    def annotation(self, index):
-        return self.session.get("window_annotations", {}).get(self.rows[index].window_id, {})
+    def __post_init__(self):
+        object.__setattr__(self, "roles", task_roles(self.session["task_segments"]))
+        object.__setattr__(self, "_effective", project_window_annotations(self.rows, self.session))
+        object.__setattr__(self, "starts", tuple(r.target_start_us for r in self.rows))
+        object.__setattr__(self, "positions", {r.window_id: i for i, r in enumerate(self.rows)})
+        samples = []
+        number = 0
+        for row in self._effective:
+            number += int(row.loss_enabled)
+            samples.append(number if row.loss_enabled else None)
+        object.__setattr__(self, "samples", tuple(samples))
+        object.__setattr__(self, "task_numbers", {
+            t["task_id"]: i for i, t in enumerate(self.session["task_segments"], 1)})
+        object.__setattr__(self, "history_starts", tuple(i for i, row in enumerate(self.rows)
+                                                       if row.history_break and row.keep_in_context))
+        object.__setattr__(self, "history_links", tuple(i for i, row in enumerate(self.rows)
+                                                      if row.continued_history))
 
     def row(self, index):
-        # An edit to the preceding group can also break this group's history.
-        # Only its task and exclusion matter, not its own predecessor chain.
-        previous = (apply_window_annotation(self.rows[index - 1], self.annotation(index - 1))
-                    if index > 0 else None)
-        return apply_window_annotation(self.rows[index], self.annotation(index), previous=previous)
+        return self._effective[index]
+
+    @property
+    def effective(self):
+        return self._effective
+
+    def at_action(self, timestamp_us):
+        """A decision belongs to one target, never to a later group's known prefill."""
+        i = bisect_right(self.starts, timestamp_us) - 1
+        if i >= 0 and timestamp_us < self.rows[i].target_end_us:
+            return i
+        return None
+
+    def for_source(self, state, step):
+        decision = state.decision_by_source.get(step)
+        if decision is None:
+            return None
+        return self.at_action(decision.decision_start_us)
+
+    def source_for_group(self, state, index):
+        """Prefer an exact decision anchor. Raw frames are not one-to-one with groups."""
+        row = self.rows[index]
+        decision = state.decision_by_source.get(row.annotation_step)
+        if decision is not None and self.at_action(decision.decision_start_us) == index:
+            return row.annotation_step
+        from .review_steps import review_nearest_step
+        for decision in state.decision_by_source.values():
+            if row.target_start_us <= decision.decision_start_us < row.target_end_us:
+                return decision.source_step
+        return review_nearest_step(state, row.annotation_step)
 
 
-def load_window_review(root: Path, window_ms: int) -> WindowReview:
+def load_window_review(root: Path, window_ms: int, *, state=None) -> WindowReview:
     """Never create a lock or restore old edits during a read-only load."""
     root = root.resolve()
-    session = load_recording_session(root)
+    session = state.session if state is not None else load_recording_session(root)
     before = _versions(root, session)
-    rows = build_window_samples({**session, "window_annotations": {}}, root, window_ms=window_ms)
+    if state is not None and (state.session_dir != root or (state.source_versions is not None and
+            {name: list(version) for name, version in before.items()} != state.source_versions)):
+        raise RuntimeError("素材或标注已变化，请重新载入后再分组")
+    rows = build_window_samples(session, root, window_ms=window_ms, apply_annotations=False,
+                                steps=state.steps if state is not None else None,
+                                events=state.input_events if state is not None else None)
     if _versions(root, session) != before or load_recording_session(root) != session:
         raise RuntimeError("素材在载入期间发生变化，请重新载入")
-    return WindowReview(root, window_ms, session, rows, before, review_source_is_locked(root))
+    return WindowReview(root, window_ms, session, rows, before,
+                        bool(state and state.read_only) or review_source_is_locked(root))
 
 
-def save_window_annotation(review: WindowReview, index: int, annotation: dict) -> WindowReview:
-    """Replace one annotation. Empty dict restores inherited labels, not missing source data."""
+def save_supervision_ranges(review: WindowReview, spans, mode: str) -> WindowReview:
+    """Paint one or more selections in one metadata transaction, without regrouping."""
     if review.read_only:
         raise RuntimeError("当前会话只读，请在录制或训练结束后重新载入")
-    if not 0 <= index < len(review.rows):
-        raise ValueError("请先选择一个操作组")
-    if not isinstance(annotation, dict):
-        raise ValueError("操作组标注必须为对象")
-    edits = dict(review.session.get("window_annotations", {}))
-    key = review.rows[index].window_id
-    if annotation:
-        edits[key] = dict(annotation)
-    else:
-        edits.pop(key, None)
+    spans = tuple(spans)
+    if not spans:
+        raise ValueError("请先在画廊选择时间范围")
+    current = CaptureSupervision(review.session)
+    updated = current.paint(spans, mode)
+    if updated == current.ranges:
+        if _versions(review.root, review.session) != review.versions:
+            raise RuntimeError("素材或标注已变化，请重新载入后再保存")
+        return review
+    return _save_metadata(review, review.rows, supervision_ranges_us=updated)
+
+
+def save_task_plan(review: WindowReview, edits: dict[str, tuple[str, bool]]) -> WindowReview:
+    """Edit text and long-task starts atomically. A plan never moves an event or a boundary."""
+    tasks = []
+    for old in review.session["task_segments"]:
+        if old["task_id"] not in edits:
+            tasks.append(old)
+            continue
+        text, start = edits[old["task_id"]]
+        if not isinstance(text, str) or type(start) is not bool:
+            raise ValueError("任务文字或长任务起点标记无效")
+        task = {**old, "user_instruction": text.strip()}
+        if start:
+            task["is_parent"] = True
+        else:
+            task.pop("is_parent", None)
+        tasks.append(task)
+    roles = task_roles(tasks)
+    if edits.keys() - roles.keys():
+        raise ValueError("任务段已变化，请重新载入")
+    rows = tuple(replace(row, task_text=roles[row.task_id].text) if row.task_id in edits else row
+                 for row in review.rows)
+    return _save_metadata(review, rows, task_segments=tasks)
+
+
+def save_task_boundaries(review, ranges, step_count):
+    """The loaded steps are version-checked under lock, so never rescan the log for its length."""
+    from guipilot.capture.session_recording import validate_task_coverage
+
+    if any(t.get("status") == "active" for t in review.session["task_segments"]):
+        raise ValueError("录制中仍有未结束任务，不能修改边界")
+    tasks = _renumber_task_ranges(ranges)
+    if any(t["start_step"] >= t["end_step"] for t in tasks):
+        raise ValueError("任务段不能为空")
+    validate_task_coverage(tasks, step_count)
+    task_roles(tasks)
+    _commit_metadata(review, _changed_session(review, task_segments=tasks))
+
+
+def _changed_session(review, **changes):
+    if review.read_only:
+        raise RuntimeError("当前会话只读，请在录制或训练结束后重新载入")
     metadata = dict(review.session["session"])
     metadata["updated_at"] = next_session_metadata_updated_at(metadata["updated_at"])
-    session = {**review.session, "session": metadata, "window_annotations": edits}
+    session = {**review.session, "session": metadata, **changes}
     validate_session_payload(session)
+    return session
+
+
+def _commit_metadata(review, session):
     with recording_output_lock(review.root, kind="guipilot-window-review"):
         if (_versions(review.root, review.session) != review.versions
                 or load_recording_session(review.root) != review.session):
             raise RuntimeError("素材或标注已变化，请重新载入后再保存")
         write_recording_session_metadata_under_lock(review.root, session)
-        versions = _versions(review.root, session)
-    return replace(review, session=session, versions=versions)
+        return _versions(review.root, session)
+
+
+def _save_metadata(review, rows, **changes):
+    session = _changed_session(review, **changes)
+    # Validate the projection before committing without rebuilding it twice.
+    updated = replace(review, session=session, rows=rows, versions={})
+    updated.versions.update(_commit_metadata(review, session))
+    return updated
 
 
 def window_clock(us: int) -> str:

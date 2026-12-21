@@ -39,14 +39,14 @@ def test_snapshot_metadata_without_events_cannot_manufacture_action_edges():
     )
 
 
-def test_migrated_poll_times_remain_visibly_distinct_from_raw_input():
+def test_real_event_preview_displays_its_recorded_time():
     empty = {"keys_down": [], "mouse_buttons_down": [], "cursor": {"x": 0, "y": 0}}
     held = {**empty, "mouse_buttons_down": ["MOUSE_LEFT"]}
     steps = [{"step_index": 0, "timestamp_ms": 0, "input_state": empty},
              {"step_index": 1, "timestamp_ms": 130, "input_state": held}]
     events = ({"event_index": 0, "timestamp_ms": 102, "timestamp_us": 102000,
-               "event_type": "legacy_polled_state", "input_state": held},)
+               "event_type": "mouse_press", "input_state": held},)
     text = "\n".join(review_steps.action_preview_for_step(
         steps, 0, action_space="absolute_pointer", input_events=events))
     assert "+102.0 ms" in text
-    assert "轮询观察" in text
+    assert "轮询观察" not in text

@@ -9,6 +9,7 @@ import sys
 import threading
 from collections.abc import Callable
 
+from .constants import NEW_TASK_HOTKEY
 from .recording_config import normalize_recorder_annotation_hotkey
 
 
@@ -17,7 +18,7 @@ _WM_HOTKEY = 0x0312
 _WM_QUIT = 0x0012
 _MOD_NOREPEAT = 0x4000
 
-# 当前进程只注册一个实时标注热键，使用稳定且不与系统预定义命令冲突的应用 ID。
+# Each registration owns a separate message thread and a thread-local ID.
 _LIVE_ANNOTATION_HOTKEY_ID = 0x4750
 
 # GetAncestor 使用 GA_ROOT=2 把 Tk 子窗口句柄规范成可激活的顶层窗口。
@@ -39,7 +40,7 @@ def windows_function_key_virtual_key(hotkey: str) -> int:
 
     # ------------------------------- 规范功能键名称 -------------------------------
 
-    normalized = normalize_recorder_annotation_hotkey(hotkey)
+    normalized = NEW_TASK_HOTKEY if hotkey == NEW_TASK_HOTKEY else normalize_recorder_annotation_hotkey(hotkey)
 
     # VK_F1 是 0x70，后续功能键连续递增。
     return 0x6F + int(normalized[1:])
@@ -223,7 +224,7 @@ class WindowsGlobalHotkey:
         # ------------------------------- 保存不可变注册参数 -------------------------------
 
         # hotkey 在创建线程前完成规范化，消息线程只处理整数 VK。
-        self.hotkey = normalize_recorder_annotation_hotkey(hotkey)
+        self.hotkey = NEW_TASK_HOTKEY if hotkey == NEW_TASK_HOTKEY else normalize_recorder_annotation_hotkey(hotkey)
 
         # on_pressed 运行在消息线程；调用方应把真正 Tk 操作投递回主线程。
         self.on_pressed = on_pressed

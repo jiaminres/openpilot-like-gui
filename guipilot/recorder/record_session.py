@@ -39,6 +39,7 @@ from guipilot.window_policy import (
 
 from .constants import (
     DEFAULT_RECORDER_ANNOTATION_HOTKEY,
+    NEW_TASK_HOTKEY,
     RECORDER_TASK_CONTROL_COMMANDS,
     RECORDER_WHEEL_COMMANDS,
     RECORDING_CONTROL_POLL_INTERVAL_MS,
@@ -56,10 +57,9 @@ from .recording_config import (
 from .recording_focus import RecordingFocus
 
 
-# Internal waits for a new real observation; none restrict pre-event frame age.
+# Wait for the capture ring to be ready, never persist a startup/stop picture.
 _INITIAL_FRAME_WAIT_SECONDS = 2.0
 _RESUME_FRAME_WAIT_SECONDS = 0.5
-_BOUNDARY_FRAME_WAIT_SECONDS = 0.1
 
 
 class RecorderControlCommand(str):
@@ -176,6 +176,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     # system-prompt 是整个会话唯一的系统级模型定位，不允许生产录制器使用默认值。
     parser.add_argument("--system-prompt", required=True)
+    parser.add_argument("--continue-history", action="store_true",
+                        help="追加时沿用上次已保存的操作历史，不延长上次动作或复用旧截图作为本次输入")
+    parser.add_argument(
+        "--initial-task", default=None,
+        help="本次录制的首段任务；空字符串表示未命名段。省略时延续未关闭的任务，否则新建未命名段。",
+    )
 
     # annotation-hotkey 是客户端呼出实时任务圆盘的全局功能键。
     parser.add_argument(
@@ -307,29 +313,34 @@ def run_recording_session(
     if getattr(args, "target_hwnd", None) is not None:
         with RecordingFocus(args) as focus:
             clear_control_file(args.control_file, preserve_generation=getattr(args, "control_generation", None))
-            if not _wait_for_target(args, focus):
+            ready, presets = _wait_for_target(args, focus)
+            if not ready:
                 return dict(ok=True, recording_not_started=True, output_dir=str(args.output_dir),
                             control_generation=getattr(args,"control_generation",None),
                             event_count=0, step_count=0, frame_count=0,
                             recording_metrics=dict(target_closed=focus.closed,focus_pauses=0))
-            args = argparse.Namespace(**vars(args), recording_focus=focus)
+            args = argparse.Namespace(**vars(args), recording_focus=focus, initial_preset_command=presets)
             return _record_ready(args, region, capture_region, requested_system_prompt)
     return _record_ready(args, region, capture_region, requested_system_prompt)
 
 
-def _wait_for_target(args, focus) -> bool:
-    """Do not open/overwrite a recording while waiting for the game."""
+def _wait_for_target(args, focus) -> tuple[bool, RecorderControlCommand | None]:
+    """Stage the latest four slots in memory. Do not open a session until the game is ready."""
+    presets = None
     while True:
-        control = _consume_control_file_command(args.control_file, allowed={"pause", "resume", "finish"},
+        control = _consume_control_file_command(args.control_file,
+            allowed={"pause", "resume", "finish", "set_intent_presets"},
             control_generation=getattr(args, "control_generation", None))
         if control == "finish":
-            return False
+            return False, None
+        if control == "set_intent_presets":
+            presets = control
         if control in ("pause", "resume"):
             focus.manual = control == "pause"
         if focus.ready(starting=True):
-            return True
+            return True, presets
         if focus.closed:
-            return False
+            return False, None
         time.sleep(min(.02, args.input_poll_ms / 1000.))
 
 
@@ -405,6 +416,8 @@ def _run_continuous_recording_session(
                 title=args.title,
                 description=args.description,
                 system_prompt=requested_system_prompt,
+                initial_task=getattr(args, "initial_task", None),
+                continue_history=getattr(args, "continue_history", False),
                 source="screen",
                 capture_width=writer_capture_width,
                 capture_height=writer_capture_height,
@@ -450,13 +463,15 @@ def _run_continuous_recording_session(
         # A resumed session appends to the existing files. The desktop needs
         # this invocation's bounds, not just the grand totals.
         run_start_step, run_start_event = enqueued_step_count, next_event_index
+        initial_task_count = len(writer.session_payload["task_segments"])
+        pending_presets = getattr(args, "initial_preset_command", None)
         baseline_snapshot = initial_snapshot
         capture_is_paused = False
+        context_only = False  # Run-local. A fresh append must not inherit an earlier silent tail.
         wheel_frozen_us = 0
-        merge_window_us = args.prediction_window_ms * 1000
         lead_us = PREDICTION_LEAD_MS * 1000
-        first_available_us: int | None = None
-        next_anchor_us = 0
+        first_edge_us: int | None = None
+        last_prediction_frame_id = -1
         prediction_candidates = 0
 
         timeline = ContinuousFrameTimeline(config)
@@ -499,9 +514,7 @@ def _run_continuous_recording_session(
             capture_watermark_reached: bool | None = None,
         ) -> None:
             nonlocal last_enqueued_timestamp_ms, enqueued_step_count, last_enqueued_frame_id
-            nonlocal first_available_us, next_anchor_us
-            # A task-boundary snapshot can also be selected later as the early
-            # frame of a queued event. Never duplicate/backdate a captured image.
+            # Multiple drag points between two screen refreshes share one picture.
             if lease.frame_id <= last_enqueued_frame_id:
                 lease.release()
                 return
@@ -512,7 +525,7 @@ def _run_continuous_recording_session(
             )
             observation: dict[str, object] = {
                 "strategy": role,
-                "frame_role": "initial" if role == "initial_snapshot" else role,
+                "frame_role": role,
                 "frame_id": lease.frame_id,
                 "timestamp_ms": timestamp_ms,
                 "observation_timestamp_us": session_timestamp_us(
@@ -606,16 +619,6 @@ def _run_continuous_recording_session(
             _ = frame_start_perf  # Kept for parity with legacy timing diagnostics.
             last_enqueued_timestamp_ms = timestamp_ms
             last_enqueued_frame_id = lease.frame_id
-            if first_available_us is None and role != "terminal_snapshot":
-                first_available_us = max(
-                    int(observation["capture_ended_us"]), int(observation["input_sample_timestamp_us"])
-                )
-            if role == "task_boundary":
-                # An edge whose look-back crosses into the preceding task
-                # must not consume the new task's first trainable anchor.
-                next_anchor_us = max(
-                    int(observation["capture_ended_us"]), int(observation["input_sample_timestamp_us"])
-                ) + lead_us
             enqueued_step_count += 1
 
         def enqueue_selection(
@@ -656,6 +659,8 @@ def _run_continuous_recording_session(
             *,
             following_event_index: int | None,
         ) -> None:
+            if timeline.open_event_timestamp_s is None:
+                return
             selection = timeline.finalize_before_next_event(
                 next_event_timestamp_s=boundary_timestamp_s,
             )
@@ -664,76 +669,48 @@ def _run_continuous_recording_session(
                 following_event_index=following_event_index,
             )
 
-        def capture_boundary_frame(
-            trigger_timestamp_s: float,
-            *,
-            role: str,
-        ) -> bool:
-            # Keep at least two frame periods at low FPS. Resume also has to
-            # rebuild the native capture session on the sampler thread.
-            budget = max(
-                2.0 / config.frames_per_second,
-                _RESUME_FRAME_WAIT_SECONDS if role == "resume_snapshot" else _BOUNDARY_FRAME_WAIT_SECONDS,
-            )
-            lease = timeline.acquire_earliest_frame(
-                started_at_s=trigger_timestamp_s,
-                ended_at_s=trigger_timestamp_s + budget,
-                timeout_s=budget,
-            )
-            if lease is None:
-                return False
-            if focus is not None and focus.loss() is not None:
-                lease.release()
-                return False
-            enqueue_frame(
-                lease,
-                role=role,
-                explicit_no_input=True,
-            )
-            return True
+        def target_frame_ready():
+            nonlocal pending_presets
+            if pending_presets is not None:
+                apply_live_task_control_command(pending_presets, writer=writer, async_writer=async_writer, args=args)
+                pending_presets = None
+            focus.publish("recording")
 
         try:
-            initial_frame_deadline_s = time.perf_counter() + _INITIAL_FRAME_WAIT_SECONDS
-            initial_lease = timeline.acquire_earliest_frame(
-                started_at_s=timeline_origin_s,
-                ended_at_s=initial_frame_deadline_s,
-                timeout_s=_INITIAL_FRAME_WAIT_SECONDS,
-            )
-            if initial_lease is None:
-                raise RuntimeError(
-                    "continuous capture produced no initial frame within "
-                    f"{_INITIAL_FRAME_WAIT_SECONDS:g} seconds")
-            initial_frame_delay_ms = max(
-                0, int(round((initial_lease.capture_timestamp_s - timeline_origin_s) * 1000.0)))
-            if focus is not None and focus.loss() is not None:
-                initial_lease.release()
-            else:
-                enqueue_frame(initial_lease, role="initial_snapshot", explicit_no_input=True)
-                if focus is not None:
-                    focus.publish("recording")
+            if not timeline.wait_for_capture_watermark(timeline_origin_s, timeout_s=_INITIAL_FRAME_WAIT_SECONDS):
+                raise RuntimeError("continuous capture did not start within "
+                                   f"{_INITIAL_FRAME_WAIT_SECONDS:g} seconds")
+            if focus is not None and focus.loss() is None:
+                target_frame_ready()
         except BaseException as exc:
             _close_capture_resources(sampler, timeline, async_writer, primary_error=exc)
             raise
 
         def queue_input(snapshot: GuiInputSnapshot, event_us: int) -> None:
             """Only real edges can anchor a group. The capture ring is never polled on a timer."""
-            nonlocal next_anchor_us, prediction_candidates
+            nonlocal first_edge_us, prediction_candidates, last_prediction_frame_id
             lease = None
-            if (first_available_us is not None and first_available_us < event_us
-                    and event_us >= next_anchor_us
-                    and _snapshot_has_non_cursor_input_change(baseline_snapshot, snapshot)):
-                # A short warm-up also opens a group; its earlier initial
-                # frame is already on disk and future events must not re-anchor.
-                next_anchor_us = event_us + merge_window_us
+            # A cold start has no queued action prefix. For all subsequent
+            # edges preserve the closest causal look-back for any merge width.
+            if first_edge_us is None:
+                first_edge_us = event_us
+            else:
                 target_us = event_us - lead_us
-                if target_us >= max(first_available_us, segment_offset_us):
+                if target_us >= max(first_edge_us, segment_offset_us):
                     prediction_candidates += 1
                     target_s = timeline_origin_s + (target_us - segment_offset_us) / 1e6
                     lease = timeline.acquire_observation(target_s, since_s=timeline_origin_s)
+                    if lease is not None:
+                        if lease.frame_id == last_prediction_frame_id:
+                            lease.release()
+                            lease = None
+                        else:
+                            last_prediction_frame_id = lease.frame_id
             try:
                 async_writer.write_input_event(
                     timestamp_ms=event_us // 1000, timestamp_us=event_us,
                     event_type=snapshot.capture_reason or "input_event", input_snapshot=snapshot,
+                    context_only=context_only,
                     prediction_lease=lease,
                     prediction_capture_us=session_timestamp_us(lease.capture_ended_s) if lease else None,
                 )
@@ -744,7 +721,7 @@ def _run_continuous_recording_session(
 
         def publish_input(snapshot: GuiInputSnapshot) -> None:
             nonlocal next_event_index, baseline_snapshot, late_source_boundary_events_discarded
-            if not _snapshots_differ(baseline_snapshot, snapshot):
+            if not _snapshot_requires_capture(baseline_snapshot, snapshot):
                 return
             event_timestamp_s = float(snapshot.timestamp_s)
             # A delayed mapped message must not be clamped into time zero or
@@ -755,14 +732,9 @@ def _run_continuous_recording_session(
                 late_source_boundary_events_discarded += 1
                 return
             event_timestamp_us = session_timestamp_us(event_timestamp_s)
-            opens_decision = (_snapshot_requires_capture(baseline_snapshot, snapshot)
-                              or (timeline.open_event_timestamp_s is None
-                                  and _snapshot_has_non_cursor_input_change(baseline_snapshot, snapshot)))
-            if opens_decision:
-                finalize_open_interval(event_timestamp_s, following_event_index=next_event_index)
+            finalize_open_interval(event_timestamp_s, following_event_index=next_event_index)
             queue_input(snapshot, event_timestamp_us)
-            if opens_decision:
-                timeline.open_event(event_index=next_event_index, event_timestamp_s=event_timestamp_s)
+            timeline.open_event(event_index=next_event_index, event_timestamp_s=event_timestamp_s)
             next_event_index += 1
             baseline_snapshot = snapshot
 
@@ -776,44 +748,41 @@ def _run_continuous_recording_session(
             input_source_accept_after_s = max(input_source_accept_after_s, float(cutoff_s))
             return baseline_snapshot
 
+        def set_context_only(enabled: bool) -> None:
+            nonlocal context_only
+            if type(enabled) is not bool:
+                raise ValueError("set_context_only requires a boolean enabled")
+            context_only = enabled
+
         def task_control_handler(command: RecorderControlCommand) -> bool:
-            nonlocal next_anchor_us
+            nonlocal pending_presets
+            if command == "set_intent_presets":
+                pending_presets = None
+            if command == "set_context_only":
+                set_context_only(command.data.get("enabled"))
+                return False
             boundary_timestamp_s = getattr(command, "boundary_timestamp_s", None)
             if boundary_timestamp_s is None:
                 boundary_timestamp_s = time.perf_counter()
-            changes_task_boundary = command == "task_switch" or (
-                command == "task_end" and any(
-                    segment.get("status") == "active"
-                    for segment in writer.session_payload["task_segments"]
-                )
-            )
-            if changes_task_boundary and not capture_is_paused:
+            if command == "task_switch" and not capture_is_paused:
                 finalize_open_interval(
                     boundary_timestamp_s,
                     following_event_index=None,
                 )
                 async_writer.flush()
-            capture_boundary = apply_live_task_control_command(
+            apply_live_task_control_command(
                 command,
                 writer=writer,
                 async_writer=async_writer,
                 args=args,
             )
-            if capture_boundary and not capture_is_paused:
-                next_anchor_us = 0
-                capture_boundary_frame(
-                    boundary_timestamp_s,
-                    role="task_boundary",
-                )
-                async_writer.flush()
-            # Boundary capture is already handled through the frame timeline.
+            # The next edge owns the new task; no control-only screenshots.
             return False
 
         def run_wheel(opened: RecorderControlCommand) -> RecorderControlCommand | None:
             """Freeze logical time without sealing the current training segment."""
             nonlocal timeline_origin_s, segment_offset_us, input_source_accept_after_s
             nonlocal baseline_snapshot, next_event_index, wheel_frozen_us
-            nonlocal next_anchor_us
             begin = max(_wheel_time(opened), input_source_accept_after_s, baseline_snapshot.timestamp_s)
             drain_control_boundary(begin)
             # Commit any older decision before changing task metadata or the time mapping.
@@ -824,7 +793,7 @@ def _run_continuous_recording_session(
             # taken BEFORE opening is eligible. Keep one lease, not the ring.
             held = baseline_snapshot.keys_down or baseline_snapshot.mouse_buttons_down
             before = timeline.acquire_latest_before(begin) if held else None
-            boundary_needed = False
+            after_wheel = context_only
             releases = []
             last_drain = begin
 
@@ -861,13 +830,14 @@ def _run_continuous_recording_session(
                         continue
                     if not isinstance(command, RecorderControlCommand):
                         command = RecorderControlCommand(str(command))
+                    if command == "set_context_only":
+                        # The last choice wins. A release of a previously held key
+                        # at the frozen instant still belongs to the pre-wheel mode.
+                        after_wheel = command.data.get("enabled")
+                        continue
                     if command in RECORDER_TASK_CONTROL_COMMANDS:
-                        # Update tasks now for immediate UI feedback. A series
-                        # of edits at a single frozen instant needs just one
-                        # real boundary picture, taken AFTER leaving the wheel.
-                        changed = apply_live_task_control_command(
+                        apply_live_task_control_command(
                             command, writer=writer, async_writer=async_writer, args=args)
-                        boundary_needed |= changed
                         continue
                     if command not in ("wheel_close", "pause", "finish"):
                         continue
@@ -907,16 +877,20 @@ def _run_continuous_recording_session(
             segment_offset_us = frozen_us
             baseline_snapshot = replace(baseline_snapshot, timestamp_s=end)
             wheel_frozen_us += round((end - begin) * 1_000_000)
+            set_context_only(after_wheel)
             if command == "wheel_close":
-                if boundary_needed:
-                    next_anchor_us = 0
-                    capture_boundary_frame(end, role="task_boundary")
-                    async_writer.flush()
+                if "task" in command.data:
+                    # Commit only the final choice, after any old in-game releases.
+                    # The empty string is a real unnamed task; absence means cancel.
+                    apply_live_task_control_command(
+                        RecorderControlCommand("task_switch", {
+                            "user_instruction": command.data["task"],
+                            "color": command.data.get("color", ""),
+                        }), writer=writer, async_writer=async_writer, args=args)
                 return None
             return command
 
         recording_finished_normally = False
-        terminal_observation_available = False
         loop_error: BaseException | None = None
         try:
             while True:
@@ -953,19 +927,9 @@ def _run_continuous_recording_session(
                         finish_timestamp_s,
                         following_event_index=None,
                     )
-                    # The optional picture is for review. Its capture latency
-                    # must not extend the final action's observed duration.
-                    end_us = session_timestamp_us(finish_timestamp_s)
-                    try:
-                        terminal_observation_available = not from_wheel and (
-                            focus is None or focus.loss() is None) and capture_boundary_frame(
-                            finish_timestamp_s, role="terminal_snapshot")
-                    finally:
-                        # Even if the last grab fails, the user already stopped
-                        # recording. A failed writer flush, however, must not
-                        # advertise a partially committed segment as complete.
-                        async_writer.flush()
-                        writer.finish_recording_segment(end_us=end_us)
+                    # Seal the last real action using the stop clock, not a later image.
+                    async_writer.flush()
+                    writer.finish_recording_segment(end_us=session_timestamp_us(finish_timestamp_s))
                     recording_finished_normally = True
                     metrics.observe_control_event(
                         "finish",
@@ -991,9 +955,9 @@ def _run_continuous_recording_session(
                     async_writer.flush()
                     capture_is_paused = True
                     pause_us = session_timestamp_us(pause_started_perf)
-                    writer.finish_recording_segment(end_us=pause_us)
-                    first_available_us = None
-                    next_anchor_us = 0
+                    writer.finish_recording_segment(end_us=pause_us, link_next=True)
+                    first_edge_us = None
+                    last_prediction_frame_id = -1
                     if focus is not None:
                         if getattr(control_action, "data", {}).get("focus_reason"):
                             focus.pauses += 1
@@ -1026,15 +990,13 @@ def _run_continuous_recording_session(
                     input_source_accept_after_s = max(
                         input_source_accept_after_s, float(resume_snapshot.timestamp_s)
                     )
-                    resumed = capture_boundary_frame(
-                        float(resume_snapshot.timestamp_s),
-                        role="resume_snapshot",
-                    )
                     if focus is not None:
-                        if resumed:
-                            focus.publish("recording")
-                        elif focus.loss() is None:
-                            raise RuntimeError("目标窗口恢复后未取得有效首帧，录制已停止")
+                        ready = timeline.wait_for_capture_watermark(timeline_origin_s, timeout_s=max(
+                            _RESUME_FRAME_WAIT_SECONDS, 2.0 / config.frames_per_second))
+                        if ready and focus.loss() is None:
+                            target_frame_ready()
+                        elif not ready and focus.loss() is None:
+                            raise RuntimeError("目标窗口恢复后画面缓冲未就绪，录制已停止")
                     continue
 
                 publish_input(next_snapshot)
@@ -1044,7 +1006,10 @@ def _run_continuous_recording_session(
         finally:
             _close_capture_resources(sampler, timeline, async_writer, primary_error=loop_error)
 
-        if recording_finished_normally:
+        # If the target vanished before our first frame, the active task (if any)
+        # still belongs to the previous invocation. Never close it on a no-op append.
+        if recording_finished_normally and (writer.step_count > run_start_step
+                or len(writer.session_payload["task_segments"]) > initial_task_count):
             writer.finish_active_task()
         summary = writer.timeline_summary
         session = writer.session_payload
@@ -1066,9 +1031,7 @@ def _run_continuous_recording_session(
             "continuous_capture_peak_live_bytes": timeline.peak_live_frame_bytes,
             "continuous_capture_rejected_frames": timeline.rejected_frame_count,
             "continuous_capture_byte_budget": config.max_buffer_bytes,
-            "initial_frame_delay_ms": initial_frame_delay_ms,
-            "terminal_observation_available": terminal_observation_available,
-            "terminal_frame_missing": not terminal_observation_available,
+            "capture_policy": "raw_input_edges",
             "recorder_late_source_boundary_events_discarded": late_source_boundary_events_discarded,
         }
     )
@@ -1316,6 +1279,7 @@ class AsyncRecordingStepWriter:
         input_snapshot: GuiInputSnapshot,
         prediction_lease: CapturedFrameLease | None = None,
         prediction_capture_us: int | None = None,
+        context_only: bool = False,
     ) -> None:
         """Queue one input edge even when no captured frame exists."""
 
@@ -1334,6 +1298,7 @@ class AsyncRecordingStepWriter:
                     else int(timestamp_us)
                 ),
                 "event_type": str(event_type),
+                "context_only": context_only,
                 "input_snapshot": input_snapshot,
                 "frame_lease": prediction_lease,
                 "prediction_capture_us": prediction_capture_us,
@@ -1426,6 +1391,7 @@ class AsyncRecordingStepWriter:
                         timestamp_ms=int(payload["timestamp_ms"]),
                         timestamp_us=int(payload["timestamp_us"]),
                         event_type=str(payload["event_type"]),
+                        context_only=payload["context_only"],
                         input_snapshot=payload["input_snapshot"],
                         **({"prediction_frame": prediction.rgb_frame,
                             "prediction_capture_us": payload["prediction_capture_us"]}
@@ -1723,7 +1689,7 @@ def apply_live_task_control_command(
     async_writer: AsyncRecordingStepWriter,
     args: argparse.Namespace,
 ) -> bool:
-    """在已提交 Step 边界应用一条实时任务命令，并返回是否需要边界帧。"""
+    """在已提交 Step 边界应用任务命令。返回值只表示任务切换，不触发采图。"""
 
     # ------------------------------- 读取结构化命令参数 -------------------------------
 
@@ -1740,7 +1706,7 @@ def apply_live_task_control_command(
     # ------------------------------- 校验任务切换参数 -------------------------------
 
     if command == "task_switch":
-        # 空字符串表示开始一个已经分段、但意图文本留待后补的真实任务段。
+        # 空字符串表示新建未命名段，用户可在标注页补写任务指令。
         user_instruction = data.get("user_instruction", "")
         color = data.get("color", "")
         notes = data.get("notes", "")
@@ -1757,21 +1723,6 @@ def apply_live_task_control_command(
             notes=notes,
         )
         return True
-
-    # ------------------------------- 校验任务结束参数 -------------------------------
-
-    if command == "task_end":
-        # status 缺省为 achieved；没有活动任务时 Writer 保持幂等。
-        status = data.get("status", "achieved")
-        if not isinstance(status, str):
-            raise ValueError("task_end status must be a string")
-
-        # 任务末尾同样绑定已提交边界，随后生成一张不属于任何任务段的边界帧。
-        async_writer.flush()
-        finished_task = writer.finish_active_task(status=status)
-
-        # 没有活动任务时命令保持幂等，也不为不存在的边界额外生成截图。
-        return finished_task is not None
 
     # ------------------------------- 校验任务重命名参数 -------------------------------
 
@@ -1910,7 +1861,7 @@ def _sample_next_input_state(
                 if begin is not None:
                     begin(file_control.boundary_timestamp_s)
             if (control_boundary_handler is not None
-                    and file_control in {"pause", "finish", "task_switch", "task_end"}):
+                    and file_control in {"pause", "finish", "task_switch", "set_context_only"}):
                 baseline = control_boundary_handler(file_control.boundary_timestamp_s)
             if file_control in RECORDER_TASK_CONTROL_COMMANDS:
                 if task_control_handler is None:
@@ -1918,29 +1869,9 @@ def _sample_next_input_state(
                         "live task control command has no configured handler"
                     )
 
-                # handler 返回 True 表示切段或结束段，需要立即捕获新的时间轴边界帧。
-                capture_boundary = task_control_handler(file_control)
-                if not capture_boundary:
-                    # 重命名、拖动边界和设置预设只改元数据，继续等待真实输入。
-                    continue
-
-                # 丢弃标注快捷键和控制窗操作产生的 Raw Input 边缘，只保留当前真实保持态。
-                boundary_snapshot = snapshot_after_discarding_pending_events(
-                    poller,
-                    ignored_key=getattr(args, "annotation_hotkey", None),
-                )
-                return (
-                    boundary_snapshot,
-                    {
-                        "strategy": "task_boundary",
-                        "source_step": frame_step,
-                        "timestamp_ms": frame_timestamp_ms,
-                        "latency_ms": 0,
-                        "changed": False,
-                        "event_type": str(file_control),
-                    },
-                    None,
-                )
+                # Task edits do not generate input or consume the next game event.
+                task_control_handler(file_control)
+                continue
 
             # 生命周期控制动作由主循环状态机处理。
             return (
@@ -1976,8 +1907,8 @@ def _sample_next_input_state(
             if loss is not None and snapshot.timestamp_s >= loss[1]:
                 continue
 
-        # 普通悬停移动不截图；键鼠边缘、滚轮和按钮按住时的拖拽移动立即触发。
-        if _snapshots_differ(baseline, snapshot):
+        # Raw Input 位移和键鼠按钮、滚轮一样触发事前选图。
+        if _snapshot_requires_capture(baseline, snapshot):
             latency_ms = _snapshot_interval_ms(baseline, snapshot)
             return (
                 snapshot,
@@ -2126,7 +2057,7 @@ def snapshot_without_ignored_key(
     snapshot: GuiInputSnapshot,
     ignored_key: str | None,
 ) -> GuiInputSnapshot:
-    """从输入快照的键盘保持态移除一个录制控制功能键。"""
+    """从画面和事件的键盘状态中移除圆盘与快捷分段键。"""
 
     # ------------------------------- 解析 Canonical 键名 -------------------------------
 
@@ -2138,7 +2069,7 @@ def snapshot_without_ignored_key(
     canonical_key = f"KEY_{normalize_recorder_annotation_hotkey(ignored_key)}"
 
     # 快照不含控制键时保持对象身份，避免普通输入路径额外分配 dataclass。
-    if canonical_key not in snapshot.keys_down:
+    if canonical_key not in snapshot.keys_down and f"KEY_{NEW_TASK_HOTKEY}" not in snapshot.keys_down:
         return snapshot
 
     # ------------------------------- 构造过滤后快照 -------------------------------
@@ -2151,7 +2082,7 @@ def snapshot_without_ignored_key(
         cursor_x=snapshot.cursor_x,
         cursor_y=snapshot.cursor_y,
         # keys_down 移除仅用于客户端控制的功能键。
-        keys_down=tuple(key for key in snapshot.keys_down if key != canonical_key),
+        keys_down=tuple(key for key in snapshot.keys_down if key not in (canonical_key, f"KEY_{NEW_TASK_HOTKEY}")),
         # 鼠标按钮保持态不受键盘过滤影响。
         mouse_buttons_down=snapshot.mouse_buttons_down,
         # 滚轮增量仍归属同一个 Raw Input 事件。
@@ -2164,25 +2095,8 @@ def snapshot_without_ignored_key(
 
 
 def _snapshots_differ(first: GuiInputSnapshot, second: GuiInputSnapshot) -> bool:
-    """判断两个快照的光标、保持态或新区间滚轮量是否不同。"""
-
-    # ------------------------------- 比较完整输入状态 -------------------------------
-
-    # 任一持久状态变化，或 second 携带新的区间滚轮事件，都表示两次快照不同。
-    return (
-        # 横坐标变化。
-        first.cursor_x != second.cursor_x
-        # 纵坐标变化。
-        or first.cursor_y != second.cursor_y
-        # 键盘按住集合变化。
-        or set(first.keys_down) != set(second.keys_down)
-        # 鼠标按钮按住集合变化。
-        or set(first.mouse_buttons_down) != set(second.mouse_buttons_down)
-        # wheel_delta 是区间事件而非保持态；只检查新 snapshot 是否携带滚轮量，不能把 1->0 当成新事件。
-        or int(getattr(second, "wheel_delta_x", 0)) != 0
-        # 垂直滚轮同样只检查新区间非零量。
-        or int(getattr(second, "wheel_delta_y", 0)) != 0
-    )
+    return (first.cursor_x != second.cursor_x or first.cursor_y != second.cursor_y
+            or _snapshot_has_non_cursor_input_change(first, second))
 
 
 def _snapshot_has_non_cursor_input_change(
@@ -2192,7 +2106,7 @@ def _snapshot_has_non_cursor_input_change(
 
     # ------------------------------- 比较非光标输入 -------------------------------
 
-    # 该谓词故意忽略 cursor；普通悬停移动不产生录制帧。
+    # 位移由调用者单独处理；这里仅判断键鼠保持状态和滚轮。
     return (
         # 键盘保持态集合变化。
         set(first.keys_down) != set(second.keys_down)
@@ -2209,9 +2123,8 @@ def _snapshot_requires_capture(
     first: GuiInputSnapshot,
     second: GuiInputSnapshot,
 ) -> bool:
-    """Persistent input edges open decisions; path/wheel events stay in the plan."""
-    return (set(first.keys_down) != set(second.keys_down)
-            or set(first.mouse_buttons_down) != set(second.mouse_buttons_down))
+    """Raw motion can arrive faster than desktop cursor coordinates change."""
+    return _snapshots_differ(first, second) or second.capture_reason in ("mouse_move", "mouse_drag")
 
 
 def _snapshot_interval_ms(

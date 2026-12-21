@@ -353,11 +353,13 @@ class RoundedButton(tk.Canvas):
         command: Callable[[], Any],
         *,
         primary: bool,
+        font_px: int | None = None,
     ) -> None:
         # ------------------------------- 保存命令与显示文本 -------------------------------
 
         # 保存按钮命令和可变显示文本；Canvas 重绘时不会依赖 Tk Button 的内部状态。
         self._command = command
+        self._caption_size = -font_px if font_px else 10
 
         # _text 是 configure/cget 和重绘共同读取的按钮标题。
         self._text = text
@@ -393,7 +395,7 @@ class RoundedButton(tk.Canvas):
         # Canvas 背景跟随父容器，按钮圆角之外不会出现异色矩形。
         bg = widget_background(parent)
 
-        width = max(72, min(310, tkfont.Font(root=parent, font=(FONT, 10)).measure(text) + 26))
+        width = max(72, min(310, tkfont.Font(root=parent, font=(FONT, self._caption_size)).measure(text) + 26))
         super().__init__(parent, width=width, height=34, background=bg, takefocus=1,
                          highlightthickness=0, bd=0, cursor="hand2")
         self.bind("<FocusIn>", lambda _e: self._set_focus(True))
@@ -567,14 +569,14 @@ class RoundedButton(tk.Canvas):
         self.create_image(width//2, height//2, image=self._shape_photo, tags="button")
         shift = 0
         if self._primary and width >= 170 and self._page and len(self._text) <= 8:
-            estimated = self.tk.call("font", "measure", (FONT, 10, "bold"), self._text)
+            estimated = self.tk.call("font", "measure", (FONT, self._caption_size, "bold"), self._text)
             if int(estimated) + 46 < width:
                 shift = 12
                 self._symbol = ImageTk.PhotoImage(glyph(self._page, text_fill, 16), master=self)
                 self.create_image((width-int(estimated))//2-12, height//2, image=self._symbol, tags="button")
         caption = self.create_text(width // 2 + shift, height // 2 + int(self._pressed), text=self._text,
-                                   fill=text_fill, font=(FONT, 10, "bold" if has_gradient else "normal"))
-        for point_size in (9, 8):
+                                   fill=text_fill, font=(FONT, self._caption_size, "bold" if has_gradient else "normal"))
+        for point_size in ((self._caption_size+1, self._caption_size+2) if self._caption_size < 0 else (9, 8)):
             bounds = self.bbox(caption)
             if bounds is None or bounds[2]-bounds[0] <= width-10:
                 break

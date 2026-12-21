@@ -1,6 +1,5 @@
 from dataclasses import replace
-from queue import SimpleQueue
-import threading
+import time
 import tkinter as tk
 
 import numpy as np
@@ -10,11 +9,10 @@ from guipilot.capture import (
     GuiInputSnapshot, RecordingDirectoryLockedError, RecordingSessionWriter, load_recording_session,
     recording_output_lock,
 )
-from guipilot.recorder.desktop_widgets import DesktopUiMixin
 from guipilot.recorder.window_review import (
-    describe_actions, load_window_review, save_window_annotation, window_clock,
+    describe_actions, load_window_review, save_supervision_ranges, save_task_boundaries, save_task_plan, window_clock,
 )
-from guipilot.recorder.window_review_page import WindowReviewPanel, _preview
+from guipilot.recorder.window_review_page import _preview
 from guipilot.window_samples import build_window_samples
 
 
@@ -26,7 +24,7 @@ def recording(tmp_path):
         for ms in (0, 1900):
             writer.write_step(np.zeros((8, 16, 3), dtype=np.uint8), timestamp_ms=ms,
                               input_snapshot=GuiInputSnapshot(ms/1000, 0, 0))
-        for ms, keys in [(320, ("KEY_A",)), (395, ()), (900, ("KEY_B",)), (1650, ())]:
+        for ms, keys in [(320, ("KEY_A",)), (395, ()), (1140, ("KEY_B",)), (1650, ())]:
             writer.write_input_event(timestamp_ms=ms, timestamp_us=ms*1000, event_type="fixture_input",
                                      input_snapshot=GuiInputSnapshot(ms/1000, 0, 0, keys_down=keys))
         writer.finish_task(status="achieved")
@@ -41,19 +39,18 @@ def test_edit_matches_training_and_does_not_edit_raw_data(recording):
     assert "按下 A" in describe_actions(review.row(0))
     assert "+75 ms" in describe_actions(review.row(0))
     assert window_clock(125678912) == "02:05.678"
-    first_edit = {"task": "编辑任务", "intent": "观察", "mode": "exclude"}
-    edited = save_window_annotation(review, 0, first_edit)
-    assert review.annotation(0) == {}
-    assert edited.annotation(0) == first_edit
-    assert not edited.row(0).loss_enabled and edited.row(1).loss_enabled
+    edited = save_supervision_ranges(review, [(0, 1)], "exclude")
+    assert "supervision_ranges_us" not in review.session
+    assert edited.session["supervision_ranges_us"] == [{"start_us": 0, "end_us": 1, "mode": "exclude"}]
+    assert all(row.context_only for row in edited.effective)
     assert edited.row(1).task_text == review.row(1).task_text
     rows = build_window_samples(load_recording_session(recording), recording)
-    assert rows[0] == edited.row(0) and rows[1].history_break
+    assert rows[0] == edited.row(0) and rows[0].context_only and not rows[1].history_break
     assert rows[1] == edited.row(1)
-    assert not load_window_review(recording, 750).annotation(0)
+    assert all(row.context_only for row in load_window_review(recording, 750).effective)
     with pytest.raises(RuntimeError, match="变化"):
-        save_window_annotation(review, 1, {"intent": "过期"})
-    restored = save_window_annotation(edited, 0, {})
+        save_supervision_ranges(review, [(0, 1)], "include")
+    restored = save_supervision_ranges(edited, [(0, 1)], "include")
     assert restored.row(0) == review.row(0)
     assert all(p.read_bytes() == content for p, content in files.items())
 
@@ -66,19 +63,19 @@ def test_training_quality_uses_actual_supervised_windows(recording):
     first = training_pictures(rows, 500)
     assert first.review_id == worst.window_id and first.used == 3
     assert first.maximum_us == worst.observation_us - worst.image_timestamp_us
-    updated = save_window_annotation(review, rows.index(worst), {"mode": "exclude"})
+    updated = save_supervision_ranges(review, [(worst.image_timestamp_us, worst.image_timestamp_us+1)], "exclude")
     result = training_pictures(build_window_samples(updated.session, recording), 500)
-    assert result.review_id != worst.window_id and (result.used, result.skipped) == (2, 1)
-    assert result.maximum_us < first.maximum_us
+    assert result.review_id != worst.window_id and (result.used, result.context_only, result.skipped) == (0, 3, 0)
+    assert result.maximum_us is None
 
 
 def test_locked_and_read_only_sessions_never_replace_metadata(recording):
     doc = load_window_review(recording, 500)
     with recording_output_lock(recording, kind="test-window-review"):
         with pytest.raises(RecordingDirectoryLockedError):
-            save_window_annotation(doc, 0, {"mode": "exclude"})
+            save_supervision_ranges(doc, [(0, 1)], "exclude")
     with pytest.raises(RuntimeError, match="只读"):
-        save_window_annotation(replace(doc, read_only=True), 0, {"mode": "exclude"})
+        save_supervision_ranges(replace(doc, read_only=True), [(0, 1)], "exclude")
     assert load_recording_session(recording) == doc.session
     with pytest.raises(ValueError):
         _preview(recording, "../outside.png", 32, 32)
@@ -88,67 +85,164 @@ def test_locked_and_read_only_sessions_never_replace_metadata(recording):
 def test_empty_task_is_trainable_and_can_be_filled_later(recording):
     from guipilot.data.session_training import load_window_turns
 
-    doc = save_window_annotation(load_window_review(recording, 500), 0, {"task": ""})
+    doc = load_window_review(recording, 500)
+    doc = save_task_plan(doc, {doc.row(0).task_id: ("", False)})
     first = doc.row(0)
     assert first.loss_enabled and first.task_text == ""
     turns, _ = load_window_turns((recording,), 500)
     assert turns[0].window_id == first.window_id and turns[0].task_text == ""
-    doc = save_window_annotation(doc, 0, {"task": "补写任务"})
+    doc = save_task_plan(doc, {doc.row(0).task_id: ("补写任务", False)})
     assert doc.row(0).task_text == "补写任务"
 
 
-def test_window_panel_load_navigate_change_width_save_and_destroy(recording, monkeypatch):
+def test_repartition_keeps_time_ranges_and_rejects_stale_metadata(recording, monkeypatch):
+    from guipilot.recorder import review_metadata
+    review = save_supervision_ranges(load_window_review(recording, 500), [(0, 400)], "exclude")
+    task = review.session["task_segments"][0]
+    ranges = [{**task, "end_step": 1}, {**task, "start_step": 1, "user_instruction": "新任务"}]
+    monkeypatch.setattr(review_metadata, "iter_recording_steps", lambda *a, **kw: pytest.fail("rescanned the log"))
+    save_task_boundaries(review, ranges, 2)
+    updated = load_recording_session(recording)
+    assert updated["supervision_ranges_us"] == review.session["supervision_ranges_us"]
+    assert updated["task_segments"][1]["user_instruction"] == "新任务"
+    with pytest.raises(RuntimeError, match="变化"):
+        save_task_boundaries(review, ranges, 2)
+    assert updated == load_recording_session(recording)
+
+
+def test_no_fabricated_task_in_review_and_training(recording):
+    from guipilot.data.session_training import load_window_turns
+    from guipilot.recorder.live_annotation_state import LiveRecordingSessionReader
+    from guipilot.recorder.review_metadata import write_recording_session_metadata
+
+    data = load_recording_session(recording)
+    data["task_segments"] = []
+    write_recording_session_metadata(recording, data)
+    before = (recording / "session.json").read_bytes()
+    assert LiveRecordingSessionReader(recording).refresh() is None
+    with pytest.raises(ValueError, match="任务段"):
+        load_window_review(recording, 500)
+    with pytest.raises(ValueError, match="任务段"):
+        load_window_turns((recording,), 500)
+    assert (recording / "session.json").read_bytes() == before
+
+
+def test_unified_review_uses_shared_image_and_real_group_and_keeps_raw_controls(recording, monkeypatch):
+    from guipilot.decision_review import build_decision_review
+    from guipilot.recorder import execution_page, review_loading
+    from guipilot.recorder.app import build_arg_parser
+    from guipilot.recorder.desktop_controller import GuiRecorderDesktopApp
+
     try:
         root = tk.Tk()
     except tk.TclError:
         pytest.skip("Tk display unavailable")
     root.withdraw()
-    monkeypatch.setattr("guipilot.recorder.window_review_page.messagebox.showerror",
-                        lambda *args, **kwargs: pytest.fail(str(args)))
-    callbacks = SimpleQueue()
-    app = DesktopUiMixin()
-    app.root, app.review_tab = root, tk.Frame(root)
-    app.session_dir = tk.StringVar(root, str(recording))
-    app.recording_prediction_window_ms = tk.StringVar(root, "500")
-    app.status = tk.StringVar(root)
-    app.current_page = "review"
-    app.initial_review_load_pending = True
-    app.choose_session_dir = lambda: None
-    app.steps_write_lock = threading.Lock()
-    app.steps_write_running = False
-    app.pending_step_replacements = {}
-    app._post_ui_callback = callbacks.put
+    errors = []
+    root.report_callback_exception = lambda _, exc, trace: errors.append(str(exc))
+    monkeypatch.setattr(tk.messagebox, "showerror", lambda *args, **kwargs: errors.append(str(args)))
+    monkeypatch.setattr(execution_page, "visible_execution_windows", lambda **_: [])
+    monkeypatch.setattr(review_loading, "load_canonical_review", lambda folder, **kw: build_decision_review(folder))
+    args = build_arg_parser().parse_args(["--output-dir", str(recording), "--start-tab", "record"])
+    app = GuiRecorderDesktopApp(root, args)
+    panel = app.window_review
+
+    def wait():
+        deadline = time.monotonic() + 12
+        root.update()
+        while (panel.busy or panel._audit) and time.monotonic() < deadline and not errors:
+            root.update()
+            time.sleep(.01)
+        root.update()
+        assert not errors and not panel.busy and not panel._audit, (errors, app.status.get())
+        assert "失败" not in app.status.get(), app.status.get()
+
     try:
-        panel = WindowReviewPanel(app)
-        panel.activate()
-        callbacks.get(timeout=5)()
-        assert panel.active and panel.can_navigate and panel.doc.window_ms == 500
-        assert "按下 A" in panel.details.get("1.0", "end")
+        root.attributes("-alpha", 0.0)
+        root.overrideredirect(True)
+        root.geometry("1440x920+0+0")
+        root.deiconify()
+        root.update()  # Drain the startup page selection before manual navigation.
+        app.switch_page("review")
+        app.session_dir.set(str(recording))
+        app.load_session(force=True)
+        wait()
+        assert panel.can_navigate and panel.doc.window_ms == 500 and len(panel.doc.rows) == 3
+        assert panel.current and panel.index == 0 and "参与监督" in panel.status.cget("text")
+        canvas = app.player_canvas
+        assert len(canvas.find_withtag("frame_nav")) == 2
+        assert not canvas.find_withtag("jump_next_press") and not canvas.find_withtag("jump_prev_press")
+        assert not app._handle_player_nav_click(1, 1)
+        for tag, expected in (("next_frame", 1), ("prev_frame", 0)):
+            x0, y0, x1, y1 = canvas.bbox(tag)
+            assert app._handle_player_nav_click((x0+x1)//2, (y0+y1)//2)
+            assert panel.card_position() == expected
+        app.select_step(0)
+        assert "历史起点" in panel.history_badge.cget("text") and "按下 A" in panel.details.get("1.0","end")
+        assert panel.current.prefix_text == panel.prefix.text
+        assert panel.target.text == panel.current.response_text + "<|im_end|>"
+        assert app.player_canvas.type("cursor_marker") == "polygon", (
+            app.player_image_bounds, app.selected_step, app.review_state.steps[app.selected_step]["input_state"],
+            [app.player_canvas.itemcget(i, "text") for i in app.player_canvas.find_all() if app.player_canvas.type(i)=="text"])
+        panel.toggle_codes()
+        root.update()
+        assert app.player_canvas.winfo_ismapped() and panel.codes.winfo_ismapped()
+        panel._jump_time(0)
+        assert panel.training_image == panel.current.image_path
+        assert not panel.current.prefix_ids and panel.replay.lead == 0
+        assert not panel._last_state.known and panel._last_state.state.keys_down == ("A",)
+        assert "KEY_A" in app.keyboard_render_signature[0]
+        panel.tick_action(1)
+        assert not panel._last_state.state.keys_down
+        panel.play_pause()
+        assert panel._timer is not None
         panel.move(1)
-        assert panel.index == 1
-        panel.intent.insert("end", "恢复体力")
-        panel._save(toggle=True)
-        assert not panel.can_navigate
-        callbacks.get(timeout=5)()
-        assert panel.doc.row(1).intention_text == "恢复体力" and not panel.doc.row(1).loss_enabled
-        # A quality-card jump asks once, cancellation keeps the unsaved text
-        # and does not get delayed until a future width change.
-        app.switch_page = lambda page: setattr(app, "current_page", page)
-        target = panel.doc.rows[0].window_id
-        panel.intent.insert("end", "待核对")
-        asked = []
-        monkeypatch.setattr(tk.messagebox, "askyesno",
-                            lambda *a, **kw: asked.append(1) or len(asked) == 2)
-        panel.open_window(recording, target)
-        assert panel.index == 1 and "待核对" in panel.intent.get("1.0", "end")
-        assert panel._requested_window is None and panel._loading is None and len(asked) == 1
-        panel.open_window(recording, target)
-        callbacks.get(timeout=5)()
-        assert panel.index == 0 and panel.doc.row(0).window_id == target and len(asked) == 2
+        assert panel.index == 1 and panel._timer is None
+        assert panel.training_image and "组 2" in panel.status.cget("text")
+        original = panel.timeline
+        index = original.by_group[panel.index]
+        app.gallery_selection = {index}
+        monkeypatch.setattr(app, "load_session", lambda **kw: pytest.fail("metadata-only edit reloaded the recording"))
+        app.apply_gallery_training_exclude()
+        wait()
+        assert "静默" in panel.status.cget("text")
+        assert original is panel.timeline and app.gallery_selection == {index}
+        assert all(row.context_only for row in panel.doc.effective)
+        assert panel.index == 1 and panel.training_image
+        assert "window_annotations" not in panel.doc.session
+        assert not panel.doc.row(2).history_break
+        assert app.review_state.session == load_recording_session(recording)
+        app.apply_gallery_training_include()
+        wait()
+        assert panel.current.loss_enabled
+        panel.open_window(recording, panel.doc.rows[0].window_id)
+        assert panel.index == 0
+        app.recording_prediction_window_ms.set("1000")
         app.recording_prediction_window_ms.set("750")
-        callbacks.get(timeout=5)()
-        assert panel.doc.window_ms == 750 and panel.doc.row(panel.index).loss_enabled
-        assert panel.intent.get("1.0", "end-1c") == ""
+        wait()
+        assert panel.doc.window_ms == 750 and panel.current.loss_enabled and panel.current.subtask_intent is None
+        assert panel.doc is app.review_state.window_review
+        dialog = panel.open_plan()
+        dialog.toggle_parent()
+        dialog.editor.replace("1.0", "end-1c", "按主线任务升级，直到疲劳耗尽")
+        dialog.apply()
+        wait()
+        assert not dialog.window.winfo_exists()
+        assert panel.doc.row(0).task_text == "按主线任务升级，直到疲劳耗尽"
+        assert "用户指令" in panel.info.cget("text")
+        assert not panel.doc.row(0).subtask_intent
+        assert load_window_review(recording, 500).row(0).parent_task_id == panel.doc.rows[0].task_id
+        panel.doc = replace(panel.doc, read_only=True)
+        panel._show()
+        viewer = panel.open_plan()
+        viewer.toggle_parent()
+        viewer.preset(2)
+        assert viewer.editor.cget("state") == "disabled" and not viewer._edits()
+        viewer.close()
+        assert not hasattr(panel, "quiet") and not hasattr(panel, "annotate")
+        app.select_step(app.review_state.navigation_steps[-1])
+        assert panel.current is None and not panel.training_image and not panel.target.text
+        assert not errors
     finally:
-        root.destroy()
+        app.on_close()
     assert panel._closed

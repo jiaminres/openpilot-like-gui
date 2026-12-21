@@ -21,7 +21,7 @@ def strip(tmp_path, monkeypatch):
     monkeypatch.setattr(live, "windows_window_process_id", lambda hwnd: {11: 22, 44: 55}.get(hwnd))
     for name in ("windows_set_cursor_position", "windows_activate_window", "windows_cursor_position"):
         monkeypatch.setattr(live, name, Mock(side_effect=AssertionError(name)))
-    monkeypatch.setattr(live, "WindowsGlobalHotkey", Mock())
+    monkeypatch.setattr(live, "WindowsGlobalHotkey", Mock(side_effect=lambda *args, **kwargs: Mock()))
     monkeypatch.setattr(live, "time", SimpleNamespace(perf_counter=lambda: ctx.now, monotonic=lambda: ctx.now))
     overlay = live.LiveRecordingOverlay(
         Mock(), session_dir=tmp_path, viewport=VIEWPORT, annotation_hotkey="F8",
@@ -41,8 +41,8 @@ def strip(tmp_path, monkeypatch):
     ctx.status = lambda: overlay.status_label.configure.call_args.kwargs["text"]
     ctx.stage = lambda: overlay._stage_text.configure.call_args.kwargs["text"]
 
-    def report(state, reason="", generation="run1"):
-        data = dict(generation=generation, state=state, reason=reason, target="game.exe")
+    def report(state, reason="", generation="run1", **fields):
+        data = dict(generation=generation, state=state, reason=reason, target="game.exe", **fields)
         (tmp_path/"recorder_control.json.focus.json").write_text(json.dumps(data), encoding="utf-8")
         overlay._refresh()
 
@@ -65,9 +65,11 @@ def test_initial_wait_auto_pause_recovery_and_hotkey_cleanup(strip):
     strip.foreground = 44
     overlay._open_radial()  # guarded against hotkeys queued just before Alt-Tab
     hotkey = overlay.global_hotkey
+    segment_hotkey = overlay.segment_hotkey
     strip.report("auto_paused", "minimized")
     assert strip.stage() == "自动暂停" and "最小化" in strip.status() and "自动恢复" in strip.status()
     hotkey.close.assert_called_once()
+    segment_hotkey.close.assert_called_once()
     assert overlay.resume_button.configure.call_args.kwargs["state"] == "disabled"
     assert overlay.pause_button.configure.call_args.kwargs["state"] == "normal"
     overlay._send_lifecycle_command("resume")
@@ -86,6 +88,86 @@ def test_initial_wait_auto_pause_recovery_and_hotkey_cleanup(strip):
     overlay.root.after_cancel.assert_called_once_with(timer)
     assert overlay.refresh_after_id is None
     assert not overlay.send_command.called
+
+
+@pytest.mark.parametrize("state, started", [
+    ("waiting", False), ("manual_paused", False), ("manual_paused", True), ("auto_paused", True),
+])
+def test_task_preset_writes_are_not_gated_by_foreground_or_previous_focus_report(
+        strip, tmp_path, state, started):
+    from guipilot.recorder.record_session import _consume_control_file_command
+
+    overlay = strip.overlay
+    app = page.RecordingPageMixin()
+    app.live_recording_overlay = overlay
+    path = tmp_path / "recorder_control.json"
+    overlay.send_command = lambda command, data=None: app._send_recorder_control_command(
+        path, "run1", command, data=data)
+    overlay.quick_preset_notice = Mock()
+    strip.foreground = 44
+    strip.report(state, has_recorded=started)
+    before = strip.stage()
+    assert overlay.paused and overlay._has_recorded == started
+    overlay._apply_quick_template(next(iter(live.TASK_PRESET_TEMPLATES)))
+    assert overlay.quick_display_presets == live.DNF_TASK_PRESETS
+    cmd = _consume_control_file_command(path, allowed={"set_intent_presets"}, control_generation="run1")
+    assert cmd == "set_intent_presets" and cmd.data["values"] == list(live.DNF_TASK_PRESETS)
+    assert not (tmp_path / "session.json").exists()
+    strip.report(state, has_recorded=started)
+    assert strip.stage() == before and overlay.paused
+    assert overlay.quick_preset_notice.configure.call_args.kwargs["text"] == ("保存中" if started else "待开录保存")
+    overlay.reader.refresh.return_value = live.LiveRecordingSnapshot((), (), (), live.DNF_TASK_PRESETS, "")
+    if not started:
+        # Append can expose last run's snapshot before this writer starts.
+        strip.report(state, has_recorded=False)
+        assert overlay.pending_intent_presets and not overlay._switch_task("不可提前切段")
+        strip.foreground = 11
+        strip.report("recording", has_recorded=True)
+    else:
+        strip.report(state, has_recorded=True)
+        assert overlay.paused and strip.stage() == before
+    assert overlay.pending_intent_presets is None
+    assert overlay.quick_preset_notice.configure.call_args.kwargs["text"] == "已保存"
+    assert not list(tmp_path.glob("*.command"))
+
+
+def test_unconfirmed_template_can_be_retried_and_failed_send_never_looks_saved(strip):
+    overlay = strip.overlay
+    overlay.quick_preset_notice = Mock()
+    strip.report("auto_paused")
+    name = next(iter(live.TASK_PRESET_TEMPLATES))
+    overlay.send_command.return_value = False
+    overlay._apply_quick_template(name)
+    assert not overlay.pending_intent_presets
+    assert overlay.quick_preset_notice.configure.call_args.kwargs["text"] == "发送失败"
+    overlay.send_command.return_value = True
+    overlay._apply_quick_template(name)
+    strip.now += 6.
+    strip.report("auto_paused")
+    assert overlay.quick_preset_notice.configure.call_args.kwargs["text"] == "未确认"
+    overlay._apply_quick_template(name)
+    assert overlay.send_command.call_count == 3 and overlay.paused
+    assert overlay.quick_preset_notice.configure.call_args.kwargs["text"] == "保存中"
+
+
+def test_f7_queues_exactly_one_unnamed_task_only_while_available(strip):
+    overlay = strip.overlay
+    strip.report("recording")
+    bindings = {c.args[0]: c.kwargs["on_pressed"] for c in live.WindowsGlobalHotkey.call_args_list}
+    assert set(bindings) == {"F7", "F8"}
+    bindings["F7"]()
+    overlay.post_ui_callback.assert_called_once_with(overlay._quick_new_task)
+    overlay.post_ui_callback.call_args.args[0]()
+    overlay.send_command.assert_called_once()
+    command, payload = overlay.send_command.call_args.args
+    assert command == "task_switch" and payload["user_instruction"] == ""
+    assert not overlay.radial_window
+    overlay.send_command.reset_mock()
+    strip.foreground = 44
+    overlay._quick_new_task()
+    strip.report("auto_paused", "background")
+    overlay._quick_new_task()
+    overlay.send_command.assert_not_called()
 
 
 def test_manual_hold_overrides_old_focus_report_and_resume_still_waits(strip):
@@ -143,6 +225,7 @@ def test_gui_launch_passes_validated_target_or_explicit_region_only(tmp_path, mo
     app._record_session_id = None
     app._record_target = (77, 88)  # stale previous target may never escape
     app.show_control_window = Mock()
+    app._ask_initial_task = Mock(return_value=("--进入副本", False))
     access = CaptureAccess(0x2000, 0x2000, "game.exe", 11, 22) if identified else CaptureAccess(0x2000, None)
     monkeypatch.setattr(page, "check_capture_access", lambda rect: access)
     ask = Mock(return_value=confirm)
@@ -158,6 +241,7 @@ def test_gui_launch_passes_validated_target_or_explicit_region_only(tmp_path, mo
         assert not ask.called
     if confirm:
         argv = page.subprocess.Popen.call_args.args[0]
+        assert "--initial-task=--进入副本" in argv
         if identified:
             assert argv[argv.index("--target-hwnd")+1] == "11"
             assert argv[argv.index("--target-pid")+1] == "22"
@@ -165,6 +249,7 @@ def test_gui_launch_passes_validated_target_or_explicit_region_only(tmp_path, mo
             assert "--target-hwnd" not in argv and "--target-pid" not in argv
     else:
         assert not page.subprocess.Popen.called and not app.show_control_window.called
+        app._ask_initial_task.assert_not_called()
 
 
 @pytest.mark.parametrize("closed", [True, False])

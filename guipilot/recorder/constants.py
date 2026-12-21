@@ -63,8 +63,8 @@ DEFAULT_TRAINING_PINNED_FROZEN_PARAMETER_GB = TRAINING_DEFAULTS.pinned_frozen_pa
 
 # ------------------------------- 录制控制协议 -------------------------------
 
-# RECORDER_ANNOTATION_HOTKEYS 是实时任务标注允许占用的全局功能键。
-RECORDER_ANNOTATION_HOTKEYS = tuple(f"F{index}" for index in range(1, 13))
+NEW_TASK_HOTKEY = "F7"
+RECORDER_ANNOTATION_HOTKEYS = tuple(f"F{index}" for index in range(1, 13) if f"F{index}" != NEW_TASK_HOTKEY)
 
 # DEFAULT_RECORDER_ANNOTATION_HOTKEY 是新安装首次启动时使用的标注圆盘快捷键。
 DEFAULT_RECORDER_ANNOTATION_HOTKEY = "F8"
@@ -77,7 +77,7 @@ RECORDER_WHEEL_COMMANDS = frozenset({"wheel_open", "wheel_close"})
 RECORDER_TASK_CONTROL_COMMANDS = frozenset(
     {
         "task_switch",
-        "task_end",
+        "set_context_only",
         "task_rename",
         "task_move_boundary",
         "set_intent_presets",

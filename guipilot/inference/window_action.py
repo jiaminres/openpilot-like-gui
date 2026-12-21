@@ -13,7 +13,7 @@ import torch
 from guipilot.actions.decoder import GuiActionLogitsRequest
 from guipilot.action_representation import NATIVE_TEXT_V1
 from guipilot.inference.native_action import _text_views
-from guipilot.window_actions import WINDOW_END_ID, decode_window_actions
+from guipilot.window_actions import WINDOW_END_ID, WindowReplyDecoder, decode_window_actions
 from guipilot.window_policy import validate_prediction_window
 
 
@@ -63,12 +63,15 @@ def generate_window_unconstrained(provider, tokenizer, *, window_ms, initial_sta
     pieces, text, text_error = _text_views(tokenizer, raw)
     valid_text = text_error is None and "\ufffd" not in text and bool(text)
     parse_error, groups = None, ()
+    decoder = WindowReplyDecoder(tokenizer, initial_state=initial_state)
     try:
         if not valid_text:
             raise ValueError("Invalid native text in generated window")
         # The configured merge threshold is neither a stop time nor a hint
         # about how long this recorded hold lasts. The model must say it.
-        groups = decode_window_actions(raw, initial_state=initial_state)
+        for token in raw:
+            decoder.feed(token)
+        groups = decoder.finish()
     except ValueError as exc:
         parse_error = {"type": type(exc).__name__, "message": str(exc)}
     return dict(
@@ -79,7 +82,9 @@ def generate_window_unconstrained(provider, tokenizer, *, window_ms, initial_sta
         forced_token_count=0, vocabulary_whitelist_used=False, text_integrity_ok=valid_text,
         unicode_replacement_character_count=text.count("\ufffd"), strict_parse_error=parse_error,
         strict_parse_ok=parse_error is None, parsed_action_steps=[asdict(group) for group in groups],
-        action_token_ids=raw[:-1] if parse_error is None else [], action_token_ids_namespace="qwen_pair_edges_native_bpe",
+        intention_text=decoder.intention_text,
+        action_token_ids=raw[len(decoder.intention_ids):-1] if parse_error is None else [],
+        action_token_ids_namespace="qwen_pair_edges_native_bpe",
         predicted_controls=list(_control_timeline(groups)), prediction_window_ms=window_ms,
         predicted_duration_ms=sum(group.duration_ms for group in groups) if groups else None,
         natural_message_end=reason == "eos", stop_reason=reason, truncated=reason != "eos",
@@ -92,14 +97,17 @@ def compare_window_prediction(sample, generated):
     """Only access the recorded target after generation is complete."""
     turn = sample.turn
     target = tuple(sample.target_ids)
-    if target != (*turn.action_token_ids, WINDOW_END_ID):
-        raise ValueError("window target must contain exactly the recorded plan and its message end")
-    recorded = decode_window_actions(target, initial_state=turn.current_input_state)
+    actions = (*turn.action_token_ids, WINDOW_END_ID)
+    intent = getattr(turn, "assistant_intent_text", None)
+    if target[-len(actions):] != actions or (len(target) > len(actions)) != bool(intent):
+        raise ValueError("window target must contain its optional intention, recorded plan and message end")
+    recorded = decode_window_actions(actions, initial_state=turn.current_input_state)
     target_controls = _control_timeline(recorded)
     duration_ms = sum(group.duration_ms for group in recorded)
     valid = generated["strict_parse_ok"] and generated["natural_message_end"]
     return dict(window_id=turn.window_id, assistant_prefix_ids=list(turn.assistant_prefix_ids),
-                target_token_ids=list(target), target_controls=list(target_controls),
+                target_token_ids=list(target), target_controls=list(target_controls), target_intention_text=intent,
+                intention_exact_match=valid and generated.get("intention_text") == intent,
                 recorded_duration_ms=turn.dt_ms, target_duration_ms=duration_ms,
                 token_exact_match=valid and target == tuple(generated["raw_token_ids"]),
                 control_exact_match=(valid and duration_ms == generated["predicted_duration_ms"]

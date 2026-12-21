@@ -39,6 +39,10 @@ class ReviewLoadingMixin:
         self: GuiRecorderDesktopApp, *, preserve_step: bool = False, force: bool = False
     ) -> None:
         """异步载入当前目录中的审核会话，并合并快速目录切换请求。"""
+        windows = getattr(self, "window_review", None)
+        if windows and windows._saving:
+            self.status.set("正在保存训练组标注，请稍后载入")
+            return
 
         # ------------------------------- 阻止与 Step 写事务竞态 -------------------------------
 
@@ -139,6 +143,10 @@ class ReviewLoadingMixin:
 
         # 载入过程在底部状态栏可见。
         self.status.set(f"正在载入会话 | 目录：{requested_dir}")
+        if windows:
+            windows.pause()
+            windows._cancel("_loading")
+            windows._controls()
         refresh = getattr(self, "_refresh_review_edit_controls", None)
         if callable(refresh):
             refresh()
@@ -146,8 +154,7 @@ class ReviewLoadingMixin:
         panel = getattr(self, "quality_panel", None)
         run = panel.run if panel is not None and panel.directory == requested_dir else None
         width_var = getattr(self, "recording_prediction_window_ms", None)
-        quality_width = (int(width_var.get()) if width_var is not None and panel is not None
-                         and panel.directory == requested_dir else None)
+        quality_width = int(width_var.get()) if width_var is not None else None
 
         def worker() -> None:
             # ------------------------------- 初始化后台载入结果 -------------------------------
@@ -182,15 +189,16 @@ class ReviewLoadingMixin:
                 if decision_review_source_versions(requested_dir) != state.source_versions:
                     raise RuntimeError("素材在载入期间发生变化，请重新载入")
                 alignment = check_alignment(state, projection, run)
+                doc = None
                 if quality_width is not None:
-                    from guipilot.window_samples import build_window_samples
+                    from .window_review import load_window_review
                     from .recording_quality import training_pictures
-                    rows = build_window_samples(state.session, requested_dir, window_ms=quality_width,
-                                                steps=state.steps, events=state.input_events)
+                    doc = load_window_review(requested_dir, quality_width, state=state)
                     alignment = replace(alignment, training=training_pictures(
-                        rows, quality_width, first_step=alignment.run.first_step if alignment.run else 0))
-                    del rows
-                state = replace(state, decision_projection=projection, alignment=alignment)
+                        doc.effective, quality_width, first_step=alignment.run.first_step if alignment.run else 0))
+                if decision_review_source_versions(requested_dir) != state.source_versions:
+                    raise RuntimeError("素材在构建训练组时发生变化，请重新载入")
+                state = replace(state, decision_projection=projection, alignment=alignment, window_review=doc)
             except InterruptedError:
                 return
             except ReviewSessionLoadCancelled:
@@ -422,7 +430,7 @@ class ReviewLoadingMixin:
                 state.steps_file_version
             )
 
-        # 任务范围、训练排除范围和意图范围从新 session 元数据重建。
+        # 任务和监督时间范围从新 session 元数据重建。
         self.refresh_review_range_cache()
 
         # ------------------------------- 恢复选择与图像缓存 -------------------------------
@@ -431,8 +439,10 @@ class ReviewLoadingMixin:
         if preserve_step and state.steps:
             self.selected_step = review_nearest_step(state, previous_step)
         else:
-            # 普通载入从首帧开始。
-            self.selected_step = review_frame_indices(state)[0] if review_frame_indices(state) else 0
+            # Open on the first action for alignment review. A separate
+            # opening observation remains reachable by moving one card left.
+            self.selected_step = next(iter(state.decision_by_source),
+                                      state.navigation_steps[0] if state.navigation_steps else 0)
 
         # 新时间轴不继承旧画廊多选下标。
         self.gallery_selection.clear()
@@ -473,10 +483,8 @@ class ReviewLoadingMixin:
 
         # ------------------------------- 只渲染当前可见标注页 -------------------------------
         windows = getattr(self, "window_review", None)
-        if self.current_page == "review" and windows is not None and windows.active:
-            self.review_render_pending = True
-            windows.activate()
-            return
+        if windows is not None:
+            windows.attach(state)
         if self.current_page == "review":
             # 当前页面可见，立即消费待渲染标志。
             self.review_render_pending = False

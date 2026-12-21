@@ -15,6 +15,7 @@ from guipilot.capture import (
     recording_output_lock,
     validate_session_payload,
 )
+from guipilot.capture.session_recording import validate_task_coverage
 
 from .constants import (
     TASK_COLORS,
@@ -24,6 +25,16 @@ from .constants import (
 )
 
 
+def task_heading(task_id: str, text: str) -> str:
+    """Only a display caption; never put a placeholder into the task instruction."""
+    if not task_id:
+        return "任务指令"
+    number = task_id.removeprefix("task_")
+    if number.isdecimal():
+        number = number.lstrip("0") or "0"
+    return f"任务段 {number}  ·  " + ("任务指令" if text.strip() else "未命名段")
+
+
 def normalize_task_ranges(
     session: Mapping[str, Any], step_count: int
 ) -> list[dict[str, Any]]:
@@ -31,64 +42,16 @@ def normalize_task_ranges(
     if step_count <= 0:
         return []
 
-    # ------------------------------- 排序原始任务段 -------------------------------
-    # 复制后排序，避免修改 load_recording_session 返回的原始 metadata 对象。
-    raw_segments = sorted(
-        [dict(segment) for segment in session.get("task_segments", [])],
-        key=lambda item: (
-            int(item.get("start_step", 0)),
-            int(item.get("end_step") or step_count),
-        ),
-    )
-
-    # output 会完整覆盖 [0, step_count)，空白位置由无文本任务段填充。
-    output: list[dict[str, Any]] = []
-
-    # cursor 指向尚未被规范任务段覆盖的第一个 step。
-    cursor = 0
-
-    # ------------------------------- 修补空洞与重叠 -------------------------------
-    for segment in raw_segments:
-        # start/end 被裁剪到当前时间轴；active 任务的 None 末尾在派生视图中展开到尾帧。
-        start = max(0, min(step_count, int(segment.get("start_step", 0))))
-        end = segment.get("end_step", step_count)
-        end = max(start, min(step_count, int(step_count if end is None else end)))
-
-        # 原任务前存在未标注区间时，插入可直接在 GUI 中编辑的空任务段。
-        if start > cursor:
-            output.append(_empty_task_segment(cursor, start, len(output)))
-            cursor = start
-
-        # 完全落在已覆盖区域内的重复/重叠段不再产生零长度范围。
-        if end <= cursor:
-            continue
-
-        # 与前段重叠时从 cursor 截起，保证派生区间连续且互不重叠。
-        segment["start_step"] = cursor
-        segment["end_step"] = end
-
-        # active 只在派生视图中把 None 末尾展开到 step_count，状态本身必须保留供异常续录识别。
-        segment["status"] = str(segment.get("status", "achieved"))
-
-        # 缺失颜色按当前可见顺序选择稳定调色板颜色。
-        segment["color"] = str(
-            segment.get("color") or TASK_COLORS[len(output) % len(TASK_COLORS)]
-        )
-
-        # 文本字段始终向 Tk 表单暴露字符串。
-        segment["user_instruction"] = str(segment.get("user_instruction", ""))
-        segment["notes"] = str(segment.get("notes", ""))
-
-        # 发布当前连续任务段并推进覆盖游标。
-        output.append(segment)
-        cursor = end
-
-    # 最后一个持久化任务之后仍有帧时，用空任务段覆盖时间轴尾部。
-    if cursor < step_count:
-        output.append(_empty_task_segment(cursor, step_count, len(output)))
-
-    # task_id 与最终顺序重新对齐，并修复相邻重复颜色。
-    return _renumber_task_ranges(output)
+    raw_segments = session["task_segments"]
+    validate_task_coverage(raw_segments, step_count)
+    output = []
+    for item in raw_segments:
+        segment = dict(item)
+        if segment["end_step"] is None:
+            segment["end_step"] = step_count
+        if segment["start_step"] < segment["end_step"]:
+            output.append(segment)
+    return _renumber_task_ranges(output, keep_ids=True)
 
 
 def write_task_ranges(
@@ -100,6 +63,9 @@ def write_task_ranges(
 
     # 调用方范围先复制、编号和类型规范化，再进入统一 schema 校验写入路径。
     task_segments = _renumber_task_ranges([dict(item) for item in ranges])
+    if any(s["end_step"] <= s["start_step"] for s in task_segments):
+        raise ValueError("任务段不能为空")
+    validate_task_coverage(task_segments, sum(1 for _ in iter_recording_steps(session_dir, recording_session=session)))
 
     # 内容完全相同时直接返回，避免仅为 updated_at 重写 session.json。
     if session.get("task_segments") == task_segments:
@@ -819,35 +785,9 @@ def write_training_action_space(session_dir: Path, action_space: str) -> None:
     write_recording_session_metadata(session_dir, session)
 
 
-def _empty_task_segment(
-    start_step: int,
-    end_step: int,
-    index: int,
-) -> dict[str, Any]:
-    """构造一个覆盖未标注时间轴区域的空任务段。"""
-
-    # ------------------------------- 构造标准任务字段 -------------------------------
-
-    # 空段覆盖没有人工任务文本的时间轴区域，仍使用正式 task segment 字段结构。
-    return {
-        # task_id 在 _renumber_task_ranges 中按最终顺序生成。
-        "task_id": "",
-        # 任务范围采用左闭右开 step 下标。
-        "start_step": int(start_step),
-        "end_step": int(end_step),
-        # 空文本表示该区间尚未标注任务说明。
-        "user_instruction": "",
-        # 派生空段不是录制中的开放任务，默认使用已封口状态。
-        "status": "achieved",
-        # index 让连续空段也能从稳定调色板取得不同颜色。
-        "color": TASK_COLORS[index % len(TASK_COLORS)],
-        # 空段默认没有人工备注。
-        "notes": "",
-    }
-
-
 def _renumber_task_ranges(
     ranges: Sequence[Mapping[str, Any]],
+    *, keep_ids: bool = False,
 ) -> list[dict[str, Any]]:
     """按当前时间轴顺序规范任务字段并重新生成连续 ID。"""
 
@@ -862,7 +802,8 @@ def _renumber_task_ranges(
     for index, item in enumerate(ranges, start=1):
         # 复制输入，调用方的编辑列表不会被规范化过程原地修改。
         segment = dict(item)
-        segment["task_id"] = f"task_{index:06d}"
+        if not keep_ids or not segment.get("task_id"):
+            segment["task_id"] = f"task_{index:06d}"
 
         # UI 派生区间都必须有明确整数边界；active 段在进入编辑前已由界面禁止提交。
         segment["start_step"] = int(segment["start_step"])

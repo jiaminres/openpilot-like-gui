@@ -63,7 +63,6 @@ from .review_data import (
     DesktopReviewState,
     ReviewSessionLoadCancelled,
     _append_human_input_diff,
-    _empty_task_segment,
     _human_input_event,
     _human_key_name,
     _human_mouse_button,
@@ -186,7 +185,6 @@ __all__ = (
     "DesktopReviewState",
     "ReviewSessionLoadCancelled",
     "_append_human_input_diff",
-    "_empty_task_segment",
     "_human_input_event",
     "_human_key_name",
     "_human_mouse_button",
@@ -279,6 +277,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     # system-prompt 只预填录制页；真正开始录制时必须为非空文本。
     parser.add_argument("--system-prompt", default="")
+    parser.add_argument(
+        "--recording-region", nargs=4, type=int, metavar=("LEFT", "TOP", "WIDTH", "HEIGHT"),
+        help="预填首次打开的录制目录的桌面选区（物理像素），不自动开始录制",
+    )
 
     from guipilot.window_policy import DEFAULT_PREDICTION_WINDOW_MS, PREDICTION_WINDOWS_MS
     parser.add_argument(

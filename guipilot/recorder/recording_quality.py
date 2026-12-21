@@ -45,11 +45,15 @@ class SavedRun:
         return "  ·  ".join(parts)
 
     def matches(self, state):
-        return (self.directory == state.session_dir
-                and self.session_id == state.session["session"]["session_id"]
-                and self.steps == len(state.steps) and self.events == len(state.input_events)
-                and (state.steps[self.first_step].get("input_observation") or {}).get("strategy")
-                == "initial_snapshot")
+        if (self.directory != state.session_dir or self.session_id != state.session["session"]["session_id"]
+                or self.steps != len(state.steps) or self.events != len(state.input_events)
+                or not 0 <= self.first_step <= self.steps or not 0 <= self.first_event <= self.events):
+            return False
+        if (self.first_step, self.first_event) == (self.steps, self.events):
+            return True
+        segments = state.session["session"]["recorder"].get("recording_segments", ())
+        return any((s["start_step"], s["start_event"]) == (self.first_step, self.first_event)
+                   for s in segments) if segments else (self.first_step, self.first_event) == (0, 0)
 
 
 def read_saved_run(output: str, directory: Path, generation: str | None) -> SavedRun | None:
@@ -70,7 +74,7 @@ def read_saved_run(output: str, directory: Path, generation: str | None) -> Save
         drops = (m.get("raw_input_late_control_boundary_events_dropped", 0),
                  m.get("recorder_late_source_boundary_events_discarded", 0))
         if (any(type(n) is not int or n < 0 for n in (first, start, steps, events, timeouts, *drops))
-                or first >= steps or start > events or not isinstance(payload["session_id"], str)):
+                or first > steps or start > events or not isinstance(payload["session_id"], str)):
             return None
         backend = m.get("capture_backend")
         if backend not in ("dxgi", "pillow", "dxgi+pillow"):
@@ -104,9 +108,12 @@ class TrainingPictures:
     p95_us: int | None
     maximum_us: int | None
     review_id: str | None
+    context_only: int = 0
 
     def summary(self):
-        parts = [f"{self.window_ms} ms 合并 · 可训练 {self.used} 组", f"排除 {self.skipped} 组"]
+        parts = [f"{self.window_ms} ms 合并 · 可训练 {self.used} 组", f"不可用 {self.skipped} 组"]
+        if self.context_only:
+            parts.append(f"静默 {self.context_only} 组")
         if self.warmup:
             parts.append(f"预热 {self.warmup} 组")
         if self.p95_us is not None:
@@ -118,14 +125,15 @@ def training_pictures(rows, window_ms, *, first_step=0):
     """Use the very same selected picture/annotation as the training sample."""
     selected = [row for row in rows if row.annotation_step >= first_step]
     used = [row for row in selected if row.loss_enabled]
+    quiet = sum(row.context_only for row in selected)
     measured = [row for row in used if row.image_age_us is not None]
     ages = sorted(row.image_age_us for row in measured)
     worst = max(measured, key=lambda row: row.image_age_us, default=None)
     chosen = worst or next(iter(used or selected), None)
-    return TrainingPictures(window_ms, len(used), len(selected)-len(used),
+    return TrainingPictures(window_ms, len(used), len(selected)-len(used)-quiet,
                             sum(row.warmup for row in used),
                             ages[math.ceil(len(ages)*.95)-1] if ages else None,
-                            ages[-1] if ages else None, chosen.window_id if chosen else None)
+                            ages[-1] if ages else None, chosen.window_id if chosen else None, quiet)
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,7 +163,7 @@ class AlignmentReview:
             capture = self.run.capture_summary() if self.run else ""
             text = f"{prefix}  ·  {self.training.summary()}"
             if self.p95_age_us is not None:
-                text += f"\n按键前截图 · P95 {self.p95_age_us / 1000:.3f} ms"
+                text += f"\n操作前截图 · P95 {self.p95_age_us / 1000:.3f} ms"
             return text + ("\n" + capture if capture else "")
         parts = ["本次已保存" if self.run else "当前会话",
                  f"{self.frames} 张截图，{self.events} 个输入事件"]
@@ -221,7 +229,7 @@ def check_alignment(state, projection, run=None) -> AlignmentReview:
     measurements = []
     earlier = []
     if supported and state.steps:
-        initial = _picture_us(state.steps[first].get("input_observation") or {})
+        initial = _picture_us(state.steps[first].get("input_observation") or {}) if first < len(state.steps) else None
         last = _picture_us(state.steps[-1].get("input_observation") or {})
         # A real stop can close a decision after the last available picture.
         # Do not drop that decision just because the optional terminal grab failed.

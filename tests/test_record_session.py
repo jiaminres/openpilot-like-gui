@@ -31,27 +31,46 @@ def _capture_metadata():
     }
 
 
-def test_task_end_without_active_segment_does_not_request_boundary_frame():
-    flush_calls = []
-    writer = SimpleNamespace(
-        finish_active_task=lambda *, status: None,
-    )
-    async_writer = SimpleNamespace(
-        flush=lambda: flush_calls.append(True),
-    )
+def test_unnamed_switch_has_no_gap_and_can_be_named_later(tmp_path):
+    from guipilot.recorder.review_metadata import normalize_task_ranges, write_task_ranges
 
-    capture_boundary = recorder.apply_live_task_control_command(
-        recorder.RecorderControlCommand(
-            "task_end",
-            {"status": "achieved"},
-        ),
-        writer=writer,
-        async_writer=async_writer,
-        args=SimpleNamespace(),
-    )
+    frame = np.zeros((8, 16, 3), dtype=np.uint8)
+    with RecordingSessionWriter(tmp_path, overwrite=True, system_prompt="测试") as writer:
+        def step(ms):
+            writer.write_step(frame, timestamp_ms=ms, input_snapshot=GuiInputSnapshot(ms/1000, 0, 0))
 
-    assert flush_calls == [True]
-    assert capture_boundary is False
+        def switch(name, payload):
+            return recorder.apply_live_task_control_command(
+                recorder.RecorderControlCommand(name, payload), writer=writer,
+                async_writer=SimpleNamespace(flush=lambda: None), args=SimpleNamespace())
+
+        writer.switch_task("进入副本")
+        step(0)
+        with patch.object(writer, "write_session", wraps=writer.write_session) as persist:
+            assert switch("task_switch", {"user_instruction": ""})
+            persist.assert_called_once()
+        old, blank = writer.session_payload["task_segments"]
+        assert old["end_step"] == blank["start_step"] == 1
+        assert old["status"] == "achieved" and blank["status"] == "active"
+        assert blank["user_instruction"] == "" and blank["task_id"] != old["task_id"]
+        # Changing one's mind before the wheel closes cannot add empty ranges.
+        assert switch("task_switch", {"user_instruction": ""})
+        assert len(writer.session_payload["task_segments"]) == 2
+        step(100)
+        assert switch("task_switch", {"user_instruction": ""})
+        step(200)
+        writer.finish_active_task()
+    saved = load_recording_session(tmp_path)
+    tasks = saved["task_segments"]
+    assert [(t["start_step"], t["end_step"]) for t in tasks] == [(0, 1), (1, 2), (2, 3)]
+    assert len({t["task_id"] for t in tasks}) == 3
+    ranges = normalize_task_ranges(saved, 3)
+    assert [t["user_instruction"] for t in ranges] == ["进入副本", "", ""]
+    ranges[1]["user_instruction"] = "清理沿途怪物"
+    write_task_ranges(tmp_path, ranges)
+    edited = load_recording_session(tmp_path)["task_segments"]
+    assert [t["user_instruction"] for t in edited] == ["进入副本", "清理沿途怪物", ""]
+    assert [(t["start_step"], t["end_step"]) for t in edited] == [(0, 1), (1, 2), (2, 3)]
 
 
 def test_capture_initialization_cleanup_preserves_original_error_and_closes_all():
@@ -199,17 +218,14 @@ def test_initial_frame_has_its_own_bounded_startup_budget(
         patch.object(recorder.time, "perf_counter", return_value=.250),
     ):
         if first_frame_s is None:
-            with pytest.raises(RuntimeError, match="no initial frame within 0.03 seconds"):
+            with pytest.raises(RuntimeError, match="capture did not start within 0.03 seconds"):
                 recorder.run_recording_session(_args(output_dir, overwrite=True))
         else:
             payload = recorder.run_recording_session(_args(output_dir, overwrite=True))
 
     assert state["closed"] and poller.closed
     assert state["timeline"].live_frame_bytes == 0
-    initial_request = state["acquires"][0]
-    assert initial_request["started_at_s"] == 0.
-    assert initial_request["ended_at_s"] == pytest.approx(.250 + budget_s)
-    assert initial_request["timeout_s"] == budget_s
+    assert not state["acquires"]  # No forced startup or terminal picture.
     if first_frame_s is None:
         assert monotonic() - started < 1.
         assert tuple(iter_recording_steps(output_dir)) == ()
@@ -217,11 +233,11 @@ def test_initial_frame_has_its_own_bounded_startup_budget(
         return
 
     assert payload["ok"] is True
-    assert payload["recording_metrics"]["initial_frame_delay_ms"] == round(first_frame_s * 1000)
     steps = tuple(iter_recording_steps(output_dir))
-    assert steps[0]["timestamp_ms"] == round(first_frame_s * 1000)
-    assert steps[0]["input_observation"]["capture_ended_us"] == round(first_frame_s * 1_000_000)
-    assert steps[0]["input_observation"]["frame_role"] == "initial"
+    assert len(steps) == int(first_frame_s < .150)
+    if steps:
+        assert steps[0]["input_observation"]["capture_ended_us"] == round(first_frame_s * 1_000_000)
+        assert steps[0]["input_observation"]["frame_role"] == "event_primary"
     events = tuple(iter_recording_input_events(output_dir))
     assert [event["event_index"] for event in events] == [0, 1]
     assert [event["timestamp_us"] for event in events] == [100_000, 150_000]
@@ -263,10 +279,13 @@ def test_record_session_run_with_fake_dependencies_writes_raw_timeline(tmp_path)
     assert payload["ok"] is True
     assert payload["source"] == "screen"
     assert payload["input"] == "windows"
-    assert payload["step_count"] == 4
-    assert payload["frame_count"] == 4
+    assert payload["step_count"] == 2
+    assert payload["frame_count"] == 2
     assert payload["thumbnail_count"] == 0
-    assert payload["task_segments"] == []
+    first, = payload["task_segments"]
+    assert first["task_id"] and first["user_instruction"] == ""
+    assert (first["start_step"], first["end_step"], first["status"]) == (0, 2, "achieved")
+    assert session["task_segments"] == [first]
     assert session["session"]["system_prompt"] == "你是地下城桌面操作助手。"
     assert session["session"]["recorder"]["frame_storage"]["format"] == "png"
     assert session["session"]["recorder"]["frame_storage"]["compression_level"] == 0
@@ -275,22 +294,15 @@ def test_record_session_run_with_fake_dependencies_writes_raw_timeline(tmp_path)
     assert "version" not in session
     assert session["events_path"] == "events.jsonl"
     assert "interval_ms" not in session["session"]["recorder"]
-    assert [step["timestamp_ms"] for step in steps] == [0, 45, 95, 140]
-    assert steps[0]["input_state"]["keys_down"] == []
-    assert steps[1]["input_state"]["keys_down"] == []
-    assert steps[2]["input_state"]["keys_down"] == ["KEY_A"]
-    assert steps[2]["input_state"]["mouse_buttons_down"] == []
-    assert steps[3]["input_state"]["mouse_buttons_down"] == ["MOUSE_LEFT"]
-    assert steps[0]["input_observation"]["strategy"] == "initial_snapshot"
-    assert steps[1]["input_observation"]["strategy"] == "event_primary"
-    assert steps[1]["input_observation"]["event_index"] == 0
-    assert steps[1]["input_observation"]["event_timestamp_ms"] == 50
-    assert steps[1]["input_observation"]["observation_timestamp_us"] == 45_000
-    assert steps[1]["input_observation"]["pre_event_frame_age_us"] == 5_000
-    assert "pre_event_window_met" not in steps[1]["input_observation"]
-    assert "pre_event_target_window_us" not in steps[1]["input_observation"]
-    assert steps[-1]["input_observation"]["strategy"] == "terminal_snapshot"
-    assert steps[-1]["input_observation"]["explicit_no_input"] is True
+    assert [step["timestamp_ms"] for step in steps] == [45, 95]
+    assert [s["input_state"]["keys_down"] for s in steps] == [[], ["KEY_A"]]
+    assert not steps[1]["input_state"]["mouse_buttons_down"]
+    assert all(s["input_observation"]["strategy"] == "event_primary" for s in steps)
+    obs = steps[0]["input_observation"]
+    assert obs["event_index"] == 0 and obs["event_timestamp_ms"] == 50
+    assert obs["observation_timestamp_us"] == 45000 and obs["pre_event_frame_age_us"] == 5000
+    assert not obs.get("explicit_no_input", False)
+    assert "pre_event_window_met" not in obs and "pre_event_target_window_us" not in obs
     events = tuple(iter_recording_input_events(output_dir))
     assert [event["timestamp_ms"] for event in events] == [50, 100]
     assert (
@@ -322,14 +334,14 @@ def test_record_session_preserves_event_clock_separately_from_pre_event_frame_cl
     )
 
     steps = tuple(iter_recording_steps(output_dir))
-    assert [step["timestamp_ms"] for step in steps] == [0, 125, 170]
+    assert [step["timestamp_ms"] for step in steps] == [125]
     assert [event["timestamp_ms"] for event in iter_recording_input_events(output_dir)] == [130]
-    observation = steps[1]["input_observation"]
+    observation = steps[0]["input_observation"]
     assert observation["event_timestamp_us"] == 130_000
     assert observation["observation_timestamp_us"] == 125_000
     assert observation["capture_ended_us"] < observation["event_timestamp_us"]
     assert observation["input_sample_timestamp_us"] < observation["event_timestamp_us"]
-    assert payload["recording_metrics"]["dt_max_ms"] == 125
+    assert payload["recording_metrics"]["dt_max_ms"] is None  # No pair of pictures.
 
 
 @pytest.mark.parametrize("device", ("keyboard", "mouse"))
@@ -491,16 +503,10 @@ def test_record_session_long_key_hold_has_only_pre_event_decisions_and_terminal_
     )
 
     steps = tuple(iter_recording_steps(output_dir))
-    assert [step["timestamp_ms"] for step in steps] == [0, 5, 8_005, 8_050]
-    assert [step["dt_from_previous_observation_ms"] for step in steps] == [0, 5, 8_000, 45]
-    assert [step["input_state"]["keys_down"] for step in steps] == [
-        [],
-        [],
-        ["KEY_A"],
-        [],
-    ]
-    assert [step["input_observation"]["frame_role"] for step in steps] == [
-        "initial", "event_primary", "event_primary", "terminal_snapshot"]
+    assert [s["timestamp_ms"] for s in steps] == [5, 8005]
+    assert [s["dt_from_previous_observation_ms"] for s in steps] == [0, 8000]
+    assert [s["input_state"]["keys_down"] for s in steps] == [[], ["KEY_A"]]
+    assert all(s["input_observation"]["frame_role"] == "event_primary" for s in steps)
     assert [event["timestamp_ms"] for event in iter_recording_input_events(output_dir)] == [10, 8_010]
 
 
@@ -625,31 +631,21 @@ def test_continuous_recording_keeps_unframed_edges_and_orders_selected_observati
         "key_press",
     ]
     assert [event["timestamp_ms"] for event in events] == [100, 105, 2_000]
-    assert [step["timestamp_ms"] for step in steps] == [5, 1_900, 2_040]
+    assert [step["timestamp_ms"] for step in steps] == [5, 1_900]
     assert all("dt_ms" not in step for step in steps)
-    assert [step["dt_from_previous_observation_ms"] for step in steps] == [
-        0,
-        1_895,
-        140,
-    ]
-    assert [step["input_observation"]["frame_role"] for step in steps] == [
-        "initial",
-        "event_primary",
-        "terminal_snapshot",
-    ]
-    # The 5ms down/up pair remains in events.jsonl even though it had no frame.
+    assert [s["dt_from_previous_observation_ms"] for s in steps] == [0, 1895]
+    assert [s["input_observation"]["event_index"] for s in steps] == [0, 2]
+    assert all(s["input_observation"]["strategy"] == "event_primary" for s in steps)
     assert steps[1]["input_observation"]["event_index"] == 2
     assert steps[1]["input_observation"]["event_timestamp_us"] == 2_000_000
     assert steps[1]["input_observation"]["pre_event_frame_age_us"] == 100_000
     assert "pre_event_window_met" not in steps[1]["input_observation"]
     assert "pre_event_target_window_us" not in steps[1]["input_observation"]
-    assert [step["input_state"]["keys_down"] for step in steps] == [[], [], ["KEY_B"]]
-    assert steps[2]["input_state"]["cursor"]["x"] != steps[1]["input_state"]["cursor"]["x"]
-    assert steps[2]["input_state"]["wheel_delta"]["dx"] == 0
-    assert steps[2]["input_state"]["wheel_delta"]["dy"] == 0
+    assert [step["input_state"]["keys_down"] for step in steps] == [[], []]
+    assert all(not any(s["input_state"]["wheel_delta"][axis] for axis in ("dx","dy")) for s in steps)
 
 
-def test_fast_drag_path_and_wheel_are_all_recorded_without_intermediate_pngs(tmp_path):
+def test_drag_path_stays_in_events_but_wheel_is_a_potential_group_start(tmp_path):
     output_dir = tmp_path / "trajectory"
     snapshots = [
         GuiInputSnapshot(timestamp_s=0., cursor_x=10, cursor_y=10),
@@ -679,16 +675,15 @@ def test_fast_drag_path_and_wheel_are_all_recorded_without_intermediate_pngs(tmp
     assert points[3]["y"] < points[1]["y"] < points[2]["y"]
     assert [event["input_state"]["wheel_delta"]["dy"] for event in events] == [0, 0, 0, 0, 1, 0]
     assert [event["input_state"]["mouse_buttons_down"] for event in events] == [["MOUSE_LEFT"]] * 5 + [[]]
-    assert [step["input_observation"]["frame_role"] for step in observations] == [
-        "initial", "event_primary", "event_primary", "terminal_snapshot"]
-    assert [step["input_observation"]["event_index"] for step in observations
-            if step["input_observation"]["frame_role"] == "event_primary"] == [0, 5]
-    assert len(tuple((output_dir / "frames").glob("frame_*.png"))) == 4
+    assert [s["input_observation"]["event_index"] for s in observations] == list(range(6))
+    assert all(s["input_observation"]["frame_role"] == "event_primary" for s in observations)
+    assert len(tuple((output_dir / "frames").glob("frame_*.png"))) == 6
     assert all(step["input_state"]["wheel_delta"]["dy"] == 0 for step in observations)
 
 
-def test_record_session_does_not_write_annotation_hotkey_edges(tmp_path):
-    # F8 按下和释放会驱动实时标注圆盘，但过滤后没有目标应用输入变化，不能生成训练帧。
+@pytest.mark.parametrize("key", ["KEY_F8", "KEY_F7"])
+def test_record_session_does_not_write_annotation_hotkey_edges(tmp_path, key):
+    # Both recording shortcuts must disappear from game input and held snapshots.
     output_dir = tmp_path / "session"
 
     run_test_recording_session(
@@ -705,7 +700,7 @@ def test_record_session_does_not_write_annotation_hotkey_edges(tmp_path):
                     timestamp_s=0.1,
                     cursor_x=0,
                     cursor_y=0,
-                    keys_down=("KEY_F8",),
+                    keys_down=(key,),
                     capture_reason="key_press",
                 ),
                 GuiInputSnapshot(
@@ -718,7 +713,7 @@ def test_record_session_does_not_write_annotation_hotkey_edges(tmp_path):
                     timestamp_s=0.3,
                     cursor_x=0,
                     cursor_y=0,
-                    keys_down=("KEY_A",),
+                    keys_down=("KEY_A", key),
                     capture_reason="key_press",
                 ),
             ]
@@ -726,13 +721,8 @@ def test_record_session_does_not_write_annotation_hotkey_edges(tmp_path):
     )
 
     steps = tuple(iter_recording_steps(output_dir))
-    assert len(steps) == 3
-    assert [step["timestamp_ms"] for step in steps] == [0, 295, 340]
-    assert [step["input_state"]["keys_down"] for step in steps] == [
-        [],
-        [],
-        ["KEY_A"],
-    ]
+    assert len(steps) == 1 and steps[0]["timestamp_ms"] == 295
+    assert not steps[0]["input_state"]["keys_down"]
 
 
 def test_record_session_resume_overwrites_session_system_prompt(tmp_path):
@@ -750,12 +740,14 @@ def test_record_session_resume_overwrites_session_system_prompt(tmp_path):
         _args(output_dir, system_prompt="  新系统提示词  "),
         frame_source=FakeFrameSource(width=16, height=8),
         input_poller=SequenceInputPoller(
-            [GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0)]
+            [GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0), GuiInputSnapshot(.1, 0, 0, keys_down=("KEY_A",))]
         ),
     )
 
     session = load_recording_session(output_dir)
-    assert payload["task_segments"] == []
+    first, = payload["task_segments"]
+    assert first["user_instruction"] == "" and first["start_step"] == 0
+    assert first["end_step"] == payload["step_count"]
     assert session["session"]["system_prompt"] == "新系统提示词"
     recorder_payload = session["session"]["recorder"]
     assert recorder_payload["capture_mode"] == "continuous_frames_with_input_events"
@@ -797,15 +789,15 @@ def test_record_session_normal_finish_closes_existing_active_task(tmp_path):
         _args(output_dir, system_prompt="新系统提示词"),
         frame_source=FakeFrameSource(width=16, height=8),
         input_poller=SequenceInputPoller(
-            [GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0)]
+            [GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0), GuiInputSnapshot(.1, 0, 0, keys_down=("KEY_A",))]
         ),
     )
 
     session = load_recording_session(output_dir)
     assert session["session"]["system_prompt"] == "新系统提示词"
     assert session["task_segments"][0]["status"] == "achieved"
-    assert session["task_segments"][0]["end_step"] == 2
-    assert len(tuple(iter_recording_steps(output_dir))) == 2
+    assert session["task_segments"][0]["end_step"] == 1
+    assert len(tuple(iter_recording_steps(output_dir))) == 1
 
 
 def test_record_session_capture_region_defines_normalized_coordinate_space(tmp_path):
@@ -822,7 +814,7 @@ def test_record_session_capture_region_defines_normalized_coordinate_space(tmp_p
         ),
         frame_source=FakeFrameSource(width=16, height=8),
         input_poller=SequenceInputPoller(
-            [GuiInputSnapshot(timestamp_s=0.0, cursor_x=10, cursor_y=20)]
+            [GuiInputSnapshot(timestamp_s=0.0, cursor_x=10, cursor_y=20), GuiInputSnapshot(.1, 10, 20, keys_down=("KEY_A",))]
         ),
     )
 
@@ -888,15 +880,15 @@ def test_record_session_append_continues_timestamp_without_process_gap(tmp_path,
     )
 
     assert all(path.read_bytes().startswith(data) for path, data in original.items())
-    assert len(pictures) == 3 and all(path.read_bytes() == data for path, data in pictures.items())
-    assert appended["recording_metrics"]["run_start_step"] == 3
+    assert len(pictures) == 1 and all(path.read_bytes() == data for path, data in pictures.items())
+    assert appended["recording_metrics"]["run_start_step"] == 1
     assert appended["recording_metrics"]["run_start_event"] == 1
     metadata = load_recording_session(output_dir)["session"]["recorder"]
     # Identical capture settings must not fuse separate recording runs.
-    # Both stops precede the asynchronously acquired review picture by 10ms.
+    # Each run adds one real picture. Only the stop clock determines the append offset.
     assert metadata["recording_segments"] == [
-        dict(start_step=0, end_step=3, start_event=0, end_event=1, end_us=160_000),
-        dict(start_step=3, end_step=6, start_event=1, end_event=2, end_us=331_000),
+        dict(start_step=0, end_step=1, start_event=0, end_event=1, end_us=160_000, history_break=True),
+        dict(start_step=1, end_step=2, start_event=1, end_event=2, end_us=321_000, history_break=True),
     ]
     capture = metadata["continuous_capture"]
     assert capture["frames_per_second"] == 120.
@@ -906,13 +898,13 @@ def test_record_session_append_continues_timestamp_without_process_gap(tmp_path,
         previous, current = metadata["capture_segments"]
         assert previous["continuous_capture"]["frames_per_second"] == initial_fps
         assert previous["continuous_capture"]["max_buffer_bytes"] == initial_mib * 1024 * 1024
-        assert (current["start_step"], current["start_event"]) == (3, 1)
+        assert (current["start_step"], current["start_event"]) == (1, 1)
         assert current["continuous_capture"] == capture
     steps = tuple(iter_recording_steps(output_dir))
-    assert [step["step_index"] for step in steps] == [0, 1, 2, 3, 4, 5]
-    assert [step["timestamp_ms"] for step in steps] == [0, 125, 170, 171, 296, 341]
-    assert [step["dt_from_previous_observation_ms"] for step in steps] == [0, 125, 45, 1, 125, 45]
-    assert [event["timestamp_ms"] for event in iter_recording_input_events(output_dir)] == [130, 301]
+    assert [step["step_index"] for step in steps] == [0, 1]
+    assert [step["timestamp_ms"] for step in steps] == [125, 286]
+    assert [step["dt_from_previous_observation_ms"] for step in steps] == [0, 161]
+    assert [event["timestamp_ms"] for event in iter_recording_input_events(output_dir)] == [130, 291]
 
 
 def test_next_recording_timestamp_ms_resolves_millisecond_rounding_collisions():
@@ -1183,7 +1175,7 @@ def test_sample_next_input_state_returns_hover_motion_before_later_button_edge()
     assert pressed.mouse_buttons_down == ("MOUSE_LEFT",)
 
 
-def test_cursor_only_motion_without_held_button_does_not_require_capture():
+def test_cursor_only_motion_without_held_button_requires_capture():
     baseline = GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0)
     moved = GuiInputSnapshot(
         timestamp_s=0.003,
@@ -1191,10 +1183,10 @@ def test_cursor_only_motion_without_held_button_does_not_require_capture():
         cursor_y=0,
     )
 
-    assert recorder._snapshot_requires_capture(baseline, moved) is False
+    assert recorder._snapshot_requires_capture(baseline, moved) is True
 
 
-def test_mouse_drag_middle_points_stay_in_events_without_opening_new_visual_decisions():
+def test_mouse_drag_middle_points_also_open_visual_decisions():
     # press 已经形成上一张严格对齐的事件帧。
     pressed = GuiInputSnapshot(
         timestamp_s=1.0,
@@ -1204,7 +1196,7 @@ def test_mouse_drag_middle_points_stay_in_events_without_opening_new_visual_deci
         capture_reason="mouse_press",
     )
 
-    # 20ms 后的拖拽中间态过密，不应继续占用 PNG 写盘队列。
+    # 快速拖拽和慢速拖拽都按实际消息取图。
     dense_drag = GuiInputSnapshot(
         timestamp_s=1.02,
         cursor_x=20,
@@ -1213,7 +1205,7 @@ def test_mouse_drag_middle_points_stay_in_events_without_opening_new_visual_deci
         capture_reason="mouse_drag",
     )
 
-    # 即使距离前点超过50ms，轨迹中间点仍不增加截图决策。
+    # 没有额外节流。
     sampled_drag = GuiInputSnapshot(
         timestamp_s=1.05,
         cursor_x=40,
@@ -1231,8 +1223,8 @@ def test_mouse_drag_middle_points_stay_in_events_without_opening_new_visual_deci
         capture_reason="mouse_release",
     )
 
-    assert recorder._snapshot_requires_capture(pressed, dense_drag) is False
-    assert recorder._snapshot_requires_capture(pressed, sampled_drag) is False
+    assert recorder._snapshot_requires_capture(pressed, dense_drag) is True
+    assert recorder._snapshot_requires_capture(pressed, sampled_drag) is True
     assert recorder._snapshot_requires_capture(pressed, released) is True
 
 
@@ -1271,7 +1263,7 @@ def test_record_session_pause_until_resume_records_pause_segment(tmp_path):
     assert len(session["pause_segments"]) == 1
 
 
-def test_recording_loop_enqueues_current_frame_before_waiting_for_next_event(
+def test_recording_loop_never_writes_pictures_without_input(
     tmp_path,
     monkeypatch,
 ):
@@ -1304,8 +1296,8 @@ def test_recording_loop_enqueues_current_frame_before_waiting_for_next_event(
         ),
     )
 
-    assert operation_order == ["write", "wait", "write"]
-    assert len(tuple(iter_recording_steps(output_dir))) == 2
+    assert operation_order == ["wait"]
+    assert len(tuple(iter_recording_steps(output_dir))) == 0
 
 
 def test_record_session_parser_no_longer_exposes_test_backend_switches(capsys):

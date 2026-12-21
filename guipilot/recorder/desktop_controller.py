@@ -449,8 +449,6 @@ class GuiRecorderDesktopApp(
         # current_task_text 是标注页当前选中任务区间的任务文本。
         self.current_task_text = tk.StringVar(value="")
 
-        # gallery_intent_text 是画廊批量设置所使用的助手意图文本。
-        self.gallery_intent_text = tk.StringVar(value="")
 
         # frame_intent_text 是当前单帧意图编辑框的文本。
         self.frame_intent_text = tk.StringVar(value="")
@@ -720,6 +718,7 @@ class GuiRecorderDesktopApp(
 
         # 构造训练配置、指标图表和进程状态栏。
         self._build_training_tab()
+        self.window_review.connect()
         self._build_execution_tab()
 
         # __init__ 会根据 CLI start_tab 再切换；这里先建立稳定初始页。
@@ -942,9 +941,7 @@ class GuiRecorderDesktopApp(
 
         # 标注页重新显示时提交后台画廊的最新状态；隐藏期间不做无效 Canvas 重绘。
         elif key == "review":
-            if getattr(getattr(self, "window_review", None), "active", False):
-                self.window_review.activate()
-                return
+            self.window_review.activate()
             # 尚未载入审核数据时按需触发首次 CLI 会话目录载入。
             if self.review_state is None:
                 # CLI 显式 session-dir 仅在用户真正进入标注页时自动载入一次。
@@ -1017,12 +1014,12 @@ class GuiRecorderDesktopApp(
         status = self.status
         if self.current_page == "training":
             status = self.training_status_text
-        elif self.current_page == "review" and self.window_review.active:
-            status = self.window_review.notice
         self.page_status_label.configure(textvariable=status)
 
     def suspend_review_visual_work(self) -> None:
         """离开标注页时停止纯展示任务并释放所有 Tk/Pillow 图片引用。"""
+        if getattr(self, "window_review", None) is not None:
+            self.window_review.pause()
 
         # ------------------------------- 停止标注页定时任务 -------------------------------
 

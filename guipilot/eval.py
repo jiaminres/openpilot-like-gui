@@ -186,7 +186,7 @@ def evaluate_gui_session_samples(
       from guipilot.inference.window_action import generate_window_unconstrained, compare_window_prediction
 
       if representation != NATIVE_TEXT_V1 or intention_mode == "required":
-        raise ValueError("Window evaluation requires native BPE and free generation without intentions")
+        raise ValueError("Window evaluation requires native BPE and free generation; intentions are optional")
       provider = QwenActionLogitsProvider.from_prompt(
         model, prompt, history_clips=batch.history_clips, model_kwargs=model_kwargs,
         mm_token_type_ids=mm_types, device=device, use_incremental_cache=True)
@@ -207,6 +207,9 @@ def evaluate_gui_session_samples(
                     session_id=sample.turn.session_id,
                     recorded_duration_ms=comparison["recorded_duration_ms"],
                     target_duration_ms=comparison["target_duration_ms"],
+                    target_intention_text=comparison["target_intention_text"],
+                    predicted_intention_text=generated["intention_text"],
+                    intention_exact_match=comparison["intention_exact_match"],
                     predicted_duration_ms=generated["predicted_duration_ms"],
                     target_token_ids=comparison["target_token_ids"], predicted_token_ids=generated["raw_token_ids"],
                     decoded_text=generated["decoded_text"], stop_reason=generated["stop_reason"],

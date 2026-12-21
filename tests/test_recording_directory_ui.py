@@ -8,6 +8,8 @@ from guipilot.capture import GuiInputSnapshot, iter_recording_steps, load_record
 from guipilot.recorder import execution_page, record_session, recording_page
 from guipilot.recorder.app import build_arg_parser
 from guipilot.recorder.desktop_controller import GuiRecorderDesktopApp
+from guipilot.recorder.desktop_widgets import RoundedButton
+from guipilot.recorder.prompt_templates import RECORDING_PROMPT_TEMPLATES
 from guipilot.recorder.recording_config import (
     build_launch_config_from_values, build_record_session_argv,
 )
@@ -137,7 +139,7 @@ def test_directory_switch_and_change_capture_settings(client, tmp_path):
     assert argv[argv.index("--prediction-window-ms") + 1] == "750"
     assert not any("lead" in value for value in argv)
     payload = record(record_session.build_arg_parser().parse_args(argv[3:]))
-    assert payload["step_count"] == 8 and payload["event_count"] == 4
+    assert payload["step_count"] == 4 and payload["event_count"] == 4
     data = load_recording_session(first)["session"]
     settings = data["recorder"]["continuous_capture"]
     assert settings["frames_per_second"] == 120
@@ -186,3 +188,290 @@ def test_prompt_override_requires_confirmation_and_stays_with_initial_path(clien
     assert app.system_prompt.get() == "旧提示"
     assert float(app.recording_continuous_capture_fps.get()) == 60
     assert app.recording_capture_max_buffer_mib.get() == "256"
+
+
+def test_choose_leveling_template_edit_record_and_reload(client, tmp_path):
+    from guipilot.action_protocol import ACTION_PROTOCOL_BEGIN, build_window_action_protocol, compose_system_prompt
+
+    folder = tmp_path / "dnf"
+    app = client(folder)
+    assert app.system_prompt.get() == ""
+    selector = app.record_prompt_templates
+    name, = RECORDING_PROMPT_TEMPLATES
+    assert selector._menu.index("end") == 0
+    assert selector._menu.entrycget(0, "label") == name == "DNF 正式服 · 主线升级"
+    selector._menu.invoke(0)
+    app.root.update()
+    value = app.record_prompt_text.get("1.0", "end-1c")
+    assert value == RECORDING_PROMPT_TEMPLATES[name] == app._record_values()["system_prompt"]
+    assert all(term in value for term in ("通用操作", "正式服", "主线", "格兰之森", "重力之泉"))
+    assert ACTION_PROTOCOL_BEGIN not in value and "<|" not in value
+    assert not folder.exists()
+    with patch.object(recording_page.messagebox, "askyesno") as confirm:
+        selector._menu.invoke(0)
+        confirm.assert_not_called()
+    assert app.system_prompt.get() == value
+    app.record_prompt_text.insert("end", "\n本次角色：测试")
+    app.root.update()
+    edited = value + "\n本次角色：测试"
+    config = build_launch_config_from_values(app._record_values())
+    assert config.system_prompt == edited
+    argv = build_record_session_argv(config, dict(left=10, top=20, width=200, height=130))
+    record(record_session.build_arg_parser().parse_args(argv[3:]))
+    saved = load_recording_session(folder)["session"]["system_prompt"]
+    assert saved == edited
+    for ms in (500, 750, 1000):
+        protocol = build_window_action_protocol(ms)
+        composed = compose_system_prompt(saved, protocol=protocol)
+        assert composed == edited + "\n\n" + protocol.text
+        assert composed.count(ACTION_PROTOCOL_BEGIN) == 1 and f"{ms}毫秒" in composed
+    app.output_dir.set(str(tmp_path / "other"))
+    assert app.system_prompt.get() == ""
+    app.output_dir.set(str(folder))
+    assert app.system_prompt.get() == edited
+
+
+def test_template_can_be_declined_and_never_silently_changes_a_session(client, tmp_path):
+    folder = tmp_path / "existing"
+    create(folder, "原场景", 60, 256)
+    original = (folder / "session.json").read_bytes()
+    app = client(folder)
+    app.record_prompt_text.insert("end", "，未保存的修改")
+    app.root.update()
+    menu = app.record_prompt_templates._menu
+    with patch.object(recording_page.messagebox, "askyesno", return_value=False) as ask:
+        menu.invoke(0)
+        assert ask.call_args.kwargs["default"] == "no"
+    assert app.system_prompt.get() == "原场景，未保存的修改"
+    assert app.record_prompt_templates._var.get() == app.record_template_label
+    with patch.object(recording_page.messagebox, "askyesno", return_value=True):
+        menu.invoke(0)
+    assert app.system_prompt.get() == next(iter(RECORDING_PROMPT_TEMPLATES.values()))
+    with patch.object(recording_page.messagebox, "askyesno", return_value=False) as ask:
+        app.start_recording()
+        assert "已有样本" in ask.call_args.args[1]
+    assert app.recording_process is None and (folder / "session.json").read_bytes() == original
+
+
+def test_blank_prompt_points_at_template_without_starting(client, tmp_path):
+    folder = tmp_path / "empty"
+    app = client(folder)
+    app.system_prompt.set("  \n ")
+    with patch.object(recording_page.messagebox, "showerror") as error, patch.object(app, "show_control_window") as show:
+        app.start_recording()
+        assert app.record_template_label in error.call_args.args[1]
+        show.assert_not_called()
+    assert not folder.exists()
+
+
+def test_initial_task_dialog_requires_explicit_choice_and_cancels_before_writing(client, tmp_path, monkeypatch):
+    folder = tmp_path / "session"
+    app = client(folder, "--system-prompt", "角色提示")
+    root = app.root
+    root.attributes("-alpha", 0)
+    root.overrideredirect(True)
+    root.deiconify()
+    root.update()
+    real_wait = root.wait_window
+
+    def descendants(parent):
+        for widget in parent.winfo_children():
+            yield widget
+            yield from descendants(widget)
+
+    def choose(window):
+        window.attributes("-alpha", 0)
+        root.update()
+        buttons = {w.cget("text"): w for w in descendants(window) if isinstance(w, RoundedButton)}
+        entry, = (w for w in descendants(window) if isinstance(w, tk.Entry))
+        assert root.grab_current() == window and not entry.get()
+        entry.insert(0, "   ")
+        assert buttons["开始录制"].cget("state") == "disabled"
+        assert buttons["以未命名段开始"].cget("state") == "normal"
+        if choice == "开始录制":
+            entry.insert("end", " 进入主线副本  ")
+            assert buttons["开始录制"].cget("state") == "normal"
+            assert buttons["以未命名段开始"].cget("state") == "disabled"
+        button = buttons[choice]
+        assert button.winfo_x() >= 0 and button.winfo_width() > 1
+        assert button.winfo_x() + button.winfo_width() <= button.master.winfo_width()
+        root.after_idle(button._command)
+        real_wait(window)
+
+    monkeypatch.setattr(root, "wait_window", choose)
+    for choice, expected in [("开始录制", "进入主线副本"), ("以未命名段开始", "")]:
+        assert app._ask_initial_task() == (expected, False)
+        assert root.grab_current() is None
+    choice = "取消"
+    with patch.object(app, "_confirm_capture_access", return_value=True), \
+            patch.object(app, "show_control_window") as show, patch.object(recording_page.subprocess, "Popen") as spawn:
+        app.start_recording()
+        show.assert_not_called()
+        spawn.assert_not_called()
+    assert "已取消" in app.status.get() and app.system_prompt.get() == "角色提示"
+    assert root.grab_current() is None and not folder.exists()
+
+
+def test_cancel_initial_task_after_overwrite_confirmation_preserves_old_recording(client, tmp_path):
+    folder = tmp_path / "previous"
+    create(folder, "系统提示词", 120, 512)
+    snapshot = {path: path.read_bytes() for path in folder.rglob("*") if path.is_file()}
+    app = client(folder)
+    app._set_output_mode("overwrite")
+    with patch.object(recording_page.messagebox, "askyesno", return_value=True) as overwrite, \
+            patch.object(app, "_confirm_capture_access", return_value=True), \
+            patch.object(app, "_ask_initial_task", return_value=None) as ask, \
+            patch.object(app, "show_control_window") as show, patch.object(recording_page.subprocess, "Popen") as spawn:
+        app.start_recording()
+    assert "确认覆盖" in overwrite.call_args.args[0]
+    ask.assert_called_once()
+    spawn.assert_not_called()
+    show.assert_not_called()
+    assert {path: path.read_bytes() for path in folder.rglob("*") if path.is_file()} == snapshot
+
+
+def test_append_dialog_choices_are_segment_properties_and_timeline_matches(client, tmp_path, monkeypatch):
+    from guipilot.recorder.window_review import load_window_review
+    from guipilot.recorder.review_steps import load_desktop_review_state
+
+    folder = tmp_path / "three-runs"
+    create(folder, "游戏助手", 120, 512)
+    app = client(folder)
+    root = app.root
+    root.attributes("-alpha", 0)
+    root.overrideredirect(True)
+    root.deiconify()
+    root.update()
+    real_wait = root.wait_window
+
+    def choose(dialog):
+        dialog.attributes("-alpha", 0)
+        root.update()
+        buttons = {}
+        pending = [dialog]
+        while pending:
+            widget = pending.pop()
+            if isinstance(widget, RoundedButton):
+                buttons[widget.cget("text")] = widget
+            pending.extend(widget.winfo_children())
+        assert "接续上次历史" in buttons and "从新历史开始" in buttons
+        if reset:
+            buttons["从新历史开始"]._command()
+        root.after_idle(buttons["以未命名段开始"]._command)
+        real_wait(dialog)
+
+    monkeypatch.setattr(root, "wait_window", choose)
+    for reset in (False, True):
+        task, link = app._ask_initial_task(append_to=folder)
+        assert not task and link is not reset
+        config = build_launch_config_from_values(app._record_values())
+        args = build_record_session_argv(config, app._selected_viewport_geometry(),
+                                        initial_task=task, continue_history=link)
+        assert ("--continue-history" in args) == link
+        record(record_session.build_arg_parser().parse_args(args[3:]))
+    meta = load_recording_session(folder)
+    assert [s["history_break"] for s in meta["session"]["recorder"]["recording_segments"]] == [True, False, True]
+    assert len(meta["task_segments"]) == 3 and not meta.get("window_annotations")
+    doc = load_window_review(folder, 500)
+    assert doc.history_starts == (0, 2) and doc.history_links == (1,)
+    panel = app.window_review
+    panel.doc = doc
+    panel.index = 1
+    panel._show()
+    assert "接续历史" in panel.history_badge.cget("text")
+    raw = load_desktop_review_state(folder)
+    assert raw.history_markers == ((0, True), (2, False), (4, True))
+    app.review_state = raw
+    app.progress_canvas.configure(width=620)
+    app.render_progress()
+    if app.progress_canvas.winfo_width() > 1:
+        assert len(app.progress_canvas.find_withtag("history_start")) == 2
+        assert len(app.progress_canvas.find_withtag("history_link")) == 1
+
+
+@pytest.mark.parametrize("first_name", ["", " --打开地图  "])
+def test_initial_task_survives_gui_to_child_and_append(tmp_path, first_name):
+    folder = tmp_path / "new"
+    config = build_launch_config_from_values(dict(output_dir=str(folder), system_prompt="游戏助手",
+                                                  output_mode="continue"))
+    for name in (first_name, ""):
+        argv = build_record_session_argv(config, dict(left=10, top=20, width=200, height=130), initial_task=name)
+        args = record_session.build_arg_parser().parse_args(argv[3:])
+        assert args.initial_task == name.strip()
+        record(args)
+    session = load_recording_session(folder)
+    assert session["session"]["system_prompt"] == "游戏助手"
+    a, b = session["task_segments"]
+    assert a["user_instruction"] == first_name.strip() and b["user_instruction"] == ""
+    assert a["task_id"] != b["task_id"] and a["status"] == b["status"] == "achieved"
+    assert a["start_step"] == 0 and a["end_step"] == b["start_step"] > 0
+    assert b["end_step"] == len(tuple(iter_recording_steps(folder))) > b["start_step"]
+
+
+def test_record_page_button_opens_merged_wheel_without_writing_session(client, tmp_path, monkeypatch):
+    folder = tmp_path / "preview"
+    prompt = next(iter(RECORDING_PROMPT_TEMPLATES.values()))
+    app = client(folder, "--start-tab", "record", "--system-prompt", prompt,
+                 "--recording-region", "539", "259", "1296", "729")
+    root = app.root
+    root.attributes("-alpha", 0.0)
+    root.overrideredirect(True)
+    root.deiconify()
+    root.update()
+
+    # Click through the real recording-page binding, not the overlay factory.
+    # Keep the temporary wheel invisible and never take focus from another app.
+    def hide_preview(window):
+        window.attributes("-alpha", 0.0)
+
+    monkeypatch.setattr(tk.Toplevel, "lift", hide_preview)
+    monkeypatch.setattr(tk.Toplevel, "focus_force", lambda window: None)
+
+    def click(widget, x, y):
+        widget.event_generate("<ButtonPress-1>", x=x, y=y)
+        widget.event_generate("<ButtonRelease-1>", x=x, y=y)
+        root.update()
+
+    button = app.record_wheel_button
+    click(button, button.winfo_width() // 2, button.winfo_height() // 2)
+    wheel = root.grab_current()
+    assert isinstance(wheel, tk.Toplevel)
+    canvas = next(child for child in wheel.winfo_children() if isinstance(child, tk.Canvas))
+    labels = [canvas.itemcget(i, "text") for i in canvas.find_all() if canvas.type(i) == "text"]
+    assert labels.count("未命名段") == 1 and "结束本段" not in labels
+    assert all(label in labels for label in ("1", "2", "3", "4", "5", "静默", "手写任务"))
+    click(canvas, round(canvas.winfo_width() * .23), round(canvas.winfo_height() * .28))
+    assert any(isinstance(child, tk.Label) and "静默" in child.cget("text") for child in wheel.winfo_children())
+    click(canvas, round(canvas.winfo_width() * .16), round(canvas.winfo_height() * .578))
+    assert any(isinstance(child, tk.Label) and "待切换：未命名段" in child.cget("text")
+               for child in wheel.winfo_children())
+    wheel.tk.call(wheel.protocol("WM_DELETE_WINDOW"))
+    assert root.grab_current() is None
+    assert app.system_prompt.get() == prompt and app.desktop_viewport_rect == (539, 259, 1835, 988)
+    assert app.recording_process is None and not folder.exists()
+
+
+def test_initial_region_survives_template_and_is_scoped_to_first_directory(client, tmp_path):
+    first, second = tmp_path / "old", tmp_path / "new"
+    create(first, "已有提示词", 60, 192, left=-235)
+    app = client(first, "--recording-region", "539", "259", "1296", "729")
+    assert app.desktop_viewport_rect == (539, 259, 1835, 988)
+    with patch.object(recording_page.messagebox, "askyesno", return_value=True):
+        app.record_prompt_templates._menu.invoke(0)
+    assert app._selected_viewport_geometry() == dict(left=539, top=259, width=1296, height=729)
+    assert app.recording_continuous_capture_fps.get() == "60.0"
+    app.output_dir.set(str(second))
+    assert not app.system_prompt.get()
+    assert app.desktop_viewport_rect != (539, 259, 1835, 988)
+    app.output_dir.set(str(first))
+    assert app.system_prompt.get() == "已有提示词"
+    assert app.desktop_viewport_rect == (-235, 20, -35, 150)
+
+
+@pytest.mark.parametrize("region", [("0", "0", "0", "720"), ("1700", "0", "500", "720")])
+def test_bad_launch_region_needs_manual_reselection(client, tmp_path, region):
+    app = client(tmp_path / "new", "--recording-region", *region, "--system-prompt", "测试")
+    with patch.object(recording_page.messagebox, "showerror") as error, patch.object(app, "show_control_window") as show:
+        app.start_recording()
+        assert "桌面取框" in error.call_args.args[1]
+        show.assert_not_called()

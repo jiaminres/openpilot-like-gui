@@ -62,6 +62,7 @@ class History:
         self.turns = deque()
         self.length = len(self.fixed)
         self.previous = None
+        self.previous_intention_ids = ()
         self.cache = None
         self.cached_turns = 0
         self.reused = 0
@@ -82,7 +83,7 @@ class History:
             if not cut.executed_ids:
                 raise ValueError("缺少上次观察后的执行区间")
             index, clip = self.previous
-            ids = history_turn_ids(self.tokenizer, assistant_token_ids=cut.executed_ids,
+            ids = history_turn_ids(self.tokenizer, assistant_token_ids=self.previous_intention_ids + cut.executed_ids,
                                    include_visual_memory=self.visual, **self.options)
             self.turns.append(Turn(ids, index, clip))
             self.length += len(ids)
@@ -92,6 +93,7 @@ class History:
                 keep = min(cap, len(self.fixed) + int(.3 * cap))
                 while self.turns and self.length > keep:
                     self.length -= len(self.turns.popleft().ids)
+        self.previous_intention_ids = ()
         self.previous = (step, rgb_to_yuv420_6ch(frame) if self.visual else None)
 
     def _materialize(self, count):

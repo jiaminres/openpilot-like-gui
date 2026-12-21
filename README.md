@@ -51,9 +51,28 @@
 ### 从录制到训练
 
 1. **录制与标注**：默认以 120 FPS 为目标采集画面到有界缓冲，按事件保留关键截图和拖拽轨迹。按 F8 打开任务圆盘，Esc 退出。标注页可以复查操作、补充任务、排除错误片段。录制帧率不等于模型看图频率。
-2. **构建样本**：默认合并 500 ms 内的密集操作，尽量使用首个操作前 320 ms 的画面。已经排队的动作作为已知输入，不重复训练或执行。连续按住方向键 5 秒，不会产生 10 份相同的训练样本。
+2. **构建样本**：按真实键鼠变化分组。一次观察可以对应多个动作；连续按住方向键 5 秒，也不会每隔半秒生成一份重复样本。
 3. **训练**：当前画面走 Qwen 原生视觉塔，历史截图由独立编码器逐张压缩，再由桥接器送入主干。原生输入和输出词表冻结，训练主干与视觉塔的 LoRA、历史编码器和桥接器。可监督全部新动作或仅监督坐标，参与损失的词元等权。
 4. **执行**：默认仅预演，不发送真实输入。控制真实窗口需要兼容的训练产物、匹配的评估报告、指定目标窗口和明确确认。真实执行时可用 F10 急停。
+
+### 单卡怎样兼顾动作预测和长历史学习？
+
+相邻样本往往只有当前画面和最近几步操作不同。如果每个样本都把数万个历史词元重新前向、反向一遍，单卡就会反复计算几乎相同的内容。这里有两项互补的优化：**一张图教多个动作，多个样本共用一段历史。**
+
+**一张图教多个动作。** 以截图为 0 ms，按默认提前量和合并窗口，上面 A、B 两次按键可以放进同一个样本：
+
+- **0–320 ms（不含 320 ms）**：上一轮已安排、尚未执行的操作。程序把短码预填在回复开头，模型能看到，但不需要再预测，这些位置不计损失。
+- **320–820 ms（不含 820 ms）**：在 320、445、570、695 ms 依次按下 A、松开 A、按下 B、松开 B。全动作训练只需用这一张图监督 4 次变化和 1 个结束符，共 9 个词元。
+
+500 ms 限制的是哪些新动作合为一组，不截断最后一个动作的保持时间。例如，若最后一次变化发生在 700 ms，此后保持 2 秒，直到 2700 ms 才有新动作，第一条样本就学习完整的 2 秒。下一条样本在 2380 ms 观察，最后 320 ms 作为已知输入。[样本时序与长按规则](docs/prediction-windows.md)
+
+**多个样本共用一段历史。** 仅靠梯度累积不会省掉重复的历史计算。关键是窗口内权重不变，可以复用历史缓存，把共享历史的反向传播留到窗口末尾。以同一录制段里连续 6 个有监督的微批、每批 4 个样本为例：
+
+1. **窗口开始**：对公共长前缀做一次前向，保存各层缓存和每个重算段的输入激活，无需保留整条历史计算图。
+2. **每个微批**：根据当前画面预测新动作，计算动作损失并反传。可训练参数的梯度照常累加；全注意力层对历史 K、V 的梯度按层和词元位置累加到 CPU 内存。后续微批复用已有前缀，只追加可以共享的新历史。
+3. **窗口结束**：从最新的历史增量倒推到最初的长前缀。每段从保存的输入重算，把累计的 K、V 梯度与上层传来的梯度一起反传。最初的公共长前缀只需集中回传一次，历史编码器和桥接器也能从后续动作的误差中学习。最后统一更新一次参数。
+
+这样，24 个样本仍各自贡献监督信号，省下的是对同一段长历史的重复计算。参数更新后不能沿用旧缓存；录制段切换或历史压缩也会提前结束窗口。[缓存与反传细节](docs/training.md#continuous-cache) · [分段重算源码](guipilot/training/qwen_streaming_cache.py)
 
 ### 训练与内存管理
 
@@ -112,9 +131,28 @@ In 20 consecutive nine-token replays, the combined path sustained **2.26 rounds/
 ### How the workbench fits together
 
 1. **Record and annotate.** A bounded screen buffer targets 120 FPS. The recorder saves decision frames and preserves drag paths without a screenshot for every movement. Press F8 to label a task and Esc to return. Review actions, edit labels and exclude mistakes.
-2. **Build samples.** Dense events are grouped over 500 ms by default. The model sees the screen about 320 ms before the first event plus any queued actions. Queued actions are neither supervised nor dispatched twice. Holding a key for five seconds does not create ten duplicate samples.
+2. **Build samples.** Group actual input changes. One observation can teach several actions, and a five-second hold does not create a duplicate sample every half second.
 3. **Train.** Qwen processes the current screenshot. A separate encoder compresses past frames individually and a bridge maps them into the backbone. Train text and vision LoRA adapters, the history encoder and the bridge, leaving both vocabulary matrices frozen. Supervise all new actions or just coordinates with equal weight per supervised token.
 4. **Run.** Dry run is the default. Real input requires a compatible checkpoint, a matching evaluation report, a target window and explicit confirmation. F10 is the emergency stop during live execution.
+
+### How one GPU learns both actions and long-range dependencies
+
+Consecutive samples often differ only in the latest screenshot and a few actions. Running a full forward and backward pass over tens of thousands of shared tokens for every sample would repeat most of the work. Two optimizations work together: **one screenshot teaches several actions, and several samples share one history.**
+
+**One screenshot, several actions.** Set the observation time to 0 ms. With the default lookahead and grouping window, the A and B keystrokes above fit into one sample:
+
+- **0–320 ms (end exclusive):** Actions already queued by the previous prediction are supplied at the start of the reply. The model sees these tokens as context; they are excluded from the loss.
+- **320–820 ms (end exclusive):** Press A, release A, press B and release B at 320, 445, 570 and 695 ms. With full action supervision, one screenshot provides four state changes plus one end token, nine target tokens in total.
+
+The 500 ms window groups new actions without cutting the final hold short. If the last change occurs at 700 ms and the next action starts at 2700 ms, the first sample teaches the full two-second hold. The next observation is at 2380 ms, with the remaining 320 ms supplied as known input. [Timing and hold rules](docs/prediction-windows.md)
+
+**Several samples, one history.** Gradient accumulation alone does not eliminate repeated prefix computation. Because weights stay fixed within a window, the trainer can reuse the prefix cache and defer backpropagation through shared history. Consider six consecutive microbatches of four supervised samples each from one recording segment:
+
+1. **At the start**, run the shared prefix forward once. Save each layer’s cache and each checkpoint segment’s input activation instead of keeping the entire history graph alive.
+2. **For each microbatch**, backpropagate the loss on new actions conditioned on the current screen. Accumulate parameter gradients as usual. For full attention, accumulate gradients for historical keys and values on the CPU by layer and token position. Reuse the existing prefix and append only history that later samples can share.
+3. **At the end**, work backward from the newest history increment to the original prefix. Recompute each segment from its saved input and backpropagate both the accumulated K/V gradients and any gradient from the layer above. The original prefix gets one combined backward pass. Later action errors can still train the history encoder and bridge. The optimizer then updates the parameters once.
+
+All 24 samples contribute to learning without 24 separate backward passes through the same long prefix. Weight updates invalidate the cache. Recording boundaries and context compaction can close a window early. [Cache and gradient details](docs/training.md#continuous-cache) · [Segment replay code](guipilot/training/qwen_streaming_cache.py)
 
 ### Training and memory management
 

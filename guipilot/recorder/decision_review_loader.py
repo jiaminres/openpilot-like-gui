@@ -17,7 +17,8 @@ def review_cache_root() -> Path:
     return Path(os.environ.get("LOCALAPPDATA", str(Path.home() / ".cache"))) / "GuiPilot" / "review-cache"
 
 
-def load_canonical_review(session_dir: str | Path, *, cancel_event: threading.Event | None = None):
+def load_canonical_review(session_dir: str | Path, *, cancel_event: threading.Event | None = None,
+                          progress=None):
     root = Path(session_dir).resolve()
     before = decision_review_source_versions(root)
     key = decision_review_cache_key(root)
@@ -33,10 +34,26 @@ def load_canonical_review(session_dir: str | Path, *, cancel_event: threading.Ev
             raise InterruptedError("review projection cancelled")
         env = {**os.environ, "CUDA_VISIBLE_DEVICES": "-1", "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
         env.setdefault("LOCALAPPDATA", str(Path.home() / ".cache"))
-        process = subprocess.Popen([sys.executable, "-m", "guipilot.decision_review", "--session-dir", str(root),
-            "--output", str(output)], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        command = [sys.executable, "-m", "guipilot.decision_review", "--session-dir", str(root),
+                   "--output", str(output)]
+        if progress:
+            command.append("--progress")
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", env=env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        # On Windows communicate(timeout=...) does not expose partial stdout.
+        # Drain progress separately while communicate handles stderr and cancellation.
+        reader = None
+        if progress:
+            stream, process.stdout = process.stdout, None
+            def read_progress():
+                with stream:
+                    for line in stream:
+                        key, _, value = line.strip().partition(":")
+                        if key == "progress" and value.isdecimal():
+                            progress(min(89, int(value)))
+            reader = threading.Thread(target=read_progress, daemon=True, name="review-index-progress")
+            reader.start()
         try:
             while True:
                 if cancel_event is not None and cancel_event.is_set():
@@ -54,6 +71,10 @@ def load_canonical_review(session_dir: str | Path, *, cancel_event: threading.Ev
             if process.poll() is None:
                 terminate_process_tree(process)
                 process.communicate()
+            if reader:
+                reader.join(timeout=1)
+        if progress:
+            progress(90)
         projection = load_decision_review(output)
     if (cancel_event is not None and cancel_event.is_set()):
         raise InterruptedError("review projection cancelled")

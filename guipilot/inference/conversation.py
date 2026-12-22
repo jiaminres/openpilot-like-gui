@@ -6,7 +6,7 @@ from collections.abc import Sequence
 
 from guipilot.action_representation import GUI_TOKENS_V1, NATIVE_TEXT_V1, normalize_action_representation
 
-from guipilot.action_protocol import (compose_system_prompt,has_full_mouse_coordinate_protocol,
+from guipilot.action_protocol import (has_full_mouse_coordinate_protocol,
     validate_coordinate_system_prompt_budget)
 
 from guipilot.models.gui_tokens import (
@@ -45,12 +45,13 @@ def message_ids(tokenizer, role: str, content_ids: Sequence[int], *, schema: Gui
 
 def system_message_ids(tokenizer, system_prompt: str, *, schema: GuiTokenSchema | None = None,
                        protocol=None) -> tuple[int, ...]:
-    # None is deliberately legacy: saved artifacts choose their own frozen
-    # protocol explicitly; upgrading code never silently changes old inputs.
-    prompt = compose_system_prompt(str(system_prompt), protocol=protocol)
+    # The system text is complete at recording time. A saved action codec
+    # cannot change the content in training, evaluation or live prefill.
+    if not isinstance(system_prompt, str) or not system_prompt.strip():
+        raise ValueError("system_prompt cannot be empty")
     if has_full_mouse_coordinate_protocol(protocol):
-        validate_coordinate_system_prompt_budget(tokenizer,str(system_prompt),protocol)
-    return message_ids(tokenizer, "system", encode_raw_text(tokenizer, prompt), schema=schema)
+        validate_coordinate_system_prompt_budget(tokenizer, system_prompt, protocol)
+    return message_ids(tokenizer, "system", encode_raw_text(tokenizer, system_prompt), schema=schema)
 
 
 def task_message_ids(tokenizer, task_text: str, *, schema: GuiTokenSchema | None = None,

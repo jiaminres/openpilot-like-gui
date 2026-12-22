@@ -9,7 +9,7 @@ from guipilot.recorder import execution_page, record_session, recording_page
 from guipilot.recorder.app import build_arg_parser
 from guipilot.recorder.desktop_controller import GuiRecorderDesktopApp
 from guipilot.recorder.desktop_widgets import RoundedButton
-from guipilot.recorder.prompt_templates import RECORDING_PROMPT_TEMPLATES
+from guipilot.recorder.prompt_templates import COMMON_OPERATIONS, RECORDING_PROMPT_TEMPLATES, recording_system_prompt
 from guipilot.recorder.recording_config import (
     build_launch_config_from_values, build_record_session_argv,
 )
@@ -131,9 +131,9 @@ def test_directory_switch_and_change_capture_settings(client, tmp_path):
     app.desktop_viewport_rect = (15, 30, 275, 210)
     assert not app._restore_recording_directory()
     config = build_launch_config_from_values(app._record_values())
-    with patch.object(recording_page.messagebox, "askyesno") as confirm:
+    with patch.object(recording_page.messagebox, "askyesno", return_value=True) as confirm:
         assert app._confirm_recording_prompt(config)
-        confirm.assert_not_called()
+        confirm.assert_called_once()  # Scene-only source needs approval before adding the visible reference.
     argv = build_record_session_argv(config, app._selected_viewport_geometry())
     assert "--event-main-frame-window-ms" not in argv
     assert argv[argv.index("--prediction-window-ms") + 1] == "750"
@@ -147,7 +147,7 @@ def test_directory_switch_and_change_capture_settings(client, tmp_path):
     assert settings["max_buffer_bytes"] == 384 * 1024**2
     assert "main_frame_window_ms" not in settings
     assert data["capture"]["region"] == dict(left=15, top=30, width=260, height=180)
-    assert data["system_prompt"] == "甲的提示词"
+    assert data["system_prompt"] == recording_system_prompt("甲的提示词")
     for name in ("steps.jsonl", "events.jsonl"):
         assert (first/name).read_bytes().startswith(original[name])
     for step in iter_recording_steps(first):
@@ -191,7 +191,7 @@ def test_prompt_override_requires_confirmation_and_stays_with_initial_path(clien
 
 
 def test_choose_leveling_template_edit_record_and_reload(client, tmp_path):
-    from guipilot.action_protocol import ACTION_PROTOCOL_BEGIN, build_window_action_protocol, compose_system_prompt
+    from guipilot.data.session_training import load_window_turns
 
     folder = tmp_path / "dnf"
     app = client(folder)
@@ -202,10 +202,17 @@ def test_choose_leveling_template_edit_record_and_reload(client, tmp_path):
     assert selector._menu.entrycget(0, "label") == name == "DNF 正式服 · 主线升级"
     selector._menu.invoke(0)
     app.root.update()
-    value = app.record_prompt_text.get("1.0", "end-1c")
+    scene = app.record_prompt_text.get("1.0", "end-1c")
+    assert "通用操作" not in scene
+    value = COMMON_OPERATIONS + "\n\n" + scene
     assert value == RECORDING_PROMPT_TEMPLATES[name] == app._record_values()["system_prompt"]
     assert all(term in value for term in ("通用操作", "正式服", "主线", "格兰之森", "重力之泉"))
-    assert ACTION_PROTOCOL_BEGIN not in value and "<|" not in value
+    assert "键盘：" in value and "时长码" in value and "滚轮" in value
+    preview = app._show_recording_prompt()
+    assert preview.cget("state") == "disabled" and preview.tag_ranges("locked")
+    preview.delete("1.0", "end")
+    assert preview.get("1.0", "end-1c") == value
+    preview.winfo_toplevel().destroy()
     assert not folder.exists()
     with patch.object(recording_page.messagebox, "askyesno") as confirm:
         selector._menu.invoke(0)
@@ -221,14 +228,14 @@ def test_choose_leveling_template_edit_record_and_reload(client, tmp_path):
     saved = load_recording_session(folder)["session"]["system_prompt"]
     assert saved == edited
     for ms in (500, 750, 1000):
-        protocol = build_window_action_protocol(ms)
-        composed = compose_system_prompt(saved, protocol=protocol)
-        assert composed == edited + "\n\n" + protocol.text
-        assert composed.count(ACTION_PROTOCOL_BEGIN) == 1 and f"{ms}毫秒" in composed
+        turns, _ = load_window_turns((folder,), ms)
+        assert turns and {t.system_prompt for t in turns} == {edited}
     app.output_dir.set(str(tmp_path / "other"))
     assert app.system_prompt.get() == ""
     app.output_dir.set(str(folder))
     assert app.system_prompt.get() == edited
+    assert app.record_prompt_text.get("1.0", "end-1c") == scene + "\n本次角色：测试"
+    assert app._record_values()["system_prompt"] == edited
 
 
 def test_template_can_be_declined_and_never_silently_changes_a_session(client, tmp_path):
@@ -242,7 +249,7 @@ def test_template_can_be_declined_and_never_silently_changes_a_session(client, t
     with patch.object(recording_page.messagebox, "askyesno", return_value=False) as ask:
         menu.invoke(0)
         assert ask.call_args.kwargs["default"] == "no"
-    assert app.system_prompt.get() == "原场景，未保存的修改"
+    assert app.system_prompt.get() == recording_system_prompt("原场景，未保存的修改")
     assert app.record_prompt_templates._var.get() == app.record_template_label
     with patch.object(recording_page.messagebox, "askyesno", return_value=True):
         menu.invoke(0)
@@ -378,7 +385,7 @@ def test_append_dialog_choices_are_segment_properties_and_timeline_matches(clien
     panel.doc = doc
     panel.index = 1
     panel._show()
-    assert "接续历史" in panel.history_badge.cget("text")
+    assert panel.current.continued_history
     raw = load_desktop_review_state(folder)
     assert raw.history_markers == ((0, True), (2, False), (4, True))
     app.review_state = raw

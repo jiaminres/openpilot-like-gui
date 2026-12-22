@@ -175,13 +175,13 @@ def test_capture_range_reprojects_child_intention_in_real_training_plan(tmp_path
 def test_task_plan_dialog_and_training_batch_roundtrip(tmp_path, monkeypatch):
     import tkinter as tk
     from guipilot.recorder.desktop_widgets import DesktopUiMixin
-    from guipilot.recorder.prompt_templates import DNF_TASK_PRESETS
     from guipilot.recorder.task_plan_dialog import TaskPlanDialog
     from guipilot.recorder.window_review import save_task_plan
     from guipilot.data.recording_session import iter_recording_session_action_records
 
     doc = _task_material(tmp_path)
     segments = doc.session["task_segments"]
+    first_intent, next_intent = "打开待处理的文档", "核对并归档记录"
     try:
         root = tk.Tk()
     except tk.TclError:
@@ -200,16 +200,16 @@ def test_task_plan_dialog_and_training_batch_roundtrip(tmp_path, monkeypatch):
         assert "意图" in dialog.tree.item("1", "values")[1]
         dialog.tree.selection_set("1")
         root.update()
-        dialog.preset(0)
+        dialog.editor.replace("1.0", "end-1c", first_intent)
         dialog.tree.selection_set("2")
         root.update()
-        dialog.preset(2)
+        dialog.editor.replace("1.0", "end-1c", next_intent)
         dialog.apply()
         edits, index = result[0]
         assert set(edits) == {seg["task_id"] for seg in segments[:3]}
         saved = save_task_plan(doc, edits)
-        assert saved.row(index).subtask_intent == DNF_TASK_PRESETS[2]
-        assert saved.row(index).response_text.startswith(f"<intention>{DNF_TASK_PRESETS[2]}</intention>")
+        assert saved.row(index).subtask_intent == next_intent
+        assert saved.row(index).response_text.startswith(f"<intention>{next_intent}</intention>")
     finally:
         root.destroy()
     plan = _build(tmp_path, 500, monkeypatch)
@@ -218,7 +218,7 @@ def test_task_plan_dialog_and_training_batch_roundtrip(tmp_path, monkeypatch):
         action_protocol=plan.config.action_protocol, training_mode=JOINT)
     batch = cycler.batch_for_step()
     assert batch.labels.shape[0] == len(plan)
-    assert plan[index].turn.assistant_intent_text == DNF_TASK_PRESETS[2]
+    assert plan[index].turn.assistant_intent_text == next_intent
     for i, sample in enumerate(plan):
         assert (batch.labels[i, :batch.context_lengths[i]] == -100).all()
         assert tuple(batch.labels[i][batch.labels[i] != -100].tolist()) == sample.target_ids
@@ -226,12 +226,12 @@ def test_task_plan_dialog_and_training_batch_roundtrip(tmp_path, monkeypatch):
     raw, _ = training.load_turns((tmp_path,), raw_task_labels=True)
     assert {t.task_text for t in turns} == {segments[0]["user_instruction"]}
     assert [t.assistant_intent_text for t in turns if t.assistant_intent_text][:2] == [
-        DNF_TASK_PRESETS[0], DNF_TASK_PRESETS[2]]
-    assert DNF_TASK_PRESETS[2] in {t.task_text for t in raw}
+        first_intent, next_intent]
+    assert next_intent in {t.task_text for t in raw}
     records = list(iter_recording_session_action_records(tmp_path))
     assert {rec.metadata["user_instruction"] for rec in records} == {segments[0]["user_instruction"]}
     assert [rec.metadata["assistant_intent"]["text"] for rec in records if rec.metadata["assistant_intent"]][:2] == [
-        DNF_TASK_PRESETS[0], DNF_TASK_PRESETS[2]]
+        first_intent, next_intent]
 
 
 def test_window_training_protocol_contract_is_explicit():

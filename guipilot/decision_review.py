@@ -6,7 +6,7 @@ Raw recording files are read-only. The CLI may write only an AppData cache.
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 import hashlib
 import json
 import os
@@ -118,8 +118,55 @@ def load_decision_review(path: str | Path) -> DecisionReviewProjection:
         raise ValueError("invalid cached decision review schema") from error
 
 
+def _write_projection(handle, projection, progress=None):
+    """Stream a standard JSON object, one row per line, without copying the tree."""
+    def unpack(obj):
+        return {f.name: getattr(obj, f.name) for f in fields(obj)}
+    data = unpack(projection)
+    rows = (data.pop("decisions"), data.pop("screenshots"))
+    count = 0
+    total = sum(map(len, rows))
+    encode = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False, default=unpack).encode
+    handle.write(encode(data)[:-1] + ',"decisions":[\n')
+    for n, items in enumerate(rows):
+        if n:
+            handle.write('],"screenshots":[\n')
+        for i, item in enumerate(items):
+            handle.write(encode(item) + (",\n" if i+1 < len(items) else "\n"))
+            count += 1
+            if progress and count % 2048 == 0:
+                progress(68 + 19*count//total)
+    handle.write("]}\n")
+
+
+def _read_projection(path):
+    with Path(path).open(encoding="utf-8") as handle:
+        header = handle.readline()
+        # Other clients can still produce ordinary compact or pretty JSON.
+        if not header.endswith(',"decisions":[\n'):
+            return json.loads(header + handle.read())
+        data = json.loads(header[:-2] + "[]}")
+        data["screenshots"] = []
+        for key, end in (("decisions", '],"screenshots":[\n'), ("screenshots", "]}\n")):
+            more = False
+            for line in handle:
+                if line == end:
+                    if more:
+                        raise ValueError("trailing comma in decision cache")
+                    break
+                if data[key] and not more:
+                    raise ValueError("missing comma in decision cache")
+                more = line.endswith(",\n")
+                data[key].append(json.loads(line[:-2] if more else line))
+            else:
+                raise ValueError("incomplete decision cache")
+        if handle.read(1):
+            raise ValueError("unexpected data after decision cache")
+        return data
+
+
 def _load_decision_review(path: str | Path) -> DecisionReviewProjection:
-    value = json.loads(Path(path).read_text(encoding="utf-8"))
+    value = _read_projection(path)
     if not isinstance(value,dict) or value.get("recipe") != DECISION_REVIEW_RECIPE:
         raise ValueError("unsupported decision review recipe")
     if set(value)!={"session_dir","sources_sha","recipe","cache_key","decisions","screenshots"}:
@@ -221,7 +268,8 @@ def _action_segment(step, keyboard) -> DecisionReviewActionSegment:
         step.dx_units,step.dy_units,step.wheel_x,step.wheel_y,"；".join(parts))
 
 
-def build_decision_review(session_dir: str | Path, *, turns=None, steps=None, session=None) -> DecisionReviewProjection:
+def build_decision_review(session_dir: str | Path, *, turns=None, steps=None, session=None,
+                          progress=None) -> DecisionReviewProjection:
     """CPU-child only. Reuse exact load_turns, never derive decisions twice.
 
     Optional already-loaded canonical objects let conversion audits reuse the
@@ -241,18 +289,25 @@ def build_decision_review(session_dir: str | Path, *, turns=None, steps=None, se
     sha = {name: hashlib.sha256((root/name).read_bytes()).hexdigest() for name in before}
     if session is None:
         session = load_recording_session(root)
-    if steps is None:
+    if progress:
+        progress(10)
+    read_here = steps is None
+    if read_here:
         steps = tuple(iter_recording_steps(root))
     else:
         steps = tuple(steps)
     if turns is None:
-        turns,_ = load_turns((root,), raw_task_labels=True)
+        if progress:
+            progress(19)
+        turns,_ = load_turns((root,), raw_task_labels=True, _review_steps=steps if read_here else None)
     positions = {int(step["step_index"]): index for index,step in enumerate(steps)}
     if len(positions)!=len(steps):
         raise ValueError("recording steps must have unique indices")
     decisions = []
     for turn in turns:
-        if Path(turn.session_dir).resolve()!=root:
+        if progress and len(decisions) % 1024 == 0:
+            progress(44 + 12*len(decisions)//len(turns))
+        if turn.session_dir != root and Path(turn.session_dir).resolve() != root:
             raise ValueError("review decisions must belong to the selected recording")
         source = positions[turn.source_step]
         result = positions[turn.target_step] if turn.target_step is not None else None
@@ -279,6 +334,8 @@ def build_decision_review(session_dir: str | Path, *, turns=None, steps=None, se
             resolve_task_text(session,int(steps[item.result_step]["step_index"])),None))
     previous = None
     for index,step in enumerate(steps):
+        if progress and index % 1024 == 0:
+            progress(56 + 11*index//len(steps))
         key = int(step["step_index"])
         task = segment_for_step(session.get("task_segments",()),key)
         policy = ("" if task is None else task.get("task_id",""),resolve_task_text(session,key),
@@ -325,21 +382,25 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Build a read-only canonical decision review cache in AppData")
     parser.add_argument("--session-dir",type=Path,required=True)
     parser.add_argument("--output",type=Path,required=True)
+    parser.add_argument("--progress", action="store_true")
     args = parser.parse_args(argv)
     os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
     output = args.output.resolve()
     appdata = Path(os.environ["LOCALAPPDATA"]).resolve()
     if not output.is_relative_to(appdata) or output.is_relative_to(args.session_dir.resolve()):
         parser.error("review cache output must be inside local AppData, outside the recording")
-    projection = build_decision_review(args.session_dir)
+    progress = (lambda n: print(f"progress:{n}", flush=True)) if args.progress else None
+    projection = build_decision_review(args.session_dir, progress=progress)
     output.parent.mkdir(parents=True,exist_ok=True)
     descriptor,path = tempfile.mkstemp(prefix=".decision-review-",suffix=".json",dir=output.parent)
     temporary = Path(path)
     try:
         with os.fdopen(descriptor,"w",encoding="utf-8") as handle:
-            json.dump(projection.to_dict(),handle,ensure_ascii=False,separators=(",",":"),allow_nan=False)
+            _write_projection(handle, projection, progress)
             handle.flush()
             os.fsync(handle.fileno())
+        if progress:
+            progress(87)
         load_decision_review(temporary)
         os.replace(temporary,output)
     finally:

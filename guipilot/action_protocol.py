@@ -172,7 +172,8 @@ def validate_coordinate_system_prompt_budget(tokenizer, domain: str,
         raise ValueError("mouse coordinate supervision requires the complete frozen coordinate protocol")
     if type(max_system_tokens) is not int or not 0<max_system_tokens<=COORDINATE_SYSTEM_TOKEN_LIMIT:
         raise ValueError("coordinate system-token limit must be positive and at most 20000")
-    prompt = compose_system_prompt(domain,protocol=protocol)
+    # Budget the actual message, not a hypothetical protocol-augmented one.
+    prompt = domain
     count = 2+len(tokenizer.encode("system\n",add_special_tokens=False))+len(
         tokenizer.encode(prompt,add_special_tokens=False))+len(tokenizer.encode("\n",add_special_tokens=False))
     if count>max_system_tokens:

@@ -33,7 +33,9 @@ class ReviewTimeline:
             key = (recording_observation_timestamp_us(item), item["frame"]["path"])
             raw.setdefault(key, []).append(step)
         groups = {}
-        for i, row in enumerate(rows):
+        page = getattr(state, "history_page", None)
+        for i in page.row_range(rows) if page else range(len(rows)):
+            row = rows[i]
             if row.image_timestamp_us is not None and row.image_path:
                 groups.setdefault((row.image_timestamp_us, row.image_path), []).append(i)
         self.cards = []

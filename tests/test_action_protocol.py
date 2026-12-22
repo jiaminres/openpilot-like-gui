@@ -225,7 +225,7 @@ def test_actual_schema_validation_rejects_well_spelled_but_unregistered_dt_witho
     assert validate_action_protocol_for_schema(protocol.to_dict(), GuiTokenSchema()) == protocol.to_dict()
 
 
-def test_conversation_system_default_is_byte_identical_legacy_and_protocol_is_explicit(protocol):
+def test_conversation_system_is_exact_even_with_codec_metadata(protocol):
     from guipilot.inference.conversation import system_message_ids
     from guipilot.models.gui_tokens import GuiTokenSchema
     class Tokenizer:
@@ -235,11 +235,12 @@ def test_conversation_system_default_is_byte_identical_legacy_and_protocol_is_ex
     tokenizer, schema = Tokenizer(), GuiTokenSchema()
     expected = ((schema.im_start_id,)+tuple(tokenizer.encode("system\ndomain"))
                 +(schema.im_end_id,)+tuple(tokenizer.encode("\n")))
-    assert system_message_ids(tokenizer, " domain ") == expected
+    assert system_message_ids(tokenizer, " domain ") == (
+        (schema.im_start_id,)+tuple(tokenizer.encode("system\n domain "))+(schema.im_end_id,)+tuple(tokenizer.encode("\n")))
     explicit = system_message_ids(tokenizer, "domain", protocol=protocol.to_dict())
     combined = compose_system_prompt("domain", protocol=protocol)
-    assert explicit == system_message_ids(tokenizer, combined)
-    assert explicit == system_message_ids(tokenizer, combined, protocol=protocol)
+    assert explicit == expected
+    assert system_message_ids(tokenizer, combined) == system_message_ids(tokenizer, combined, protocol=protocol)
     assert explicit.count(schema.im_start_id) == explicit.count(schema.im_end_id) == 1
 
 

@@ -60,10 +60,16 @@ def test_actual_project_tokenizer_full_session1_and_2_systems_fit_20000_and_smal
         before=hashlib.sha256((root/'session.json').read_bytes()).hexdigest()
         domain=json.loads((root/'session.json').read_text(encoding='utf-8'))['session']['system_prompt']
         report=validate_coordinate_system_prompt_budget(tokenizer,domain,protocol)
-        assert report['system_token_count']==len(system_message_ids(tokenizer,domain,protocol=protocol))==18824
+        assert report['system_token_count']==len(system_message_ids(tokenizer,domain,protocol=protocol))
+        assert report['system_token_count']==len(system_message_ids(tokenizer,domain))
         assert report['system_token_count']<=20000
         assert hashlib.sha256((root/'session.json').read_bytes()).hexdigest()==before
     recording=timeline(tmp_path/'source',[row(0),row(30),row(80)],[row(10,('KEY_A',)),row(50)])
+    from guipilot.capture import load_recording_session
+    from guipilot.recorder.review_metadata import write_recording_session_metadata
+    saved = load_recording_session(recording)
+    saved['session']['system_prompt'] = compose_system_prompt('测试场景', protocol=protocol)
+    write_recording_session_metadata(recording, saved)
     with pytest.raises(ValueError,match='coordinate system prompt uses .*max_history_prefix_tokens=8192'):
         build_session_training_cycler((recording,),tokenizer=tokenizer,
             config=SessionTrainingBuildConfig(supervision_scope=MOUSE_COORDINATES_ONLY,max_history_prefix_tokens=8192))

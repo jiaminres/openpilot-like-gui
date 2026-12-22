@@ -1,17 +1,17 @@
 """Arrange user goals and assistant intentions without rewriting recorded segments."""
 from __future__ import annotations
 
+from bisect import bisect_right
 import tkinter as tk
 from tkinter import font, messagebox, ttk
 
 from PIL import ImageTk
 
-from guipilot.task_hierarchy import task_parent_indices, task_roles
+from guipilot.task_hierarchy import task_history_starts, task_parent_indices, task_roles
 from .aurora import silk
 from .desktop_geometry import desktop_monitor_rectangles
-from .desktop_widgets import RoundedButton
+from .desktop_widgets import RoundedButton, RoundedDropdown
 from .intent_wheel import fit
-from .prompt_templates import DNF_TASK_PRESETS
 from .quick_tasks import TaskTextField
 from .theme import ACCENT, BORDER, CANVAS, FONT, INK, MUTED, SUBTLE, SURFACE, TEAL, TEXT, TINT, glyph
 from .window_review import WindowReview
@@ -41,11 +41,35 @@ def _geometry(root):
 
 
 class TaskPlanDialog:
-    def __init__(self, app, doc: WindowReview, current: int, on_apply):
+    def __init__(self, app, doc: WindowReview, current: int | None, on_apply, *, pages=(), page=None):
         self.doc = doc
         self.on_apply = on_apply
         self.originals = doc.session["task_segments"]
         self.tasks = [dict(task) for task in self.originals]
+        self._history_starts = task_history_starts(doc.session)
+        # Assign each task once, even when there are no supervised rows in it.
+        # Page breaks come from recording metadata, never from lost focus or compact.
+        groups = {}
+        for i, task in enumerate(self.tasks):
+            start = task.get("start_step", 0)
+            history = self._history_starts[bisect_right(self._history_starts, start) - 1]
+            groups.setdefault(history, []).append(i)
+        self._groups = tuple(tuple(indices) for indices in groups.values())
+        by_start = {p.start_step: p for p in pages if p.frames}
+        self.pages = tuple(by_start.get(start) for start in groups)
+        self._page_for = {i: pos for pos, group in enumerate(self._groups) for i in group}
+        self._last_selected = {}
+        key = doc.rows[current].task_id if current is not None and doc.rows else None
+        selected_step = getattr(app, "selected_step", 0)
+        initial = next((i for i, t in enumerate(self.tasks) if t["task_id"] == key), None)
+        if initial is None:
+            initial = next((i for i, t in enumerate(self.tasks) if t.get("start_step", 0) <= selected_step
+                            and (t.get("end_step") is None or selected_step < t["end_step"])), 0)
+        self.page_index = self._page_for[initial]
+        if page in self.pages and page is not None:
+            self.page_index = self.pages.index(page)
+        self.visible = self._groups[self.page_index]
+        self.page = self.pages[self.page_index]
         self.first, self.supervised = {}, {}
         for i, row in enumerate(doc.rows):
             self.first.setdefault(row.task_id, i)
@@ -95,9 +119,7 @@ class TaskPlanDialog:
         form_shell.grid(row=0, column=1, sticky="nsew", padx=(5, 0))
         self._build_list(left)
         self._build_form(right)
-        focus = doc.rows[current].task_id if doc.rows else None
-        initial = next((i for i, seg in enumerate(self.tasks) if seg["task_id"] == focus), 0)
-        self._select_index(initial)
+        self._select_index(initial if initial in self.visible else self.visible[0])
         top.deiconify()
         top.grab_set()
         self.tree.focus_set()
@@ -124,8 +146,27 @@ class TaskPlanDialog:
     def _build_list(self, parent):
         title = tk.Frame(parent, bg=SURFACE)
         title.pack(fill="x", padx=6, pady=(3, 12))
-        _label(title, "录制顺序", size=16, bold=True, fg=INK).pack(side="left")
-        if not self.doc.read_only:
+        if len(self._groups) > 1:
+            self.page_names = tuple(
+                f"历史段 {pg.number if pg else n}  ·  任务 {g[0]+1}–{g[-1]+1}"
+                for n, (pg, g) in enumerate(zip(self.pages, self._groups, strict=True), 1))
+            self.page_label = tk.StringVar(self.window, self.page_names[self.page_index])
+            self.page_picker = RoundedDropdown(title, self.page_label, choices=self.page_names,
+                                               command=lambda: self.show_page(self.page_names.index(self.page_label.get())))
+            self.page_picker.configure(width=223, height=32)
+            self.page_picker.pack(side="left")
+            self.next_page = RoundedButton(title, "下一页", lambda: self.show_page(self.page_index+1),
+                                           primary=False, font_px=13)
+            self.prev_page = RoundedButton(title, "上一页", lambda: self.show_page(self.page_index-1),
+                                           primary=False, font_px=13)
+            for button in (self.next_page, self.prev_page):
+                button.configure(width=66, height=32)
+                button.pack(side="right", padx=(6, 0))
+            self.page_count = _label(title, fg=MUTED, size=13)
+            self.page_count.pack(side="right", padx=6)
+        else:
+            _label(title, "录制顺序", size=16, bold=True, fg=INK).pack(side="left")
+        if len(self._groups) == 1 and not self.doc.read_only:
             _label(title, "双击「文字用途」可切换长任务起点", size=12, fg=MUTED).pack(side="right")
         self._hint = _label(parent, fg=MUTED, size=12)
         self._hint.pack(side="bottom", fill="x", padx=6, pady=(9, 1))
@@ -165,8 +206,24 @@ class TaskPlanDialog:
         self.tree.bind("<Configure>", self._resize_list)
         self.tree.bind("<ButtonRelease-1>", self._resize_list, add="+")
         self.tree.bind("<Return>", lambda _: self.editor.focus_set())
-        for i in range(len(self.tasks)):
+        for i in self.visible:
             self.tree.insert("", "end", iid=str(i))
+
+    def show_page(self, pos):
+        if self.busy or pos == self.page_index or not 0 <= pos < len(self._groups):
+            return
+        self._stash()
+        self._last_selected[self.page_index] = self.selected
+        self.selected = None
+        self.tree.delete(*self.tree.get_children())
+        self.page_index = pos
+        self.page = self.pages[pos]
+        self.page_label.set(self.page_names[pos])
+        self.visible = self._groups[pos]
+        for i in self.visible:
+            self.tree.insert("", "end", iid=str(i))
+        self._select_index(self._last_selected.get(pos, self.visible[0]))
+        self._reveal()
 
     def _build_form(self, parent):
         self.form = parent
@@ -192,16 +249,6 @@ class TaskPlanDialog:
         self.preview = _label(self._preview, fg=INK, size=13, justify="left", wraplength=258)
         self.preview.pack(fill="x", pady=(4, 0))
         self._preview_font = font.Font(root=parent, font=self.preview.cget("font"))
-        self.preset_bar = tk.Frame(parent, bg=SURFACE)
-        self.preset_bar.pack(side="bottom", fill="x", pady=(10, 0))
-        self.templates = []
-        for n, label in enumerate(("主线副本", "连续刷图", "城镇交互", "整理补给")):
-            button = RoundedButton(self.preset_bar, label, lambda n=n: self.preset(n), primary=False, font_px=13)
-            button.configure(width=1, height=32, background=SUBTLE, foreground=_PURPLE,
-                             activebackground=TINT, highlightbackground=SUBTLE)
-            self.templates.append(button)
-        self._cols = None
-        self._set_columns(4)
         bar = tk.Frame(parent, bg=SURFACE)
         bar.pack(fill="x", pady=(12, 7))
         self.field_title = _label(bar, "任务文字", size=14, bold=True, fg=INK)
@@ -217,19 +264,8 @@ class TaskPlanDialog:
 
     def _resize_form(self, event):
         self.description.configure(wraplength=max(100, event.width-3))
-        self._set_columns(4 if event.width >= 270 else 2)
         if self.selected is not None:
             self._explain()
-
-    def _set_columns(self, cols):
-        if self._cols == cols:
-            return
-        self._cols = cols
-        for i in range(4):
-            self.preset_bar.columnconfigure(i, weight=int(i < cols), uniform="buttons" if i < cols else "")
-        for i, button in enumerate(self.templates):
-            button.grid(row=i//cols, column=i%cols, sticky="ew",
-                        padx=(3 if i%cols else 0, 3 if i%cols != cols-1 else 0), pady=(4 if i >= cols else 0, 0))
 
     def _resize_list(self, _event):
         if self._refresh_id is None:
@@ -237,7 +273,7 @@ class TaskPlanDialog:
 
     def _redraw_rows(self):
         self._refresh_id = None
-        for i in range(len(self.tasks)):
+        for i in self.visible:
             self._update_row(i)
 
     def _destroy(self, event):
@@ -251,7 +287,7 @@ class TaskPlanDialog:
 
     def _step(self, delta):
         i = self.selected + delta
-        if 0 <= i < len(self.tasks) and not self.busy:
+        if i in self.visible and not self.busy:
             self._select_index(i)
             self._reveal()
         return "break"
@@ -310,7 +346,9 @@ class TaskPlanDialog:
     def _summary(self):
         pending = sum(t.get("is_parent", False) and not t.get("user_instruction", "").strip() for t in self.tasks)
         changes = len(self._edits())
-        self._header_count = f"{len(self.tasks)} 个任务段    /    {len(self._starts)} 个长任务"
+        scope = f"历史段 {self.page.number}  ·  " if self.page else ""
+        goals = {self._parents[i] for i in self.visible if self._parents[i] is not None}
+        self._header_count = f"{scope}{len(self.visible)} 个任务段    /    {len(goals)} 个长任务"
         self._paint_header()
         if self.busy:
             status = "正在保存…" if changes else "正在定位…"
@@ -322,7 +360,7 @@ class TaskPlanDialog:
             if pending > 1:
                 status += f"（共 {pending} 处）"
         elif changes:
-            status = f"已修改 {changes} 段  ·  保存后生效"
+            status = f"已修改 {changes} 段  ·  翻页保留草稿，保存时一并提交"
         else:
             status = "选中任务段后，可定位到它的首个监督组"
         self.notice.configure(text=status, fg=_WARNING if pending else TEAL if changes else MUTED)
@@ -397,14 +435,19 @@ class TaskPlanDialog:
 
     def _refresh(self):
         self._starts = [i for i, task in enumerate(self.tasks) if task.get("is_parent")]
-        self._parents = task_parent_indices(self.tasks)
+        self._parents = task_parent_indices(self.tasks, history_starts=self._history_starts)
         self._ends = {parent: i+1 for i, parent in enumerate(self._parents) if parent is not None}
-        for i in range(len(self.tasks)):
+        for i in self.visible:
             self._update_row(i)
         self._summary()
         self._explain()
         state = "disabled" if self.doc.read_only or self.busy else "normal"
-        for widget in (self.editor, self.toggle, *self.templates):
+        if len(self._groups) > 1:
+            self.page_count.configure(text=f"{self.page_index+1} / {len(self._groups)}")
+            self.page_picker.configure(state="disabled" if self.busy else "normal")
+            self.prev_page.configure(state="disabled" if self.busy or not self.page_index else "normal")
+            self.next_page.configure(state="disabled" if self.busy or self.page_index+1 == len(self._groups) else "normal")
+        for widget in (self.editor, self.toggle):
             widget.configure(state=state)
         self.cancel.configure(state="disabled" if self.busy else "normal")
         self.tree.state(["disabled" if self.busy else "!disabled"])
@@ -448,13 +491,6 @@ class TaskPlanDialog:
         if not task.get("user_instruction"):
             self.editor.focus_set()
 
-    def preset(self, index):
-        if self.doc.read_only or self.busy:
-            return
-        self.editor.replace("1.0", "end-1c", DNF_TASK_PRESETS[index])
-        self._stash()
-        self._refresh()
-
     def _edits(self):
         return {t["task_id"]: (t.get("user_instruction", ""), t.get("is_parent", False))
                 for t, orig in zip(self.tasks, self.originals, strict=True) if t != orig}
@@ -472,10 +508,11 @@ class TaskPlanDialog:
             return
         self._stash()
         try:
-            task_roles(self.tasks)
+            task_roles(self.tasks, history_starts=self._history_starts)
         except ValueError as exc:
             missing = next((i for i in self._starts if not self.tasks[i].get("user_instruction", "").strip()), None)
             if missing is not None:
+                self.show_page(self._page_for[missing])
                 self._select_index(missing)
                 self._reveal()
                 self.editor.focus_set()

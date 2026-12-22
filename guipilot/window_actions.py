@@ -167,6 +167,29 @@ def validate_window_tokenizer(tokenizer) -> int:
     return count
 
 
+def recording_action_reference() -> str:
+    """A window-independent reference for recording, generated from the codec."""
+    def names(start, stop):
+        return " ".join(code for _, code, *_ in _CONTROLS[start:stop])
+    axes = "\n".join(axis + "：" + " ".join(word for word, _ in table)
+                     for axis, table in zip(_AXES, _GRID, strict=True))
+    times = "、".join(f"{code}={ms}" for ms, (code, _) in sorted(_DT.items()) if ms)
+    return (
+        "每个短码为两个词元：带一个前导空格的动作名，再接参数。只输出短码和可选意图，不输出解释或分隔符。\n"
+        f"按下用原拼写，松开用全小写。字母键 A–Z；主键盘 0–9 依次 {names(26,36)}；"
+        f"F1–F12 依次 {names(36,48)}；小键盘 0–9 依次 {names(67,77)}。\n"
+        f"其他键：{names(48,67)}。Back 为退格，Prior/Next 为上页/下页，Caps 为大写锁定。\n"
+        f"时长码（毫秒）：{times}。按键和按钮的时长 0 只连接同刻的按下或松开，不能用 Hold0。超过十秒可接 Hold 续时。\n"
+        "每次移动用两个短码。绝对坐标 x、y 直接取值，相对位移 dx、dy 先加 512；一条回复只用一种坐标模式。"
+        "每轴除以 32，商从 0 起选取下表对应动作名，余数作参数。0–9 直接写数字，10–31 写带前导空格的 A–V。\n"
+        + axes + "\n"
+        "水平滚轮向右/左用 WH/wh，垂直向上/下用 Scroll/scroll，幅度沿用上述参数，32 写带前导空格的 W。\n"
+        "坐标和滚轮的参数不是时间。“ DR5 RR0 Hold1”向右移 5 格、纵向不动，等待 25 毫秒；"
+        "“ Scroll3 Hold2”向上滚 3 格，等待 50 毫秒。"
+        "例：“ HR0 VS0 ML3 ml7”移动到 (512,512)，按左键 75 毫秒，再松开并等待 175 毫秒。"
+    )
+
+
 def window_system_prompt() -> str:
     axes = "\n".join(axis + "：" + " ".join(word for word, _ in table)
                      for axis, table in zip(_AXES, _GRID))

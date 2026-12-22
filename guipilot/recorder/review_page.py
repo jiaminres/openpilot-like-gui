@@ -10,6 +10,7 @@ if TYPE_CHECKING:
     from .desktop_controller import GuiRecorderDesktopApp
 
 from .desktop_widgets import AutoHideScrollbar, RoundedDropdown
+from .quick_tasks import TaskTextField
 from guipilot.config_defaults import resolve_gui_path
 from .review_steps import review_step_is_read_only
 from .aurora import set_panel_heading
@@ -41,10 +42,10 @@ class ReviewPageMixin:
         panel = getattr(self, "window_review", None)
         pending = bool(getattr(self, "review_load_pending_dir", None) or (panel and panel.busy))
         reason = ""
-        if state is None:
-            reason = "尚未载入素材 · 标注操作暂不可用"
-        elif pending:
+        if pending:
             reason = "正在载入或刷新决策视图 · 暂不可编辑"
+        elif state is None:
+            reason = "尚未载入素材 · 标注操作暂不可用"
         elif state.read_only:
             reason = "当前会话只读 · 任务、意图和训练范围不可修改"
         elif review_step_is_read_only(state, self.selected_step):
@@ -72,7 +73,7 @@ class ReviewPageMixin:
                 spans = timeline.selected_spans(selection)
                 if len(spans) == 1:
                     start, end = spans[0]
-                    hint = f"{window_clock(start)}  至  {window_clock(end)}"
+                    hint = f"{window_clock(panel.display_time(start))}  至  {window_clock(panel.display_time(end))}"
                 else:
                     hint = f"已选 {len(selection)} 张 · {len(spans)} 个时间范围"
             self.review_range_hint.configure(text=hint)
@@ -210,6 +211,7 @@ class ReviewPageMixin:
         self.review_edit_widgets = []
         banner_row = tk.Frame(root, background=CANVAS)
         banner_row.pack(fill="x", pady=(0, 10))
+        self.window_review.build_history_picker(banner_row)
         if getattr(self, "quality_panel", None) is not None:
             self.quality_panel.attach_navigation(banner_row)
         self.review_read_only_banner = tk.Label(banner_row, text="尚未载入素材 · 标注操作暂不可用",
@@ -226,7 +228,7 @@ class ReviewPageMixin:
         left_shell, left = self._rounded_container(
             # 左栏与播放器工作区并列放入 root。
             root,
-            # 固定宽度保证字段在窗口缩放时保持可读。
+            # 窄屏保留播放器宽度，宽屏给任务正文留出更多空间。
             width=330,
             # 左栏真实内容使用白色背景。
             fill=SURFACE,
@@ -242,6 +244,11 @@ class ReviewPageMixin:
 
         # 左栏固定在页面左侧，只沿垂直方向填满。
         left_shell.pack(side="left", fill="y", padx=(0, 16))
+        def resize_task_column(event):
+            width = min(438, max(330, round(event.width * .235)))
+            if int(left_shell.cget("width")) != width:
+                left_shell.configure(width=width)
+        body.bind("<Configure>", resize_task_column, add="+")
 
         # 禁止内容反向改变左栏固定宽度。
         left.pack_propagate(False)
@@ -411,7 +418,7 @@ class ReviewPageMixin:
             # 文本明确会重建底部画廊。
             "刷新",
             # rebuild_gallery 会取消旧缓存 worker 并创建新 generation。
-            lambda: self.load_session(preserve_step=True),
+            lambda: self.load_session(preserve_step=True, force=True),
             # 重建属于次级工具命令。
             primary=False,
         )
@@ -481,25 +488,29 @@ class ReviewPageMixin:
         task_title.pack(anchor="w", pady=(0, 10))
 
         # insert_task_button 在当前 Step 前插入新任务边界。
+        boundary_actions = tk.Frame(task_box, bg=SURFACE)
+        boundary_actions.pack(fill="x")
+        boundary_actions.columnconfigure(0, weight=1, uniform="task")
+        boundary_actions.columnconfigure(1, weight=1, uniform="task")
         insert_task_button = self.record_button(
             # 按钮放在任务工具组中。
-            task_box,
+            boundary_actions,
             # 文本明确边界位置来自当前帧。
-            "从当前帧新建任务",
+            "从此帧新建任务",
             # insert_task_boundary 负责更新 session metadata。
             self.insert_task_boundary,
             # 新建任务是该组主命令。
             primary=True,
         )
 
-        # 主命令横向铺满并增加点击高度。
         _review_action(insert_task_button, soft=True)
-        insert_task_button.pack(fill="x", ipady=1)
+        insert_task_button.configure(width=1)
+        insert_task_button.grid(row=0, column=0, sticky="ew", padx=(0, 4))
 
         # delete_task_button 删除当前 Step 上已有的任务边界。
         delete_task_button = self.record_button(
             # 按钮与新建命令共享任务组。
-            task_box,
+            boundary_actions,
             # 文本明确只删除当前边界。
             "删除当前边界",
             # delete_task_boundary 会重新编号剩余任务段。
@@ -508,34 +519,27 @@ class ReviewPageMixin:
             primary=False,
         )
 
-        # 删除命令与主命令间留出 6 像素。
         _review_action(delete_task_button, warning=True)
-        delete_task_button.pack(fill="x", pady=(6, 0), ipady=1)
+        delete_task_button.configure(width=1)
+        delete_task_button.grid(row=0, column=1, sticky="ew", padx=(4, 0))
 
         # 当前任务标签说明可编辑文本字段。
         self.review_task_heading = tk.StringVar(task_box, value="任务指令")
-        tk.Label(task_box, textvariable=self.review_task_heading, bg=SURFACE,
-                 fg=TEXT, font=(FONT, 10)).pack(anchor="w", pady=(6, 4))
+        editor_bar = tk.Frame(task_box, bg=SURFACE)
+        editor_bar.pack(fill="x", pady=(10, 6))
 
-        # current_task_text 与当前选中 Step 所属任务段双向同步。
-        task_text_entry = self._record_entry(task_box, self.current_task_text)
-        task_text_entry.pack(fill="x")
+        self.review_task_field = TaskTextField(task_box, "", self.save_current_task_text)
+        self.review_task_field.configure(height=158)
+        self.review_task_field.pack(fill="x")
+        task_text_entry = self.review_task_field.text
+        task_text_entry.configure(font=(FONT, -14), spacing1=1, spacing2=4, spacing3=3)
 
-        # save_task_button 把输入框文本写回当前任务段。
-        save_task_button = self.record_button(
-            # 按钮位于任务输入框下方。
-            task_box,
-            # 文本明确提交范围是当前任务。
-            "保存当前任务",
-            # save_current_task_text 负责规范空文本和原子写入。
-            self.save_current_task_text,
-            # 保存文本是次级命令。
-            primary=False,
-        )
-
-        # 保存按钮横向铺满。
+        save_task_button = self.record_button(editor_bar, "保存当前任务", self.save_current_task_text, primary=False)
         _review_action(save_task_button)
-        save_task_button.pack(fill="x", pady=(6, 0), ipady=1)
+        save_task_button.configure(width=106, height=30)
+        save_task_button.pack(side="right")
+        tk.Label(editor_bar, textvariable=self.review_task_heading, bg=SURFACE,
+                 fg=TEXT, font=(FONT, -13), anchor="w").pack(side="left", fill="x", expand=True)
         # ------------------------------- 批量训练有效性工具 -------------------------------
 
         # training_box 聚合画廊范围的训练有效性命令。
@@ -557,13 +561,6 @@ class ReviewPageMixin:
         self.review_range_hint = tk.Label(training_box, bg=SURFACE, fg=MUTED, anchor="w", justify="left",
                                           font=(FONT, -12), text="拖选下方缩略图，按截图时间设置")
         self.review_range_hint.pack(fill="x", pady=(8, 0))
-
-        # ------------------------------- 递归绑定左栏滚轮 -------------------------------
-
-        # 页面进入事件循环后递归给现有子控件绑定同一滚轮处理器。
-        self.root.after(
-            0, lambda: self._bind_mousewheel_tree(left_inner, on_left_mousewheel)
-        )
 
         # ------------------------------- 中央工作区骨架 -------------------------------
 
@@ -638,6 +635,8 @@ class ReviewPageMixin:
 
         # 尺寸变化通过去抖入口重新缩放当前帧。
         self.player_canvas.bind("<Configure>", self._schedule_player_resize_render)
+        from .review_progress import ReviewProgress
+        self.review_load_progress = ReviewProgress(self.player_canvas)
 
         # 鼠标按下用于命中游标标记或左右导航区。
         self.player_canvas.bind("<ButtonPress-1>", self.on_player_mouse_down)
@@ -1141,8 +1140,6 @@ class ReviewPageMixin:
             width=10, bd=0, relief="flat")
         self.action_scrollbar.pack(side="right", fill="y", before=self.action_text)
         self.action_text.configure(yscrollcommand=self.action_scrollbar.set)
-        tk.Label(right, text="可上下滚动查看完整合并操作", background=SURFACE, foreground=MUTED,
-            font=("Microsoft YaHei UI", 8), anchor="w").pack(fill="x", pady=(3, 0))
         def scroll_action_text(event):
             delta = int(getattr(event, "delta", 0))
             if delta:

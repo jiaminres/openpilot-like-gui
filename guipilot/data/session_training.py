@@ -63,9 +63,9 @@ from guipilot.models.gui_tokens import (
 )
 from guipilot.sample_contract import current_sample_contract
 from guipilot.window_policy import validate_prediction_window
-from guipilot.task_hierarchy import task_roles
+from guipilot.task_hierarchy import session_task_roles
 from guipilot.model_training_mode import ACTION_ONLY, JOINT, history_images_enabled, normalize_training_mode
-from guipilot.action_protocol import (ActionProtocol,build_action_protocol,compose_system_prompt,
+from guipilot.action_protocol import (ActionProtocol,build_action_protocol,
     has_full_mouse_coordinate_protocol,validate_action_protocol_for_schema,validate_coordinate_system_prompt_budget)
 from guipilot.training.token_loss_policy import LOSS_WEIGHTINGS, TokenLossPolicy,loss_mask_policy_for_scope
 from guipilot.supervision_scope import (MOUSE_COORDINATES_ONLY,resolve_supervision_scope,train_start_tokens_for_scope)
@@ -800,10 +800,8 @@ class SessionTrainingBatchCycler:
                 and not has_full_mouse_coordinate_protocol(self.action_protocol)):
             raise ValueError("coordinate supervision must rebuild its inputs with the complete coordinate protocol")
         self._action_protocol_identity = None if self.action_protocol is None else self.action_protocol["checksum"]
-        if self.action_protocol is not None:
-            for system in {sample.turn.system_prompt for sample in self.samples}:
-                if compose_system_prompt(system, protocol=self.action_protocol) != system:
-                    raise ValueError("samples do not contain their declared action protocol")
+        # The descriptor describes the action codec, not additional prompt text.
+        # Recording content participates in the input fingerprint independently.
         if not isinstance(self.train_start_tokens, bool):
             raise ValueError("train_start_tokens must be a bool")
         if self.loss_weighting not in LOSS_WEIGHTINGS:
@@ -3441,8 +3439,7 @@ def resolve_system_prompt(session: Mapping[str, Any]) -> str:
             "set it from the recorder page before training"
         )
 
-    # 训练始终使用去除首尾空白后的会话唯一值。
-    return system_prompt.strip()
+    return system_prompt
 
 
 def resolve_assistant_intent_text(session: Mapping[str, Any], step_index: int) -> str | None:
@@ -3626,7 +3623,7 @@ def load_window_turns(session_dirs: tuple[Path, ...], window_ms: int, *,
     base_ms = 0
     for session_index, root in enumerate(session_dirs):
         session = load_recording_session(root)
-        prompt = compose_system_prompt(resolve_system_prompt(session), protocol=action_protocol)
+        prompt = resolve_system_prompt(session)
         rows = build_window_samples(session, root, window_ms=window_ms)
         origin = rows[0].observation_us if rows else 0
         stop = rows[-1].target_end_us if rows else origin
@@ -3692,22 +3689,24 @@ def load_turns(
         *, action_protocol: ActionProtocol | Mapping[str, Any] | None = None,
         training_mode: str = ACTION_ONLY,
         raw_task_labels: bool = False,
+        _review_steps: tuple[Mapping[str, Any], ...] | None = None,
 ) -> tuple[tuple[SessionTrainingTurn, ...], tuple[SessionBoundary, ...]]:
     """Derive closed decisions from real events and already available pictures.
 
-    Keyboard/button edges begin decisions. Pointer/wheel events inside a
-    decision remain ordered action steps without new visual anchors. Edges
+    Keyboard, mouse button, pointer and wheel edges can begin decisions. Edges
     without an intervening result picture share one response, never a fake
     duplicate result. Hard annotation/focus boundaries cannot be merged away.
     """
     training_mode = normalize_training_mode(training_mode)
+    if _review_steps is not None and (len(session_dirs) != 1 or not raw_task_labels):
+        raise ValueError("A review snapshot must belong to one recording")
     turns: list[SessionTrainingTurn] = []
     boundaries: list[SessionBoundary] = []
     sequence_ms = 0
     for session_index, root in enumerate(session_dirs):
         session = load_recording_session(root)
-        prompt = compose_system_prompt(resolve_system_prompt(session), protocol=action_protocol)
-        steps = tuple(iter_recording_steps(root))
+        prompt = resolve_system_prompt(session)
+        steps = _review_steps if _review_steps is not None else tuple(iter_recording_steps(root))
         validate_task_coverage(session["task_segments"], len(steps))
         events = tuple(iter_recording_input_events(root, recording_session=session))
         times = tuple(recording_observation_timestamp_us(step) for step in steps)
@@ -3748,7 +3747,7 @@ def load_turns(
         if not raw_task_labels and any(t.get("is_parent") for t in session["task_segments"]):
             # The single-decision training path must not treat a child answer as
             # another user instruction. Raw annotation keeps the source labels.
-            roles = task_roles(session["task_segments"])
+            roles = session_task_roles(session)
             emitted = set()
             for i, turn in enumerate(local_turns):
                 role = roles[turn.task_id]

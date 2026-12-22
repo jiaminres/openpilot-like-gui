@@ -10,7 +10,7 @@ from guipilot.capture import (
     recording_output_lock, validate_session_payload,
 )
 from guipilot.window_actions import decode_window_actions
-from guipilot.task_hierarchy import TaskRole, task_roles
+from guipilot.task_hierarchy import TaskRole, session_task_roles, task_history_starts
 from guipilot.supervision_ranges import CaptureSupervision
 from guipilot.window_samples import WindowSample, build_window_samples, project_window_annotations
 from .review_metadata import _renumber_task_ranges, write_recording_session_metadata_under_lock
@@ -47,7 +47,7 @@ class WindowReview:
     positions: dict[str, int] = field(init=False, repr=False)
 
     def __post_init__(self):
-        object.__setattr__(self, "roles", task_roles(self.session["task_segments"]))
+        object.__setattr__(self, "roles", session_task_roles(self.session))
         object.__setattr__(self, "_effective", project_window_annotations(self.rows, self.session))
         object.__setattr__(self, "starts", tuple(r.target_start_us for r in self.rows))
         object.__setattr__(self, "positions", {r.window_id: i for i, r in enumerate(self.rows)})
@@ -97,7 +97,7 @@ class WindowReview:
         return review_nearest_step(state, row.annotation_step)
 
 
-def load_window_review(root: Path, window_ms: int, *, state=None) -> WindowReview:
+def load_window_review(root: Path, window_ms: int, *, state=None, progress=None) -> WindowReview:
     """Never create a lock or restore old edits during a read-only load."""
     root = root.resolve()
     session = state.session if state is not None else load_recording_session(root)
@@ -107,7 +107,7 @@ def load_window_review(root: Path, window_ms: int, *, state=None) -> WindowRevie
         raise RuntimeError("素材或标注已变化，请重新载入后再分组")
     rows = build_window_samples(session, root, window_ms=window_ms, apply_annotations=False,
                                 steps=state.steps if state is not None else None,
-                                events=state.input_events if state is not None else None)
+                                events=state.input_events if state is not None else None, progress=progress)
     if _versions(root, session) != before or load_recording_session(root) != session:
         raise RuntimeError("素材在载入期间发生变化，请重新载入")
     return WindowReview(root, window_ms, session, rows, before,
@@ -146,7 +146,7 @@ def save_task_plan(review: WindowReview, edits: dict[str, tuple[str, bool]]) -> 
         else:
             task.pop("is_parent", None)
         tasks.append(task)
-    roles = task_roles(tasks)
+    roles = session_task_roles({**review.session, "task_segments": tasks})
     if edits.keys() - roles.keys():
         raise ValueError("任务段已变化，请重新载入")
     rows = tuple(replace(row, task_text=roles[row.task_id].text) if row.task_id in edits else row
@@ -164,7 +164,9 @@ def save_task_boundaries(review, ranges, step_count):
     if any(t["start_step"] >= t["end_step"] for t in tasks):
         raise ValueError("任务段不能为空")
     validate_task_coverage(tasks, step_count)
-    task_roles(tasks)
+    required = {offset for offset in task_history_starts(review.session) if offset < step_count}
+    if required.difference(t["start_step"] for t in tasks):
+        raise ValueError("历史重置处必须保留独立的任务边界")
     _commit_metadata(review, _changed_session(review, task_segments=tasks))
 
 

@@ -1,11 +1,24 @@
-"""Offline, editable recording prompts. The trainer supplies the versioned action protocol."""
+"""Read-only operating instructions and editable, offline scene templates."""
 
-_COMMON = (
+from guipilot.window_actions import recording_action_reference
+
+
+COMMON_OPERATIONS = (
     "【通用操作】\n"
-    "你是桌面操作助手。根据用户当前任务、画面、历史和已按住的键鼠状态，"
-    "从排队动作结束时的状态继续，按键鼠协议输出新动作。切换子任务时可先用 <intention> 简述当前目标并以 </intention> 闭合。"
-    "按下与松开分开写；先操作再保持，未变化的键不重复按。"
-    "点击前定位，拖拽时保持按住，抵达后松开。加载或反馈未出现时短等，不连点。"
+    "你是桌面操作助手。依据用户指令、历史和当前画面，只续写排队动作之后的新操作。"
+    "程序预填的是已排队、尚未执行的动作。通常提前 320 毫秒观察，不要重复预填部分；"
+    "首次观察无预填时直接开始。合并范围不是固定采样周期，最后的保持可以更长。"
+    "切换子任务时，可在预填之后先写一次 <intention>当前目标与判断依据</intention>，再紧接动作。\n"
+    "键盘：按下和松开是两个事件。A 表示按下 A，a 表示松开 A；Right/right 对应右方向键。"
+    "未提及的键保持原状态，不重复按下，也不因换帧或回复结束而自动松开。\n"
+    "时间：先执行，再保持；同一条时间轴上依次累加。时长码 1–9 各代表其数值乘 25 毫秒。"
+    "例如“ A4 Hold2 a1”先按下 A 100 毫秒，继续按住 50 毫秒，再松开并等待 25 毫秒。"
+    "同刻组合键仅最后一个给正时长，如“ Ctrl0 A2 a0 ctrl1”同时按下两键，50 毫秒后同时松开，等待 25 毫秒。\n"
+    "鼠标：左、右、中、侧键 1、侧键 2 分别为 ML、MR、MM、MX、MY，松开写全小写。"
+    "绝对坐标在截图内归一化到 0–1023，左上为原点，向右、向下为正；相对位移每轴为 −512 至 511。"
+    "先横后纵，再滚轮，最后按键、按钮或 Hold 指定时间。滚轮按格计，单轴每次 1–32 格。"
+    "移动和滚动只发生一次。点击先定位再按下、松开；拖动时按住按钮，沿轨迹移动，到终点再松开。"
+    "等待界面反馈时用 Hold，不连续盲点。\n" + recording_action_reference()
 )
 
 _DNF_LEVELING = (
@@ -36,9 +49,24 @@ _DNF_LEVELING = (
     "勿将普通图当成必经剧情图；等级、任务或入口不符时以当前画面为准。"
 )
 
-# Store the rendered text in the session, never this display name or a mutable template reference.
+# Only the recorder assembles the visible instruction block and the editable scene.
+def split_recording_prompt(value: str) -> tuple[str, str]:
+    if value.startswith("【通用操作】\n"):
+        common, _, scene = value.partition("\n\n")
+        return common, scene
+    return "", value
+
+
+def recording_system_prompt(scene: str) -> str:
+    scene = scene.strip()
+    while scene.startswith("【通用操作】\n"):
+        _, scene = split_recording_prompt(scene)
+        scene = scene.strip()
+    return COMMON_OPERATIONS + "\n\n" + scene if scene else ""
+
+
 RECORDING_PROMPT_TEMPLATES = {
-    "DNF 正式服 · 主线升级": _COMMON + "\n\n" + _DNF_LEVELING,
+    "DNF 正式服 · 主线升级": recording_system_prompt(_DNF_LEVELING),
 }
 
 # A task describes a whole phase, not a single key press or one room.

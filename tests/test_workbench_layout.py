@@ -51,7 +51,8 @@ def test_workbench_fields_navigation_and_execution_status(tmp_path, monkeypatch,
         assert app.record_prompt_text.get("1.0", "end-1c") == "原提示词"
         app.record_prompt_text.insert("end", "\n下一行")
         root.update()
-        assert app._record_values()["system_prompt"] == "原提示词\n下一行"
+        from guipilot.recorder.prompt_templates import recording_system_prompt
+        assert app._record_values()["system_prompt"] == recording_system_prompt("原提示词\n下一行")
         app.system_prompt.set("从目录回填")
         root.update()
         assert app.record_prompt_text.get("1.0", "end-1c") == "从目录回填"

@@ -3,7 +3,7 @@ import hashlib
 
 import pytest
 
-from guipilot.action_protocol import build_action_protocol, compose_system_prompt
+from guipilot.action_protocol import build_action_protocol
 from guipilot.data.session_training import (
     SessionTrainingBuildConfig, SessionTrainingBatchCycler,
     build_session_training_samples, build_session_training_cycler,
@@ -25,7 +25,7 @@ def config(protocol=None, **kwargs):
         history_frame_height=8, history_frame_width=16, action_protocol=protocol, **kwargs)
 
 
-def test_protocol_changes_conditioning_plan_not_stable_decisions_or_targets_or_raw_material(tmp_path):
+def test_codec_metadata_never_changes_recording_text_inputs_or_targets(tmp_path):
     root = recording(tmp_path)
     raw_before = {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
                   for p in root.iterdir() if p.is_file()}
@@ -36,19 +36,18 @@ def test_protocol_changes_conditioning_plan_not_stable_decisions_or_targets_or_r
         config=config(protocol, train_start_tokens=False, loss_weighting='inverse_frequency'), micro_batch_size=2)
     assert len(old.samples) == len(new.samples)
     for left, right in zip(old.samples, new.samples, strict=True):
-        assert right.turn.system_prompt == compose_system_prompt(left.turn.system_prompt, protocol=protocol)
+        assert right.turn.system_prompt == left.turn.system_prompt == "desktop helper"
         assert left.target_ids == right.target_ids
         assert session_training_target_labels(left, train_start_tokens=False) == session_training_target_labels(
             right, train_start_tokens=False)
         assert left.current_image_path == right.current_image_path
         assert left.history_frame_count == right.history_frame_count
-        assert left.base_context_ids != right.base_context_ids
-    for name in ('dataset_fingerprint', 'sample_fingerprint'):
+        assert left.base_context_ids == right.base_context_ids
+    for name in ('dataset_fingerprint', 'sample_fingerprint', 'ordered_data_fingerprint'):
         assert getattr(old, name) == getattr(new, name)
-    for name in ('ordered_data_fingerprint', 'input_plan_fingerprint'):
-        assert getattr(old, name) != getattr(new, name)
+    assert old.input_plan_fingerprint == new.input_plan_fingerprint
     assert old.token_loss_policy.counts == new.token_loss_policy.counts
-    assert old.token_loss_policy.checksum != new.token_loss_policy.checksum
+    assert old.token_loss_policy.checksum == new.token_loss_policy.checksum
     assert new.action_protocol == protocol.to_dict()
     assert raw_before == {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
                           for p in root.iterdir() if p.is_file()}
@@ -82,7 +81,7 @@ def test_protocol_dictionary_is_context_only_not_additional_loss_targets(tmp_pat
     assert labels[0] == -100
 
 
-def test_protocol_metadata_is_copied_validated_and_cannot_claim_unmodified_samples(tmp_path):
+def test_protocol_metadata_is_copied_validated_and_independent_of_prompt(tmp_path):
     root = recording(tmp_path)
     tokenizer, protocol = Tokenizer(), build_action_protocol()
     payload = protocol.to_dict()
@@ -90,16 +89,21 @@ def test_protocol_metadata_is_copied_validated_and_cannot_claim_unmodified_sampl
     payload['text'] = 'modified by caller'
     assert cfg.action_protocol == protocol.to_dict()
     samples = build_session_training_samples((root,), tokenizer=tokenizer, config=config())
-    with pytest.raises(ValueError, match='declared action protocol'):
-        SessionTrainingBatchCycler.from_samples(samples, action_protocol=protocol)
+    restored = SessionTrainingBatchCycler.from_samples(samples, action_protocol=protocol)
+    assert restored.samples[0].turn.system_prompt == "desktop helper"
     bound = build_session_training_cycler((root,), tokenizer=tokenizer, config=config(protocol))
     bound.action_protocol['text'] = 'tampered'
     with pytest.raises(ValueError):
         bound.batch_for_step()
 
 
-def test_protocol_fixed_system_still_counts_against_history_budget(tmp_path):
+def test_recorded_system_still_counts_against_history_budget(tmp_path):
     root = recording(tmp_path)
+    from guipilot.capture import load_recording_session
+    from guipilot.recorder.review_metadata import write_recording_session_metadata
+    saved = load_recording_session(root)
+    saved["session"]["system_prompt"] = "实际写入的提示词" * 100
+    write_recording_session_metadata(root, saved)
     with pytest.raises((RuntimeError, ValueError), match='budget|context'):
         build_session_training_samples((root,), tokenizer=Tokenizer(),
             config=SessionTrainingBuildConfig(max_history_prefix_tokens=64,

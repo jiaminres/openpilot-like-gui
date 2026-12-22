@@ -199,7 +199,7 @@ def test_cli_report_is_bound_to_model_and_teacher_forced_protocol_and_closes(tmp
 
 
 def test_cli_restores_saved_protocol_for_real_samples_and_report_without_rebuilding(tmp_path, monkeypatch):
-    from guipilot.action_protocol import build_action_protocol, compose_system_prompt
+    from guipilot.action_protocol import build_action_protocol
     protocol = build_action_protocol()
     source, model, tokenizer, _ = fixture(tmp_path)
     metadata = json.loads((model / 'config.json').read_text(encoding='utf-8'))
@@ -225,7 +225,8 @@ def test_cli_restores_saved_protocol_for_real_samples_and_report_without_rebuild
     payload = json.loads(output.read_text(encoding='utf-8'))
     assert reader == [model.resolve()]
     assert payload['action_protocol'] == protocol.to_dict()
-    system = tokenizer.encode(compose_system_prompt('evaluation system', protocol=protocol))
+    system = tokenizer.encode('evaluation system')
+    assert all(not has_sequence(row['ids'], tokenizer.encode(protocol.text)) for row in spy.seen)
     assert all(has_sequence(row['ids'], system) for row in spy.seen)
     assert all(not has_sequence(row['ids'], tokenizer.encode('CURRENT_TARGET_INTENTION_0'))
                for row in spy.seen[:3])

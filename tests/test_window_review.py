@@ -178,7 +178,9 @@ def test_unified_review_uses_shared_image_and_real_group_and_keeps_raw_controls(
             assert app._handle_player_nav_click((x0+x1)//2, (y0+y1)//2)
             assert panel.card_position() == expected
         app.select_step(0)
-        assert "历史起点" in panel.history_badge.cget("text") and "按下 A" in panel.details.get("1.0","end")
+        assert panel.current.history_break and "按下 A" in panel.details.get("1.0","end")
+        assert panel.instruction.cget("text") == "按键测试"
+        assert panel.intention.cget("text") == "—"
         assert panel.current.prefix_text == panel.prefix.text
         assert panel.target.text == panel.current.response_text + "<|im_end|>"
         assert app.player_canvas.type("cursor_marker") == "polygon", (
@@ -229,14 +231,14 @@ def test_unified_review_uses_shared_image_and_real_group_and_keeps_raw_controls(
         wait()
         assert not dialog.window.winfo_exists()
         assert panel.doc.row(0).task_text == "按主线任务升级，直到疲劳耗尽"
-        assert "用户指令" in panel.info.cget("text")
+        assert panel.instruction.cget("text") == "按主线任务升级，直到疲劳耗尽"
         assert not panel.doc.row(0).subtask_intent
         assert load_window_review(recording, 500).row(0).parent_task_id == panel.doc.rows[0].task_id
         panel.doc = replace(panel.doc, read_only=True)
         panel._show()
         viewer = panel.open_plan()
         viewer.toggle_parent()
-        viewer.preset(2)
+        assert not hasattr(viewer, "preset_bar")
         assert viewer.editor.cget("state") == "disabled" and not viewer._edits()
         viewer.close()
         assert not hasattr(panel, "quiet") and not hasattr(panel, "annotate")

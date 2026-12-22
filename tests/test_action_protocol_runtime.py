@@ -38,5 +38,8 @@ def test_runtime_rejects_different_explicit_protocol_and_counts_saved_system_bud
             config=config(action_protocol=other))
     runtime = GuiAgentRuntime(model=SimpleNamespace(action_protocol=protocol), executor=object(),
         config=config(max_history_prefix_tokens=64))
+    runtime._compact_history_prefix()  # Only the small, actual system message counts.
+    excessive = replace(config(max_history_prefix_tokens=64), system_prompt=protocol.text)
     with pytest.raises(ValueError, match='budget'):
-        runtime._compact_history_prefix()
+        GuiAgentRuntime(model=SimpleNamespace(action_protocol=protocol), executor=object(),
+                        config=excessive)._compact_history_prefix()

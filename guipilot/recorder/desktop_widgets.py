@@ -876,11 +876,7 @@ class RoundedDropdown(tk.Canvas):
                              activeforeground=ACCENT, activebackground=TINT)
 
         # 每个候选值对应一个原生菜单命令。
-        for choice in self._choices:
-            # 默认参数冻结当前 choice，避免 lambda 晚绑定后所有菜单项都选择最后一项。
-            self._menu.add_command(
-                label=choice, command=lambda value=choice: self._select(value)
-            )
+        self.set_choices(self._choices)
 
         # ------------------------------- 创建外层 Canvas -------------------------------
 
@@ -941,6 +937,12 @@ class RoundedDropdown(tk.Canvas):
         if self._menu.winfo_exists():
             self._menu.destroy()
         super().destroy()
+
+    def set_choices(self, choices: Sequence[str]) -> None:
+        self._choices = tuple(choices)
+        self._menu.delete(0, "end")
+        for choice in self._choices:
+            self._menu.add_command(label=choice, command=lambda value=choice: self._select(value))
 
     def _select(self, value: str) -> None:
         # ------------------------------- 提交菜单选择 -------------------------------

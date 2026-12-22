@@ -130,4 +130,4 @@ def test_action_box_has_local_scrollbar_and_wheel_does_not_move_inspector():
     app.action_text.yview_scroll.assert_called_once_with(1, "units")
     body = inspect.getsource(ReviewPageMixin._build_review_tab)
     assert "self.action_scrollbar" in body and "yscrollcommand=self.action_scrollbar.set" in body
-    assert "可上下滚动查看完整合并操作" in body
+    assert "可上下滚动查看" not in body

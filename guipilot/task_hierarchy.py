@@ -1,6 +1,7 @@
 """Task roles are annotations over the recorder's flat, ordered segments."""
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -28,11 +29,34 @@ class TaskRole:
         return self.text
 
 
-def task_parent_indices(segments: Sequence[Mapping[str, Any]]) -> tuple[int | None, ...]:
-    """End a finite plan on its last member without editing the next recording."""
+def task_history_starts(session: Mapping[str, Any]) -> tuple[int, ...]:
+    """Frame offsets of independent histories, not task changes or compact points."""
+    spans = session.get("session", {}).get("recorder", {}).get("recording_segments", ())
+    starts = {0}
+    previous = 0
+    for span in spans:
+        if span["start_step"] > previous:  # An unsealed gap is its own recording.
+            starts.add(previous)
+        if span["history_break"]:
+            starts.add(span["start_step"])
+        previous = span["end_step"]
+    tasks = session["task_segments"]
+    if spans and tasks and (tasks[-1].get("end_step") or tasks[-1]["start_step"]) > previous:
+        starts.add(previous)
+    return tuple(sorted(starts))
+
+
+def task_parent_indices(segments: Sequence[Mapping[str, Any]], *,
+                        history_starts: Sequence[int] = ()) -> tuple[int | None, ...]:
+    """An explicit stop includes its task. A reset ends the plan before the next task."""
     parent = None
     parents = []
+    history = 0
     for index, segment in enumerate(segments):
+        current = bisect_right(history_starts, segment.get("start_step", 0))
+        if current != history:
+            parent = None
+            history = current
         start = segment.get("is_parent", False)
         stop = segment.get("ends_parent", False)
         if type(start) is not bool or type(stop) is not bool:
@@ -45,10 +69,11 @@ def task_parent_indices(segments: Sequence[Mapping[str, Any]]) -> tuple[int | No
     return tuple(parents)
 
 
-def task_roles(segments: Sequence[Mapping[str, Any]]) -> dict[str, TaskRole]:
+def task_roles(segments: Sequence[Mapping[str, Any]], *,
+               history_starts: Sequence[int] = ()) -> dict[str, TaskRole]:
     """Starts normally run to the next start. An explicit end is inclusive."""
     roles = {}
-    for i, parent_index in enumerate(task_parent_indices(segments)):
+    for i, parent_index in enumerate(task_parent_indices(segments, history_starts=history_starts)):
         segment = segments[i]
         task_id = segment["task_id"]
         text = segment.get("user_instruction", "").strip()
@@ -60,3 +85,7 @@ def task_roles(segments: Sequence[Mapping[str, Any]]) -> dict[str, TaskRole]:
         roles[task_id] = TaskRole(task_id, text, parent["task_id"] if parent else None,
                                   parent["user_instruction"].strip() if parent else text)
     return roles
+
+
+def session_task_roles(session: Mapping[str, Any]) -> dict[str, TaskRole]:
+    return task_roles(session["task_segments"], history_starts=task_history_starts(session))

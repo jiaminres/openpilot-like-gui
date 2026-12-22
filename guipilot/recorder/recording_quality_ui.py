@@ -129,10 +129,11 @@ class RecordingQualityPanel:
             self.nav.pack_forget()
             return
         selected = self.app.selected_step
-        total = len(self.sources)
-        index = bisect_left(self.sources, selected)
-        if index < total and self.sources[index] == selected:
-            measurement = self.report.measurements[index]
+        sources, measurements = self._visible_measurements()
+        total = len(sources)
+        index = bisect_left(sources, selected)
+        if index < total and sources[index] == selected:
+            measurement = measurements[index]
             text = f"截图提前 {measurement.age_us / 1000:.3f} ms    {index + 1} / {total}"
         else:
             previous = self.report.earlier
@@ -147,7 +148,7 @@ class RecordingQualityPanel:
             pos = panel.card_position()
             origin = panel.timeline.cards[pos].origin if pos is not None else ""
             kind = f"{origin}图 · 训练图" if origin else "训练图"
-            text = f"{kind} · {window_clock(panel.current.image_timestamp_us)}  ·  第 {panel.index+1:,} 组"
+            text = f"{kind} · {window_clock(panel.display_time(panel.current.image_timestamp_us))}  ·  第 {panel.index+1:,} 组"
         elif text != "截图提前 —":
             text = "原始帧 · " + text
         self.position.configure(text=text)
@@ -169,6 +170,9 @@ class RecordingQualityPanel:
         if not self._current() or self.directory != self.app.review_state.session_dir:
             return
         self.app.switch_page("review")
+        windows = getattr(self.app, "window_review", None)
+        if windows and windows.page:
+            windows.choose_page(None)
         if self.sources:
             self._jump(self.sources[0])
         elif self.report.run:
@@ -177,13 +181,27 @@ class RecordingQualityPanel:
             if i < len(steps):
                 self.app.select_step(steps[i], sync_gallery_view=True)
 
+    def _visible_measurements(self):
+        page = getattr(self.app.review_state, "history_page", None)
+        if not page:
+            return self.sources, self.report.measurements
+        if getattr(self, "_page_key", None) != (id(self.report), page):
+            self._page_key = (id(self.report), page)
+            rows = tuple(item for group in (self.report.earlier, self.report.measurements) for item in group
+                         if page.start_step <= item.source < page.end_step)
+            self._scope = (tuple(m.source for m in rows), rows)
+        return self._scope
+
     def move(self, direction):
-        if not self.sources or not self._current():
+        if not self._current():
+            return
+        sources, _ = self._visible_measurements()
+        if not sources:
             return
         step = self.app.selected_step
-        index = (bisect_right(self.sources, step) if direction > 0
-                 else bisect_left(self.sources, step) - 1)
-        self._jump(self.sources[index % len(self.sources)])
+        index = (bisect_right(sources, step) if direction > 0
+                 else bisect_left(sources, step) - 1)
+        self._jump(sources[index % len(sources)])
 
     def _jump(self, source):
         state = self.app.review_state

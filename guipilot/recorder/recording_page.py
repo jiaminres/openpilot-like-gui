@@ -9,7 +9,7 @@ import sys
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, ttk
 from typing import TYPE_CHECKING, Any, Mapping
 
 from PIL import Image, ImageDraw, ImageEnhance, ImageGrab, ImageTk
@@ -41,7 +41,8 @@ from .desktop_widgets import AutoHideScrollbar, RoundedDropdown
 from .aurora import set_panel_heading
 from .theme import ACCENT, BORDER, CANVAS, FIELD_EDGE, FONT, INK, MUTED, SUBTLE, SURFACE, TEXT, TINT, glyph
 from .live_annotation import LiveRecordingOverlay
-from .prompt_templates import RECORDING_PROMPT_TEMPLATES
+from .prompt_templates import (COMMON_OPERATIONS, RECORDING_PROMPT_TEMPLATES,
+                               recording_system_prompt, split_recording_prompt)
 from .recording_quality import read_saved_run
 from .recording_quality_ui import RecordingQualityPanel
 from .processes import terminate_process_tree, write_recorder_control_command
@@ -304,9 +305,20 @@ class RecordingPageMixin:
         self.record_prompt_templates.pack(side="right")
         tk.Label(prompt_header, text="系统提示词", font=(FONT, 10), background=SURFACE,
                  foreground=TEXT, padx=0, pady=0).pack(side="left")
-        count = tk.Label(prompt_header, font=(FONT, 8 if compact else 9), foreground=MUTED, background=SURFACE, pady=0)
-        if dpi <= 2.8:
+        count = tk.Label(prompt_header, font=(FONT, -12), foreground=MUTED, background=SURFACE, pady=0)
+        if dpi <= 2.2:
             count.pack(side="left", padx=(5, 0))
+        protocol_bar = tk.Frame(rail_content, bg="#F0F2F6", padx=9, pady=6)
+        protocol_bar.pack(fill="x", pady=(0, 6))
+        self.record_protocol_link = tk.Button(
+            protocol_bar, text="查看全文", command=self._show_recording_prompt,
+            bg="#F0F2F6", activebackground="#E1E6F3", fg="#495993", activeforeground=INK,
+            bd=0, relief="flat", highlightthickness=0, font=(FONT, -12), cursor="hand2", padx=3, pady=0)
+        self.record_protocol_link.pack(side="right")
+        tk.Label(protocol_bar, text="通用操作  ·  只读", font=(FONT, -13, "bold"),
+                 fg="#647086", bg="#F0F2F6", bd=0).pack(side="left")
+        tk.Label(rail_content, text="场景说明", font=(FONT, -12), fg=MUTED,
+                 bg=SURFACE, bd=0, anchor="w").pack(fill="x", pady=(1, 4))
         prompt_shell, prompt_body = self._rounded_container(
             rail_content, height=106, bg=SURFACE, border=FIELD_EDGE, radius=9, pad=7)
         prompt_shell.pack(fill="x")
@@ -324,15 +336,15 @@ class RecordingPageMixin:
         hint.bind("<Button-1>", lambda _e: prompt.focus_set())
 
         def sync_hint(_event=None):
-            value = self.system_prompt.get()
-            count.configure(text=f"{len(value)} 字" if value.strip() else "必填")
+            value = prompt.get("1.0", "end-1c")
+            count.configure(text=f"{len(recording_system_prompt(value))} 字" if value.strip() else "必填")
             if value.strip() or prompt.focus_get() == prompt:
                 hint.place_forget()
             else:
                 hint.place(x=5, y=3, relwidth=1, width=-10)
 
         def load_prompt(*_):
-            value = self.system_prompt.get()
+            _, value = split_recording_prompt(self.system_prompt.get())
             if value != prompt.get("1.0", "end-1c"):
                 prompt.delete("1.0", "end")
                 prompt.insert("1.0", value)
@@ -345,7 +357,8 @@ class RecordingPageMixin:
         def edit_prompt(_event):
             if prompt.edit_modified():
                 prompt.edit_modified(False)
-                value = prompt.get("1.0", "end-1c")
+                scene = prompt.get("1.0", "end-1c")
+                value = COMMON_OPERATIONS + "\n\n" + scene if scene else ""
                 if value != self.system_prompt.get():
                     self.system_prompt.set(value)
 
@@ -618,12 +631,38 @@ class RecordingPageMixin:
         self.status.set(notice or ("就绪" if initial is not None else "已切换录制目录"))
         return True
 
+    def _show_recording_prompt(self):
+        """Read-only preview of the exact text, including the editable scene."""
+        top = tk.Toplevel(self.root, bg=SURFACE)
+        top.title("系统提示词 · 只读预览")
+        top.transient(self.root)
+        top.geometry(f"{min(810, self.root.winfo_screenwidth()-80)}x{min(750, self.root.winfo_screenheight()-120)}")
+        top.bind("<Escape>", lambda _: top.destroy())
+        body = tk.Frame(top, bg=SURFACE, padx=20, pady=18)
+        body.pack(fill="both", expand=True)
+        tk.Label(body, text="系统提示词", font=(FONT, -18, "bold"), fg=INK,
+                 bg=SURFACE, anchor="w").pack(fill="x", pady=(0, 12))
+        scroll = ttk.Scrollbar(body, orient="vertical")
+        scroll.pack(side="right", fill="y")
+        preview = tk.Text(body, wrap="char", font=(FONT, -14), fg=INK, bg=SURFACE,
+                          relief="flat", bd=0, padx=12, pady=8, spacing2=5, spacing3=7,
+                          yscrollcommand=scroll.set, cursor="arrow", width=1, height=1)
+        scroll.configure(command=preview.yview)
+        preview.pack(fill="both", expand=True)
+        preview.tag_configure("locked", foreground="#576477", background="#F0F2F6")
+        full = self._record_values()["system_prompt"] or COMMON_OPERATIONS
+        preview.insert("end", COMMON_OPERATIONS, "locked")
+        preview.insert("end", full[len(COMMON_OPERATIONS):], ())
+        preview.configure(state="disabled")
+        top.grab_set()
+        return preview
+
     def _apply_prompt_template(self: GuiRecorderDesktopApp, name: str) -> None:
         """Fill only the active directory's draft. Writing still requires a recording."""
         self._restore_recording_directory()
         value = RECORDING_PROMPT_TEMPLATES[name]
         old = self.record_prompt_text.get("1.0", "end-1c")
-        if old.strip() and old != value and not messagebox.askyesno(
+        if old.strip() and old != split_recording_prompt(value)[1] and not messagebox.askyesno(
             "替换系统提示词",
             f"用「{name}」替换输入框中的文字？\n已有录制文件不会立即更改。",
             default=messagebox.NO, parent=self.root,
@@ -631,7 +670,7 @@ class RecordingPageMixin:
             return
         self.system_prompt.set(value)
         self.record_prompt_text.focus_set()
-        self.status.set(f"已套用「{name}」，可继续编辑。新训练时自动附加键鼠短码表。")
+        self.status.set(f"已套用「{name}」，可继续编辑场景说明。")
 
     def _confirm_recording_prompt(self: GuiRecorderDesktopApp, config) -> bool:
         """Check the on-disk prompt before hiding the UI or launching a writer."""
@@ -1381,7 +1420,7 @@ class RecordingPageMixin:
             "output_dir": (str(resolve_gui_path(self.output_dir.get()))
                            if self.output_dir.get().strip() else ""),
             # system_prompt 是会话级唯一系统提示词；续录时覆盖 session.json 中的旧值。
-            "system_prompt": self.system_prompt.get(),
+            "system_prompt": recording_system_prompt(self.record_prompt_text.get("1.0", "end-1c")),
             # annotation_hotkey 是录制期间呼出任务圆盘的全局功能键。
             "annotation_hotkey": self.recording_annotation_hotkey.get(),
             # controller_process_id 让 Raw Input 忽略工作台浮层上的编辑、滚轮和拖动操作。

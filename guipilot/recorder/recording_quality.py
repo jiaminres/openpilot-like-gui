@@ -117,7 +117,7 @@ class TrainingPictures:
         if self.warmup:
             parts.append(f"预热 {self.warmup} 组")
         if self.p95_us is not None:
-            parts.append(f"图龄 P95 {self.p95_us / 1000:.1f} ms · 最大 {self.maximum_us / 1000:.1f} ms")
+            parts.append(f"取图偏差 P95 {self.p95_us / 1000:.1f} ms · 最大 {self.maximum_us / 1000:.1f} ms")
         return "  ·  ".join(parts)
 
 

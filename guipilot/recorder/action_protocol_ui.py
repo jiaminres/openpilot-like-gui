@@ -7,8 +7,8 @@ from pathlib import Path
 from guipilot.config_defaults import resolve_gui_path
 
 
-NEW_PROTOCOL_STATUS = "共享操作协议：开始训练自动附加；继续训练恢复保存版本，场景提示词原文保留，无需重复粘贴。"
-LEGACY_PROTOCOL_STATUS = "操作协议：沿用旧模型，不额外附加操作表；场景提示词原文保留。"
+NEW_PROTOCOL_STATUS = "系统提示词使用录制原文，不追加操作说明。"
+LEGACY_PROTOCOL_STATUS = "系统提示词使用原文，不追加操作说明。"
 
 
 def _model_config(model_path: str | Path) -> tuple[Path, dict]:
@@ -50,8 +50,7 @@ def _saved_status(model_path: str | Path) -> str:
     protocol = load_saved_action_protocol(model_path)
     if protocol is None:
         return LEGACY_PROTOCOL_STATUS
-    return (f"共享操作协议：按模型保存版本自动附加（{protocol.checksum[:8]}）；"
-            "场景提示词原文保留，无需重复粘贴。")
+    return f"动作编码 {protocol.checksum[:8]}  ·  系统提示词使用原文，不追加操作说明。"
 
 
 def training_action_protocol_status(model_path: str | Path, *, start_new_data_phase: bool = False) -> str:

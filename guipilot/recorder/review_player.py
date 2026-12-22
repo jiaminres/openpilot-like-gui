@@ -183,6 +183,8 @@ class ReviewPlayerMixin:
         # ------------------------------- 处理空审核状态 -------------------------------
 
         if self.review_state is None or not self.review_state.steps:
+            if getattr(self, "review_load_pending_dir", None):
+                return  # The load indicator owns the empty viewer during a read.
             if width < 2 or height < 2:
                 return
             if getattr(self, "_empty_player_size", None) != (width, height):

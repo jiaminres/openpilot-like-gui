@@ -16,8 +16,9 @@ import numpy as np
 
 from guipilot.capture.continuous import ContinuousCaptureConfig
 from guipilot.capture.input_state import GuiInputSnapshot
+from guipilot.capture.history_transaction import JOURNAL
 from guipilot.config_defaults import DEFAULT_CONTINUOUS_CAPTURE_FPS
-from guipilot.task_hierarchy import task_roles
+from guipilot.task_hierarchy import session_task_roles
 from guipilot.window_policy import PREDICTION_LEAD_MS, validate_prediction_window
 
 # 单一录制结构：独立观察帧与事件流，不再按历史版本分支。
@@ -287,6 +288,8 @@ class RecordingSessionWriter:
 
         # output_dir 是 session.json、steps.jsonl、frames/ 和 thumbnails/ 的共同根目录。
         self.output_dir = Path(output_dir)
+        if (self.output_dir / JOURNAL).exists():
+            raise RuntimeError("历史段操作尚未完成，请先从标注页载入会话进行恢复")
 
         # 四个路径在 Writer 生命周期内保持不变，续录和覆盖都操作同一组位置。
         self.session_path = self.output_dir / DEFAULT_SESSION_NAME
@@ -1701,6 +1704,8 @@ class RecordingSessionWriter:
 
 
 def load_recording_session(output_dir: str | Path) -> dict[str, Any]:
+    if (Path(output_dir) / JOURNAL).exists():
+        raise RuntimeError("历史段操作尚未完成，请先从标注页载入会话进行恢复")
     # 加载 session.json 并校验结构。
     payload = load_json_file(Path(output_dir) / DEFAULT_SESSION_NAME)
     validate_session_payload(payload)
@@ -1772,6 +1777,7 @@ def iter_recording_input_events(
     session = load_recording_session(root) if recording_session is None else recording_session
     validate_session_payload(session)
     events_path = root / str(session["events_path"])
+    resolved_root = root.resolve()
     expected_event_index = 0
     previous_timestamp_ms: int | None = None
     previous_timestamp_us: int | None = None
@@ -1789,6 +1795,7 @@ def iter_recording_input_events(
             previous_timestamp_ms, previous_timestamp_us = validate_recording_input_event_payload(
                 payload,
                 root=root,
+                resolved_root=resolved_root,
                 expected_event_index=expected_event_index,
                 previous_timestamp_ms=previous_timestamp_ms,
                 previous_timestamp_us=previous_timestamp_us,
@@ -2731,6 +2738,7 @@ def validate_recording_input_event_payload(
         previous_timestamp_us: int | None,
         source: str,
         root: Path | None = None,
+        resolved_root: Path | None = None,
 ) -> tuple[int, int]:
     if not isinstance(payload, Mapping):
         raise ValueError(f"{source}: input event must be an object")
@@ -2787,7 +2795,7 @@ def validate_recording_input_event_payload(
             raise ValueError(f"{source}: invalid prediction image reference")
         if root is not None:
             image = root / name
-            if not image.resolve().is_relative_to(root.resolve()) or not image.is_file():
+            if not image.resolve().is_relative_to(resolved_root or root.resolve()) or not image.is_file():
                 raise ValueError(f"{source}: missing or external prediction image")
     input_state = payload.get("input_state")
     if not isinstance(input_state, Mapping):
@@ -3089,7 +3097,7 @@ def validate_session_payload(payload: Mapping[str, Any]) -> None:
 
     if active_task_count > 1:
         raise ValueError("recording session cannot contain more than one active task")
-    task_roles(payload["task_segments"])
+    session_task_roles(payload)
 
     # ------------------------------- 训练区间和暂停区间 -------------------------------
     training_segment_ids: set[str] = set()

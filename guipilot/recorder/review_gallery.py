@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from .desktop_controller import GuiRecorderDesktopApp
 
 from .desktop_widgets import softened_hex_color
+from .history_pages import step_bounds
 from .theme import ACCENT, MUTED, SUBTLE, SURFACE, TEAL, TEXT
 from .review_steps import (
     action_preview_for_step,
@@ -99,19 +100,22 @@ class ReviewGalleryMixin:
         # ------------------------------- 绘制当前帧手柄 -------------------------------
 
         # count 是完整审核时间轴长度。
-        count = len(self.review_state.steps)
+        start, end = step_bounds(self.review_state)
+        count = end - start
 
         # handle_x 把 selected_step 映射到进度轨像素；单帧录制固定落在左端。
-        handle_x = left + int((right - left) * self.selected_step / max(1, count - 1))
+        handle_x = left + int((right - left) * (self.selected_step-start) / max(1, count - 1))
 
         # PhotoImage 引用保存到控制器字段，防止 Tk 提前回收手柄图像。
         self._draw_progress_handle(canvas, handle_x, y, "progress_handle_photo")
         panel = getattr(self, "window_review", None)
         if panel is not None and panel.draw_history(canvas, left, right):
             return
-        for start, reset in getattr(self.review_state, "history_markers", ()):
-            x = left + round((right - left) * start / max(1, count - 1))
-            self.progress_history_markers[x] = (start, reset)
+        for step, reset in getattr(self.review_state, "history_markers", ()):
+            if not start <= step < end:
+                continue
+            x = left + round((right - left) * (step-start) / max(1, count - 1))
+            self.progress_history_markers[x] = (step, reset)
             if reset:
                 canvas.create_polygon(x-5, 1, x+5, 1, x+5, 6, x, 11, x-5, 6,
                                       fill="#C35412", tags="history_start")
@@ -177,7 +181,8 @@ class ReviewGalleryMixin:
         width = max(1, self.progress_canvas.winfo_width())
 
         # count 是完整时间轴长度。
-        count = len(self.review_state.steps)
+        start, end = step_bounds(self.review_state)
+        count = end - start
 
         # 轨道左右边距必须与 render_progress 完全一致。
         left = 10
@@ -191,7 +196,7 @@ class ReviewGalleryMixin:
         # 像素比例映射到 [0, count-1]，round 选择距离点击位置最近的帧。
         self.select_step(
             # 第一个参数是点击位置对应的最近 Step 下标。
-            int(round((x - left) * (count - 1) / (right - left))),
+            start + int(round((x - left) * (count - 1) / (right - left))),
             # 进度条点击只更新选中态，不立即重建画廊。
             redraw_gallery=False,
             # 普通跳转会结束原来的画廊多选范围。
@@ -340,7 +345,8 @@ class ReviewGalleryMixin:
         item_stride = item_w + item_gap
 
         # count 是真实录制 Step 总数，用于当前位置映射。
-        count = len(self.review_state.steps)
+        start, end = step_bounds(self.review_state)
+        count = end - start
 
         # scrollregion 至少覆盖当前视口，并为每个关键帧保留固定步长。
         content_width = max(width, 20 + _gallery_count(self) * item_stride)
@@ -374,7 +380,7 @@ class ReviewGalleryMixin:
         if count > 1:
             # selected_step 按完整时间轴比例映射到当前可见进度轨。
             handle_x = track_left + int(
-                (track_right - track_left) * self.selected_step / (count - 1)
+                (track_right - track_left) * (self.selected_step-start) / (count - 1)
             )
 
             # PhotoImage 强引用保存到控制器字段。
@@ -546,7 +552,7 @@ class ReviewGalleryMixin:
             # ------------------------------- 取得卡片缩略图 -------------------------------
 
             try:
-                if step_index is None:
+                if card and (step_index is None or step_index not in cache_paths):
                     key = (card.path, item_w - 20, item_h - 12)
                     photo = self.gallery_photo_cache.get(key)
                     if key not in self.gallery_photo_cache:
@@ -613,7 +619,8 @@ class ReviewGalleryMixin:
                     tags=(f"gallery_{index}",),
                 )
 
-            ts = card.time_us // 1000 if card else int(self.review_state.steps[step_index]["timestamp_ms"])
+            ts = (panel.display_time(card.time_us) // 1000 if card else
+                  int(self.review_state.steps[step_index]["timestamp_ms"]))
             caption = format_ms(ts)
             if group is not None:
                 kind, ink = panel.gallery_status(group)
@@ -894,10 +901,11 @@ class ReviewGalleryMixin:
         bounded_x = max(left, min(int(x), right))
 
         # count 是完整真实 step 数量。
-        count = len(self.review_state.steps)
+        start, end = step_bounds(self.review_state)
+        count = end - start
 
         # 线性比例映射到最近的 step 下标。
-        step_index = int(round((bounded_x - left) * (count - 1) / (right - left)))
+        step_index = start + int(round((bounded_x - left) * (count - 1) / (right - left)))
 
         # ------------------------------- 跳转并同步画廊 -------------------------------
 
@@ -1682,10 +1690,14 @@ class ReviewGalleryMixin:
         # ------------------------------- 读取当前与总时长 -------------------------------
 
         # current 是当前选中 Step 的会话时间戳。
+        page = getattr(self.review_state, "history_page", None)
         current = int(self.review_state.steps[self.selected_step]["timestamp_ms"])
 
         # total 使用最后一个 Step 的时间戳表示录制总时长。
         total = int(self.review_state.steps[-1]["timestamp_ms"])
+        if page:
+            total = (page.end_us - page.start_us) // 1000
+            current = max(0, min(total, current - page.start_us // 1000))
 
         # ------------------------------- 更新标签 -------------------------------
 

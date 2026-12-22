@@ -1,7 +1,7 @@
 """Training groups and replay on the original recording timeline."""
 from __future__ import annotations
 
-from bisect import bisect_left, bisect_right
+from bisect import bisect_left
 from dataclasses import replace
 from threading import Event
 import time
@@ -22,6 +22,8 @@ from .window_review import (
     load_window_review, save_task_boundaries, save_task_plan, save_supervision_ranges, window_clock,
 )
 from .review_timeline import ReviewTimeline
+from .history_pages import clock_label, history_pages, removal_blocker, step_bounds
+from .review_steps import review_source_is_locked, review_nearest_step
 
 
 def _preview(root, relative, width, height):
@@ -176,6 +178,7 @@ class WindowReviewPanel:
         self._thumbnails = None
         self._audit_cancel = None
         self._closed = self._view_model = False
+        self._show_action_hint = False
         self._timer = None
         self._time = 0
         self._shown = self._last_state = None
@@ -185,12 +188,169 @@ class WindowReviewPanel:
         self._prefixes = {}
         self._marker_hits = {}
         self._marker_key = None
+        self.pages = ()
+        self.page = None
+        self._page_root = None
+        self._page_choices = {}
+        self._removing = False
 
     def _btn(self, parent, text, cmd, *, primary=False, width=None):
         b = self.app.record_button(parent, text, cmd, primary=primary)
         if width:
             b.configure(width=width, height=30)
         return b
+
+    def build_history_picker(self, parent):
+        bar = tk.Frame(parent, bg=parent.cget("background"))
+        bar.pack(side="left", padx=(0, 10))
+        self.page_label = tk.StringVar(parent, "全部录制")
+        self.page_picker = RoundedDropdown(bar, self.page_label, choices=("全部录制",),
+                                           command=self._pick_page)
+        self.page_picker.configure(width=225, height=33)
+        self.page_picker.pack(side="left")
+        self.delete_page = self._btn(bar, "删除此段", self.confirm_delete, width=86)
+        self.delete_page.configure(height=33, background="#FFF4F5", activebackground="#FFE8EC",
+                                   foreground="#AA2848", activeforeground="#9F153A",
+                                   highlightbackground="#F3C5CF", state="disabled")
+        self.delete_page.pack(side="left", padx=(6, 0))
+
+    @property
+    def visible_groups(self):
+        if not self.doc:
+            return range(0)
+        return self.page.row_range(self.doc.rows) if self.page else range(len(self.doc.rows))
+
+    def display_time(self, us):
+        return max(0, us-self.page.start_us) if self.page else us
+
+    def _page_options(self, state, pages=None):
+        retained = self.page if self._page_root == state.session_dir else None
+        self._page_root = state.session_dir
+        self.pages = pages if pages is not None else history_pages(state.session, state.steps, state.input_events)
+        self._page_choices = {f"全部录制  ·  {len(self.pages)} 个历史段": None}
+        for page in self.pages:
+            length = clock_label(page.end_us-page.start_us)
+            suffix = f"接续 {page.parts-1} 次" if page.parts > 1 else f"{page.frames:,} 帧"
+            if not page.sealed:
+                suffix = "未封口"
+            self._page_choices[f"第 {page.number} 段  ·  {length}  ·  {suffix}"] = page
+        self.page_picker.set_choices(tuple(self._page_choices))
+        self.page = retained if retained in self.pages and not self._requested_window else None
+        self._set_page_label()
+        return replace(state, history_page=self.page) if state.history_page != self.page else state
+
+    def _set_page_label(self):
+        self.page_label.set(next((k for k, v in self._page_choices.items() if v == self.page), "全部录制"))
+
+    def _pick_page(self):
+        self.choose_page(self._page_choices.get(self.page_label.get()))
+
+    def choose_page(self, page):
+        if (not self.doc or self.busy or not self._same_source() or page == self.page
+                or (page and page not in self.pages)):
+            self._set_page_label()
+            return
+        state = replace(self.app.review_state, history_page=page)
+        if page and not state.navigation_steps:
+            self._set_page_label()
+            self.app.status.set("此段暂无可查看的画面")
+            return
+        self._stop_both()
+        self.reset_view()
+        self._marker_key = None
+        self.page = page
+        self._set_page_label()
+        self.app.review_state = state
+        self.app.gallery_selection.clear()
+        self.app.gallery_drag_mode = self.app.gallery_drag_start = None
+        self.timeline = ReviewTimeline(state, self.doc.rows)
+        self._scope_input_navigation(state)
+        self._update_summary()
+        self.app.gallery_canvas.xview_moveto(0)
+        step = (next(iter(self.app.review_input_down_steps), state.navigation_steps[0])
+                if page else self.app.selected_step)
+        self.app.gallery_keyframes = list(state.navigation_steps)
+        if self.app.current_page == "review" and not self.app.review_visuals_suspended:
+            self.app._start_gallery_cache_build()
+        self.app.select_step(step, sync_gallery_view=True, clear_gallery_selection=True)
+        self.app.status.set(self.page_label.get() + "  ·  " + (f"原图 {page.frames:,} 张" if page else "查看完整会话"))
+
+    def _scope_input_navigation(self, state):
+        if state.decision_projection:
+            self.app.review_input_down_steps = tuple(i for i in state.navigation_steps if i in state.decision_by_source)
+
+    def confirm_delete(self):
+        from .history_edit import remove_history_page
+        doc, page, app = self.doc, self.page, self.app
+        if not doc or not self._same_source() or self.busy or self._audit or self._removing:
+            return
+        blocked = removal_blocker(doc.session, self.pages, page)
+        if blocked or doc.read_only or app.review_state.read_only or review_source_is_locked(doc.root):
+            app.status.set(blocked or "素材正被占用或只读，请结束录制或训练后重新载入")
+            return
+        if app.steps_write_running or app.pending_step_replacements:
+            app.status.set("有待写入的标注，请保存完成后重试")
+            return
+        self._stop_both()
+        tasks = page.task_indices(doc.session["task_segments"])
+        groups = self.visible_groups
+        detail = (f"第 {page.number} 个历史段  ·  {clock_label(page.start_us)} 至 {clock_label(page.end_us)}\n"
+                  f"包含 {page.parts} 个录制片段（含 {page.parts-1} 次接续）\n"
+                  f"原图 {page.frames:,} 张  ·  输入 {page.events:,} 条  ·  操作组 {len(groups):,} 个\n"
+                  f"涉及 {len(tasks)} 个任务段。删除后不再用于训练。\n\n"
+                  f"目录：{doc.root}\n本段及接续片段将直接从磁盘删除，不进回收站，无法撤销。")
+        if not messagebox.askyesno("永久删除历史段", f"确定永久删除第 {page.number} 个历史段吗？",
+                                   detail=detail, icon="warning", default="no", parent=app.root):
+            return
+        if self.doc is not doc or self.page != page or not self._same_source() or self.busy:
+            app.status.set("录制范围已变化，未删除。请重新选择并确认。")
+            return
+        self._removing = True
+        app.suspend_review_visual_work()
+        app.status.set("正在检查历史段和素材版本…")
+        workers = list(app.gallery_cache_threads)
+        thumbs = self._thumbnails
+        self._cancel("_thumbnails")
+
+        def progress(text):
+            app._post_ui_callback(lambda: app.status.set(text) if self._removing else None)
+
+        def run():
+            for worker in workers:
+                worker.join(timeout=5)
+                if worker.is_alive():
+                    raise RuntimeError("缩略图仍在读取，请稍后重试")
+            if thumbs and not thumbs.cancelled():
+                thumbs.result(timeout=5)
+            return remove_history_page(doc, page, progress=progress)
+
+        def done(_):
+            self._removing = False
+            self._clear_audit()
+            self.page = self.doc = self.timeline = None
+            self.pages = ()
+            self._page_choices = {"全部录制": None}
+            self._set_page_label()
+            app.review_state = None
+            app.gallery_selection.clear()
+            app.quality_panel.clear()
+            self._empty("已永久删除 · 正在重新载入")
+            if app.session_dir.get().strip() and resolve_gui_path(app.session_dir.get()) == doc.root:
+                app.load_session(force=True)
+            messagebox.showinfo("历史段已删除", f"第 {page.number} 段已从磁盘永久删除。",
+                                detail=f"已移除 {page.frames:,} 张原图和 {page.events:,} 条输入记录。",
+                                parent=app.root)
+
+        def failed(error):
+            self._removing = False
+            app.status.set(f"删除未完成：{error}")
+            if app.current_page == "review":
+                app.review_visuals_suspended = False
+                app.rebuild_gallery()
+                app.render_selected_step(redraw_gallery=False)
+            messagebox.showerror("删除未完成", str(error), parent=app.root)
+
+        self._submit("_saving", run, done, failed=failed)
 
     def build_navigation(self, parent):
         bar = tk.Frame(parent, bg=SURFACE)
@@ -243,8 +403,10 @@ class WindowReviewPanel:
         self.code_button.pack(side="right", padx=5)
         self.phase = _label(bar, size=-12, bold=True, color=_KNOWN)
         self.phase.pack(side="left", padx=3, fill="x", expand=True)
-        self.now = _label(parent=self.player, size=-13, bold=True, color=_TARGET)
-        self.now.configure(anchor="w", padx=8, pady=3, bg=_TARGET_BG)
+        # A fixed-height action line lives inside the transport, never above
+        # it. A gallery click may show details; stepping must not reflow video.
+        self.now = _label(parent=bar, size=-12, bold=True, color=_TARGET)
+        self.now.configure(anchor="w", padx=6, pady=2, bg=_TARGET_BG, width=1)
         self.track = tk.Canvas(self.player, highlightthickness=0, bg=SURFACE,
                                width=1, height=26, cursor="hand2")
         self.track.pack(fill="x")
@@ -259,15 +421,11 @@ class WindowReviewPanel:
         self.status = _label(parent, size=10, color=_KNOWN, bold=True)
         self.status.configure(anchor="w", padx=8, pady=6, bg=_KNOWN_BG, justify="left", wraplength=281)
         self.status.pack(fill="x", pady=(9, 4))
-        self.history_badge = _label(parent, size=9, color=MUTED)
-        self.history_badge.configure(justify="left", wraplength=286)
-        self.history_badge.pack(fill="x")
-        self.info = _label(parent, size=9, color=TEXT)
-        self.info.configure(justify="left", wraplength=286)
-        self.info.pack(fill="x", pady=(4, 7))
+        self.instruction = self._task_card(parent, "当前用户指令", "#F1F2FF", "#4943A8")
+        self.intention = self._task_card(parent, "当前任务意图", "#EAF7F4", "#087268")
         parent.bind("<Configure>", self._fit_info, add="+")
         line = tk.Frame(parent, bg=SURFACE)
-        line.pack(fill="x", pady=(3, 6))
+        line.pack(fill="x", pady=(13, 7))
         _label(line, "本组释义", color=INK, bold=True, size=9).pack(side="left")
         listing = tk.Frame(parent, bg=SUBTLE, padx=5, pady=6)
         listing.pack(fill="x", pady=(0, 4))
@@ -284,9 +442,28 @@ class WindowReviewPanel:
         self.details.bind("<Button-1>", self._line_seek)
         self.details.bind("<MouseWheel>", self._scroll)
 
+    @staticmethod
+    def _task_card(parent, title, bg, accent):
+        card = tk.Frame(parent, bg=bg, padx=12, pady=10)
+        card.pack(fill="x", pady=(7, 1))
+        _label(card, title, bold=True, color=accent, size=9).pack(fill="x")
+        body = _label(card, "—", color=TEXT, size=10)
+        body.configure(justify="left", wraplength=250)
+        body.pack(fill="x", pady=(5, 0))
+        return body
+
+    def _task_context(self, task_id=None):
+        role = self.doc.roles.get(task_id) if self.doc and task_id else None
+        for label, value in (
+                (self.instruction, role.instruction if role else ""),
+                (self.intention, role.text if role and role.is_child else "")):
+            value = value.strip()
+            if label.cget("text") != (value or "—"):
+                label.configure(text=value or "—", fg=INK if value else MUTED)
+
     def _fit_info(self, event):
-        for label in (self.info, self.status, self.history_badge):
-            width = max(80, event.width-20)
+        for label in (self.instruction, self.intention, self.status):
+            width = max(80, event.width - (20 if label is self.status else 26))
             if label.winfo_pixels(label.cget("wraplength")) != width:
                 label.configure(wraplength=width)
 
@@ -303,12 +480,12 @@ class WindowReviewPanel:
 
     @property
     def can_navigate(self):
-        return bool(self.doc and self.doc.rows and not self._saving and not self._loading
+        return bool(self.visible_groups and not self._saving and not self._loading
                     and not self.app.review_load_pending_dir and self._same_source())
 
     @property
     def current(self):
-        if (self.index is not None and self.doc and 0 <= self.index < len(self.doc.rows)
+        if (self.index is not None and self.doc and self.index in self.visible_groups
                 and self._same_source()):
             return self.doc.row(self.index)
         return None
@@ -348,6 +525,11 @@ class WindowReviewPanel:
             self._empty("目录已更改，请重新载入")
             self.doc = None
             self.timeline = None
+            self.page = None
+            self.pages = ()
+            self._page_choices = {"全部录制": None}
+            self.page_picker.set_choices(("全部录制",))
+            self._set_page_label()
             self.app.gallery_selection.clear()
             self._controls()
 
@@ -387,7 +569,7 @@ class WindowReviewPanel:
             self.app.render_selected_step()
         self._submit("_loading", lambda: load_window_review(state.session_dir, ms, state=state), ready)
 
-    def attach(self, state):
+    def attach(self, state, *, timeline=None, pages=None):
         self._cancel("_loading")
         self._clear_audit()
         self.reset_view()
@@ -398,9 +580,17 @@ class WindowReviewPanel:
             self.doc = None
             self.rebuild()
             return
-        self.timeline = ReviewTimeline(state, self.doc.rows)
-        self._publish_state(state)
-        self.app.refresh_review_range_cache()
+        initial_page = state.history_page
+        state = self._page_options(state, pages)
+        self._scope_input_navigation(state)
+        if self.page:
+            self.app.selected_step = review_nearest_step(state, self.app.selected_step)
+        self.timeline = timeline if timeline and initial_page == self.page else ReviewTimeline(state, self.doc.rows)
+        # A loaded snapshot already carries the training metrics. Only a
+        # regroup or label edit must compute them on the foreground path.
+        if timeline is None or state is not self.app.review_state:
+            self._publish_state(state)
+            self.app.refresh_review_range_cache()
         self._update_summary()
         target, self._requested_window = self._requested_window, None
         if target and target[:2] == (self.doc.root, self.doc.window_ms):
@@ -433,6 +623,8 @@ class WindowReviewPanel:
         else:
             self._pin = None
             index = self.doc.for_source(self.app.review_state, step)
+        if index is not None and index not in self.visible_groups:
+            index = None
         if self._shown == (id(self.doc), step, index):
             return
         self.pause()
@@ -534,6 +726,8 @@ class WindowReviewPanel:
         if self._saving or root != resolve_gui_path(self.app.session_dir.get()):
             return
         self.app.switch_page("review")
+        if self.page:
+            self.choose_page(None)
         if self.can_navigate and identity in self.doc.positions:
             self._select(self.doc.positions[identity])
         else:
@@ -571,13 +765,14 @@ class WindowReviewPanel:
                                  sync_gallery_view=not from_gallery)
 
     def _select(self, index, *, from_gallery=False):
-        if not self.can_navigate or not 0 <= index < len(self.doc.rows):
+        if not self.can_navigate or index not in self.visible_groups:
             return
         if self.app.playing:
             self.app.pause_playback()
         self.pause()
         self._shown = None
         self._pin_group(index)
+        self._show_action_hint = from_gallery
         self._selecting = True
         try:
             self.app.select_step(self._pin[0], sync_gallery_view=not from_gallery,
@@ -589,10 +784,11 @@ class WindowReviewPanel:
     def _jump(self, _event=None):
         try:
             index = int(self.position.get().strip().replace(",", ""))-1
-            if not self.doc or not 0 <= index < len(self.doc.rows):
+            if index not in self.visible_groups:
                 raise ValueError
         except ValueError:
-            self.app.status.set("请输入有效的训练组编号")
+            visible = self.visible_groups
+            self.app.status.set(f"当前范围：第 {visible.start+1}–{visible.stop} 组" if visible else "暂无操作组")
         else:
             self._select(index)
         return "break"
@@ -608,21 +804,24 @@ class WindowReviewPanel:
                 dialog.failed("目录或素材已变化，请先重新载入")
                 return
             def saved(result):
+                destination = dialog.page
                 dialog.window.destroy()
                 if edits:
                     self._publish_edits(doc, result, "已保存任务编排", tasks=True)
-                    if index is not None:
-                        self._select(index)
-                elif index is not None:
+                if self.page and destination and self.page != destination:
+                    self.choose_page(destination)
+                if index is not None:
                     self._select(index)
                 else:
-                    self.app.status.set("该段无有效操作")
+                    step = dialog.tasks[dialog.selected]["start_step"]
+                    self.app.select_step(step, sync_gallery_view=True, clear_gallery_selection=True)
+                    self.app.status.set("该任务段没有有效操作，已定位到段首附近")
             if not edits:
                 saved(doc)
                 return
             self._submit("_saving", lambda: save_task_plan(doc, edits), saved, failed=dialog.failed)
 
-        return TaskPlanDialog(self.app, doc, self.index or 0, apply)
+        return TaskPlanDialog(self.app, doc, self.index, apply, pages=self.pages, page=self.page)
 
     def _reload_after_save(self, result):
         if result.root != resolve_gui_path(self.app.session_dir.get()):
@@ -658,6 +857,9 @@ class WindowReviewPanel:
             row = self.current
             self.target.set(row.response_text + ("<|im_end|>" if row.target_ids else ""), "无可用目标")
         if tasks:
+            if self.current is None:
+                task = self.app._task_for_step(self.app.selected_step)
+                self._task_context(task.get("task_id"))
             self.app.update_current_task_field()
         self.app.render_progress()
         self.app.render_gallery()
@@ -700,16 +902,24 @@ class WindowReviewPanel:
     def _controls(self):
         ready = self.can_navigate
         row = self.current
+        visible = self.visible_groups
+        if hasattr(self, "delete_page"):
+            editable = (self.doc and self.page and not self.doc.read_only and not self.busy and not self._audit
+                        and self._same_source() and not removal_blocker(self.doc.session, self.pages, self.page))
+            self.delete_page.configure(state="normal" if editable else "disabled")
+            self.page_picker.configure(state="normal" if self.doc and not self.busy else "disabled")
         enabled = bool(ready and row and self.ready)
         for button, ok in (
             (self.plan_button, self.doc and self.doc.session["task_segments"] and not self.busy and self._same_source()),
-            (self.prev, ready and self.index != 0), (self.next, ready and self.index != len(self.doc.rows)-1),
+            (self.prev, ready and self.index != visible.start), (self.next, ready and self.index != visible.stop-1),
             (self.jump_field, ready), (self.image_button, ready and row and row.image_path),
             (self.play, enabled), (self.back_tick, enabled), (self.forward_tick, enabled),
             (self.code_button, ready and row),
             (self.audit_button, ready and self._audit is None),
         ):
-            button.configure(state="normal" if ok else "disabled")
+            desired = "normal" if ok else "disabled"
+            if str(button.cget("state")) != desired:
+                button.configure(state=desired)
         self.image_button.configure(text="看原图" if self._view_model else "看训练图")
 
     def _coordinate_only(self):
@@ -735,14 +945,17 @@ class WindowReviewPanel:
         return "决策", _KNOWN
 
     def _update_summary(self):
-        rows = self.doc.effective
+        visible = self.visible_groups
+        rows = self.doc.effective[visible.start:visible.stop]
         silent = sum(r.context_only for r in rows)
         invalid = sum(bool(r.skip_reason) for r in rows)
         masked = sum(r.loss_enabled and not any(r.coordinate_mask) for r in rows) if self._coordinate_only() else 0
         supervised = len(rows) - silent - invalid - masked
         detail = f"  ·  {masked} 无坐标" if masked else ""
+        starts = sum(i in visible for i in self.doc.history_starts)
+        scope = f"第 {visible.start+1:,}–{visible.stop:,} 组  ·  " if self.page and visible else ""
         self.summary.configure(text=f"{len(rows):,} 组  ·  {supervised:,} 监督  ·  {silent} 静默\n"
-                                    f"{invalid} 不可用  ·  {len(self.doc.history_starts)} 历史起点{detail}",
+                                    f"{scope}{invalid} 不可用  ·  {starts} 历史起点{detail}",
                                fg=_WARN if invalid else _KNOWN)
 
     def _empty(self, text):
@@ -751,8 +964,7 @@ class WindowReviewPanel:
         self.position.set("")
         self.summary.configure(text=text, fg=MUTED)
         self.status.configure(text=text, fg=MUTED, bg=SUBTLE)
-        self.history_badge.configure(text="")
-        self.info.configure(text="")
+        self._task_context()
         self._clear_details()
         self.now.pack_forget()
         self._controls()
@@ -788,39 +1000,8 @@ class WindowReviewPanel:
         else:
             status = ("坐标监督" if coords else "参与监督") + f"  ·  样本 {order:,}"
         self.status.configure(text=f"组 {n+1:,}  ·  {status}", fg=color, bg=bg)
-        chain = bisect_right(self.doc.history_starts, n)
-        parts = []
-        if row.keep_in_context:
-            label = "历史起点" if row.history_break else "接续历史" if row.continued_history else "历史延续"
-            parts.append(f"{label} {chain}/{len(self.doc.history_starts)}" +
-                         (f"  ·  {row.history_reason}" if row.history_reason else ""))
-        if n in self._compact:
-            parts.append(f"预算压缩  ·  保留 {self._compact[n]:,} 张历史图")
-        if n in self._prefixes:
-            parts.append(f"前缀 {self._prefixes[n]:,} 词元")
-        self.history_badge.configure(text="\n".join(parts), fg=_START if row.history_break else MUTED)
-        age = "无图" if row.image_age_us is None else f"图龄 {row.image_age_us/1000:.2f} ms"
-        source = "训练图" if self._view_model else "原始帧"
-        if self._view_model and self.ready:
-            if not self.now.winfo_manager():
-                self.now.pack(fill="x", before=self.bar, pady=(1, 4))
-        else:
-            self.now.pack_forget()
-        extra = f"  ·  合并 {row.merged_pointer_points} 个轨迹点" if row.merged_pointer_points else ""
-        timing = (f"已知 {self.replay.lead} ms  +  新增 {self.replay.duration-self.replay.lead} ms" if self.ready
-                  else f"提前 {row.actual_lead_ms} ms  ·  原动作 {row.duration_ms} ms")
-        if self.ready and not row.prefix_ids:
-            timing = f"直接预测 {self.replay.duration} ms  ·  无已知前缀"
-        info = [f"画面：{source}  ·  训练{age}", timing + extra]
-        if row.image_timestamp_us is not None:
-            info.append(f"训练取图 {window_clock(row.image_timestamp_us)}  →  动作 {window_clock(row.target_start_us)}")
-        if self.ready and self.replay.duration-self.replay.lead != row.duration_ms:
-            info.append(f"录制原时长 {row.duration_ms} ms（新增部分）")
-        if row.parent_task_id or row.task_text != self.doc.rows[n].task_text:
-            info.append("用户指令：" + row.task_text)
-        if row.subtask_intent:
-            info.append("首组意图：" + row.subtask_intent)
-        self.info.configure(text="\n".join(info))
+        self._task_context(row.task_id)
+        self._hint_visibility()
         self.target.heading.configure(text="静默 · 不计损失" if row.context_only else "无目标" if row.skip_reason
                                       else "新增 · 仅坐标监督" if coords else "新增 · 监督")
 
@@ -831,8 +1012,8 @@ class WindowReviewPanel:
             self.now.pack_forget()
             self.position.set("")
             self.status.configure(text="此帧没有独立训练目标", fg=MUTED, bg=SUBTLE)
-            self.info.configure(text="可通过上一组、下一组定位训练样本")
-            self.history_badge.configure(text="")
+            task = self.app._task_for_step(self.app.selected_step)
+            self._task_context(task.get("task_id"))
             self.replay = None
             self._view_model = False
             self._track()
@@ -861,16 +1042,27 @@ class WindowReviewPanel:
     def toggle_codes(self):
         self._codes_open = not self._codes_open
         if self._codes_open:
-            self.codes.pack(fill="x", before=self.now if self.now.winfo_manager() else self.bar, pady=(0, 4))
+            self.codes.pack(fill="x", before=self.bar, pady=(0, 4))
         else:
             self.codes.pack_forget()
         self.code_button.configure(text="短码 ▴" if self._codes_open else "短码 ▾")
+
+    def _hint_visibility(self):
+        if self._show_action_hint and self._view_model and self.ready:
+            if not self.now.winfo_manager():
+                self.phase.pack_forget()
+                self.now.pack(side="left", fill="x", expand=True, padx=5)
+        else:
+            self.now.pack_forget()
+            if not self.phase.winfo_manager():
+                self.phase.pack(side="left", padx=3, fill="x", expand=True)
 
     def toggle_image(self):
         if not self.current or not self.current.image_path:
             return
         self._stop_both()
         self._view_model = not self._view_model
+        self._show_action_hint = self._view_model
         self._controls()
         self._labels()
         self.app.render_player()
@@ -916,6 +1108,8 @@ class WindowReviewPanel:
         self.pause()
         self._pin = None
         self._view_model = False
+        self._show_action_hint = False
+        self._hint_visibility()
         self._shown = None
 
     def pause(self):
@@ -932,6 +1126,10 @@ class WindowReviewPanel:
             self.app.pause_playback()
         if not self._view_model:
             self.toggle_image()
+        elif not self._show_action_hint:
+            self._show_action_hint = True
+            self._hint_visibility()
+            self.paint(force=True)
         return True
 
     def play_pause(self):
@@ -1075,15 +1273,18 @@ class WindowReviewPanel:
         if not self.doc or not self._same_source():
             return False
         state = self.app.review_state
-        scale = (right-left)/max(1, len(state.steps)-1)
+        origin, end = step_bounds(state)
+        visible = self.visible_groups
+        scale = (right-left)/max(1, end-origin-1)
         def x_for(i):
-            return left + round(self.doc.rows[i].annotation_step*scale)
-        key = id(self.doc), left, right
+            return left + round((self.doc.rows[i].annotation_step-origin)*scale)
+        key = id(self.doc), left, right, self.page
         if key != self._marker_key:
             self._marker_key = key
             self._marker_hits = {}
             self._marks = {}
-            for i, row in enumerate(self.doc.effective):
+            for i in visible:
+                row = self.doc.row(i)
                 if row.skip_reason:
                     self._marks[x_for(i)] = ("#D88417", i)
                 elif row.context_only:
@@ -1092,11 +1293,15 @@ class WindowReviewPanel:
             canvas.create_line(x, 23, x, 28, fill=color, width=2, tags="group_mark")
             self._marker_hits[(x, 25)] = i
         for i in self._compact:
+            if i not in visible:
+                continue
             x = x_for(i)
             canvas.create_polygon(x, 1, x+5, 6, x, 11, x-5, 6, fill="#3977DB", tags="compact")
             self._marker_hits[(x, 6)] = i
         for markers, reset in ((self.doc.history_links, False), (self.doc.history_starts, True)):
             for i in markers:
+                if i not in visible:
+                    continue
                 x = x_for(i)
                 self._marker_hits[(x, 6)] = i
                 if reset:
@@ -1135,6 +1340,8 @@ class WindowReviewPanel:
             reason = f"历史压缩 · 保留 {self._compact[i]} 张历史图"
         else:
             reason = row.history_reason or "接续上一录制段"
+        if i in self._prefixes:
+            reason += f"  ·  前缀 {self._prefixes[i]:,} 词元"
         width = canvas.winfo_width()
         label = canvas.create_text(width//2, 14, text=f"第 {i+1} 组  ·  {reason}", fill=SURFACE,
                                    font=(FONT, -12), tags="hint")

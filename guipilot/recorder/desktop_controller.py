@@ -971,7 +971,7 @@ class GuiRecorderDesktopApp(
 
                 # recovery_text 只在载入时恢复过待提交编辑时追加提示。
                 recovery_text = (
-                    " | 已恢复上次未提交标注"
+                    " | 已处理上次中断的历史段操作"
                     if self.review_recovered_pending_edits
                     else ""
                 )
@@ -1098,6 +1098,9 @@ class GuiRecorderDesktopApp(
 
     def on_close(self) -> None:
         """安全收敛定时器、标注事务、录制/训练进程和后台 Worker 后销毁窗口。"""
+        if getattr(getattr(self, "window_review", None), "_removing", False):
+            self.status.set("正在删除历史段，请等待完成后再关闭工作台")
+            return
 
         # ------------------------------- 进入幂等关闭状态 -------------------------------
 

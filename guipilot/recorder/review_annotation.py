@@ -11,8 +11,10 @@ if TYPE_CHECKING:
     from .desktop_controller import GuiRecorderDesktopApp
 
 from guipilot.capture import load_recording_session
+from guipilot.task_hierarchy import task_history_starts
 
 from .constants import TRAINING_MODE_EXCLUDE, TRAINING_MODE_INCLUDE
+from .history_pages import step_bounds
 from .review_metadata import (
     _join_notes,
     choose_task_color,
@@ -146,7 +148,8 @@ class ReviewAnnotationMixin:
             return
 
         # step_count 是进度轨映射使用的完整时间轴长度。
-        step_count = len(self.review_state.steps)
+        origin, limit = step_bounds(self.review_state)
+        step_count = limit - origin
 
         if step_count <= 0:
             return
@@ -157,12 +160,13 @@ class ReviewAnnotationMixin:
         track_width = max(1, right - left)
 
         # task_ranges 是已补齐空洞且互不重叠的派生任务区间。
-        task_ranges = self._task_ranges()
+        task_ranges = [task for task in self._task_ranges()
+                       if task["start_step"] < limit and task["end_step"] > origin]
 
         for task in task_ranges:
             # start/end 裁剪到当前时间轴，并保持左闭右开范围。
-            start = max(0, min(step_count, int(task["start_step"])))
-            end = max(start, min(step_count, int(task["end_step"])))
+            start = max(0, min(step_count, int(task["start_step"]) - origin))
+            end = max(start, min(step_count, int(task["end_step"]) - origin))
 
             # 零长度或反向任务段不产生任何可见轨道。
             if end <= start:
@@ -252,7 +256,8 @@ class ReviewAnnotationMixin:
             return
 
         # step_count 是所有区间端点的比例分母。
-        step_count = len(self.review_state.steps)
+        origin, limit = step_bounds(self.review_state)
+        step_count = limit - origin
 
         # track_width 是可绘制的水平像素跨度。
         track_width = max(1, right - left)
@@ -264,6 +269,9 @@ class ReviewAnnotationMixin:
 
         # 排除区间在 session metadata 变化时预计算，滚动和播放重绘不再重复解析全部 segment。
         for start, end in self.review_training_exclusion_ranges:
+            if start >= limit or end <= origin:
+                continue
+            start, end = max(start, origin) - origin, min(end, limit) - origin
             # x1 映射排除区间左边界。
             x1 = left + int(round(track_width * start / step_count))
 
@@ -354,9 +362,10 @@ class ReviewAnnotationMixin:
         # ------------------------------- 绘制内部任务边界 -------------------------------
 
         # 首个任务从 step 0 开始，不属于可删除的内部边界，因此从第二段遍历。
+        origin, _ = step_bounds(self.review_state)
         for task in task_ranges[1:]:
             # 边界下标被约束在 (0, step_count)。
-            step_index = max(1, min(step_count - 1, int(task["start_step"])))
+            step_index = max(1, min(step_count - 1, int(task["start_step"]) - origin))
 
             # x 是任务边界在进度条中的水平位置。
             x = left + int(round(track_width * step_index / step_count))
@@ -395,7 +404,7 @@ class ReviewAnnotationMixin:
 
             # 命中框比可见线更宽，便于鼠标准确点击。
             self.progress_boundary_hitboxes.append(
-                (x - 8, y - 20, x + 8, y + 20, step_index)
+                (x - 8, y - 20, x + 8, y + 20, origin + step_index)
             )
 
     def _task_ranges(self: GuiRecorderDesktopApp) -> list[dict[str, Any]]:
@@ -617,6 +626,9 @@ class ReviewAnnotationMixin:
         # boundary 必须等于某个非首任务的 start_step。
         boundary = _task_boundary_step(self)
 
+        if boundary and boundary in task_history_starts(self.review_state.session):
+            self.status.set("此处重置了历史，不能跨历史段合并任务")
+            return
         # ranges 是当前规范任务段的可编辑副本。
         ranges = self._task_ranges()
 
@@ -728,7 +740,25 @@ class ReviewAnnotationMixin:
         task = self._task_for_step(index)
         text = (screen.task_text if screen is not None and not getattr(self, "window_review", None)
                 else str(task.get("user_instruction", "")))
-        self.current_task_text.set(text)
+        field = getattr(self, "review_task_field", None)
+        if field is not None:
+            # A redraw or a frame advance within the same task must not reset
+            # the caret, undo stack, scroll position, or an unsaved edit.
+            key = (getattr(self.review_state, "session_dir", None), task.get("task_id"),
+                   task.get("start_step"), text)
+            if getattr(self, "_review_task_key", None) != key:
+                self._review_task_key = key
+                editor = field.text
+                state = editor.cget("state")
+                editor.configure(state="normal")
+                editor.replace("1.0", "end-1c", text)
+                editor.mark_set("insert", "1.0")
+                editor.yview_moveto(0)
+                editor.edit_reset()
+                editor.edit_modified(False)
+                editor.configure(state=state)
+        else:
+            self.current_task_text.set(text)
         if hasattr(self, "review_task_heading"):
             doc = getattr(getattr(self, "window_review", None), "doc", None)
             task_id = task.get("task_id", "")
@@ -761,7 +791,8 @@ class ReviewAnnotationMixin:
         for task in ranges:
             if int(task["start_step"]) <= annotation_index < int(task["end_step"]):
                 # 输入框首尾空白不写入 session metadata。
-                task["user_instruction"] = self.current_task_text.get().strip()
+                field = getattr(self, "review_task_field", None)
+                task["user_instruction"] = field.value() if field is not None else self.current_task_text.get().strip()
                 panel = getattr(self, "window_review", None)
                 if panel and panel.doc:
                     panel.save_task_text(task, task["user_instruction"])

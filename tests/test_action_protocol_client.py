@@ -59,7 +59,7 @@ def test_saved_descriptor_uses_backend_reader_and_its_exact_hash_not_latest_text
     before = (path / "config.json").read_bytes()
     assert protocol.checksum[:8] in training_action_protocol_status(path)
     assert protocol.checksum[:8] in execution_action_protocol_status(path)
-    assert "无需重复粘贴" in execution_action_protocol_status(path)
+    assert "不追加" in execution_action_protocol_status(path)
     assert all(call.args == (path.resolve(),) for call in reader.call_args_list)
     assert (path / "config.json").read_bytes() == before
 

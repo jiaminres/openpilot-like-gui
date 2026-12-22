@@ -27,6 +27,7 @@ from guipilot.capture.session_recording import validate_task_coverage
 
 from .constants import MOUSE_BUTTON_ORDER
 from .recording_quality import AlignmentReview
+from .history_pages import HistoryPage, step_bounds
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +55,7 @@ class DesktopReviewState:
     source_versions: dict[str, list[int]] | None = None
     alignment: AlignmentReview | None = None
     window_review: Any | None = None
+    history_page: HistoryPage | None = None
     navigation_steps: tuple[int, ...] = field(init=False, default=())
     decision_by_source: dict[int, Any] = field(init=False, default_factory=dict, repr=False, compare=False)
     screenshot_by_source: dict[int, Any] = field(init=False, default_factory=dict, repr=False, compare=False)
@@ -64,6 +66,9 @@ class DesktopReviewState:
             indices = tuple(screen.source_step for screen in screens)
             if tuple(sorted(set(indices))) != indices or any(not 0 <= index < len(self.steps) for index in indices):
                 raise ValueError("Decision review picture indices do not match the original timeline")
+            if self.history_page:
+                start, end = step_bounds(self)
+                indices = indices[bisect_left(indices, start):bisect_left(indices, end)]
             object.__setattr__(self, "navigation_steps", indices)
             object.__setattr__(self, "decision_by_source", {item.source_step: item for item in self.decision_projection.decisions})
             object.__setattr__(self, "screenshot_by_source", {item.source_step: item for item in screens})
@@ -97,13 +102,13 @@ def review_source_is_locked(session_dir: str | Path) -> bool:
 
 
 def review_frame_indices(state: DesktopReviewState) -> tuple[int, ...]:
-    return state.navigation_steps if state.decision_projection is not None else tuple(range(len(state.steps)))
+    return state.navigation_steps if state.decision_projection is not None else tuple(range(*step_bounds(state)))
 
 
 def review_nearest_step(state: DesktopReviewState, index: int) -> int:
     indices = review_frame_indices(state)
     if not indices:
-        return 0
+        return step_bounds(state)[0]
     position = bisect_left(indices, int(index))
     if position == 0:
         return indices[0]
@@ -169,6 +174,7 @@ def load_desktop_review_state(
     *,
     cancel_event: threading.Event | None = None,
     allow_locked_read: bool = False,
+    progress=None,
 ) -> DesktopReviewState:
     """读取一致快照；只读浏览使用版本校验，与训练并行而不抢目录锁。"""
 
@@ -193,6 +199,11 @@ def load_desktop_review_state(
 
             # 逐行检查 cancellation，快速切换大 session 时旧 worker 不会继续占用磁盘和大量内存。
             loaded_steps: list[dict[str, Any]] = []
+            spans = session["session"]["recorder"].get("recording_segments", ())
+            step_count = spans[-1]["end_step"] if spans else 0
+            event_count = spans[-1]["end_event"] if spans else 0
+            if progress:
+                progress(1, "正在读取截图索引")
 
             # iter_recording_steps 同时执行每行 schema 校验。
             for step in iter_recording_steps(root, recording_session=session):
@@ -202,6 +213,10 @@ def load_desktop_review_state(
 
                 # 当前合法 step 追加到会话内存快照。
                 loaded_steps.append(step)
+                if progress and len(loaded_steps) % 256 == 0:
+                    count = len(loaded_steps)
+                    fraction = min(count/step_count, .99) if step_count else 0
+                    progress(1 + 14*fraction, f"已核对 {count:,} 张原图")
 
             # 最后一行读取后再检查一次，避免取消请求恰好落在生成器结束与版本 stat 之间。
             if cancel_event is not None and cancel_event.is_set():
@@ -211,10 +226,16 @@ def load_desktop_review_state(
             steps = tuple(loaded_steps)
 
             loaded_events: list[dict[str, Any]] = []
+            if progress:
+                progress(15, f"{len(steps):,} 张原图 · 正在读取键鼠事件")
             for event in iter_recording_input_events(root, recording_session=session):
                 if cancel_event is not None and cancel_event.is_set():
                     raise ReviewSessionLoadCancelled(f"审核会话载入已取消：{root}")
                 loaded_events.append(event)
+                if progress and len(loaded_events) % 512 == 0:
+                    count = len(loaded_events)
+                    fraction = min(count/event_count, .99) if event_count else 0
+                    progress(15 + 20*fraction, f"已读取 {count:,} 条输入")
             input_events = tuple(loaded_events)
 
             # 文件版本与上面读取结果处于同一目录锁事务。

@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import gc
+import sys
 import threading
 import math
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from tkinter import messagebox
@@ -30,6 +34,39 @@ from .review_steps import (
     review_frame_indices,
     review_nearest_step,
 )
+
+
+_load_guard = threading.Lock()
+_active_loads = 0
+
+
+@contextmanager
+def _responsive_review_load():
+    """Yield to Tk during CPU-heavy parsing; avoid repeatedly walking all old rows.
+
+    CPython's settings are process-wide. Scope them to the GUI's loader(s),
+    leave young-generation GC enabled, and respect external changes on exit.
+    """
+    global _active_loads, _previous, _temporary
+    with _load_guard:
+        if not _active_loads:
+            previous_interval, thresholds = _previous = (sys.getswitchinterval(), gc.get_threshold())
+            interval = min(previous_interval, .0006)
+            sys.setswitchinterval(interval)
+            if sys.version_info < (3, 14) and thresholds[0] and thresholds[2]:
+                gc.set_threshold(*thresholds[:2], max(800, thresholds[2]))
+            _temporary = sys.getswitchinterval(), gc.get_threshold()
+        _active_loads += 1
+    try:
+        yield
+    finally:
+        with _load_guard:
+            _active_loads -= 1
+            if not _active_loads:
+                if sys.getswitchinterval() == _temporary[0]:
+                    sys.setswitchinterval(_previous[0])
+                if gc.get_threshold() == _temporary[1]:
+                    gc.set_threshold(*_previous[1])
 
 
 class ReviewLoadingMixin:
@@ -71,6 +108,14 @@ class ReviewLoadingMixin:
         if requested_dir == self.review_load_pending_dir and not force:
             self.status.set(f"会话正在载入 | 目录：{requested_dir}")
             return
+
+        indicator = getattr(self, "review_load_progress", None)
+        if indicator:
+            indicator.start(_responsive_review_load())
+            if self.review_state is None:
+                self.player_canvas.delete("all")
+        if getattr(self, "playing", False):
+            self.pause_playback()
 
         # 清除已经退出的 worker 引用，避免频繁切换目录时列表无限增长。
         self.review_load_threads = [
@@ -155,6 +200,23 @@ class ReviewLoadingMixin:
         run = panel.run if panel is not None and panel.directory == requested_dir else None
         width_var = getattr(self, "recording_prediction_window_ms", None)
         quality_width = int(width_var.get()) if width_var is not None else None
+        previous_page = getattr(windows, "page", None)
+        if windows and (getattr(windows, "_page_root", None) != requested_dir or windows._requested_window):
+            previous_page = None
+        snapshot = getattr(self, "review_state", None)
+        if (force or snapshot is None or snapshot.session_dir != requested_dir or not snapshot.source_versions
+                or not snapshot.decision_projection or not snapshot.window_review
+                or snapshot.window_review.window_ms != quality_width or snapshot.history_page != previous_page):
+            snapshot = None
+        saved_timeline = windows.timeline if snapshot and windows and windows.doc is snapshot.window_review else None
+        saved_pages = windows.pages if saved_timeline else None
+
+        def progress(step, heading, note):
+            def update():
+                if generation == self.review_load_generation and not self._closing and self.review_load_pending_dir:
+                    indicator.show(step, heading, note)
+            if indicator and not cancel_event.is_set():
+                self._post_ui_callback(update)
 
         def worker() -> None:
             # ------------------------------- 初始化后台载入结果 -------------------------------
@@ -162,6 +224,7 @@ class ReviewLoadingMixin:
             # worker 只做恢复文件和时间轴磁盘读取，不访问 Tk widget 或变量。
             recovered_pending_edits = False
             state: DesktopReviewState | None = None
+            pages = timeline = None
             error_message = ""
 
             # ------------------------------- 恢复并解析会话 -------------------------------
@@ -171,36 +234,73 @@ class ReviewLoadingMixin:
                 if cancel_event.is_set():
                     return
 
-                # 浏览只读取已提交快照，不自动应用会改写素材的待恢复sidecar。
+                # Only roll back a confirmed, interrupted file swap. Never
+                # replay pending per-step changes merely because a user browses.
+                from guipilot.capture.history_transaction import recover_interrupted_edit
+                recovered_pending_edits = recover_interrupted_edit(requested_dir)
+                if not recovered_pending_edits and snapshot and saved_timeline:
+                    from .review_steps import review_source_is_locked
+                    if (decision_review_source_versions(requested_dir) == snapshot.source_versions
+                            and review_source_is_locked(requested_dir) == snapshot.read_only
+                            and snapshot.alignment and snapshot.alignment.run == run):
+                        progress(98, "复用已载入的素材", "截图、输入和标注版本一致")
+                        self._post_ui_callback(lambda: self._finish_session_load(
+                            generation=generation, requested_dir=requested_dir, state=snapshot,
+                            recovered_pending_edits=False, preserve_step=preserve_step,
+                            previous_step=previous_step, error_message="", timeline=saved_timeline,
+                            pages=saved_pages))
+                        return
+                # A cold projection runs in a separate CPU process. Overlap
+                # its startup and parsing with the two read-only log passes.
+                with ThreadPoolExecutor(max_workers=1, thread_name_prefix="review-index") as pool:
+                    index_percent = 0
 
-                # sidecar 恢复完成后再次响应可能在磁盘写入期间到达的取消。
-                if cancel_event.is_set():
-                    return
+                    def index_progress(value):
+                        nonlocal index_percent
+                        index_percent = value
 
-                # 完整解析 session、steps 和统计信息。
-                state = load_desktop_review_state(
-                    # 固定的会话目录。
-                    requested_dir,
-                    # 解析循环内部定期检查取消令牌。
-                    cancel_event=cancel_event,
-                    allow_locked_read=True,
-                )
-                projection = load_canonical_review(requested_dir, cancel_event=cancel_event)
+                    index = pool.submit(load_canonical_review, requested_dir, cancel_event=cancel_event,
+                                        progress=index_progress)
+                    state = load_desktop_review_state(
+                        requested_dir, cancel_event=cancel_event, allow_locked_read=True,
+                        progress=lambda step, note: progress(step, "载入录制素材", note),
+                    )
+                    doc = None
+                    if quality_width is not None:
+                        from .window_review import load_window_review
+                        from .recording_quality import training_pictures
+                        def groups(done, total, count):
+                            if cancel_event.is_set():
+                                raise ReviewSessionLoadCancelled()
+                            progress(35 + 34 * done/max(total, 1), "构建训练操作组",
+                                     f"{quality_width} ms 窗口 · 已整理 {count:,} 组")
+                        progress(35, "构建训练操作组", f"按 {quality_width} ms 合并密集操作")
+                        doc = load_window_review(requested_dir, quality_width, state=state, progress=groups)
+                    if cancel_event.is_set():
+                        return
+                    while not index.done():
+                        progress(70 + .19*index_percent, "核对操作与画面",
+                                 "正在建立决策索引" if index_percent < 68 else "正在校验决策索引")
+                        if cancel_event.wait(.08):
+                            return
+                    projection = index.result()
+                progress(89, "核对操作与画面", f"已获取 {len(projection.decisions):,} 个决策")
                 if decision_review_source_versions(requested_dir) != state.source_versions:
                     raise RuntimeError("素材在载入期间发生变化，请重新载入")
                 alignment = check_alignment(state, projection, run)
-                doc = None
-                if quality_width is not None:
-                    from .window_review import load_window_review
-                    from .recording_quality import training_pictures
-                    doc = load_window_review(requested_dir, quality_width, state=state)
+                if doc is not None:
                     alignment = replace(alignment, training=training_pictures(
                         doc.effective, quality_width, first_step=alignment.run.first_step if alignment.run else 0))
                 if decision_review_source_versions(requested_dir) != state.source_versions:
                     raise RuntimeError("素材在构建训练组时发生变化，请重新载入")
-                state = replace(state, decision_projection=projection, alignment=alignment, window_review=doc)
-            except InterruptedError:
-                return
+                progress(94, "准备画廊", "正在整理历史段和缩略图索引")
+                from .history_pages import history_pages
+                from .review_timeline import ReviewTimeline
+                pages = history_pages(state.session, state.steps, state.input_events)
+                state = replace(state, decision_projection=projection, alignment=alignment, window_review=doc,
+                                history_page=previous_page if previous_page in pages else None)
+                timeline = ReviewTimeline(state, doc.rows) if doc else None
+                progress(99, "准备画廊", "正在显示首屏")
             except ReviewSessionLoadCancelled:
                 # 被新请求替代属于正常控制流，不向主线程排队错误弹窗。
                 return
@@ -231,6 +331,8 @@ class ReviewLoadingMixin:
                     previous_step=previous_step,
                     # error_message 保存后台线程捕获的失败文本。
                     error_message=error_message,
+                    timeline=timeline,
+                    pages=pages,
                 )
             )
 
@@ -261,6 +363,8 @@ class ReviewLoadingMixin:
 
             # 同步状态和模态错误提示。
             self.status.set("会话载入线程启动失败")
+            if indicator:
+                indicator.stop()
             messagebox.showerror("载入失败", str(exc))
 
     def _restart_session_load_after_previous(self: GuiRecorderDesktopApp) -> None:
@@ -313,6 +417,8 @@ class ReviewLoadingMixin:
             self.review_load_pending_preserve_step = False
             self.review_load_cancel_event = None
             self.status.set("会话目录已变更，已取消过期载入请求")
+            if getattr(self, "review_load_progress", None):
+                self.review_load_progress.stop()
             return
 
         # ------------------------------- 启动最新载入请求 -------------------------------
@@ -361,6 +467,8 @@ class ReviewLoadingMixin:
         preserve_step: bool,
         previous_step: int,
         error_message: str,
+        timeline=None,
+        pages=None,
     ) -> None:
         """在 Tk 主线程提交会话载入结果并重建可见审核状态。"""
 
@@ -369,6 +477,10 @@ class ReviewLoadingMixin:
         # 旧 generation 的结果不能覆盖用户后来选择的新目录。
         if generation != self.review_load_generation:
             return
+        reused = state is not None and state is self.review_state
+        indicator = getattr(self, "review_load_progress", None)
+        if indicator and (self._closing or state is None or error_message):
+            indicator.stop()
 
         # ------------------------------- 释放当前请求状态 -------------------------------
 
@@ -385,15 +497,19 @@ class ReviewLoadingMixin:
         if self._closing:
             return
 
-        refresh = getattr(self, "_refresh_review_edit_controls", None)
-        if callable(refresh):
-            refresh()
-
         # 用户只修改了目录输入框但尚未再次点击载入时，也不能展示旧请求结果。
         current_requested_dir = resolve_gui_path(self.session_dir.get())
+        if current_requested_dir != requested_dir or state is None or error_message:
+            refresh = getattr(self, "_refresh_review_edit_controls", None)
+            if callable(refresh):
+                refresh()
+            if getattr(self, "window_review", None):
+                self.window_review._controls()
 
         # 输入框已经指向其它目录时丢弃旧结果。
         if current_requested_dir != requested_dir:
+            if indicator:
+                indicator.stop()
             self.status.set("会话目录已变更，已忽略过期载入结果")
             return
 
@@ -484,7 +600,7 @@ class ReviewLoadingMixin:
         # ------------------------------- 只渲染当前可见标注页 -------------------------------
         windows = getattr(self, "window_review", None)
         if windows is not None:
-            windows.attach(state)
+            windows.attach(state, timeline=timeline, pages=pages)
         if self.current_page == "review":
             # 当前页面可见，立即消费待渲染标志。
             self.review_render_pending = False
@@ -493,13 +609,17 @@ class ReviewLoadingMixin:
             self.review_visuals_suspended = False
 
             # 重建关键帧索引并启动缩略图缓存。
-            self.rebuild_gallery()
+            if reused:
+                self._sync_gallery_view_to_selected_step()
+                self.render_gallery()
+            else:
+                self.rebuild_gallery()
 
             # 播放器先绘制当前帧，画廊由 rebuild_gallery 单独绘制。
             self.render_selected_step(redraw_gallery=False)
 
             # 恢复提示只在实际恢复 sidecar 时追加。
-            recovery_text = " | 已恢复上次未提交标注" if recovered_pending_edits else ""
+            recovery_text = " | 已处理上次中断的历史段操作" if recovered_pending_edits else ""
 
             # 状态栏汇总目录和帧数。
             self.status.set(
@@ -513,7 +633,7 @@ class ReviewLoadingMixin:
             self.review_render_pending = True
 
             # 后台读取已经完成，不能让全局状态栏长期停留在“正在载入”；图片资源仍延迟到进入标注页后创建。
-            recovery_text = " | 已恢复上次未提交标注" if recovered_pending_edits else ""
+            recovery_text = " | 已处理上次中断的历史段操作" if recovered_pending_edits else ""
 
             # 告知用户数据已就绪但视觉资源尚未构造。
             self.status.set(
@@ -522,6 +642,9 @@ class ReviewLoadingMixin:
                 + (" | 素材正在使用，只读浏览" if state.read_only else "")
                 + f" | 切换到标注页查看{recovery_text}"
             )
+
+        if indicator:
+            indicator.finish()
 
     def rebuild_gallery(
         self: GuiRecorderDesktopApp, *, preserve_selection: bool = False
@@ -684,7 +807,10 @@ class ReviewLoadingMixin:
         steps = self.review_state.steps
 
         # 缩略图内容只由源帧决定，与抽帧间隔无关；所有间隔复用同一缓存，避免磁盘目录持续膨胀。
-        source_key = hashlib.sha256(str(session_dir.resolve()).encode("utf-8")).hexdigest()
+        # Removing a history can reuse an index for an older image. File
+        # modification time alone cannot distinguish that from a cache hit.
+        source_key = hashlib.sha256(str((session_dir.resolve(), self.review_state.steps_file_version))
+                                    .encode("utf-8")).hexdigest()
         cache_dir = review_cache_root() / "thumbnails" / source_key
 
         with self.gallery_cache_lock:

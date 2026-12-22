@@ -16,7 +16,7 @@ from typing import Any
 from guipilot.capture import iter_recording_input_events, iter_recording_steps
 from guipilot.capture.session_recording import validate_task_coverage
 from guipilot.supervision_ranges import CaptureSupervision
-from guipilot.task_hierarchy import task_roles
+from guipilot.task_hierarchy import session_task_roles
 from guipilot.recording_segments import (
     is_terminal,
     recording_input_event_timestamp_us,
@@ -272,7 +272,7 @@ def _reason(policies, before, events):
 
 def project_window_annotations(rows: Sequence[WindowSample], session: Row) -> tuple[WindowSample, ...]:
     """Resolve editable labels *after* hard grouping, shared by review and training."""
-    roles = task_roles(session["task_segments"])
+    roles = session_task_roles(session)
     annotations = session.get("window_annotations", {})  # Pre-existing group annotations only.
     supervision = CaptureSupervision(session)
     emitted = set()
@@ -480,7 +480,7 @@ def _windows(session, steps, events, segment_index, stop_us, window_ms, lead_ms)
 def build_window_samples(session: Row, root: str | Path, *, window_ms: int = DEFAULT_PREDICTION_WINDOW_MS,
                          lead_ms: int = PREDICTION_LEAD_MS, steps: Sequence[Row] | None = None,
                          events: Sequence[Row] | None = None,
-                         apply_annotations: bool = True) -> tuple[WindowSample, ...]:
+                         apply_annotations: bool = True, progress=None) -> tuple[WindowSample, ...]:
     """Project edge-driven groups, including explicitly disabled review rows.
 
     A real input edge at s starts a group. The queued strip is [t,s).
@@ -534,6 +534,9 @@ def build_window_samples(session: Row, root: str | Path, *, window_ms: int = DEF
                 else:
                     rows[-1] = replace(rows[-1], executed_history_ids=executed)
             rows.append(row)
+            if progress and len(rows) % 32 == 0:
+                progress(row.target_events[-1]["event_index"]+1 if row.target_events else span.start_event,
+                         len(events), len(rows))
             first = False
             may_continue = row.keep_in_context
         if span.end_us is None:

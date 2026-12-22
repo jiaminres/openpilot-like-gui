@@ -63,7 +63,7 @@ def main(argv=None) -> int:
     parser.add_argument("--session-dir", type=Path, action="append", required=True)
     parser.add_argument("--steps", type=int, default=2, choices=range(2, 9))
     parser.add_argument("--accumulation", type=int, default=1, choices=range(1, 9))
-    parser.add_argument("--frozen-compute", choices=("bf16", "mxfp8"), default="bf16")
+    parser.add_argument("--frozen-compute", choices=("mxfp8",), default="mxfp8")
     parser.add_argument("--measure-replay", action="store_true",
                         help="Save one window of local pre-Adam gradients for MXFP8 comparison (sensitive)")
     parser.add_argument("--micro-batch-size", type=int, default=1, choices=range(1, 17))
@@ -85,8 +85,8 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     if not args.allow_gpu:
         parser.error("GPU execution is disabled. Explicitly pass --allow-gpu when ready.")
-    if args.measure_replay and (args.frozen_compute != "mxfp8" or args.steps != args.accumulation):
-        parser.error("--measure-replay requires --frozen-compute mxfp8 and --steps equal to --accumulation")
+    if args.measure_replay and args.steps != args.accumulation:
+        parser.error("--measure-replay requires --steps equal to --accumulation")
     if args.stress_fill_history and not args.longest_history:
         parser.error("--stress-fill-history requires --longest-history")
     if not math.isfinite(args.min_free_vram_gib) or args.min_free_vram_gib < 1:
@@ -267,7 +267,7 @@ def run_smoke(args) -> int:
                 pinned_frozen_parameter_bytes=int(pinned_frozen_gib*1024**3),
                 epoch_steps=cycler.epoch_step_count, lora_rank=recipe.attention_rank,
                 lora_recipe=recipe, native_vision_checkpointing=vision_checkpointing,
-                frozen_compute=getattr(args, "frozen_compute", "bf16"),
+                frozen_compute=args.frozen_compute,
                 **({"training_mode": "joint", "action_representation": representation} if native else {}),
                 fixed_step_save_interval_steps=0, on_fixed_step_complete=None,
                 on_epoch_complete=None, profile_enabled=True, profile_steps=steps)
@@ -283,7 +283,7 @@ def run_smoke(args) -> int:
               "steps": steps, "accumulation": args.accumulation, "losses": list(result.losses),
               "start_sample": start_sample, "micro_batch_size": micro,
               "synthetic_history_tokens": synthetic,
-              "frozen_compute": getattr(args, "frozen_compute", "bf16"),
+              "frozen_compute": args.frozen_compute,
               "measure_replay": getattr(args, "measure_replay", False),
               "original_start_sample": original_start,
               "pinned_frozen_gib": pinned_frozen_gib,

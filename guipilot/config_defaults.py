@@ -68,9 +68,14 @@ def default_model_path() -> Path:
     return Path.home() / ".cache" / "huggingface" / "manual_models" / "Qwen3.6-35B-A3B"
 
 
+def default_training_model_path() -> Path:
+    """MXFP8 training requires a dense model; keep the inference default independent."""
+    return default_model_path().with_name("QDA-Qwen3.8-27B-W4A8")
+
+
 @dataclass(frozen=True, slots=True)
 class TrainingDefaults:
-    model_path: Path = field(default_factory=default_model_path)
+    model_path: Path = field(default_factory=default_training_model_path)
     output_dir: Path = field(default_factory=default_training_output_dir)
     target_epochs: int = 1
     max_steps: int = 0

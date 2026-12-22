@@ -26,6 +26,10 @@ def test_projection_geometry_is_not_a_mining_gate():
 def test_reject_old_backend_and_ignore_archived_gateway_status():
     from guipilot.training.config import TrainingRuntimeConfig
     from guipilot.training.cli import build_arg_parser
+    assert TrainingRuntimeConfig().frozen_compute == "mxfp8"
+    assert build_arg_parser().parse_args([]).frozen_compute == "mxfp8"
+    with pytest.raises(SystemExit):
+        build_arg_parser().parse_args(["--frozen-compute", "bf16"])
     with pytest.raises(ValueError):
         FrozenCompute("pearl")
     with pytest.raises(ValueError):
@@ -57,7 +61,7 @@ def test_qda_both_orientations_and_autograd(device):
     layer = LoRALinear(torch.nn.Linear(1024, 64, bias=False, device=device, dtype=torch.bfloat16), rank=4)
     layer.weight = None
     layer.weight_packed, layer.weight_scale = packed, scales
-    backend = FrozenCompute("bf16")
+    backend = FrozenCompute("mxfp8")  # narrow gates keep native precision
     backend.attach(layer)
     x = torch.randn((2, 8, 1024), device=device, dtype=torch.bfloat16, requires_grad=True)
     y = layer(x)
@@ -98,6 +102,8 @@ def test_direct_w4_mx_projection_matches_bf16_intermediate_bit_for_bit(transpose
     w = unpack_weight(p, s, transpose=transpose)
     a, sa = mx_packed(p, s, transpose=transpose)
     b, sb = mx_quant(w)
+    assert sa.dtype == torch.float32 and sa.shape == (w.shape[0],)
+    torch.testing.assert_close(sa, w.float().abs().amax(1).clamp_min(1.e-30) / 448., atol=0, rtol=2.e-7)
     assert torch.equal(a.view(torch.uint8), b.view(torch.uint8)) and torch.equal(sa, sb)
     x = torch.randn(37, w.shape[1], dtype=torch.bfloat16, device="cuda")
     engine = FrozenCompute("mxfp8")
@@ -136,9 +142,10 @@ def test_default_cache_bounds_large_projections_without_touching_meta_storage(mo
     engine = FrozenCompute("mxfp8")
     packed = torch.empty((17408, 5120//8), dtype=torch.int32, device="meta")
     scale = torch.empty((17408, 5120//128), dtype=torch.bfloat16, device="meta")
-    assert engine.cache.get(("w", False), packed, scale) == (None, None)
+    cached, source = engine.cache.get(("w", False), packed, scale)
+    assert cached is None and source[0] is packed
     stats = engine.metrics()["mx_weight_cache"]
-    assert stats["limit_bytes"] == 256 << 20 and stats["large_skips"] == 1
+    assert stats["limit_bytes"] == 256 << 20 and "large_skips" not in stats
     assert not stats["bytes"] and not stats["entries"]
     assert not {"lottery", "step_lottery", "fraction"} & engine.metrics()["training_flops"].keys()
     engine.close()
@@ -154,7 +161,7 @@ def test_owner_keys_follow_store_not_recycled_gpu_slots_and_obey_limit():
         def tensor(self, name):
             return self.values[name]
 
-    cache = _ScaleCache(96)
+    cache = _ScaleCache(3 * 32 * 4)
     store = Store()
     layer = torch.nn.Linear(32, 32)
     slot = torch.empty(32, 32)
@@ -164,7 +171,7 @@ def test_owner_keys_follow_store_not_recycled_gpu_slots_and_obey_limit():
             key = (name, transpose)
             cached, sources = cache.get(key, slot, None)
             assert cached is None
-            cache.put(key, sources, torch.full((32,), len(cache.entries), dtype=torch.uint8))
+            cache.put(key, sources, torch.full((32,), len(cache.entries), dtype=torch.float32))
     assert cache.size == cache.limit and cache.stats["budget_skips"] == 1
     slot.fill_(123)
     for key, expected in [(("a", False), 0), (("a", True), 1), (("b", False), 2)]:
@@ -174,21 +181,21 @@ def test_owner_keys_follow_store_not_recycled_gpu_slots_and_obey_limit():
     assert cache.get(("a", False), slot, None)[0] is None
     store.values["b.weight"] = store.values["b.weight"].clone()
     assert cache.get(("b", False), slot, None)[0] is None
-    assert cache.size == 32 and cache.stats["invalidations"] == 2
+    assert cache.size == 32 * 4 and cache.stats["invalidations"] == 2
     cache.clear()
     assert cache.size == 0 and not cache.sources and not cache.entries
 
 
-def test_cache_budget_disable_and_attention_are_independent(monkeypatch):
+def test_cache_budget_disable_and_single_training_backend(monkeypatch):
     monkeypatch.setenv("GUIPILOT_MX_SCALE_CACHE_MIB", "0")
-    monkeypatch.setenv("GUIPILOT_MX_ATTENTION", "1")
     backend = FrozenCompute("mxfp8")
-    assert backend.mx_attention and not backend.cache.limit
+    assert not backend.cache.limit
     assert backend.cache.get(("text", False), torch.empty(10), None) == (None, None)
     monkeypatch.setenv("GUIPILOT_MX_SCALE_CACHE_MIB", "-1")
     with pytest.raises(ValueError, match="CACHE_MIB"):
         FrozenCompute("mxfp8")
-    assert not FrozenCompute("bf16").mx_attention
+    with pytest.raises(ValueError, match="MXFP8"):
+        FrozenCompute("bf16")
 
 
 @pytest.mark.skipif(not torch.cuda.device_count() or torch.cuda.get_device_capability() != (12, 0),

@@ -56,7 +56,6 @@ from .training_ui import (
     LOSS_WEIGHTING_LABELS,
     training_loss_weighting_prefill,
     training_loss_weighting_label_for_value,
-    FROZEN_COMPUTE_LABELS,
     compute_status,
     training_subprocess_log_path,
     inspect_session_training_sequence,
@@ -335,25 +334,8 @@ class TrainingPageMixin:
                ("常驻层数 R", self.training_max_resident_layers))
 
         set_panel_heading(advanced, "训练与显存", "sliders", size=10).pack(anchor="w", pady=(4, 1))
-        self.training_frozen_compute = tk.StringVar(master=rail, value=FROZEN_COMPUTE_LABELS["bf16"])
-        caption(advanced, "训练计算模式").pack(fill="x", pady=(8, 3))
-        self.training_compute_button = TrainingScopeDropdown(
-            advanced, self.training_frozen_compute, choices=tuple(FROZEN_COMPUTE_LABELS.values()),
-            command=self._on_training_plan_limit_changed)
-        self.training_compute_button.configure(height=control_h)
-        self.training_compute_button.pack(fill="x")
-        self.training_mx_attention = tk.BooleanVar(master=rail, value=False)
-        self.training_mx_attention_button = choice_control(
-            advanced, "MXFP8 文本注意力 · 实验", self.training_mx_attention)
-
-        def sync_compute_hint(*_):
-            if self.training_frozen_compute.get() == FROZEN_COMPUTE_LABELS["bf16"]:
-                self.training_mx_attention.set(False)
-                self.training_mx_attention_button.pack_forget()
-            else:
-                self.training_mx_attention_button.pack(after=self.training_compute_button, anchor="w", pady=(7, 0))
-
-        self.training_frozen_compute.trace_add("write", sync_compute_hint)
+        self.training_compute_label = caption(advanced, "MXFP8 · 投影与文本全注意力")
+        self.training_compute_label.pack(fill="x", pady=(8, 4))
         fields(advanced, ("学习率", self.training_learning_rate), ("锁页预算 · GiB", self.training_pinned_frozen_parameter_gb))
         caption(advanced, "最大步数 · 0 表示按轮数完成").pack(fill="x", pady=(9, 3))
         entry(advanced, self.training_max_steps).pack(fill="x")
@@ -980,10 +962,6 @@ class TrainingPageMixin:
         self.training_launch_preflight_process = None
         self.training_launch_preflight_thread = None
         self.training_start_button.configure(state="disabled")
-        if hasattr(self, "training_compute_button"):
-            self.training_compute_button.configure(state="disabled")
-        if hasattr(self, "training_mx_attention_button"):
-            self.training_mx_attention_button.configure(state="disabled")
         if hasattr(self, "training_train_start_tokens_button"):
             self.training_train_start_tokens_button.configure(state="disabled")
         if hasattr(self, "training_resume_button"):
@@ -1118,10 +1096,6 @@ class TrainingPageMixin:
         self.training_stop_requested = False
         self.training_resume_lookup_pending = True
         self.training_start_button.configure(state="disabled")
-        if hasattr(self, "training_compute_button"):
-            self.training_compute_button.configure(state="disabled")
-        if hasattr(self, "training_mx_attention_button"):
-            self.training_mx_attention_button.configure(state="disabled")
         if hasattr(self, "training_train_start_tokens_button"):
             self.training_train_start_tokens_button.configure(state="disabled")
         if hasattr(self, "training_inherit_optimizer_button"):
@@ -1430,8 +1404,6 @@ class TrainingPageMixin:
             self.training_debug_profile.set(TRAINING_DEFAULTS.debug_profile)
         if hasattr(self, "training_native_vision_checkpointing"):
             self.training_native_vision_checkpointing.set(TRAINING_DEFAULTS.native_vision_checkpointing)
-        if hasattr(self, "training_frozen_compute"):
-            self.training_frozen_compute.set(FROZEN_COMPUTE_LABELS["bf16"])
         if hasattr(self, "training_train_start_tokens"):
             self.training_train_start_tokens.set(TRAINING_DEFAULTS.train_start_tokens)
             self.training_train_start_tokens_explicit = True
@@ -1564,8 +1536,6 @@ class TrainingPageMixin:
                 if hasattr(self, "training_head_lora_rank") else str(TRAINING_DEFAULTS.head_lora_rank)),
             native_vision_checkpointing=(bool(self.training_native_vision_checkpointing.get())
                 if hasattr(self, "training_native_vision_checkpointing") else TRAINING_DEFAULTS.native_vision_checkpointing),
-            frozen_compute=({v:k for k,v in FROZEN_COMPUTE_LABELS.items()}[self.training_frozen_compute.get()]
-                            if hasattr(self, "training_frozen_compute") else "bf16"),
             train_start_tokens=train_start_tokens,
             supervision_scope=supervision_scope,
             loss_weighting=loss_weighting,
@@ -1655,8 +1625,6 @@ class TrainingPageMixin:
         # Do not show the previous worker's compute mode during startup.
         from uuid import uuid4
         self._compute_launch_id = env["GUIPILOT_COMPUTE_LAUNCH"] = uuid4().hex
-        if hasattr(self, "training_mx_attention"):
-            env["GUIPILOT_MX_ATTENTION"] = "1" if self.training_mx_attention.get() else "0"
         env["PYTHONUNBUFFERED"] = "1"
         # Windows redirected Python streams otherwise use the system ACP (for
         # example GBK), while this reader deliberately decodes UTF-8.
@@ -1727,10 +1695,6 @@ class TrainingPageMixin:
 
         # 活动训练期间禁止再次点击启动。
         self.training_start_button.configure(state="disabled")
-        if hasattr(self, "training_compute_button"):
-            self.training_compute_button.configure(state="disabled")
-        if hasattr(self, "training_mx_attention_button"):
-            self.training_mx_attention_button.configure(state="disabled")
         if hasattr(self, "training_train_start_tokens_button"):
             self.training_train_start_tokens_button.configure(state="disabled")
         if hasattr(self, "training_resume_button"):
@@ -2027,10 +1991,6 @@ class TrainingPageMixin:
 
         # 只要训练进程仍存在就继续轻量轮询；切回训练页后下一轮会立即恢复可视化更新。
     def _reset_training_control_buttons(self):
-        if hasattr(self, "training_compute_button"):
-            self.training_compute_button.configure(state="readonly")
-        if hasattr(self, "training_mx_attention_button"):
-            self.training_mx_attention_button.configure(state="normal")
         if hasattr(self, "training_action_protocol_label"):
             self._refresh_training_action_protocol_status()
         if hasattr(self, "training_train_start_tokens_button"):

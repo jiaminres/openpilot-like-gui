@@ -12,7 +12,7 @@ def main(argv: list[str] | None = None) -> int:
         from guipilot.training import cli
 
         config = cli.config_from_args(cli.build_arg_parser().parse_args(argv))
-        if getattr(config, "frozen_compute", "bf16") != "bf16":
+        if getattr(config, "device", None) == "cuda":
             import torch
             from guipilot.models.backbone import ModelSpec
             from guipilot.training.frozen_compute import validate_backend

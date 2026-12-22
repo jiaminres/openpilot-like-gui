@@ -165,8 +165,7 @@ else:
                          triton_cache=True, extension_cache=True)
 
 
-@pytest.mark.parametrize("mx_attention", (False, True))
-def test_gui_passes_same_training_environment_to_child_without_mutating_parent(tmp_path, monkeypatch, mx_attention):
+def test_gui_passes_same_training_environment_to_child_without_mutating_parent(tmp_path, monkeypatch):
     from guipilot.recorder import training_page
     from guipilot.recorder.training_page import TrainingPageMixin
 
@@ -193,7 +192,6 @@ def test_gui_passes_same_training_environment_to_child_without_mutating_parent(t
     app = Harness()
     app.training_process, app.training_stop_thread = None, None
     app.training_output_dir = Value(str(tmp_path/"output"))
-    app.training_mx_attention = Value(mx_attention)
     app.training_metrics_path = Value(str(tmp_path/"output"/"metrics.jsonl"))
     app.training_status_text, app.status = Value(), Value()
     app.training_start_button = SimpleNamespace(configure=lambda **_kwargs: None)
@@ -206,7 +204,6 @@ def test_gui_passes_same_training_environment_to_child_without_mutating_parent(t
     assert len(app._compute_launch_id) == 32
     assert int(app._compute_launch_id, 16) > 0
     expected["GUIPILOT_COMPUTE_LAUNCH"] = app._compute_launch_id
-    expected["GUIPILOT_MX_ATTENTION"] = str(int(mx_attention))
     expected.update(PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
     assert captured["env"] == expected and dict(os.environ) == original
     assert app.training_process is process

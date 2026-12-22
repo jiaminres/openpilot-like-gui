@@ -5,7 +5,6 @@ import math
 from pathlib import Path
 
 from guipilot.data import SequencePackingConfig
-from guipilot.models.qwen_gui_vla import DEFAULT_QWEN36_LOCAL_PATH
 from guipilot.models.qwen_lora import DEFAULT_QWEN36_QKV_LORA_RANK
 from guipilot.training.schedule import TrainingScheduleConfig
 from guipilot.config_defaults import TRAINING_DEFAULTS
@@ -23,7 +22,7 @@ DEFAULT_PINNED_FROZEN_PARAMETER_GB = TRAINING_DEFAULTS.pinned_frozen_parameter_g
 @dataclass(frozen=True, slots=True)
 class TrainingRuntimeConfig:
   # model_path 指向受支持基座或带完整训练布局声明的本地产物。
-  model_path: Path = DEFAULT_QWEN36_LOCAL_PATH
+  model_path: Path = TRAINING_DEFAULTS.model_path
   # schedule 保存 layer 窗口、梯度桶和 H2D/D2H 驻留粒度等训练调度参数。
   schedule: TrainingScheduleConfig = TrainingScheduleConfig()
   # sequence 保存上下文长度、样本打包和监督 token 序列的构造参数。
@@ -32,7 +31,7 @@ class TrainingRuntimeConfig:
   output_dir: Path = TRAINING_DEFAULTS.output_dir
   # device 是训练目标设备，生产演示默认使用 cuda，测试可显式切到 cpu。
   device: str = "cuda"
-  frozen_compute: str = "bf16"
+  frozen_compute: str = "mxfp8"
   # session_dirs 是生产训练唯一数据源，按传入顺序构造 session cycler。
   session_dirs: tuple[Path, ...] = ()
   action_representation: str = GUI_TOKENS_V1
@@ -94,10 +93,8 @@ class TrainingRuntimeConfig:
     return resolve_supervision_scope(self.supervision_scope,train_start_tokens=self.train_start_tokens)
 
   def validate(self) -> None:
-    if self.frozen_compute not in ("bf16", "mxfp8"):
-      raise ValueError("未知的冻结矩阵计算模式")
-    if self.frozen_compute != "bf16" and self.device != "cuda":
-      raise ValueError("MXFP8 训练需要 CUDA")
+    if self.frozen_compute != "mxfp8":
+      raise ValueError("训练计算模式已固定为 MXFP8")
     self.resolved_supervision_scope
     normalize_training_mode(self.training_mode)
     normalize_action_representation(self.action_representation)

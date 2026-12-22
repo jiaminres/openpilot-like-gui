@@ -149,6 +149,23 @@ def plan_qwen_layer_cache_layout(
     return plan_layer_cache_layout(specs, layer_to_home)
 
 
+def _packed_value_layout(layout: LayerCacheArenaLayout) -> LayerCacheArenaLayout:
+    """The original layout still owns the BF16 cotangents. Linear states are unchanged."""
+    specs = {}
+    for index, layer in layout.layers.items():
+        items = [item.spec for item in layer.tensors]
+        if {s.name for s in items} == {"full_key", "full_value"}:
+            packed = []
+            for spec in items:
+                if spec.dtype != torch.bfloat16 or len(spec.max_shape) != 3 or spec.prefix_axis != 0:
+                    raise ValueError("packed attention requires BF16 gradients [tokens, heads, width]")
+                packed.append(LayerCacheTensorSpec(spec.name, torch.float8_e4m3fn, spec.max_shape, 0))
+                packed.append(LayerCacheTensorSpec(spec.name + "_scale", torch.float32, spec.max_shape[:-1], 0))
+            items = packed
+        specs[index] = items
+    return plan_layer_cache_layout(specs, {i: layer.home_slot for i, layer in layout.layers.items()})
+
+
 class _ImmediateEvent:
     def wait(self) -> None:
         return None
@@ -276,13 +293,14 @@ class LayerCacheLease:
 
 class LayerCacheArena:
     def __init__(self, layout: LayerCacheArenaLayout, *, device: torch.device | str = "cuda",
-                 pin_transfer_buffers: bool = True):
+                 pin_transfer_buffers: bool = True, packed_kv: bool = False):
         self.layout = layout
+        self.value_layout = _packed_value_layout(layout) if packed_kv else layout
         self.device = torch.device(device)
         self.pin_transfer_buffers = bool(pin_transfer_buffers)
         # Exactly two nonempty device allocations. Zero-length typed wrappers
         # below do not allocate another payload or share version counters.
-        self.value_arena = torch.empty(layout.arena_bytes, dtype=torch.uint8, device=self.device)
+        self.value_arena = torch.empty(self.value_layout.arena_bytes, dtype=torch.uint8, device=self.device)
         self.grad_arena = torch.empty(layout.arena_bytes, dtype=torch.uint8, device=self.device)
         self._leases: list[LayerCacheLease | None] = [None]*layout.slot_count
         self._generations = [0]*layout.slot_count
@@ -293,7 +311,7 @@ class LayerCacheArena:
 
     @property
     def allocated_bytes(self) -> int:
-        return 2*self.layout.arena_bytes
+        return self.value_layout.arena_bytes + self.layout.arena_bytes
 
     def _validate(self, lease: LayerCacheLease) -> None:
         if (self._closed or lease._owner is not self or lease.retired
@@ -364,7 +382,7 @@ class LayerCacheArena:
         _integer(parameter_version, "parameter_version")
         _integer(segment_id, "segment_id")
         hash(boundary_id)
-        layer = self.layout.layers[layer_index]
+        layer = self.value_layout.layers[layer_index]
         if set(cpu_values) != {item.spec.name for item in layer.tensors}:
             raise ValueError("CPU cache keys do not match the layer layout")
         prefixes = set()
@@ -392,9 +410,12 @@ class LayerCacheArena:
         values = {}
         gradients = {}
         for item in layer.tensors:
-            offset = self.layout.slot_offsets_bytes[home]+item.offset_bytes
+            offset = self.value_layout.slot_offsets_bytes[home]+item.offset_bytes
             shape = tuple(cpu_values[item.spec.name].shape)
             values[item.spec.name] = self._typed_root(self.value_arena, offset, shape, item.spec.dtype)
+        for item in self.layout.layers[layer_index].tensors:
+            offset = self.layout.slot_offsets_bytes[home]+item.offset_bytes
+            shape = tuple(cpu_values[item.spec.name].shape)
             gradients[item.spec.name] = self._typed_root(self.grad_arena, offset, shape, item.spec.dtype)
         identity = LayerCacheIdentity(layer_index, parameter_version, segment_id, boundary_id, self._generations[home])
         lease = LayerCacheLease(self, identity, home, values, gradients, requires_grad)
@@ -409,7 +430,8 @@ class LayerCacheArena:
                 with torch.cuda.stream(stream), torch.no_grad():
                     for name, value in values.items():
                         value.copy_(cpu_values[name], non_blocking=cpu_values[name].is_pinned())
-                        gradients[name].zero_()
+                    for gradient in gradients.values():
+                        gradient.zero_()
                     event = torch.cuda.Event()
                     event.record(stream)
                 lease.ready_event = _CudaEvent(event)
@@ -417,8 +439,12 @@ class LayerCacheArena:
                 with torch.no_grad():
                     for name, value in values.items():
                         value.copy_(cpu_values[name])
-                        gradients[name].zero_()
-            for name, value in values.items():
+                    for gradient in gradients.values():
+                        gradient.zero_()
+            for name, gradient in gradients.items():
+                value = values[name]
+                if value.dtype != gradient.dtype:  # Packed history receives direct VJP stores only.
+                    continue
                 value.requires_grad_(requires_grad)
                 if requires_grad:
                     value.grad = gradients[name]
@@ -450,10 +476,17 @@ class LayerCacheArena:
         if not lease.requires_grad or lease.release_requested or lease.gradient_transfer is not None:
             raise RuntimeError("cache lease cannot receive direct gradient writes")
         for name in names:
-            if name not in lease._values or lease._values[name].grad is not lease._grad_buffers[name]:
+            if name not in lease._grad_buffers or not self._binding_valid(lease, name):
                 raise RuntimeError("direct cache gradient destination is not the bound leaf buffer")
             if name in lease.gradient_seen:
                 raise RuntimeError("a direct cache gradient destination already received feedback")
+
+    @staticmethod
+    def _binding_valid(lease: LayerCacheLease, name: str) -> bool:
+        value, grad = lease._values[name], lease._grad_buffers[name]
+        if value.dtype == torch.float8_e4m3fn and grad.dtype == torch.bfloat16:
+            return not value.requires_grad and value.grad is None
+        return value.grad is grad
 
     def finish_direct_gradient_write(self, lease: LayerCacheLease, names: tuple[str, ...]) -> None:
         """Publish enqueued stores; normal offload records/waits their producer."""
@@ -480,8 +513,14 @@ class LayerCacheArena:
         if not lease.requires_grad or lease.release_requested or lease.gradient_transfer is not None:
             raise RuntimeError("cache lease cannot accept another backward")
         self.wait_ready(lease)
-        for name, value in lease._values.items():
-            gradient = lease._grad_buffers[name]
+        for name, gradient in lease._grad_buffers.items():
+            value = lease._values[name]
+            if value.dtype != gradient.dtype:
+                if not self._binding_valid(lease, name):
+                    raise RuntimeError("packed KV cannot own autograd gradients")
+                if zero:
+                    gradient.zero_()
+                continue
             if value.grad is not None and value.grad.data_ptr() != gradient.data_ptr():
                 raise RuntimeError("cache gradient binding was replaced; higher-order backward is unsupported")
             value.grad = gradient
@@ -495,17 +534,17 @@ class LayerCacheArena:
         self._validate(lease)
         if not lease.requires_grad or lease.release_requested or lease.gradient_transfer is not None:
             raise RuntimeError("cache gradients may be offloaded only once after backward")
-        expected = {name for name, value in lease._values.items() if value.numel()}
+        expected = {name for name, grad in lease._grad_buffers.items() if grad.numel()}
         if require_all and not expected.issubset(lease.gradient_seen):
             raise RuntimeError(f"cache states received no gradient: {sorted(expected-lease.gradient_seen)}")
-        for name, value in lease._values.items():
-            if value.grad is not lease._grad_buffers[name]:
+        for name in lease._grad_buffers:
+            if not self._binding_valid(lease, name):
                 raise RuntimeError("cache gradient binding is missing or was replaced")
         pinned = self.device.type == "cuda" and self.pin_transfer_buffers
         if target_cpu is None:
             target_cpu = {name: torch.zeros_like(gradient, device="cpu", pin_memory=pinned)
                           for name, gradient in lease._grad_buffers.items()}
-        if set(target_cpu) != set(lease._values):
+        if set(target_cpu) != set(lease._grad_buffers):
             raise ValueError("CPU gradient target keys mismatch")
         for name, value in target_cpu.items():
             source = lease._grad_buffers[name]

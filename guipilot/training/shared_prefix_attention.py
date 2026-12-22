@@ -11,13 +11,12 @@ This implementation is project-owned, not a fork of flash-attn. In particular,
 one KV-tile program reduces all query heads AND all batch rows into each shared
 prefix gradient tile in FP32 registers, then stores it once. There are no
 atomics, batch-replicated prefix tensors, head-expanded KV gradients, or dense
-attention matrices. The original BF16 scratch is O(B*S*Hq*D). Optional
-SM120 MX adds one layer of FP8 token/head rows and FP32 scales for each
-operand including the shared prefix: O(P*Hkv*D), never multiplied by B.
-QK and dP use unit MX scales plus token/head rescaling. Weighted products
-use E8M0 scales per 32 after folding in the corresponding value factor.
-Keep online softmax and its derivatives in FP32. Backward is the usual
-straight-through approximation for quantization; persistent KV stays BF16.
+attention matrices. MXFP8 uses one E4M3 vector and one FP32
+factor per token/head for Q, K, V and dO. The CPU cache stores K/V in that
+same format. The MMA scale operands are constant 1.0; weighted products fold
+the right-hand row scales into the left operand and quantize one local row
+at a time. Softmax statistics and accumulators use FP32, output and cache
+cotangents use BF16. Backward treats quantization as straight-through.
 Batch/sequence/prefix extents and all input stride values are nonspecializing
 runtime arguments. Changing a microbatch's token count does not compile a new
 kernel; only dtype/head geometry, padding presence, tile and layout classes
@@ -48,19 +47,6 @@ except ImportError:  # CPU reference and CPU-only test environments stay usable.
 
 
 if triton is not None:
-    @triton.jit
-    def _mx_rows(x):
-        # Each set of 32 adjacent elements on the reduction axis has one
-        # power-of-two E8M0 scale. Tile sizes are multiples of 32 in MX mode.
-        rows: tl.constexpr = x.shape[0]
-        width: tl.constexpr = x.shape[1]
-        groups = tl.reshape(x.to(tl.float32), (rows, width // 32, 32))
-        peak = tl.max(tl.abs(groups), 2)
-        e = tl.ceil(tl.log2(tl.maximum(peak, 1.e-30) * (1. / 448.)))
-        e = tl.minimum(tl.maximum(e, -126.), 127.)
-        scaled = groups * tl.exp2(-e)[:, :, None]
-        return tl.reshape(scaled.to(tl.float8e4nv), (rows, width)), (e + 127.).to(tl.uint8)
-
     @triton.jit(do_not_specialize=["S", "STRIDES", "ROWS"])
     def _pack_rows(X, OUT, FACTOR, STRIDES, S, ROWS, H: tl.constexpr, D: tl.constexpr,
                    BD: tl.constexpr, BLOCK: tl.constexpr):
@@ -95,10 +81,15 @@ if triton is not None:
     @triton.jit
     def _weighted_value(p, v, factor, MX: tl.constexpr):
         if MX:
-            # Fold V's per-key scale into the masked numerator only.
-            p8, sp = _mx_rows(p * factor[None, :])
-            unit = tl.full((v.shape[1], v.shape[0] // 32), 127, tl.uint8)
-            return tl.dot_scaled(p8, sp, "e4m3", v, unit, "e4m3")
+            # V carries a separate scale for each key. Fold it into the
+            # matching probability column before row-wise quantization.
+            weighted = p * factor[None, :]
+            row_scale = tl.maximum(tl.max(tl.abs(weighted), 1), 1.e-30) * (1. / 448.)
+            p8 = (weighted * (1. / row_scale)[:, None]).to(tl.float8e4nv)
+            pa = tl.full((p.shape[0], p.shape[1] // 32), 127, tl.uint8)
+            vb = tl.full((v.shape[1], v.shape[0] // 32), 127, tl.uint8)
+            value = tl.dot_scaled(p8, pa, "e4m3", v, vb, "e4m3")
+            return value * row_scale[:, None]
         else:
             return tl.dot(p.to(v.dtype), v, input_precision="ieee")
 
@@ -325,7 +316,7 @@ if triton is not None:
         tl.store(DV+offset, dv, (n[:, None] < COUNT) & (d[None, :] < D))
 
 
-def _validate(q, k, v, kp, vp, lengths, scale, *, cuda):
+def _validate(q, k, v, kp, vp, lengths, scale, *, cuda, prefix_scales=None):
     if q.ndim != 4 or k.ndim != 4 or v.shape != k.shape or kp.ndim != 3 or vp.shape != kp.shape:
         raise ValueError("expected Q/new KV [B,S,H,D] and prefix KV [P,Hkv,D]")
     b, s, h, d = q.shape
@@ -333,8 +324,19 @@ def _validate(q, k, v, kp, vp, lengths, scale, *, cuda):
         raise ValueError("batch/heads must be positive and head dimension must be in [1,256]")
     if k.shape[:2] != (b, s) or k.shape[-1] != d or kp.shape[1:] != k.shape[2:] or h % k.shape[2]:
         raise ValueError("incompatible shared-prefix GQA geometry")
-    if any(t.device != q.device or t.dtype != q.dtype for t in (k, v, kp, vp)):
-        raise ValueError("Q, new KV, and prefix KV must share dtype/device")
+    if any(t.device != q.device for t in (k, v, kp, vp)) or k.dtype != q.dtype or v.dtype != q.dtype:
+        raise ValueError("Q and new KV must share dtype; all operands must be on the same device")
+    if prefix_scales is None:
+        if kp.dtype != q.dtype or vp.dtype != q.dtype:
+            raise ValueError("unpacked prefix KV must match Q dtype")
+    else:
+        if len(prefix_scales) != 2:
+            raise ValueError("expected K and V scales")
+        for x, factor in zip((kp, vp), prefix_scales, strict=True):
+            if (x.dtype != torch.float8_e4m3fn or not x.is_contiguous() or x.requires_grad
+                    or factor.dtype != torch.float32 or factor.device != q.device or factor.requires_grad
+                    or not factor.is_contiguous() or factor.shape != x.shape[:-1]):
+                raise ValueError("packed prefix requires detached contiguous E4M3 and FP32 [token,head] scales")
     if any(any(st < 0 for st in t.stride()) for t in (q, k, v, kp, vp)):
         raise ValueError("negative strides are unsupported")
     if cuda and (not q.is_cuda or triton is None or q.dtype not in (torch.float16, torch.bfloat16, torch.float32)):
@@ -373,13 +375,14 @@ def _byte_ranges_overlap(left, right):
     return max(lstart, rstart) < min(lend, rend)
 
 
-def _prefix_buffers(kp, vp, buffers):
+def _prefix_buffers(kp, vp, buffers, dtype=None):
+    dtype = kp.dtype if dtype is None else dtype
     if buffers is None:
-        return torch.empty_like(kp, memory_format=torch.contiguous_format), torch.empty_like(vp, memory_format=torch.contiguous_format)
+        return tuple(torch.empty(x.shape, device=x.device, dtype=dtype) for x in (kp, vp))
     if len(buffers) != 2:
         raise ValueError("prefix_grad_buffers must contain dK and dV")
     for out, value in zip(buffers, (kp, vp)):
-        if out.shape != value.shape or out.device != value.device or out.dtype != value.dtype or not out.is_contiguous() or out.requires_grad:
+        if out.shape != value.shape or out.device != value.device or out.dtype != dtype or not out.is_contiguous() or out.requires_grad:
             raise ValueError("prefix gradient outputs must be non-grad contiguous matching tensors")
         # Buffers must be exclusive, not aliases of values or each other.
         if out.numel() and any(_byte_ranges_overlap(out, other) for other in (kp, vp)):
@@ -423,9 +426,38 @@ def _attention_operand(x, mx):
 
 
 def _check_mx(q, enabled):
-    if enabled and (q.dtype != torch.bfloat16 or q.shape[-1] % 32 or
+    if enabled and (not q.is_cuda or q.dtype != torch.bfloat16 or q.shape[-1] % 32 or
                     torch.cuda.get_device_capability(q.device) != (12, 0)):
         raise ValueError("MX attention requires SM120, BF16 inputs and 32-aligned head width")
+
+
+def _operands(q, k, v, kp, vp, mx, prefix_scales=None):
+    """Each value has one flat FP32 scale array in token/head order."""
+    with torch.cuda.device(q.device):
+        packed = [_attention_operand(x, mx) for x in (q, k, v)]
+        if prefix_scales is None:
+            packed.extend(_attention_operand(x, mx) for x in (kp, vp))
+        else:
+            packed.extend((x, sc.view(-1)) for x, sc in zip((kp, vp), prefix_scales, strict=True))
+    values, factors = zip(*packed, strict=True)
+    return (*values, *factors)
+
+
+def _forward_packed(operands, lengths, scale, dtype, mxfp8):
+    q, k_new, v_new, k_prefix, v_prefix, qf, kf, vf, kpf, vpf = operands
+    b, s, h, d = q.shape
+    out = torch.empty(q.shape, device=q.device, dtype=dtype)
+    lse = torch.empty((b, h, s), device=q.device, dtype=torch.float32)
+    if s:
+        bm, bn, warps = (32, 64, 4) if mxfp8 else _tiles(q, k_prefix.shape[0])
+        unit_d = mxfp8 or _unit_d_layout(q, k_new, v_new, k_prefix, v_prefix)
+        with torch.cuda.device(q.device):
+            _forward[(triton.cdiv(s, bm), h, b)](q, k_new, v_new, k_prefix, v_prefix,
+                qf, kf, vf, kpf, vpf, q if lengths is None else lengths, out, lse,
+                q.stride(), k_new.stride(), v_new.stride(), k_prefix.stride(), v_prefix.stride(),
+                s, k_prefix.shape[0], h, h//k_new.shape[2], d, scale, lengths is not None, unit_d,
+                bm, bn, max(16, triton.next_power_of_2(d)), mxfp8, num_warps=warps, num_stages=1)
+    return out, lse
 
 
 def shared_prefix_attention_forward(q, k_new, v_new, k_prefix, v_prefix, *,
@@ -437,22 +469,9 @@ def shared_prefix_attention_forward(q, k_new, v_new, k_prefix, v_prefix, *,
     """
     lengths, scale = _validate(q, k_new, v_new, k_prefix, v_prefix,
                                valid_suffix_lengths, softmax_scale, cuda=True)
-    b, s, h, d = q.shape
     _check_mx(q, mxfp8)
-    out = torch.empty(q.shape, device=q.device, dtype=q.dtype)
-    lse = torch.empty((b, h, s), device=q.device, dtype=torch.float32)
-    if s:
-        bm, bn, warps = (32, 64, 4) if mxfp8 else _tiles(q, k_prefix.shape[0])
-        unit_d = mxfp8 or _unit_d_layout(q, k_new, v_new, k_prefix, v_prefix)
-        with torch.cuda.device(q.device):
-            (q, qf), (k_new, kf), (v_new, vf), (k_prefix, kpf), (v_prefix, vpf) = (
-                _attention_operand(x, mxfp8) for x in (q, k_new, v_new, k_prefix, v_prefix))
-            _forward[(triton.cdiv(s, bm), h, b)](q, k_new, v_new, k_prefix, v_prefix,
-                qf, kf, vf, kpf, vpf, q if lengths is None else lengths, out, lse,
-                q.stride(), k_new.stride(), v_new.stride(), k_prefix.stride(), v_prefix.stride(),
-                s, k_prefix.shape[0], h, h//k_new.shape[2], d, scale, lengths is not None, unit_d,
-                bm, bn, max(16, triton.next_power_of_2(d)), mxfp8, num_warps=warps, num_stages=1)
-    return out, lse
+    return _forward_packed(_operands(q, k_new, v_new, k_prefix, v_prefix, mxfp8),
+                           lengths, scale, q.dtype, mxfp8)
 
 
 def shared_prefix_attention_backward(q, k_new, v_new, k_prefix, v_prefix, output,
@@ -465,9 +484,8 @@ def shared_prefix_attention_backward(q, k_new, v_new, k_prefix, v_prefix, output
     """
     lengths, scale = _validate(q, k_new, v_new, k_prefix, v_prefix,
                                valid_suffix_lengths, softmax_scale, cuda=True)
-    b, s, h, d = q.shape
+    b, s, h, _ = q.shape
     _check_mx(q, mxfp8)
-    hk, p = k_new.shape[2], k_prefix.shape[0]
     if output.shape != q.shape or not output.is_contiguous() or output.device != q.device or output.dtype != q.dtype:
         raise ValueError("output must be the contiguous forward result")
     if lse.shape != (b, h, s) or lse.dtype != torch.float32 or lse.device != q.device or not lse.is_contiguous():
@@ -479,7 +497,16 @@ def shared_prefix_attention_backward(q, k_new, v_new, k_prefix, v_prefix, output
             buffer.numel() and _byte_ranges_overlap(buffer, value)
             for buffer in prefix_grad_buffers for value in (q, k_new, v_new, output, lse, grad_output)):
         raise ValueError("prefix gradient outputs must be exclusive of forward/backward inputs")
-    dq, dk, dv = (torch.empty(t.shape, device=t.device, dtype=t.dtype) for t in (q, k_new, v_new))
+    return _backward_packed(_operands(q, k_new, v_new, k_prefix, v_prefix, mxfp8),
+                            output, lse, grad_output, lengths, scale, (dkp, dvp), mxfp8)
+
+
+def _backward_packed(operands, output, lse, grad_output, lengths, scale, buffers, mxfp8):
+    q, k_new, v_new, k_prefix, v_prefix, qf, kf, vf, kpf, vpf = operands
+    b, s, h, d = q.shape
+    hk, p = k_new.shape[2], k_prefix.shape[0]
+    dkp, dvp = buffers
+    dq, dk, dv = (torch.empty(t.shape, device=t.device, dtype=output.dtype) for t in (q, k_new, v_new))
     if not s:
         dkp.zero_()
         dvp.zero_()
@@ -492,8 +519,7 @@ def shared_prefix_attention_backward(q, k_new, v_new, k_prefix, v_prefix, output
     with torch.cuda.device(q.device):
         _delta[(triton.cdiv(s, 32), h, b)](output, grad_output, delta,
             grad_output.stride(), s, h, d, _unit_d_layout(grad_output), 32, bd, num_warps=4)
-        (q, qf), (k_new, kf), (v_new, vf), (k_prefix, kpf), (v_prefix, vpf), (grad_output, dof) = (
-            _attention_operand(x, mxfp8) for x in (q, k_new, v_new, k_prefix, v_prefix, grad_output))
+        grad_output, dof = _attention_operand(grad_output, mxfp8)
         _backward_q[(triton.cdiv(s, bm), h, b)](q, k_new, v_new, k_prefix, v_prefix,
             qf, kf, vf, kpf, vpf, dof, lp, grad_output, lse, delta, dq, q.stride(), k_new.stride(), v_new.stride(),
             k_prefix.stride(), v_prefix.stride(), grad_output.stride(), s, p, h, h//hk,
@@ -501,23 +527,31 @@ def shared_prefix_attention_backward(q, k_new, v_new, k_prefix, v_prefix, output
         for prefix, k, v, dkt, dvt, count in ((True, k_prefix, v_prefix, dkp, dvp, p),
                                             (False, k_new, v_new, dk, dv, s)):
             if count:
-                _backward_kv[(triton.cdiv(count, 32), hk, 1 if prefix else b)](
+                # The long shared prefix can amortize wider KV tiles. Keep
+                # private/short tiles small, and dQ independent (no atomics).
+                wide = mxfp8 and prefix and count >= 4096 and d == 256
+                kv_rows, kv_warps = (64, 8) if wide else (32, 4)
+                _backward_kv[(triton.cdiv(count, kv_rows), hk, 1 if prefix else b)](
                     q, k, v, qf, kpf if prefix else kf, vpf if prefix else vf, dof,
                     lp, grad_output, lse, delta, dkt, dvt, q.stride(),
                     k.stride(), v.stride(), grad_output.stride(), b, s, count, h, hk,
-                    h//hk, d, scale, lengths is not None, prefix, unit_d, 32, 32, bd, mxfp8,
-                    num_warps=4, num_stages=1)
+                    h//hk, d, scale, lengths is not None, prefix, unit_d, 32, kv_rows, bd, mxfp8,
+                    num_warps=kv_warps, num_stages=1)
     return dq, dk, dv, dkp, dvp
 
 
 class _SharedPrefixAttention(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, q, k, v, kp, vp, lengths, scale, buffers, direct, ready, mx):
-        out, lse = shared_prefix_attention_forward(q, k, v, kp, vp,
-            valid_suffix_lengths=lengths, softmax_scale=scale, mxfp8=mx)
-        ctx.mx = mx
-        ctx.save_for_backward(q, k, v, kp, vp, out, lse, lengths)
-        ctx.lengths, ctx.scale, ctx.buffers, ctx.direct = lengths, scale, buffers, direct
+    def forward(ctx, q, k, v, kp, vp, lengths, scale, buffers, direct, ready, mx,
+                prefix_scales, capture_kv):
+        packed = _operands(q, k, v, kp, vp, mx, prefix_scales)
+        out, lse = _forward_packed(packed, lengths, scale, q.dtype, mx)
+        if capture_kv is not None:
+            # Only the designated history slice is published by the caller.
+            _, k8, v8, _, _, _, ks, vs, _, _ = packed
+            capture_kv(k8, v8, ks.view(k.shape[:-1]), vs.view(v.shape[:-1]))
+        ctx.save_for_backward(*packed, out, lse, lengths)
+        ctx.mx, ctx.scale, ctx.buffers, ctx.direct = mx, scale, buffers, direct
         ctx.ready = ready
         ctx.set_materialize_grads(False)
         return out
@@ -526,28 +560,33 @@ class _SharedPrefixAttention(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, do):
         if do is None:
-            return (None,)*11
-        q, k, v, kp, vp, out, lse, lengths = ctx.saved_tensors
-        dq, dk, dv, dkp, dvp = shared_prefix_attention_backward(
-            q, k, v, kp, vp, out, lse, do, valid_suffix_lengths=lengths,
-            softmax_scale=ctx.scale, prefix_grad_buffers=ctx.buffers, mxfp8=ctx.mx)
+            return (None,) * 13
+        *packed, out, lse, lengths = ctx.saved_tensors
+        buffers = _prefix_buffers(packed[3], packed[4], ctx.buffers, out.dtype)
+        if ctx.buffers is not None and any(
+                _byte_ranges_overlap(buf, value) for buf in buffers
+                for value in (*packed, out, lse, do) if value is not None):
+            raise ValueError("prefix gradient outputs must be exclusive of forward/backward inputs")
+        dq, dk, dv, dkp, dvp = _backward_packed(
+            packed, out, lse, do, lengths, ctx.scale, buffers, ctx.mx)
         if ctx.ready is not None:
-            # Stores are enqueued on the current stream. The lease owner must
-            # fence that producer before offload/reuse, not synchronize here.
             ctx.ready()
-        return dq, dk, dv, None if ctx.direct else dkp, None if ctx.direct else dvp, None, None, None, None, None, None
+        return (dq, dk, dv, None if ctx.direct else dkp, None if ctx.direct else dvp) + (None,) * 8
 
 
 def shared_prefix_attention(q, k_new, v_new, k_prefix, v_prefix, *,
                             valid_suffix_lengths=None, softmax_scale=None,
                             prefix_grad_buffers=None, prefix_grad_mode="return",
-                            prefix_grad_ready=None, mxfp8=False):
+                            prefix_grad_ready=None, mxfp8=False, prefix_scales=None, capture_kv=None):
     """Differentiable CUDA causal shared-prefix GQA (first-order only).
 
     See the module ownership contract before choosing direct gradient mode.
     Supplying buffers in return mode is allowed only for unbound scratch:
     do not supply buffers already bound to prefix leaf .grad, because autograd
     would accumulate a gradient into itself. Direct mode avoids that path.
+    Packed prefix values are detached E4M3 rows plus two [P, Hkv] FP32 scales.
+    Their BF16 gradients must use direct mode. The optional capture_kv callback
+    consumes the new rows once, before publishing the selected history slice.
     """
     if prefix_grad_mode not in ("return", "direct"):
         raise ValueError("prefix_grad_mode must be 'return' or 'direct'")
@@ -557,10 +596,15 @@ def shared_prefix_attention(q, k_new, v_new, k_prefix, v_prefix, *,
         raise ValueError("direct mode training needs a differentiable Q/new KV input")
     if prefix_grad_ready is not None and (prefix_grad_mode != "direct" or not callable(prefix_grad_ready)):
         raise ValueError("prefix_grad_ready requires direct mode and a callable")
+    _check_mx(q, mxfp8)
+    if prefix_scales is not None and (not mxfp8 or (torch.is_grad_enabled() and prefix_grad_mode != "direct")):
+        raise ValueError("packed history requires MXFP8 and direct gradients for training")
+    if capture_kv is not None and (not mxfp8 or not callable(capture_kv)):
+        raise ValueError("capture_kv requires MXFP8 and a callable")
     lengths, scale = _validate(q, k_new, v_new, k_prefix, v_prefix,
-                               valid_suffix_lengths, softmax_scale, cuda=True)
+                               valid_suffix_lengths, softmax_scale, cuda=True, prefix_scales=prefix_scales)
     if prefix_grad_buffers is not None:
-        _prefix_buffers(k_prefix, v_prefix, prefix_grad_buffers)
+        _prefix_buffers(k_prefix, v_prefix, prefix_grad_buffers, q.dtype)
         if any(buffer.numel() and _byte_ranges_overlap(buffer, value)
                for buffer in prefix_grad_buffers for value in (q, k_new, v_new)):
             raise ValueError("prefix gradient outputs may not alias Q/new KV values")
@@ -569,7 +613,8 @@ def shared_prefix_attention(q, k_new, v_new, k_prefix, v_prefix, *,
                 if value.is_leaf and value.grad is not None and _byte_ranges_overlap(value.grad, buffer):
                     raise ValueError("return-mode buffers must not alias a prefix leaf .grad")
     return _SharedPrefixAttention.apply(q, k_new, v_new, k_prefix, v_prefix,
-        lengths, scale, prefix_grad_buffers, prefix_grad_mode == "direct", prefix_grad_ready, mxfp8)
+        lengths, scale, prefix_grad_buffers, prefix_grad_mode == "direct", prefix_grad_ready, mxfp8,
+        prefix_scales, capture_kv)
 
 
 def reference_shared_prefix_attention(q, k_new, v_new, k_prefix, v_prefix, *,

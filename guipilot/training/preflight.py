@@ -16,7 +16,8 @@ from guipilot.models.gui_tokens import (
   GUI_TOKEN_COUNT,
   extend_tokenizer_for_gui,
 )
-from guipilot.models.qwen_gui_vla import DEFAULT_QWEN36_LOCAL_PATH, GuiVLAModel, GuiVLAModelConfig
+from guipilot.config_defaults import TRAINING_DEFAULTS
+from guipilot.models.qwen_gui_vla import GuiVLAModel, GuiVLAModelConfig
 from guipilot.models.backbone import ModelSpec
 from guipilot.quant import summarize_qat_parameters
 from guipilot.training import TrainingScheduleConfig, build_safetensors_manifest, load_cpu_master_store_from_safetensors
@@ -24,7 +25,7 @@ from guipilot.training import TrainingScheduleConfig, build_safetensors_manifest
 
 def build_arg_parser() -> argparse.ArgumentParser:
   parser = argparse.ArgumentParser(description="Run GUI VLA local environment preflight checks")
-  parser.add_argument("--model-path", type=Path, default=DEFAULT_QWEN36_LOCAL_PATH)
+  parser.add_argument("--model-path", type=Path, default=TRAINING_DEFAULTS.model_path)
   parser.add_argument("--allow-system-python", action="store_true")
   parser.add_argument("--min-free-vram-gb", type=float, default=0.0)
   parser.add_argument("--require-fast-linear-attention", action="store_true")

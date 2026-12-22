@@ -18,6 +18,18 @@ from guipilot.training.sample_progress import SampleProgress
 from guipilot.training.context_resume import HISTORY_PREFIX
 
 
+def _dense_config(model, *, width=32):
+    path = model / "config.json"
+    payload = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    payload.update(model_type="qwen3_5", text_config={
+        "hidden_size": 64, "num_hidden_layers": 2, "vocab_size": 16,
+        "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": width,
+        "intermediate_size": 128, "layer_types": ["full_attention", "full_attention"],
+        "max_position_embeddings": 65536,
+    }, vision_config={"out_hidden_size": 64})
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
 def _fixture(tmp_path):
     output = tmp_path / "new-output"
     source_dir = tmp_path / "source-run" / "step-000000004"
@@ -32,6 +44,7 @@ def _fixture(tmp_path):
         ordered_data_fingerprint="b" * 64, input_plan_fingerprint="c" * 64, plan_resume_receipts=[],
         sample_contract=current_sample_contract(ACTION_ONLY), training_mode=ACTION_ONLY)
     source = _artifact(source_dir.parent, 4, state, completed=1)
+    _dense_config(source_dir)
     config = cli.config_from_args(cli.build_arg_parser().parse_args(args))
     return SimpleNamespace(source=source, config=config)
 
@@ -63,6 +76,7 @@ def test_importing_preflight_module_does_not_import_tensor_cli_or_model_code():
 def test_normal_launch_checks_use_the_same_cli_parser_without_output_mutation(tmp_path, monkeypatch, capsys):
     model, output = tmp_path / "base-model", tmp_path / "new-output"
     model.mkdir()
+    _dense_config(model)
     _forbid_training_and_writes(monkeypatch)
     assert launch_preflight.main([
         "--model-path", str(model), "--output-dir", str(output),
@@ -73,6 +87,16 @@ def test_normal_launch_checks_use_the_same_cli_parser_without_output_mutation(tm
                            training_mode=ACTION_ONLY, training_operation="start", inherit_optimizer=True,
                            supervision_scope="include_start_tokens")
     assert not output.exists()
+
+
+def test_mx_rejects_incompatible_text_head_before_start(tmp_path, monkeypatch, capsys):
+    model = tmp_path / "bad-head"
+    model.mkdir()
+    _dense_config(model, width=72)
+    _forbid_training_and_writes(monkeypatch)
+    assert launch_preflight.main(["--model-path", str(model), "--output-dir", str(tmp_path / "out"),
+                                  "--session-dir", str(tmp_path / "recording")]) == 2
+    assert "头宽" in capsys.readouterr().err
 
 
 def test_invalid_argument_keeps_argparse_exit_two_without_starting_training(monkeypatch, capsys):
@@ -131,17 +155,10 @@ def test_actual_preflight_subprocess_emits_json_and_does_not_create_output(tmp_p
     if new_phase:
         env = _fixture(tmp_path)
         model, output = env.source.artifact_dir, env.config.output_dir
-        config_path = model / "config.json"
-        payload = json.loads(config_path.read_text())
-        payload.update(model_type="qwen3_5", text_config={
-            "hidden_size": 8, "num_hidden_layers": 2, "vocab_size": 16,
-            "num_attention_heads": 2, "num_key_value_heads": 1, "intermediate_size": 16,
-            "layer_types": ["full_attention", "full_attention"],
-        }, vision_config={"out_hidden_size": 8})
-        config_path.write_text(json.dumps(payload), encoding="utf-8")
         extra = ["--training-operation", "start"]
     else:
         model.mkdir()
+        _dense_config(model)
     result = subprocess.run([
         sys.executable, "-m", "guipilot.training.launch_preflight", "--model-path", str(model),
         "--output-dir", str(output), "--session-dir", str(tmp_path / "recording"), "--device", "cuda",

@@ -76,15 +76,10 @@ try:
         else:
             getattr(app,name).set(value)
     app._build_training_tab()
-    assert app.training_frozen_compute.get() == "BF16"
-    assert tuple(app.training_compute_button["values"]) == ("BF16", "MXFP8")
+    assert "MXFP8" in app.training_compute_label["text"]
+    assert not hasattr(app, "training_compute_button")
+    assert not hasattr(app, "training_mx_attention_button")
     assert not hasattr(app, "training_pearl_note")
-    assert not app.training_mx_attention.get() and not app.training_mx_attention_button.winfo_manager()
-    app.training_frozen_compute.set(app.training_compute_button["values"][-1])
-    assert app.training_mx_attention_button.winfo_manager() == "pack"
-    app.training_mx_attention.set(True)
-    app.training_frozen_compute.set("BF16")
-    assert not app.training_mx_attention.get() and not app.training_mx_attention_button.winfo_manager()
     assert tuple(app.training_train_start_tokens_button['values']) == ('全样本', '仅训练坐标')
     assert not hasattr(app, 'training_mode_menu') and not hasattr(app, 'training_loss_weighting_menu')
     scope_control=app.training_train_start_tokens_button

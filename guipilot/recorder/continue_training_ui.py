@@ -12,7 +12,7 @@ def capture_training_form(owner) -> tuple[tuple[str, Any], ...]:
     fields = set(TRAINING_DEFAULTS.__dataclass_fields__) | {
         "model_path", "output_dir", "session_dirs", "metrics_path", "max_context_tokens",
         "full_save_interval_windows", "supervision_scope_label", "training_mode_label",
-        "loss_weighting_label", "prediction_window_ms", "frozen_compute", "mx_attention",
+        "loss_weighting_label", "prediction_window_ms",
     }
     values = []
     for field in sorted(fields):

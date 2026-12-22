@@ -11,6 +11,19 @@ from guipilot.recorder.training_ui import build_production_training_command
 from guipilot.training.cli import build_arg_parser, config_from_args
 
 
+def test_mxfp8_training_starts_from_dense_model_without_changing_inference_defaults():
+    from guipilot.models.qwen_gui_vla import DEFAULT_QWEN36_LOCAL_PATH
+    from guipilot.training.config import TrainingRuntimeConfig
+    from guipilot.training.preflight import build_arg_parser as preflight
+    expected = TRAINING_DEFAULTS.model_path
+    assert expected.name == "QDA-Qwen3.8-27B-W4A8"
+    assert DEFAULT_QWEN36_LOCAL_PATH.name == "Qwen3.6-35B-A3B"
+    assert TrainingRuntimeConfig().model_path == expected
+    assert build_arg_parser().parse_args([]).model_path == expected
+    assert preflight().parse_args([]).model_path == expected
+    assert training_form_defaults()["model_path"] == expected
+
+
 def test_untouched_desktop_and_cli_resolve_all_shared_training_fields_identically(tmp_path):
     base = tmp_path / "raw-model"
     cli = config_from_args(build_arg_parser().parse_args([

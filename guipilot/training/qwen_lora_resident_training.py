@@ -40,8 +40,8 @@ from guipilot.models.qwen3_5_moe_runtime import (
     qwen_rotary_position_embeddings,
     qwen_update_linear_attention_mask,
 )
+from guipilot.config_defaults import TRAINING_DEFAULTS
 from guipilot.models.qwen_gui_vla import (
-    DEFAULT_QWEN36_LOCAL_PATH,
     GuiVLAModel,
     prepare_gui_vla_inputs_embeds,
     split_qwen_text_and_rope_position_ids,
@@ -1089,7 +1089,7 @@ def build_qwen_lora_resident_training_runtime(
         lora_rank: int,
         lora_recipe: LoRARecipe | None = None,
         native_vision_checkpointing: bool = True,
-        frozen_compute: str = "bf16",
+        frozen_compute: str = "mxfp8",
         pinned_frozen_parameter_bytes: int = DEFAULT_PINNED_FROZEN_PARAMETER_BYTES,
         training_mode: str | None = None,
         action_representation: str | None = None,
@@ -1150,7 +1150,11 @@ def build_qwen_lora_resident_training_runtime(
 
     # ------------------------------- 核验训练设备与算子 -------------------------------
     from guipilot.training.frozen_compute import validate_backend
-    validate_backend(frozen_compute, resolved_device, model_spec)
+    # CPU is only used for the small reference harness; no CUDA fallback.
+    if resolved_device.type == "cuda":
+        validate_backend(frozen_compute, resolved_device, model_spec)
+        if dtype != torch.bfloat16:
+            raise ValueError("MXFP8 training requires BF16 activation storage")
 
     # CUDA 路径检查训练算子并重置显存统计；这是整个 schedule 生命周期的一次性操作。
     if resolved_device.type == "cuda":
@@ -1445,21 +1449,18 @@ def build_qwen_lora_resident_training_runtime(
         streaming_cache = StreamingCacheRuntime.for_runtime(
             training_model, backbone_resident_manager, resolved_schedule, residency_layout,
             max_tokens=max_context_tokens, device=resolved_device, dtype=dtype,
+            packed_kv=resolved_device.type == "cuda",
         )
         register_cleanup("streaming_cache", streaming_cache.close, drains_gradient_arena=True)
-        if frozen_compute != "bf16":
+        if resolved_device.type == "cuda":
             from guipilot.training.frozen_compute import FrozenCompute
             streaming_cache.frozen_compute = FrozenCompute(frozen_compute)
             streaming_cache.frozen_compute.attach(
                 training_model, backbone_store=backbone_store,
                 vision_store=getattr(resident_parameter_load, "frozen_store", None),
             )
-            LOG.info("训练计算模式 | %s | 文本全注意力 %s | LoRA 保持 BF16 | 冻结缩放缓存上限 %.0f MiB",
-                     frozen_compute,
-                     "MXFP8" if streaming_cache.frozen_compute.mx_attention and
-                     streaming_cache.shared_prefix_attention_enabled else "原始精度",
+            LOG.info("MXFP8 投影和文本全注意力 | 历史 KV FP8 | 视觉注意力与 LoRA BF16 | 缩放缓存上限 %.0f MiB",
                      streaming_cache.frozen_compute.cache.limit / 1024**2)
-        if resolved_device.type == "cuda":
             from guipilot.training.activation_depot import ActivationDepot
             from guipilot.training.vision_residency import VisionResidency
             registered = getattr(frozen_host_registration_owner, "page_covered_bytes", 0)
@@ -1480,7 +1481,7 @@ def build_qwen_lora_resident_training_runtime(
         LOG.info(
             "统一缓存 | CPU底稿 | GPU常驻层数：%d | 数值大池：%.3f MiB | 梯度大池：%.3f MiB | 检查点输入：%s",
             resolved_schedule.max_resident_layers,
-            streaming_cache.arena.layout.arena_bytes / 1024 ** 2,
+            getattr(streaming_cache.arena, "value_layout", streaming_cache.arena.layout).arena_bytes / 1024 ** 2,
             streaming_cache.arena.layout.arena_bytes / 1024 ** 2,
             streaming_cache.checkpoint_activation_storage,
         )
@@ -2593,7 +2594,7 @@ def run_qwen_lora_resident_training_loop(
 
 def train_qwen_lora_resident_schedule(
         *,
-        model_path: str | Path = DEFAULT_QWEN36_LOCAL_PATH,
+        model_path: str | Path = TRAINING_DEFAULTS.model_path,
         schedule: TrainingScheduleConfig,
         total_steps: int,
         text_pair_cycler: SessionTrainingBatchCycler,
@@ -2621,7 +2622,7 @@ def train_qwen_lora_resident_schedule(
         lora_rank: int = DEFAULT_QWEN36_QKV_LORA_RANK,
         lora_recipe: LoRARecipe | None = None,
         native_vision_checkpointing: bool = True,
-        frozen_compute: str = "bf16",
+        frozen_compute: str = "mxfp8",
         profile_enabled: bool = False,
         profile_steps: int | None = 3,
         training_mode: str | None = None,

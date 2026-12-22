@@ -165,11 +165,11 @@ def runtime_builder(monkeypatch):
     from guipilot.training.qwen_streaming_cache import StreamingCacheRuntime
     monkeypatch.setattr(StreamingCacheRuntime, "for_runtime", lambda *_a, **_k: cache)
 
-    def build():
+    def build(*, dtype=torch.float32):
         return core.build_qwen_lora_resident_training_runtime(
             model_path="fake-model", requested_schedule=TrainingScheduleConfig(
                 num_layers=2, max_resident_layers=1, layer_types=("full_attention", "linear_attention")),
-            device="cpu", dtype=torch.float32, learning_rate=1e-4,
+            device="cpu", dtype=dtype, learning_rate=1e-4,
             qat_routed_experts=False, max_context_tokens=32, lora_rank=4)
 
     return SimpleNamespace(build=build, model=model, arena=arena, events=events, failures=failures,
@@ -250,6 +250,8 @@ def test_build_failure_drains_before_arena_or_quarantines_without_masking(runtim
 
 def test_cuda_build_failure_quarantines_if_public_drain_fails(runtime_builder, monkeypatch):
     env = runtime_builder
+    # This CPU-only cleanup fixture emulates a CUDA device, not a real model or SM.
+    monkeypatch.setattr("guipilot.training.frozen_compute.validate_backend", lambda *_: None)
     monkeypatch.setattr(core, "resolve_device", lambda *_: torch.device("cuda:0"))
     monkeypatch.setattr(core, "require_training_operator_stack", lambda **_: None)
     monkeypatch.setattr(core, "resolve_pinned_host_parameter_budget", lambda *_a, **_k: 0)
@@ -264,7 +266,7 @@ def test_cuda_build_failure_quarantines_if_public_drain_fails(runtime_builder, m
     monkeypatch.setattr(torch.cuda, "synchronize", sync)
     monkeypatch.setattr(core, "qwen_layer_types", lambda *_: (_ for _ in ()).throw(RuntimeError("original init failure")))
     with pytest.raises(RuntimeError, match="original init failure"):
-        env.build()
+        env.build(dtype=torch.bfloat16)
     assert env.events[-6:] == ["manager", "pool", "sync", "optimizer", "arena.quarantine", "resident"]
 
 

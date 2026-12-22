@@ -1,4 +1,4 @@
-"""Training-only projection kernels. E4M3 values, E8M0 scales, FP32 accumulation."""
+"""Training projections: E4M3 operands, unit MMA scales, FP32 row factors and accumulation."""
 from __future__ import annotations
 
 import torch
@@ -29,119 +29,98 @@ def unpack(packed, scale, transpose=False):
 
 
 @triton.jit
-def _mx_exponent(groups):
-    maximum = tl.max(tl.abs(groups), 1)
-    exp = tl.ceil(tl.log2(tl.maximum(maximum, 1.e-30) / 448.))
-    return tl.maximum(-126., tl.minimum(exp, 127.))
+def _row_quant(X, Q, S, K: tl.constexpr, STRIDE_R, STRIDE_K, WIDTH: tl.constexpr):
+    i = tl.program_id(0)
+    j = tl.arange(0, WIDTH)
+    x = tl.load(X + i*STRIDE_R + j*STRIDE_K, j < K, 0.).to(tl.float32)
+    scale = tl.maximum(tl.max(tl.abs(x), 0), 1.e-30) * (1. / 448.)
+    tl.store(S+i, scale)
+    tl.store(Q+i*K+j, (x * (1. / scale)).to(tl.float8e4nv), j < K)
 
 
 @triton.jit
-def _mx_quant(X, Q, S, COUNT, BLOCK: tl.constexpr, REUSE: tl.constexpr):
-    block = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    offsets = block[:, None] * 32 + tl.arange(0, 32)[None, :]
-    x = tl.load(X + offsets, block[:, None] < COUNT, 0.).to(tl.float32)
-    if REUSE:
-        exponent = tl.load(S + block, block < COUNT, 127).to(tl.float32) - 127.
-    else:
-        exponent = _mx_exponent(x)
-        tl.store(S + block, (exponent + 127.).to(tl.uint8), block < COUNT)
-    scaled = x * tl.exp2(-exponent)[:, None]
-    tl.store(Q + offsets, scaled.to(tl.float8e4nv), block[:, None] < COUNT)
+def _reuse_rows(X, Q, S, COUNT, K: tl.constexpr, STRIDE_R, STRIDE_K,
+                BLOCK: tl.constexpr, CONTIGUOUS: tl.constexpr):
+    j = tl.program_id(0)*BLOCK + tl.arange(0, BLOCK)
+    i = j // K
+    offset = j if CONTIGUOUS else i*STRIDE_R + (j % K)*STRIDE_K
+    x = tl.load(X + offset, j < COUNT, 0.).to(tl.float32)
+    scale = tl.load(S + i, j < COUNT, 1.)
+    tl.store(Q + j, (x * (1. / scale)).to(tl.float8e4nv), j < COUNT)
 
 
-def _mx_scales(x, shape, cached):
-    if cached is None:
-        return torch.empty(shape, dtype=torch.uint8, device=x.device)
-    if (cached.dtype != torch.uint8 or cached.device != x.device
-            or not cached.is_contiguous() or cached.shape != shape):
-        raise ValueError("MXFP8 scale cache does not match the projection")
-    return cached
-
-
-@triton.jit
-def _mx_strided(X, Q, S, M, K: tl.constexpr, OUT_M, OUT_K: tl.constexpr,
-                ROW_STRIDE: tl.constexpr, COL_STRIDE: tl.constexpr,
-                REUSE: tl.constexpr, BM: tl.constexpr, BK: tl.constexpr):
-    # Fuse padding and, for dX, transposition into the E4M3 store. This
-    # avoids a temporary BF16 copy of a visual MLP matrix or its input.
-    i = tl.program_id(0) * BM + tl.arange(0, BM)
-    j = tl.program_id(1) * BK + tl.arange(0, BK)
-    x = tl.load(X + i[:, None] * ROW_STRIDE + j[None, :] * COL_STRIDE,
-                (i[:, None] < M) & (j[None, :] < K), 0.).to(tl.float32)
-    groups = tl.reshape(x, (BM * (BK // 32), 32))
-    col = tl.program_id(1) * (BK // 32) + tl.arange(0, BK // 32)
-    offsets = i[:, None] * (OUT_K // 32) + col[None, :]
-    if REUSE:
-        raw = tl.load(S + offsets, i[:, None] < OUT_M, 127)
-        exponent = tl.reshape(raw.to(tl.float32), (BM * (BK // 32),)) - 127.
-    else:
-        exponent = _mx_exponent(groups)
-        raw = tl.reshape((exponent + 127.).to(tl.uint8), (BM, BK // 32))
-        tl.store(S + offsets, raw, i[:, None] < OUT_M)
-    q = tl.reshape((groups * tl.exp2(-exponent)[:, None]).to(tl.float8e4nv), (BM, BK))
-    tl.store(Q + i[:, None] * OUT_K + j[None, :], q, i[:, None] < OUT_M)
+def _check_scales(x, rows, cached):
+    if (cached.dtype != torch.float32 or cached.device != x.device
+            or not cached.is_contiguous() or cached.shape != (rows,)):
+        raise ValueError("MXFP8 requires one FP32 row factor per output channel")
 
 
 def mx_quant(x, *, cached=None, padded_shape=None):
-    if x.ndim != 2 or not x.is_cuda or not x.numel():
-        raise ValueError("Expected nonempty CUDA matrix")
+    """BF16 -> E4M3 and a single FP32 factor per complete reduction row."""
+    if x.ndim != 2 or x.dtype != torch.bfloat16 or not x.is_cuda or not x.numel():
+        raise ValueError("Expected nonempty BF16 CUDA matrix")
     rows, k = x.shape if padded_shape is None else padded_shape
     if k % 32 or k < x.shape[1] or rows < x.shape[0]:
         raise ValueError("Expected CUDA matrix with complete MX groups of 32")
+    if (rows, k) != x.shape:
+        x = torch.nn.functional.pad(x, (0, k - x.shape[1], 0, rows - x.shape[0]))
     q = torch.empty((rows, k), dtype=torch.float8_e4m3fn, device=x.device)
-    scales = _mx_scales(x, (rows, k // 32), cached)
-    if x.is_contiguous() and (rows, k) == x.shape:
-        _mx_quant[(triton.cdiv(scales.numel(), 32),)](x, q, scales, scales.numel(), 32, cached is not None)
+    if cached is None:
+        scales = torch.empty(rows, dtype=torch.float32, device=x.device)
+        _row_quant[(rows,)](x, q, scales, k, *x.stride(), triton.next_power_of_2(k),
+                            num_warps=4 if k <= 4096 else 8)
     else:
-        bm, bk = (64, 32) if x.stride(0) == 1 or k % 128 else (16, 128)
-        _mx_strided[(triton.cdiv(rows, bm), k // bk)](
-            x, q, scales, *x.shape, rows, k, *x.stride(), cached is not None, bm, bk, num_warps=4)
+        _check_scales(x, rows, cached)
+        scales = cached
+        _reuse_rows[(triton.cdiv(x.numel(), 1024),)](
+            x, q, scales, x.numel(), k, *x.stride(), 1024, x.is_contiguous())
     return q, scales
 
 
 @triton.jit
 def _mx_unpack(W, S, Q, QS, N: tl.constexpr, K: tl.constexpr, TRANS: tl.constexpr,
-               REUSE: tl.constexpr):
-    # A 32x128 tile fits exactly one W4 scale group per input row and
-    # contains entire MX groups in either direction, including dX.
+               MEASURE: tl.constexpr):
     row = tl.program_id(0) * 32 + tl.arange(0, 32)
     col = tl.program_id(1) * 128 + tl.arange(0, 128)
     word = tl.load(W + row[:, None] * (K // 8) + col[None, :] // 8)
     scale = tl.load(S + row * (K // 128) + tl.program_id(1))
     value = ((word >> (4 * (col[None, :] % 8))) & 15) - 8
-    # Preserve the BF16 rounding of the reference, without materializing it.
+    # The source is W4 with group-128 BF16 factors. Preserve the rounding
+    # of that reconstruction without ever storing a full BF16 matrix.
     tile = (value.to(tl.float32) * scale[:, None].to(tl.float32)).to(tl.bfloat16).to(tl.float32)
-    if TRANS:
-        groups = tl.trans(tile)
-        offsets = col * (N // 32) + tl.program_id(0)
+    if MEASURE:
+        # One cold pass per orientation. Nonnegative maxima are order independent.
+        if TRANS:
+            peak = tl.max(tl.abs(tile), 0)
+            tl.atomic_max(QS + col, tl.maximum(peak, 1.e-30) * (1. / 448.), sem="relaxed")
+        else:
+            peak = tl.max(tl.abs(tile), 1)
+            tl.atomic_max(QS + row, tl.maximum(peak, 1.e-30) * (1. / 448.), sem="relaxed")
+    elif TRANS:
+        inv = 1. / tl.load(QS + col)
+        tl.store(Q + col[:, None] * N + row[None, :], (tl.trans(tile) * inv[:, None]).to(tl.float8e4nv))
     else:
-        groups = tl.reshape(tile, (128, 32))
-        offsets = tl.reshape(row[:, None] * (K // 32) + tl.program_id(1) * 4
-                             + tl.arange(0, 4)[None, :], (128,))
-    if REUSE:
-        exponent = tl.load(QS + offsets).to(tl.float32) - 127.
-    else:
-        exponent = _mx_exponent(groups)
-        tl.store(QS + offsets, (exponent + 127.).to(tl.uint8))
-    scaled = (groups * tl.exp2(-exponent)[:, None]).to(tl.float8e4nv)
-    if TRANS:
-        tl.store(Q + col[:, None] * N + row[None, :], scaled)
-    else:
-        tl.store(Q + row[:, None] * K + col[None, :], tl.reshape(scaled, (32, 128)))
+        inv = 1. / tl.load(QS + row)
+        tl.store(Q + row[:, None] * K + col[None, :], (tile * inv[:, None]).to(tl.float8e4nv))
 
 
 def mx_packed(packed, scale, transpose=False, *, cached=None):
     n, words = packed.shape
     k = words * 8
     if (not packed.is_cuda or packed.dtype != torch.int32 or scale.dtype != torch.bfloat16
-            or n % 32 or k % 128 or scale.shape != (n, k // 128) or scale.device != packed.device):
+            or not n or not k or n % 32 or k % 128 or scale.shape != (n, k // 128) or scale.device != packed.device):
         raise ValueError("Expected SM120 W4 group-128 packed weights and BF16 scales")
     rows, cols = (k, n) if transpose else (n, k)
     q = torch.empty((rows, cols), device=packed.device, dtype=torch.float8_e4m3fn)
-    s = _mx_scales(packed, (rows, cols // 32), cached)
-    _mx_unpack[(n // 32, k // 128)](
-        packed.contiguous(), scale.contiguous(), q, s, n, k, transpose, cached is not None)
-    return q, s
+    packed, scale = packed.contiguous(), scale.contiguous()
+    grid = (n // 32, k // 128)
+    if cached is None:
+        cached = torch.zeros(rows, dtype=torch.float32, device=packed.device)
+        _mx_unpack[grid](packed, scale, q, cached, n, k, transpose, True)
+    else:
+        _check_scales(packed, rows, cached)
+    _mx_unpack[grid](packed, scale, q, cached, n, k, transpose, False)
+    return q, cached
 
 
 @triton.jit
@@ -161,14 +140,17 @@ def _mx_mm(A, AS, B, BS, C, M, N: tl.constexpr, K: tl.constexpr,
         i = tl.program_id(0) * BM + tl.arange(0, BM)
         j = tl.program_id(1) * BN + tl.arange(0, BN)
     acc = tl.full((BM, BN), 0., tl.float32)
+    sa = tl.full((BM, BK // 32), 127, tl.uint8)
+    sb = tl.full((BN, BK // 32), 127, tl.uint8)
     for step in range(K // BK):
         col = step * BK + tl.arange(0, BK)
-        group = step * (BK // 32) + tl.arange(0, BK // 32)
         a = tl.load(A + i[:, None] * K + col[None, :], i[:, None] < M, 0.)
         b = tl.load(B + j[:, None] * K + col[None, :], j[:, None] < N, 0.)
-        sa = tl.load(AS + i[:, None] * (K // 32) + group[None, :], i[:, None] < M, 127)
-        sb = tl.load(BS + j[:, None] * (K // 32) + group[None, :], j[:, None] < N, 127)
         acc = tl.dot_scaled(a, sa, "e4m3", tl.trans(b), sb, "e4m3", acc=acc)
+    ra = tl.load(AS + i, i < M, 0.)
+    rb = tl.load(BS + j, j < N, 0.)
+    acc *= ra[:, None]
+    acc *= rb[None, :]
     tl.store(C + i[:, None] * N + j[None, :], acc, (i[:, None] < M) & (j[None, :] < N))
 
 
@@ -185,7 +167,7 @@ def mx_apply(x, b, sb, *, inspect=None):
     n = b.shape[0]
     if (b.shape != (n, k) or k % 128 or not k or not n or not m
             or b.dtype != torch.float8_e4m3fn or not b.is_contiguous()
-            or sb.shape != (n, k // 32) or sb.dtype != torch.uint8 or not sb.is_contiguous()
+            or sb.shape != (n,) or sb.dtype != torch.float32 or not sb.is_contiguous()
             or x.device != b.device or sb.device != x.device):
         raise ValueError("Bad MXFP8 operand or block scale layout")
     a, sa = mx_quant(x)

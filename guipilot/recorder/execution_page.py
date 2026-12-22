@@ -17,7 +17,7 @@ from tkinter import filedialog, font as tkfont, messagebox, ttk
 
 from PIL import Image, ImageDraw, ImageTk
 
-from guipilot.config_defaults import TRAINING_DEFAULTS, gui_work_dir, runtime_cache_environment
+from guipilot.config_defaults import TRAINING_DEFAULTS, default_model_path, gui_work_dir, runtime_cache_environment
 from guipilot.mission.advisor import DEFAULT_MODEL, RescueSettings
 from guipilot.mission.policy import STOP_HOTKEY
 from .aurora import set_panel_heading, silk
@@ -113,7 +113,7 @@ class ExecutionPageMixin:
             if mode == getattr(args, "execution_intention_mode", "optional")))
         self.execution_max_history_prefix_tokens = tk.StringVar(value=str(getattr(
             args, "execution_max_history_prefix_tokens", TRAINING_DEFAULTS.max_history_prefix_tokens)))
-        self.execution_model_path = tk.StringVar(value=str(getattr(args, "execution_model_path", None) or TRAINING_DEFAULTS.model_path))
+        self.execution_model_path = tk.StringVar(value=str(getattr(args, "execution_model_path", None) or default_model_path()))
         self.execution_model_caption = tk.StringVar(value=Path(self.execution_model_path.get()).name)
         self.execution_task = tk.StringVar(value=DEMO_TASK)
         self.execution_steps = tk.StringVar(value="8")
@@ -720,7 +720,7 @@ class ExecutionPageMixin:
         hwnd = self.execution_target_hwnd.get().strip() if source == "screen" else ""
         report = self.execution_eval_report.get().strip()
         return ExecutionLaunchConfig(
-            model_path=path_value(self.execution_model_path.get().strip() or TRAINING_DEFAULTS.model_path), task=self.execution_task.get().strip(),
+            model_path=path_value(self.execution_model_path.get().strip() or default_model_path()), task=self.execution_task.get().strip(),
             system_prompt=self.execution_system_text.get("1.0", "end").strip(),
             model=MODEL_LABELS[self.execution_model_label.get()], source="synthetic" if image else source,
             preview_image=path_value(self.execution_image.get()) if image else None,

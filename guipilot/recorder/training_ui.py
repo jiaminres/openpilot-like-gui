@@ -467,7 +467,6 @@ def training_profile_config_line(*, debug_profile: bool, profile_steps: Any) -> 
 
 
 FROZEN_COMPUTE_LABELS = {
-    "bf16": "BF16",
     "mxfp8": "MXFP8",
 }
 
@@ -1113,7 +1112,7 @@ def build_production_training_command(
     dense_mlp_lora_rank: str = str(TRAINING_DEFAULTS.dense_mlp_lora_rank),
     head_lora_rank: str = str(TRAINING_DEFAULTS.head_lora_rank),
     native_vision_checkpointing: bool = TRAINING_DEFAULTS.native_vision_checkpointing,
-    frozen_compute: str = "bf16",
+    frozen_compute: str = "mxfp8",
     max_history_prefix_tokens: str | None = None,
     start_new_data_phase: bool = False,
     train_start_tokens: bool = TRAINING_DEFAULTS.train_start_tokens,
@@ -1295,8 +1294,7 @@ def build_production_training_command(
                 else "--no-native-vision-checkpointing")
     if frozen_compute not in FROZEN_COMPUTE_LABELS:
         raise ValueError("未知的冻结矩阵计算模式")
-    if frozen_compute != "bf16":
-        argv.extend(("--frozen-compute", frozen_compute))
+    argv.extend(("--frozen-compute", frozen_compute))
     if supervision_scope is None:
         argv.append("--train-start-tokens" if train_start_tokens else "--no-train-start-tokens")
     else:

@@ -227,6 +227,11 @@ class _SegmentCache:
         if tx is not None and not self.grad:
             row = self.call.commit_row
             count = tx.end-tx.start
+            if getattr(self.engine, "packed_kv", False):
+                def capture(k8, v8, ks, vs):
+                    tx.append_full(layer_idx, k8[row, :count], v8[row, :count],
+                                   scales=(ks[row, :count], vs[row, :count]))
+                return capture
             tx.append_full(
                 layer_idx, key_states[row, :, :count].permute(1, 0, 2),
                 value_states[row, :, :count].permute(1, 0, 2),
@@ -238,6 +243,8 @@ class _SegmentCache:
             self.outputs[(layer_idx, "full_value")] = value_states[0].permute(1, 0, 2)
 
     def update(self, key_states, value_states, layer_idx):
+        if getattr(self.engine, "packed_kv", False):
+            raise RuntimeError("packed KV cannot be concatenated with BF16 private tokens")
         self._record_full_births(key_states, value_states, layer_idx)
         if self.base is None:
             return key_states, value_states
@@ -257,8 +264,9 @@ class _SegmentCache:
         current Q/new K/V keep their ordinary autograd paths intact.
         """
         compute = getattr(self.engine, "frozen_compute", None)
-        mx = bool(getattr(compute, "mx_attention", False) and query_states.is_cuda
-                  and query_states.dtype == torch.bfloat16 and query_states.shape[-1] % 32 == 0)
+        mx = getattr(self.engine, "packed_kv", False)
+        if mx and not self.engine.shared_prefix_attention_enabled:
+            raise RuntimeError("MXFP8 cache requires shared-prefix attention")
         has_base = self.base is not None and self.base.token_count > 0
         if not self.engine.shared_prefix_attention_enabled or not (has_base or mx):
             return None
@@ -266,9 +274,13 @@ class _SegmentCache:
             raise ValueError("shared-prefix training attention requires zero attention dropout")
         if self.engine.layer_types[layer_idx] != "full_attention":
             raise ValueError("shared-prefix attention requires a full-attention layer")
+        prefix_scales = None
         if has_base:
             prefix_key = self.input(layer_idx, "full_key")
             prefix_value = self.input(layer_idx, "full_value")
+            if mx:
+                prefix_scales = (self.input(layer_idx, "full_key_scale"),
+                                 self.input(layer_idx, "full_value_scale"))
         else:
             # Pure root: no lease. Its newborn K/V are still recorded below.
             prefix_key = key_states.new_empty((0, key_states.shape[1], key_states.shape[3]))
@@ -278,7 +290,7 @@ class _SegmentCache:
                    else _shared_suffix_lengths(
                        attention_mask, int(query_states.shape[0]), int(query_states.shape[2]),
                        self.get_seq_length(), query_states.device))
-        self._record_full_births(key_states, value_states, layer_idx)
+        capture = self._record_full_births(key_states, value_states, layer_idx)
         from guipilot.training.shared_prefix_attention import shared_prefix_attention
         self.split_attention = True
         lease = self.leases.get(layer_idx)
@@ -295,9 +307,9 @@ class _SegmentCache:
             softmax_scale=scaling, prefix_grad_buffers=buffers,
             prefix_grad_mode="direct" if direct else "return",
             prefix_grad_ready=ready if direct else None,
-            **({"mxfp8": True} if mx else {}),
+            **({"mxfp8": True, "prefix_scales": prefix_scales, "capture_kv": capture} if mx else {}),
         )
-        if mx:
+        if mx and compute is not None:
             compute.counts["mx_attention_prefix" if has_base else "mx_attention_root"] += 1
         if direct:
             # An output hook runs BEFORE the operator backward. In particular,
@@ -491,7 +503,7 @@ def _shared_suffix_lengths(mask, batch, suffix, prefix, device):
 
 class StreamingCacheRuntime:
     def __init__(self, model, manager, schedule, layout, *, max_tokens, device,
-                 shared_prefix_attention_enabled=None):
+                 shared_prefix_attention_enabled=None, packed_kv=False):
         self.model, self.manager, self.schedule = model, manager, schedule
         self.layer_types = tuple(schedule.layer_types)
         self.device = torch.device(device)
@@ -504,13 +516,17 @@ class StreamingCacheRuntime:
         self.shared_prefix_attention_calls = 0
         self.dynamic_linear_norm_calls = 0
         self.dynamic_norm_gate_calls = 0
-        self.arena = LayerCacheArena(layout, device=self.device)
+        self.packed_kv = packed_kv
+        if packed_kv and not self.shared_prefix_attention_enabled:
+            raise ValueError("MXFP8 training requires shared-prefix attention")
+        self.arena = LayerCacheArena(layout, device=self.device, packed_kv=packed_kv)
         specs = []
         for index, layer in layout.layers.items():
             tensors = {item.spec.name: item.spec for item in layer.tensors}
             if self.layer_types[index] == "full_attention":
                 spec = tensors["full_key"]
-                specs.append(LayerCacheSpec.full(index, spec.max_shape[1:], dtype=spec.dtype))
+                specs.append(LayerCacheSpec.full(index, spec.max_shape[1:],
+                                                 dtype=torch.float8_e4m3fn if packed_kv else spec.dtype))
             else:
                 conv, recur = tensors["linear_conv"], tensors["linear_recurrent"]
                 specs.append(LayerCacheSpec.linear(
@@ -534,14 +550,16 @@ class StreamingCacheRuntime:
         self.closed = False
 
     @classmethod
-    def for_runtime(cls, model, manager, schedule, parameter_layout, *, max_tokens, device, dtype):
+    def for_runtime(cls, model, manager, schedule, parameter_layout, *, max_tokens, device, dtype,
+                    packed_kv=False):
         home_by_layer = {layer: parameter_layout.bucket_home_slots[bucket]
                          for layer, bucket in parameter_layout.layer_to_bucket.items()}
         layout = plan_qwen_layer_cache_layout(
             model.qwen.model.language_model.config, schedule.layer_types, max_tokens,
             home_by_layer, dtype=dtype,
         )
-        return cls(model, manager, schedule, layout, max_tokens=max_tokens, device=device)
+        return cls(model, manager, schedule, layout, max_tokens=max_tokens, device=device,
+                   packed_kv=packed_kv)
 
     def begin_window(self, parameter_version):
         self.bank.release_window()

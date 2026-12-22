@@ -15,7 +15,7 @@
 模型在看图、预测动作的同时，能不能用同一次矩阵乘法参与 **Pearl（PRL）V4** 的工作量证明？我把 PRL 的 FP8 计算接进了推理算子，测试时关闭了独立矿工。
 
 - **推理**：实验使用 QDA-Qwen3.8-27B-W4A8，文本权重以 4 位存放，采用 MXFP8 注意力和 FP8 KV 缓存。处理新画面（Prefill）时，视觉塔和文本主干中符合条件的投影会对输入加噪，执行 FP8 矩阵乘法并检测命中，再校正噪声对推理结果的影响。逐词解码、注意力计算和输出头不参与挖矿。
-- **训练**：默认 BF16。使用 RTX 5090 等 SM120 显卡和受支持的稠密基座时，可选 MXFP8 加速冻结投影的前向和输入梯度计算。训练器不挖矿，也不连接矿池。
+- **训练**：面向 RTX 5090 等 SM120 显卡和支持的稠密基座，固定使用 MXFP8 加速冻结投影与文本全注意力，历史 K/V 用 FP8 加 FP32 行系数保存。视觉注意力核心与 LoRA 保持 BF16。训练器不挖矿，也不连接矿池。
 - **验证**：视觉和文本各有一份 V4 明文证明通过了本地验证。使用合成任务，未向矿池提交，不代表主网收益。联合推理是独立实验，不是工作台默认后端。
 
 ### 5090 能多快看图、出动作？
@@ -95,7 +95,7 @@ I develop and train this project on **one RTX 5090 with 32 GB of VRAM and 160 GB
 Can the same GPU work that predicts a desktop action also contribute to proof of work? This experiment integrates **Pearl V4** into eligible matrix multiplications during inference. It does not run a separate miner alongside the model.
 
 - **Inference:** The benchmark uses QDA-Qwen3.8-27B-W4A8 with 4-bit text weights, MXFP8 attention and an FP8 KV cache. During prefill, eligible vision and language projections add noise to their inputs, run FP8 matrix multiplication, check for hits and correct for the noise in the model output. Single-token decoding, attention and the output head do not mine.
-- **Training:** BF16 is the default. On SM120 GPUs such as the RTX 5090, supported dense models can use MXFP8 for the forward and input-gradient passes of frozen projections. The trainer does not mine or connect to a pool.
+- **Training:** Supported dense models on SM120 GPUs such as the RTX 5090 use MXFP8 for frozen projections and text full attention. History K/V uses FP8 with FP32 row factors. Vision attention and LoRA stay in BF16. The trainer does not mine or connect to a pool.
 - **Validation:** One vision proof and one language proof passed local V4 plain-proof verification using a synthetic job. This is a standalone experiment, not the default desktop backend. No shares were submitted and no mainnet earnings were measured.
 
 ### RTX 5090 latency and action budget

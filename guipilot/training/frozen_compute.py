@@ -19,14 +19,16 @@ DEFAULT_SCALE_CACHE_MIB = 256
 
 
 def validate_backend(mode, device, model_spec, *, probe_gpu=True):
-    if mode == "bf16":
-        return
     if mode != "mxfp8":
         raise ValueError("未知的冻结矩阵计算模式")
     if device.type != "cuda" or (probe_gpu and torch.cuda.get_device_capability(device) != (12, 0)):
         raise ValueError("当前 MXFP8 路径只在 SM120 上启用")
     if model_spec.adapter.feed_forward_kind != "dense":
         raise ValueError("当前 MXFP8 训练仅支持稠密主干")
+    if not 32 <= model_spec.head_dim <= 256 or model_spec.head_dim % 32:
+        raise ValueError("MXFP8 文本全注意力要求头宽为 32 的倍数且不超过 256")
+    if os.getenv("GUIPILOT_SHARED_PREFIX_ATTENTION", "1") != "1":
+        raise ValueError("MXFP8 训练必须启用共享前缀注意力，请移除 GUIPILOT_SHARED_PREFIX_ATTENTION 覆盖")
     scale_budget()
 
 
@@ -62,17 +64,16 @@ class _FrozenProjection(torch.autograd.Function):
 
 
 class _ScaleCache:
-    """E8M0 only, owned by one training runtime. Never key on a reusable H2D address.
+    """FP32 row factors, owned by one training runtime. Never key on a reusable H2D address.
 
     The store's immutable CPU views outlive swapping and checkpoint replay.
     For standalone modules, validate tensor identity AND version on every hit.
     The two orientations use different reductions, even for square matrices.
     """
-    def __init__(self, limit, *, selective=False):
+    def __init__(self, limit):
         if not isinstance(limit, int) or limit < 0:
             raise ValueError("Invalid MXFP8 scale cache budget")
         self.limit = limit
-        self.selective = selective
         self.size = 0
         self.sources = {}
         self.entries = {}
@@ -87,10 +88,6 @@ class _ScaleCache:
 
     def get(self, key, weight, scale):
         if not self.limit or key[0] is None:
-            return None, None
-        # No consistent gain for the large QDA W4 shapes on the measured 5090.
-        if self.selective and scale is not None and weight.numel() * 8 > 32 * 1024**2:
-            self.stats["large_skips"] += 1
             return None, None
         binding = self.sources.get(key[0])
         if binding is not None:
@@ -110,7 +107,7 @@ class _ScaleCache:
                             for t, (ref, version) in zip(tensors, stamp))):
                 self.stats["dx_hits" if key[1] else "forward_hits"] += 1
                 return value, None
-            self.size -= value.numel()
+            self.size -= value.nbytes
             del self.entries[key]
             self.stats["invalidations"] += 1
         return None, tensors
@@ -127,8 +124,7 @@ class _ScaleCache:
         self.stats["dx_builds" if key[1] else "forward_builds"] += 1
 
     def metrics(self):
-        return dict(self.stats, bytes=self.size, limit_bytes=self.limit, entries=len(self.entries),
-                    selective=self.selective)
+        return dict(self.stats, bytes=self.size, limit_bytes=self.limit, entries=len(self.entries))
 
     def clear(self):
         self.sources.clear()
@@ -146,22 +142,14 @@ def scale_budget():
 
 class FrozenCompute:
     def __init__(self, mode, *, cache_bytes=None):
-        if mode not in ("bf16", "mxfp8"):
-            raise ValueError("Invalid frozen projection backend")
+        if mode != "mxfp8":
+            raise ValueError("Training supports MXFP8 only")
         self.mode = mode
-        option = os.getenv("GUIPILOT_MX_ATTENTION", "0")
-        if option not in ("0", "1"):
-            raise ValueError("GUIPILOT_MX_ATTENTION must be 0 or 1")
-        self.mx_attention = mode == "mxfp8" and option == "1"
         self.training_work = TrainingWork()
         self.counts = Counter()
         self.work_mac = Counter()
         self.audit = os.getenv("GUIPILOT_PROJECTION_AUDIT") == "1"
-        if mode == "bf16":
-            cache_bytes = 0
-        elif cache_bytes is None:
-            cache_bytes = scale_budget()
-        self.cache = _ScaleCache(cache_bytes, selective=0 < cache_bytes <= DEFAULT_SCALE_CACHE_MIB * 1024**2)
+        self.cache = _ScaleCache(scale_budget() if cache_bytes is None else cache_bytes)
         self._model = None
 
     def attach(self, model, *, backbone_store=None, vision_store=None):
@@ -208,7 +196,7 @@ class FrozenCompute:
         self.work_mac["total"] += mac
         self.work_mac["vision" if vision else "text"] += mac
         plan = geometry(k, n, vision)
-        if self.mode == "bf16" or plan is None or not x.numel():
+        if plan is None or not x.numel():
             w = (unpack_weight(weight, scales, transpose=transpose) if scales is not None
                  else weight.T if transpose else weight)
             self.counts["bf16"] += 1

@@ -92,6 +92,10 @@ class LayerCacheSpec:
                 raise ValueError('cache state dtypes must be floating point')
 
     @property
+    def packed_kv(self) -> bool:
+        return self.kind == 'full_attention' and self.full_dtype == torch.float8_e4m3fn
+
+    @property
     def state_shapes(self) -> dict[str, tuple[int, ...]]:
         if self.kind == 'full_attention':
             return {'full_key': self.full_key_shape, 'full_value': self.full_value_shape}
@@ -156,7 +160,11 @@ class CpuCacheBank:
             for name, shape in spec.state_shapes.items():
                 dtype = spec.state_dtypes[name]
                 values[name] = self._empty((self.max_tokens, *shape), dtype)
-                grads[name] = self._empty((self.max_tokens, *shape), self.gradient_dtype or dtype, zero=True)
+                # Row scales describe values, never differentiable cache states.
+                if spec.packed_kv:
+                    values[name + '_scale'] = self._empty((self.max_tokens, *shape[:-1]), torch.float32)
+                grad_dtype = torch.bfloat16 if spec.packed_kv else dtype
+                grads[name] = self._empty((self.max_tokens, *shape), self.gradient_dtype or grad_dtype, zero=True)
             layers[layer] = _FullLayer(values, grads)
         return _Segment(layers)
 
@@ -471,6 +479,7 @@ class CacheAppendTransaction:
             raise RuntimeError('cache append transaction is closed')
 
     def append_full(self, layer: int, key: torch.Tensor, value: torch.Tensor, *,
+                    scales: tuple[torch.Tensor, torch.Tensor] | None = None,
                     start: int | None = None, end: int | None = None) -> None:
         with self.bank._lock:
             self._active()
@@ -481,10 +490,21 @@ class CacheAppendTransaction:
             if spec.kind != 'full_attention' or layer in self._full_written:
                 raise ValueError('Full layer is invalid or already appended in this transaction')
             mapping = {'full_key': key, 'full_value': value}
+            if spec.packed_kv != (scales is not None):
+                raise ValueError('FP8 cache values require both per-token/head scales')
             for name, tensor in mapping.items():
                 if (not isinstance(tensor, torch.Tensor) or not tensor.is_floating_point()
                         or tuple(tensor.shape) != (self.end-self.start, *spec.state_shapes[name])):
                     raise ValueError(f'Full append geometry is invalid: {name}')
+                if spec.packed_kv and tensor.dtype != spec.full_dtype:
+                    raise ValueError('expected prequantized E4M3 cache rows')
+            if scales is not None:
+                for name, scale in zip(('full_key', 'full_value'), scales, strict=True):
+                    tensor = mapping[name]
+                    if (scale.dtype != torch.float32 or scale.device != tensor.device
+                            or scale.shape != tensor.shape[:-1] or scale.requires_grad):
+                        raise ValueError('invalid FP32 cache scale geometry or dtype')
+                    mapping[name + '_scale'] = scale
             # Writes are strictly outside the old published prefix. Publication
             # waits for every layer; a rollback merely abandons this hidden tail.
             with torch.no_grad():

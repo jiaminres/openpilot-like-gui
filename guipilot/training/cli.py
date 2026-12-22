@@ -42,7 +42,6 @@ from guipilot.data import (
     load_qwen_tokenizer_for_gui,
 )
 from guipilot.models.gui_tokens import FINAL_VOCAB_SIZE
-from guipilot.models.qwen_gui_vla import DEFAULT_QWEN36_LOCAL_PATH
 from guipilot.models.qwen_lora import DEFAULT_QWEN36_QKV_LORA_RANK
 from guipilot.models.qwen_weight_mapping import DEFAULT_QWEN_WEIGHT_NAME_MAPPING
 from guipilot.training.config import DEFAULT_PINNED_FROZEN_PARAMETER_GB, TrainingRuntimeConfig
@@ -235,7 +234,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="GUI VLA training entrypoint")
 
     # model-path 是唯一模型来源；原生 Qwen 目录表示从 0 开始，项目导出目录表示 resume。
-    parser.add_argument("--model-path", type=Path, default=DEFAULT_QWEN36_LOCAL_PATH)
+    parser.add_argument("--model-path", type=Path, default=TRAINING_DEFAULTS.model_path)
     parser.add_argument("--action-representation", choices=ACTION_REPRESENTATIONS, help=argparse.SUPPRESS)
     parser.add_argument("--prediction-window-ms", type=int, choices=PREDICTION_WINDOWS_MS,
                         help="密集操作合并范围（毫秒），不是采样周期；原生新训练默认 500，续训继承保存值")
@@ -330,8 +329,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     # device 决定训练运行在 CUDA 还是 CPU 测试路径。
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
-    parser.add_argument("--frozen-compute", choices=("bf16", "mxfp8"), default="bf16",
-                        help="Frozen text and vision forward/dX projections. Text attention is a separate opt-in.")
+    parser.add_argument("--frozen-compute", choices=("mxfp8",), default="mxfp8",
+                        help="MXFP8 frozen projections and text attention; native BF16 vision attention.")
 
     # dry-run 只验证参数和打印配置，不进入训练。
     parser.add_argument("--dry-run", action="store_true")
@@ -420,7 +419,7 @@ def config_from_args(args: argparse.Namespace) -> TrainingRuntimeConfig:
         dense_mlp_lora_rank=args.dense_mlp_lora_rank,
         head_lora_rank=args.head_lora_rank,
         native_vision_checkpointing=args.native_vision_checkpointing,
-        frozen_compute=getattr(args, "frozen_compute", "bf16"),
+        frozen_compute=getattr(args, "frozen_compute", "mxfp8"),
         full_save_interval_steps=(0 if args.full_save_interval_steps is None else args.full_save_interval_steps),
         full_save_interval_windows=(0 if args.full_save_interval_steps is not None else
             TRAINING_DEFAULTS.full_save_interval_windows if args.full_save_interval_windows is None else
@@ -1006,7 +1005,7 @@ def _same_output_stage_fields(receipts, *, global_step: int, origin: int) -> dic
 
 
 def run_qwen_production_session_train_locked(config: TrainingRuntimeConfig) -> int:
-    # 生产训练当前固定使用 bf16 作为设备侧模型和 KV cache dtype。
+    # BF16 保留为模型激活和梯度类型；文本全注意力的 K/V 单独打包成 FP8。
     dtype = torch.bfloat16
 
     # profile_start 记录启动到训练结束的总耗时起点。
@@ -1348,7 +1347,7 @@ def run_qwen_production_session_train_locked(config: TrainingRuntimeConfig) -> i
         # device 是模型前向、KV cache 和 resident 参数 bucket 所在的训练设备。
         device=config.device,
 
-        # dtype 固定为生产训练使用的 bf16 计算和设备侧参数类型。
+        # 设备侧参数与激活的存储类型，不决定 Tensor Core 的输入类型。
         dtype=dtype,
 
         # lora_rank 决定 Qwen qkv resident LoRA adapter 的秩和可训练参数规模。

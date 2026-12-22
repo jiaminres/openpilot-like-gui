@@ -19,7 +19,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 from transformers.cache_utils import DynamicCache
-from guipilot.config_defaults import TRAINING_DEFAULTS
+from guipilot.config_defaults import default_model_path
 from guipilot.model_training_mode import (
     ACTION_ONLY, JOINT, history_images_enabled, normalize_training_mode, resolve_saved_training_mode,
 )
@@ -62,7 +62,7 @@ if TYPE_CHECKING:
     from guipilot.training.resident_window import LayerWindowResidentManager
 
 # 默认路径指向人工下载的 Qwen3.6-35B-A3B 本地模型目录，避免训练时依赖网络。
-DEFAULT_QWEN36_LOCAL_PATH = TRAINING_DEFAULTS.model_path
+DEFAULT_QWEN36_LOCAL_PATH = default_model_path()
 
 
 @dataclass(frozen=True, slots=True)

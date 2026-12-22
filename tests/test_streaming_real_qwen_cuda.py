@@ -63,7 +63,11 @@ def history_batch(start, end):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="real Flash/FLA requires CUDA")
 @pytest.mark.parametrize("flat_parameter_gradients", [False, True])
-@pytest.mark.parametrize("shared_history", [False, True])
+@pytest.mark.parametrize("shared_history", [
+    False, True, pytest.param("packed", marks=pytest.mark.skipif(
+        not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0),
+        reason="MXFP8 packed cache requires SM120")),
+])
 @pytest.mark.parametrize("resident_layers", [1, 2])
 @pytest.mark.parametrize("force_private_phase_trim", [False, True])
 @pytest.mark.parametrize("weighted_loss", [pytest.param(False, id="uniform-mass"),
@@ -119,8 +123,8 @@ def test_actual_qwen_flash_fla_nonempty_prefix_flush_matches_connected_bf16(
     manager = ParameterBucketResidentManager(target, schedule, store, device="cuda", parameter_transfer_pool=pool)
     engine = StreamingCacheRuntime.for_runtime(
         target, manager, schedule, parameter_layout, max_tokens=32,
-        device="cuda", dtype=torch.bfloat16)
-    engine.shared_prefix_attention_enabled = shared_history
+        device="cuda", dtype=torch.bfloat16, packed_kv=shared_history == "packed")
+    engine.shared_prefix_attention_enabled = bool(shared_history)
     private_trims = []
     if force_private_phase_trim:
         def forced_private_trim(stage):
@@ -151,6 +155,11 @@ def test_actual_qwen_flash_fla_nonempty_prefix_flush_matches_connected_bf16(
         engine.begin_window(0)
         first = CacheBoundaryId(0, 4, 4, 0)
         engine.prefill(history_batch(0, 4), first)
+        if shared_history == "packed":
+            root = engine.bank.read_layer(first, 1)
+            assert root["full_key"].dtype == root["full_value"].dtype == torch.float8_e4m3fn
+            assert root["full_key_scale"].shape == root["full_value_scale"].shape == (4, 1)
+            assert root["full_key_scale"].dtype == root["full_value_scale"].dtype == torch.float32
         for step, rows in enumerate(((4, 5), (6, 7))):
             base = engine.base
             branches = [list(range(base.token_count, row))+[32+row] for row in rows]
@@ -180,7 +189,10 @@ def test_actual_qwen_flash_fla_nonempty_prefix_flush_matches_connected_bf16(
                 error = float((actual.detach().float()-expected.detach().float()).abs().max())
                 forward_errors.append(error)
                 # BF16 split cached vs connected recurrence is not bitwise.
-                torch.testing.assert_close(actual.float(), expected.float(), rtol=.035, atol=.035)
+                if shared_history == "packed":
+                    assert (actual.float()-expected.float()).norm()/expected.float().norm() < .10
+                else:
+                    torch.testing.assert_close(actual.float(), expected.float(), rtol=.035, atol=.035)
                 goal = .15*math.sin(row)
                 coefficient = target_weights[2 * step + index] / target_mass
                 row_losses.append(((actual.float()*readout).sum()-goal).square() * coefficient)

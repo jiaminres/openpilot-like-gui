@@ -47,6 +47,7 @@ from guipilot.models.qwen_weight_mapping import DEFAULT_QWEN_WEIGHT_NAME_MAPPING
 from guipilot.training.config import DEFAULT_PINNED_FROZEN_PARAMETER_GB, TrainingRuntimeConfig
 from guipilot.training.continue_errors import ContinueDatasetMismatch, training_request_fingerprint
 from guipilot.training.metrics_recovery import recover_canonical_training_metrics
+from guipilot.training.token_loss_policy import NATIVE_LOSS_FORMULA
 from guipilot.training.context_budget import validate_planned_model_context
 from guipilot.training.context_resume import (
     HISTORY_PREFIX, TOTAL_CONTEXT, PreparedContextResume, checkpoint_context_budget_kind, make_plan_resume_receipt,
@@ -192,6 +193,8 @@ def _log_training_start_config(config: TrainingRuntimeConfig) -> None:
         *(() if config.prediction_window_ms else (("训练起始标签", config.train_start_tokens),)),
         ("监督范围", config.resolved_supervision_scope),
         ("目标词元损失权重", config.loss_weighting),
+        *((("反传损失", "CE + 错误 Top-1 惩罚（1:1）；预测正确时仅 CE"),)
+          if config.action_representation == NATIVE_TEXT_V1 else ()),
         ("训练阶段", TRAINING_MODE_LABELS[config.training_mode]),
         ("启动方式", config.training_operation),
         ("继承已有优化器", config.inherit_optimizer),
@@ -1691,6 +1694,7 @@ def save_production_session_artifact(
     if native:
         training.pop('token_schema',None)
         training['native_vocab_size']=export_vocab_size
+        training["loss_formula"] = NATIVE_LOSS_FORMULA
     training["action_protocol"] = action_protocol_payload
     training["loss_weighting"] = config.loss_weighting
     training["supervision_scope"] = config.resolved_supervision_scope
@@ -1774,6 +1778,7 @@ def save_production_session_artifact(
             "train_start_tokens": config.train_start_tokens,
             "supervision_scope": config.resolved_supervision_scope,
             "loss_weighting": config.loss_weighting,
+            **({"loss_formula": NATIVE_LOSS_FORMULA} if native else {}),
             "loss_objective": loss_objective,
             "loss_mask_policy": loss_mask_policy,
             "gradient_accumulation_steps": int(config.schedule.gradient_accumulation_steps),
@@ -1853,6 +1858,7 @@ def build_training_phase(artifact: ProductionCheckpointMetadata | None, *,
                     loss_objective_checksum=None if loss_objective is None else loss_objective["checksum"])
     if config.action_representation == NATIVE_TEXT_V1:
         settings["action_representation"] = NATIVE_TEXT_V1
+        settings["loss_formula"] = NATIVE_LOSS_FORMULA
     previous = None if artifact is None else artifact.training_state.get("training_phase")
     previous_settings = previous.get("phase_config") if isinstance(previous, dict) else None
     if isinstance(previous_settings, dict):

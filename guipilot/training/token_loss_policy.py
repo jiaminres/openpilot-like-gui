@@ -13,6 +13,7 @@ from guipilot.supervision_scope import (
 )
 
 LOSS_MASK_POLICY = "program_provided_positions_v2"
+NATIVE_LOSS_FORMULA = "ce_wrong_top1_unlikelihood_v1"
 LOSS_WEIGHTINGS = ("uniform", "inverse_frequency")
 TOKEN_LOSS_POLICY_FORMAT = "guipilot.token_loss_policy"
 COORDINATE_MASK_POLICY = "mouse_coordinate_positions_v1"

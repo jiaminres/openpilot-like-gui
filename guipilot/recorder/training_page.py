@@ -56,6 +56,7 @@ from .training_ui import (
     LOSS_WEIGHTING_LABELS,
     training_loss_weighting_prefill,
     training_loss_weighting_label_for_value,
+    uses_top1_loss,
     compute_status,
     training_subprocess_log_path,
     inspect_session_training_sequence,
@@ -2378,6 +2379,8 @@ class TrainingPageMixin:
         modes = {entry.metrics.get("loss_weighting") for entry in selected}
         loss_label = ("加权目标" if modes == {"inverse_frequency"} else "普通CE" if modes == {"uniform"}
             else "损失" if modes == {None} else "训练损失（分段）")
+        if any(uses_top1_loss(entry.metrics) for entry in selected):
+            loss_label = "CE+惩罚" if all(uses_top1_loss(entry.metrics) for entry in selected) else "训练损失（分段）"
         # Leave room for the longest legend caption at the current Windows font size.
         if interactive:
             loss_label = f"{loss_label}   {selected[-1].loss:.4f}"
@@ -2389,7 +2392,7 @@ class TrainingPageMixin:
             x = (bounds[2] if bounds else left+116) + 24
             ema_text = f"未加权CE EMA · {LOSS_TREND_HALF_LIFE_TOKENS}"
             if interactive and last in ema:
-                ema_text = f"平滑 EMA   {ema[last]:.4f}"
+                ema_text = f"CE EMA   {ema[last]:.4f}"
             canvas.create_oval(x-4, 12, x+4, 20, fill=MINT if interactive else "#2F9461", outline="")
             legend = canvas.create_text(x+10, 16, text=ema_text, anchor="w",
                 fill=MINT if interactive else TEXT, font=(FONT, -ui_px(canvas, 14), "bold") if interactive else (FONT, 9))

@@ -8,7 +8,15 @@
 
 新训练使用 `native_text_v1`，输入嵌入和输出词表保持原始大小并冻结。默认采用[双词元动作协议](window_action_pairs.md)，每对词元表示一个操作短码，整条回复只在末尾给出消息结束符。旧逐帧文本模型仍按保存的标签协议解码。
 
-新训练联合训练文本主干 LoRA、视觉塔 LoRA、历史编码器和桥接器。视觉基础权重冻结，秩沿用文本注意力与稠密 MLP 设置；保存过的全参数视觉模型使用原来的布局，不能把已有优化器张量强行解释为 LoRA。客户端监督范围只有「全样本」和「仅训练坐标」。以前者为例，监督新增动作和结束符，不监督排队的已知指令；后者只监督新增坐标。两档都是每个有效词元等权的交叉熵。历史截图使用显式槽位及原生占位 ID，与当前原生视觉输入区分开。旧扩词表训练产物不能直接转为这一路径继承。
+新训练联合训练文本主干 LoRA、视觉塔 LoRA、历史编码器和桥接器。视觉基础权重冻结，秩沿用文本注意力与稠密 MLP 设置；保存过的全参数视觉模型使用原来的布局，不能把已有优化器张量强行解释为 LoRA。客户端监督范围只有「全样本」和「仅训练坐标」。以前者为例，监督新增动作和结束符，不监督排队的已知指令；后者只监督新增坐标。两档都对每个有效词元等权，按下述规则计算损失。历史截图使用显式槽位及原生占位 ID，与当前原生视觉输入区分开。旧扩词表训练产物不能直接转为这一路径继承。
+
+### 原生词表训练损失：CE + 错误 Top-1 惩罚
+
+新启动的原生训练进程（包括继续训练）默认使用 `ce_wrong_top1_unlikelihood_v1`。不改变训练样本、监督范围、词频权重或优化器继承策略。旧扩词表与旧输出头的损失不变。
+
+- 每个受监督位置从完整词表中取分数最高的 token，平分时取最小 ID，与贪心解码一致。猜对只计 `-log P(正确)`；猜错计 `-log P(正确) - log(1-P(首选错误))`。两项系数均为 1，仅惩罚一个错误候选。分母是原来的有效位置数，不因附加惩罚增加。无监督的位置不参与。
+- [分块实现](../guipilot/training/frozen_head_loss.py)同时保存最高分及排除它后的 logsumexp，避免错误概率舍入至 1 时出现无穷值。反传重算每个词表块，不保留完整 logits。梯度只回传至隐藏状态，不解冻输出词表。
+- 日志 `loss`、`window_loss` 和未平滑的损失曲线是新目标；`unweighted_loss`、`window_unweighted_loss`、`loss_token_sum` 与 CE EMA 仍是普通交叉熵。每步的 `wrong_top1_penalty` 为该批平均附加惩罚（已包含正确位置的零值）。旧 CE 记录与新目标按阶段分开。不要把切换公式后的数值跳升视为模型退化；跨阶段比较同口径 CE，并用自由生成检查点击与停止。
 
 训练页固定使用 MXFP8 冻结投影和文本全注意力，面向 SM120 稠密基座。视觉注意力核心保持 BF16 FlashAttention，训练不连接网关、不生成证明。详见 [计算精度与缓存](pearl-training.md#训练模式) 和 [前反向实验](training/mxfp8-attention.md)。
 
@@ -307,7 +315,7 @@ PowerShell 最后一行必须是半角 `@trainArgs`，不要在后面加中文�
 | `--head-lora-rank` | 仅旧saved LoRA输出头的兼容秩，默认32；fresh／partitioned无输出头LoRA，此值不生效 |
 | `--native-vision-checkpointing` / `--no-native-vision-checkpointing` | 是否重算原生视觉激活，默认开启；不改变视觉塔全参训练范围 |
 | `--train-start-tokens` / `--no-train-start-tokens` | 是否监督固定输出开头，默认开启；旧产物缺字段按开启解释，未显式指定时继承保存值 |
-| `--loss-weighting uniform` / `--loss-weighting inverse_frequency` | 普通CE／严格全局逆词频目标；默认uniform，未明确指定时继承检查点，频率表和校验摘要随产物保存 |
+| `--loss-weighting uniform` / `--loss-weighting inverse_frequency` | 原生词表只用 uniform（等权 CE + 错误 Top-1 惩罚）；逆词频仅用于旧扩词表路径 |
 | `--restart-data-phase` | 仅用于显式确认后，在原输出目录开启新数据阶段。需同时提供 `--training-operation continue`、`--restart-source-checkpoint` 和 `--restart-source-sha256`，绑定原目录最新完整检查点。 |
 | `--debug-profile` | 打开阶段耗时和进程显存采样 |
 | `--profile-steps` | 详细 Profile 覆盖开头多少个 Step |
@@ -385,7 +393,7 @@ R较小会保留更多段输入，R较大可能增大段内重算激活。单R�
 
 该阶段执行/评估必须由程序选择`--intention-mode disabled`（直接动作）或`required`（先意图），不能让未训练开头选择的检查点使用`optional`。以后开启起始标签监督，才能再测由模型自行选择路径。程序补入的前缀在报告中单独记录，不冒充模型自由生成。`<think>`不是项目的`<intention>`协议。
 
-### 严格全局逆词频损失
+### 严格全局逆词频损失（仅旧扩词表）
 
 `uniform`保留普通交叉熵。`inverse_frequency`对完整选定数据流中**实际参与监督的位置**做一次全局token计数：排除历史输入、padding、整条exclude和被mask的程序固定位置，不根据单batch重新估计，也不按token语义分组。设有效位置总数为N、出现过的token种类为K、token计数为n，权重为`w=(N/K)/n`；N/K是全局统一尺度，不是平滑、裁剪或分组权重。正文文字、正文换行、DT、键鼠和仍受监督的结构标签一视同仁。
 

@@ -18,6 +18,7 @@ from guipilot.config_defaults import (
     training_runtime_environment,
 )
 from guipilot.sample_contract import current_sample_contract
+from guipilot.training.token_loss_policy import NATIVE_LOSS_FORMULA
 from guipilot.supervision_scope import (
     EXCLUDE_START_TOKENS, INCLUDE_START_TOKENS, MOUSE_COORDINATES_ONLY,
     normalize_supervision_scope, resolve_supervision_scope, saved_supervision_scope,
@@ -543,7 +544,23 @@ def training_execution_progress_lines(metrics: Mapping[str, Any], *, step: Any) 
     )
 
 
+def uses_top1_loss(metrics: Mapping[str, Any]) -> bool:
+    settings = metrics.get("phase_config")
+    formula = metrics.get("loss_formula")
+    if formula is None and isinstance(settings, Mapping):
+        formula = settings.get("loss_formula")
+    return formula == NATIVE_LOSS_FORMULA
+
+
 def training_window_loss_status_line(metrics: Mapping[str, Any]) -> str:
+    if uses_top1_loss(metrics):
+        tokens = _metric_integer(metrics.get("window_supervised_token_count"))
+        objective = _finite_metric(metrics.get("window_loss"))
+        raw = _finite_metric(metrics.get("window_unweighted_loss"))
+        if not tokens or objective is None:
+            return "窗口损失：-（无有效监督词元）"
+        text = f"窗口损失：{objective:.4f}（{tokens}有效词元）"
+        return text if raw is None else text + f"；普通CE：{raw:.4f}"
     if metrics.get("loss_weighting") == "inverse_frequency":
         mass = _finite_metric(metrics.get("window_weight_mass"))
         total = _finite_metric(metrics.get("window_weighted_loss_sum"))
@@ -600,7 +617,8 @@ def training_loss_definition(metrics: Mapping[str, Any]) -> tuple[object, ...]:
     scope = metrics.get("supervision_scope", settings.get("supervision_scope"))
     # Legacy records need no synthetic phase break when the old bool alone
     # already describes the same include/exclude policy.
-    return training_loss_policy(metrics), weighting, checksum, mask, phase, mode, scope == MOUSE_COORDINATES_ONLY
+    return (training_loss_policy(metrics), weighting, checksum, mask, phase, mode,
+            scope == MOUSE_COORDINATES_ONLY, uses_top1_loss(metrics))
 
 
 def training_objective_status_lines(metrics: Mapping[str, Any], *, loss: Any) -> tuple[str, ...]:
@@ -611,6 +629,10 @@ def training_objective_status_lines(metrics: Mapping[str, Any], *, loss: Any) ->
     label = "加权目标" if weighting == "inverse_frequency" else "普通CE目标"
     objective = "-" if value is None else f"{value:.4f}"
     raw_text = "-" if raw is None else f"{raw:.4f}"
+    if uses_top1_loss(metrics):
+        penalty = _finite_metric(metrics.get("wrong_top1_penalty"))
+        term = "-" if penalty is None else f"{penalty:.4f}"
+        return (f"训练损失：{objective}；普通CE：{raw_text}；错误 Top-1 惩罚：{term}",)
     mass = _finite_metric(metrics.get("supervised_weight_mass"))
     window = _finite_metric(metrics.get("gradient_accumulation_weight_mass"))
     return (
@@ -668,7 +690,7 @@ class TokenLossEma:
             value = _finite_metric(metrics["unweighted_loss"])
             if value is not None:
                 value *= count
-        elif metrics.get("loss_weighting") in (None, "uniform"):
+        elif metrics.get("loss_weighting") in (None, "uniform") and not uses_top1_loss(metrics):
             value = _finite_metric(loss)
             if value is not None:
                 value *= count
@@ -733,7 +755,9 @@ def training_phase_markers(
                 label += " · 仅坐标"
             elif policy is not None:
                 label += " · 起始开" if policy else " · 起始关"
-            if metrics.get("loss_weighting") in LOSS_WEIGHTING_LABELS.values():
+            if uses_top1_loss(metrics):
+                label += " · CE+惩罚"
+            elif metrics.get("loss_weighting") in LOSS_WEIGHTING_LABELS.values():
                 label += " · 逆频率" if metrics["loss_weighting"] == "inverse_frequency" else " · CE"
             markers.append((marker_step, label))
         previous = current

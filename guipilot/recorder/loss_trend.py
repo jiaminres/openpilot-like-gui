@@ -30,7 +30,7 @@ _HISTORY_FIELDS = (
     "train_start_tokens", "supervision_scope", "loss_objective_checksum", "loss_mask_policy", "phase_id",
     "training_run_id", "configured_micro_batch_size", "gradient_accumulation_steps", "phase_start_global_step",
     "checkpoint_dataset_label", "data_phase_id", "phase_step",
-    "supervised_token_count",
+    "supervised_token_count", "loss_formula", "unweighted_loss", "wrong_top1_penalty",
     "zero_supervision_fast_path", "empty_supervision_window", "private_prediction_suffix_executed",
     "private_native_visual_executed", "cache_history_forward_tokens", "cache_replay_prefix_tokens",
     "prefix_vjp_flushed_before_optimizer", "prefix_vjp_recorded_transitions",
@@ -238,7 +238,7 @@ class LossEmaFileReader:
             reduced = {name: metrics[name] for name in _HISTORY_FIELDS if name in metrics}
             phase_config = metrics.get("phase_config")
             if isinstance(phase_config, dict):
-                for name in ("training_mode", "loss_objective_checksum", "loss_mask_policy", "supervision_scope"):
+                for name in ("training_mode", "loss_objective_checksum", "loss_mask_policy", "supervision_scope", "loss_formula"):
                     if name in phase_config:
                         reduced.setdefault(name, phase_config[name])
             self.history.append((step, loss, reduced))

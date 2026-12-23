@@ -24,6 +24,7 @@ from guipilot.training.gradient_probes import cuda_device_allocator_stats
 from guipilot.training.gradient_memory import cuda_gradient_memory_summary
 from guipilot.training.qwen_streaming_cache import StreamingStepContext
 from guipilot.training.sample_progress import SampleProgress
+from guipilot.training.token_loss_policy import NATIVE_LOSS_FORMULA
 
 
 def _core():
@@ -727,6 +728,10 @@ def run_qwen_streaming_training_loop(
                     "configured_micro_batch_size": int(getattr(text_pair_cycler, "micro_batch_size", step.batch_size)),
                     **batch_metrics, **cache_metrics,
                 }
+                if payload["output_head_kind"] == "native_frozen":
+                    # loss_token_sum remains plain CE for the display-only EMA.
+                    payload["loss_formula"] = NATIVE_LOSS_FORMULA
+                    payload["wrong_top1_penalty"] = float(step.loss) - float(raw_loss)
                 optimizer_step = getattr(runtime.resident_optimizer, "checkpoint_step", None)
                 if optimizer_step is not None:
                     payload["optimizer_step"] = int(optimizer_step)

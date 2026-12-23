@@ -7131,13 +7131,14 @@ def qwen_train_step_once(
             # fused CE 只抽取 labels 有效的位置，避免构造完整 [B, T, vocab] logits。
             loss_kwargs = dict(require_fused=device.type == "cuda",
                                prevalidated_supervised_token_count=supervised_token_count)
-            if batch_loss_weights is None:
+            if batch_loss_weights is None and output_head_training_kind(model) != "native_frozen":
                 loss = masked_causal_lm_loss_from_hidden(hidden_states, model.qwen.lm_head, labels, **loss_kwargs)
                 unweighted_loss_tensor = loss.detach()
             else:
                 loss, unweighted_loss_tensor = masked_causal_lm_loss_from_hidden(
                     hidden_states, model.qwen.lm_head, labels, **loss_kwargs,
-                    token_weights=batch_loss_weights.to(device=device), return_unweighted_loss=True,
+                    token_weights=None if batch_loss_weights is None else batch_loss_weights.to(device=device),
+                    return_unweighted_loss=True,
                 )
         else:
             # 没有监督 token 时返回零 loss，并跳过 backward。
@@ -7146,7 +7147,7 @@ def qwen_train_step_once(
 
     # loss_to_cpu 只同步一次：既用于更新前的有限性校验，也直接复用为 metrics 标量。
     with profiler.stage("train_step.loss_to_cpu"):
-        if has_supervised_labels and batch_loss_weights is not None:
+        if has_supervised_labels and (batch_loss_weights is not None or output_head_training_kind(model) == "native_frozen"):
             loss_value, unweighted_loss_value = map(float, torch.stack(
                 (loss.detach(), unweighted_loss_tensor.detach())).cpu().tolist())
         else:
@@ -8115,7 +8116,8 @@ def masked_causal_lm_loss_from_hidden(
     if getattr(lm_head,'native_frozen_vocab',False):
         from guipilot.training.frozen_head_loss import chunked_frozen_linear_cross_entropy
         return chunked_frozen_linear_cross_entropy(weight,supervised_hidden,supervised_labels,
-            token_weights=supervised_weights,return_unweighted_loss=return_unweighted_loss)
+            token_weights=supervised_weights,return_unweighted_loss=return_unweighted_loss,
+            penalize_wrong_top1=True)
     partitioned_components = getattr(lm_head, "partitioned_loss_components", None)
     if callable(partitioned_components):
         from guipilot.training.partitioned_head_loss import chunked_partitioned_linear_cross_entropy

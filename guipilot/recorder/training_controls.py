@@ -306,7 +306,7 @@ def refresh_loss_hover(canvas):
     x, y, step, loss, ema, seconds = values[index]
     parts = [f"步数  {step}", f"损失  {loss:.4f}"]
     if ema is not None:
-        parts.append(f"平滑  {ema:.4f}")
+        parts.append(f"CE EMA  {ema:.4f}")
     if isinstance(seconds, (float, int)) and math.isfinite(seconds) and seconds >= 0:
         parts.append(f"整步  {seconds:.2f} s")
     canvas.create_line(x, top, x, bottom, fill="#A8AFD6", dash=(3, 3), tags="hover")

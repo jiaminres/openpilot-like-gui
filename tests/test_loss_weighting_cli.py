@@ -19,6 +19,7 @@ from guipilot.training.sample_progress import SampleProgress
 from guipilot.training.token_loss_policy import LOSS_MASK_POLICY, TokenLossPolicy
 from guipilot.data.session_training import SessionTrainingBatchCycler, SessionTrainingBuildConfig
 from tests.test_sample_progress import _artifact
+from tests.test_training_launch_preflight import _dense_config
 from tests.test_qwen_streaming_loop import _DeterministicTokenizer, _real_session_cycler
 from tests.test_training_cli import FakeCheckpointOptimizer, FakeFullQwenStoreRoot, FakeTokenizer
 
@@ -159,6 +160,8 @@ def test_explicit_loss_phase_changes_keep_global_cursor_adam_and_data_identity(t
 
 def test_preflight_rejects_bad_profile_before_writes_even_if_kind_overridden(tmp_path, monkeypatch, capsys):
     config = _parse(tmp_path, "--loss-weighting", "uniform")
+    config.model_path.mkdir()
+    _dense_config(config.model_path)
     monkeypatch.setattr(cli, "config_from_args", lambda args: config)
     monkeypatch.setattr(cli, "resolve_production_resume_artifact", lambda path: SimpleNamespace(
         training_state={"loss_weighting": "inverse_frequency"}))

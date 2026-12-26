@@ -102,7 +102,9 @@ def test_complete_64_layer_hybrid_dense_gui_model_and_recipe_are_meta_only():
     with torch.device("meta"):
         backbone = GuiPilotQwen3_5MoeForConditionalGeneration(LocalQwen3_5MoeConfig(data))
         model = GuiVLAModel(backbone, gui_config)
-        summary = configure_gui_training_modules(model)
+        # The parameter count below belongs to the legacy rank-32 recipe,
+        # independent of the current rank used when creating a new run.
+        summary = configure_gui_training_modules(model, LoRARecipe(attention_rank=32, dense_mlp_rank=32))
     assert len(model.qwen.model.language_model.layers) == 64
     assert sum(hasattr(layer, "linear_attn") for layer in model.qwen.model.language_model.layers) == 48
     assert all(not hasattr(layer.mlp, "experts") for layer in model.qwen.model.language_model.layers)

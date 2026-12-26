@@ -166,13 +166,12 @@ def test_boundaries_keep_constant_size_watermarks_not_an_unbounded_history():
 
 def test_recorder_does_not_assign_late_pre_task_source_to_new_task(tmp_path, monkeypatch):
     original = SequenceInputPoller.drain_pending_events_through
-    calls = 0
 
     def drain(value, cutoff):
-        nonlocal calls
         result = original(value, cutoff)
-        calls += 1
-        if calls == 1:
+        # The recorder also drains the queue when the first image is ready.
+        # Inject only after the 120 ms task cutoff, not during that warm-up.
+        if cutoff == pytest.approx(.120):
             # Deliberately bypass the production poller gate. The recorder
             # itself must not relabel a source from before the task cutoff.
             value.snapshots.insert(value.index, GuiInputSnapshot(
@@ -191,15 +190,16 @@ def test_recorder_does_not_clamp_pre_origin_event_into_time_zero(tmp_path, monke
 
     def drain(value, cutoff):
         result = original(value, cutoff)
-        if not getattr(value, "_injected_old_source", False):
-            value._injected_old_source = True
+        if cutoff == pytest.approx(.110):  # finish, after the first-frame gate
             return (GuiInputSnapshot(-.001, 0, 0, keys_down=("KEY_C",)), *result)
         return result
 
     monkeypatch.setattr(SequenceInputPoller, "drain_pending_events_through", drain)
     root, _value, payload = _run_boundary_session(tmp_path)
     assert [event["timestamp_us"] for event in iter_recording_input_events(root)] == [100_000, 105_000]
-    assert payload["recording_metrics"]["recorder_late_source_boundary_events_discarded"] == 1
+    # Events predating the first usable picture are counted separately.
+    assert payload["recording_metrics"]["capture_warmup_events_discarded"] == 1
+    assert payload["recording_metrics"]["recorder_late_source_boundary_events_discarded"] == 0
 
 
 def test_poller_boundary_diagnostics_are_exposed_in_recording_summary(tmp_path, monkeypatch):

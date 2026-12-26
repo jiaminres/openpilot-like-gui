@@ -22,6 +22,7 @@ from guipilot.training.production_checkpoint import (
 )
 from guipilot.training.sample_progress import SampleProgress
 from tests.test_sample_progress import _artifact
+from tests.test_training_launch_preflight import _dense_config
 from tests.test_training_cli import FakeCheckpointOptimizer, FakeFullQwenStoreRoot, FakeTokenizer
 
 
@@ -142,6 +143,8 @@ def test_phase_keeps_legacy_none_and_binds_new_input_protocol_checksum(tmp_path)
 def test_preflight_validates_protocol_before_output_or_runtime_even_with_explicit_other_flags(tmp_path, monkeypatch, capsys):
     protocol = build_action_protocol()
     config = _config(tmp_path)
+    config.model_path.mkdir()
+    _dense_config(config.model_path)
     monkeypatch.setattr(cli, "config_from_args", lambda args: config)
     monkeypatch.setattr(cli, "resolve_production_resume_artifact", lambda path: SimpleNamespace(
         training_state={"action_protocol": protocol.to_dict()}))

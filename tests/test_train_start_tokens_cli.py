@@ -18,6 +18,7 @@ from guipilot.training.context_resume import HISTORY_PREFIX, TOTAL_CONTEXT
 from guipilot.training.parameter_store import CpuMasterParameterStore
 from guipilot.training.sample_progress import SampleProgress
 from tests.test_sample_progress import _artifact, _config, _fixture, _legacy
+from tests.test_training_launch_preflight import _dense_config
 from tests.test_training_cli import FakeCheckpointOptimizer, FakeFullQwenStoreRoot, FakeTokenizer
 from tests.test_qwen_streaming_loop import _DeterministicTokenizer, _real_session_cycler
 
@@ -77,6 +78,8 @@ def test_checkpoint_policy_and_recorded_phase_must_agree():
 
 def test_preflight_rejects_corrupt_policy_even_with_an_explicit_override(tmp_path, monkeypatch, capsys):
     config = _parse(tmp_path, "--no-train-start-tokens")
+    config.model_path.mkdir()
+    _dense_config(config.model_path)
     source = SimpleNamespace(training_state={"train_start_tokens": "false"})
     monkeypatch.setattr(cli, "config_from_args", lambda args: config)
     monkeypatch.setattr(cli, "resolve_production_resume_artifact", lambda path: source)

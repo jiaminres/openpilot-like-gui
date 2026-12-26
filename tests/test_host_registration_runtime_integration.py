@@ -245,6 +245,9 @@ class _BuildOwner:
 
 def _fake_cuda_builder(env, monkeypatch):
     owner = _BuildOwner(env.events)
+    # This fixture checks the lifetime of registered CPU buffers, not the
+    # SM of a physical GPU or the geometry of the tiny stand-in model.
+    monkeypatch.setattr("guipilot.training.frozen_compute.validate_backend", lambda *_: None)
     monkeypatch.setattr(core, "resolve_device", lambda *_: torch.device("cuda:0"))
     monkeypatch.setattr(core, "require_training_operator_stack", lambda **_: None)
     monkeypatch.setattr(core, "resolve_pinned_host_parameter_budget", lambda *a, **k: 4096)
@@ -270,7 +273,7 @@ def _fake_cuda_builder(env, monkeypatch):
 def test_cuda_constructor_success_transfers_registered_owner_into_runtime_without_new_model_keys(environment, monkeypatch):
     env = environment
     owner = _fake_cuda_builder(env, monkeypatch)
-    runtime = env.build()
+    runtime = env.build(dtype=torch.bfloat16)
     assert runtime.frozen_host_registration_owner is owner
     assert not owner.closed and not owner.quarantined
     assert tuple(runtime.model.state_dict()) == env.before_names
@@ -293,7 +296,7 @@ def test_constructor_failure_after_registration_drains_before_host_callback(envi
     else:
         monkeypatch.setattr(core, "QwenLoraResidentTrainingRuntime", fail)
     with pytest.raises(RuntimeError, match="original constructor failure"):
-        env.build()
+        env.build(dtype=torch.bfloat16)
     assert owner.closed and not owner.quarantined
     assert env.events.index("global.sync") < env.events.index("host.close")
     assert env.events.index("optimizer") < env.events.index("host.close") < env.events.index("arena.close")
@@ -314,7 +317,7 @@ def test_constructor_cleanup_failure_quarantines_registered_A_and_grads_preservi
 
     monkeypatch.setattr(core, "QwenLoraResidentTrainingRuntime", fail)
     with pytest.raises(RuntimeError, match="original constructor failure"):
-        env.build()
+        env.build(dtype=torch.bfloat16)
     assert owner.quarantined and not owner.closed
     assert "host.close" not in env.events
     assert "arena.quarantine" in env.events and "arena.close" not in env.events
@@ -326,7 +329,7 @@ def test_constructor_owner_close_failure_also_quarantines_gradients_without_mask
     owner.fail_close = True
     monkeypatch.setattr(core, "build_shared_parameter_transfer_pool", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("pool build failed")))
     with pytest.raises(RuntimeError, match="pool build failed"):
-        env.build()
+        env.build(dtype=torch.bfloat16)
     assert owner.quarantined and not owner.closed
     assert "arena.quarantine" in env.events and "arena.close" not in env.events
 
@@ -341,7 +344,7 @@ def test_constructor_registration_failure_does_not_fabricate_owner_or_copy_fallb
     monkeypatch.setattr(core, "register_frozen_host_parameter_plan", fail)
     monkeypatch.setattr(core, "apply_pinned_host_parameter_plan", lambda *a, **k: pytest.fail("silent copy fallback"))
     with pytest.raises(RuntimeError, match="original host registration failure"):
-        env.build()
+        env.build(dtype=torch.bfloat16)
     assert not owner.closed and not owner.quarantined
     assert "host.close" not in env.events and "host.quarantine" not in env.events
     assert "arena.close" in env.events

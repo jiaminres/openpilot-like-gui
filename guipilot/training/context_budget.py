@@ -38,10 +38,12 @@ def validate_planned_model_context(
     maximum = 0
     for index, sample in enumerate(samples):
         history = sample.continuous_prefix_token_count
+        reserve = getattr(sample, "summary_reserve", 0)
         suffix = sample.continuous_suffix_token_count
         if any(isinstance(value, bool) or not isinstance(value, int) or value < 0
-               for value in (history, suffix)):
+               for value in (history, reserve, suffix)):
             raise ValueError("planned history and suffix lengths must be nonnegative integers")
+        history += reserve
         total = history + suffix
         maximum = max(maximum, total)
         if limit is not None and total > limit:

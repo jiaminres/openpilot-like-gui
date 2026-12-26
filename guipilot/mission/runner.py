@@ -141,13 +141,12 @@ def decode_pairs(provider, tokenizer, cut, config, *, check, telemetry):
 class Mission:
     """Keeps the original user goal authoritative across compaction and short rescue hints."""
     def __init__(self, *, model, executor, controller, config, capture, emit, cancel,
-                 window_ms=None, native=False, advisor: Advisor, probe=None):
+                 window_ms=None, native=False, advisor: Advisor):
         self.model, self.executor, self.controller = model, executor, controller
         self.base = config
         self.capture, self.emit, self.cancel = capture, emit, cancel
         self.window_ms, self.native = window_ms, native
         self.advisor = advisor
-        self.probe = probe
         self.metrics = Telemetry(emit)
         self.recent = deque(maxlen=5)
         self.progress = Progress()
@@ -324,8 +323,6 @@ class Mission:
                     self.metrics.result()
                     if isinstance(exc, InvalidReply):
                         self._stream(rejected=True)
-                    if self.probe:
-                        self.emit("backend", **self.probe.report())
                     self.progress.invalid += 1
                     if isinstance(exc, InvalidReply) and self.progress.invalid == 1 and index + 1 < observations:
                         self.emit("retry", step=self.step, reason=str(exc))
@@ -334,8 +331,6 @@ class Mission:
                         continue
                     if not self._rescue(exc):
                         return self.reason
-                if self.probe:
-                    self.emit("backend", **self.probe.report())
                 if not self.timer and index + 1 < observations:
                     self.cancel.wait(interval_ms / 1000)
             if self.timer:

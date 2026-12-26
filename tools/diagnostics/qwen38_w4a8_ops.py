@@ -49,7 +49,7 @@ def _compile_sm120(*, fast_unpack=False):
         bm, bn, split, warps, stages = _plan(m, n, k)
         kernel = compile_one(
             _w4a8, ["*fp8e4nv", "*u8", "*fp32", "*bf16", "*fp32" if split > 1 else "*bf16", "i32"],
-            [n, k, bm, bn, split, m == 1, fast_unpack], warps, stages)
+            [n, k, bm, bn, split, m == 1, fast_unpack, False], warps, stages)
         if fast_unpack and "prmt.b32 a, 0x65666768" not in kernel.asm["ptx"]:
             raise RuntimeError("PRMT lookup not found in PTX")
         print("sm120 offline", (m, n, k), _check_ptx(kernel), "shared bytes", kernel.metadata.shared, flush=True)

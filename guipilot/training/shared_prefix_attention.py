@@ -17,6 +17,9 @@ same format. The MMA scale operands are constant 1.0; weighted products fold
 the right-hand row scales into the left operand and quantize one local row
 at a time. Softmax statistics and accumulators use FP32, output and cache
 cotangents use BF16. Backward treats quantization as straight-through.
+For 256-wide MX history, Q/dO and their factors are packed directly into
+[KV head, batch, group head, token] order. Internal LSE and delta follow that
+layout. No row reordering buffer or cross-sample private attention is needed.
 Batch/sequence/prefix extents and all input stride values are nonspecializing
 runtime arguments. Changing a microbatch's token count does not compile a new
 kernel; only dtype/head geometry, padding presence, tile and layout classes
@@ -47,9 +50,15 @@ except ImportError:  # CPU reference and CPU-only test environments stay usable.
 
 
 if triton is not None:
-    @triton.jit(do_not_specialize=["S", "STRIDES", "ROWS"])
-    def _pack_rows(X, OUT, FACTOR, STRIDES, S, ROWS, H: tl.constexpr, D: tl.constexpr,
-                   BD: tl.constexpr, BLOCK: tl.constexpr):
+    @triton.jit
+    def _query_row(b, h, m, B, S, GROUP: tl.constexpr):
+        # [KV head, batch, group head, token]. Never combine local quantization
+        # groups across heads, even when S isn't a multiple of the query tile.
+        return (((h // GROUP) * B + b) * GROUP + h % GROUP) * S + m
+
+    @triton.jit(do_not_specialize=["S", "STRIDES", "ROWS", "B"])
+    def _pack_rows(X, OUT, FACTOR, STRIDES, S, ROWS, B, H: tl.constexpr, D: tl.constexpr,
+                   BD: tl.constexpr, BLOCK: tl.constexpr, GROUP: tl.constexpr):
         # One independent scale per token/head; never share a scale with
         # future positions. The multiplication can use either orientation.
         r = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
@@ -65,8 +74,12 @@ if triton is not None:
         x = tl.load(X + offsets, mask, 0.).to(tl.float32)
         factor = tl.maximum(tl.max(tl.abs(x), 1), 1.e-30) * (1. / 448.)
         y = tl.minimum(tl.maximum(x / factor[:, None], -448.), 448.).to(tl.float8e4nv)
-        tl.store(OUT + r[:, None] * D + j[None, :], y, mask)
-        tl.store(FACTOR + r, factor, valid)
+        if GROUP:
+            dst = _query_row(r // (S*H), r % H, r // H % S, B, S, GROUP)
+        else:
+            dst = r
+        tl.store(OUT + dst[:, None] * D + j[None, :], y, mask)
+        tl.store(FACTOR + dst, factor, valid)
 
     @triton.jit
     def _pair(a, b, fa, fb, MX: tl.constexpr):
@@ -112,6 +125,8 @@ if triton is not None:
         # stride in IR lets the compiler vectorize loads without specializing
         # the batch/sequence-dependent outer strides. Host validation of this
         # class guarantees all outer strides are multiples of 16 elements.
+        if len(strides) == 5:
+            return strides  # grouped Q and dO have explicit contiguous row addressing
         if len(strides) == 4:
             return (tl.multiple_of(strides[0], 16), tl.multiple_of(strides[1], 16), tl.multiple_of(strides[2], 16), 1)
         else:
@@ -156,7 +171,7 @@ if triton is not None:
                  QS, KS, VS, KPS, VPS, S, P, HQ: tl.constexpr,
                  GROUP: tl.constexpr, D: tl.constexpr, SCALE: tl.constexpr,
                  HAS_LENGTHS: tl.constexpr, UNIT_D: tl.constexpr, BM: tl.constexpr,
-                 BN: tl.constexpr, BD: tl.constexpr, MX: tl.constexpr):
+                 BN: tl.constexpr, BD: tl.constexpr, MX: tl.constexpr, GROUPED: tl.constexpr):
         if UNIT_D:
             QS, KS, VS = _unit_d_stride(QS), _unit_d_stride(KS), _unit_d_stride(VS)
             KPS, VPS = _unit_d_stride(KPS), _unit_d_stride(VPS)
@@ -165,9 +180,15 @@ if triton is not None:
         b = tl.program_id(2)
         d = tl.arange(0, BD)
         length = tl.load(LENGTHS+b) if HAS_LENGTHS else S
-        q = tl.load(Q+b*QS[0]+m[:, None]*QS[1]+h*QS[2]+d[None, :]*QS[3],
-                    (m[:, None] < S) & (d[None, :] < D), 0.)
-        fq = _factors(QF, (b*S+m)*HQ+h, m < S, MX)
+        if GROUPED:
+            index = _query_row(b, h, m, tl.num_programs(2), S, GROUP)
+            q = tl.load(Q+index[:, None]*D+d[None, :], m[:, None] < S, 0.)
+            fq = _factors(QF, index, m < S, MX)
+        else:
+            index = (b*HQ+h)*S+m
+            q = tl.load(Q+b*QS[0]+m[:, None]*QS[1]+h*QS[2]+d[None, :]*QS[3],
+                        (m[:, None] < S) & (d[None, :] < D), 0.)
+            fq = _factors(QF, (b*S+m)*HQ+h, m < S, MX)
         acc = tl.full((BM, BD), 0., tl.float32)
         maximum = tl.full((BM,), -float("inf"), tl.float32)
         denom = tl.full((BM,), 0., tl.float32)
@@ -180,12 +201,12 @@ if triton is not None:
         tl.store(OUT+((b*S+m[:, None])*HQ+h)*D+d[None, :], out,
                  (m[:, None] < S) & (d[None, :] < D))
         lse = tl.where(good, maximum+tl.log(tl.maximum(denom, 1.e-30)), float("inf"))
-        tl.store(LSE+(b*HQ+h)*S+m, lse, m < S)
+        tl.store(LSE+index, lse, m < S)
 
     @triton.jit(do_not_specialize=["DOS", "S"])
     def _delta(OUT, DO, DELTA, DOS, S,
                HQ: tl.constexpr, D: tl.constexpr, UNIT_D: tl.constexpr,
-               BM: tl.constexpr, BD: tl.constexpr):
+               BM: tl.constexpr, BD: tl.constexpr, QUERY_GROUP: tl.constexpr):
         if UNIT_D:
             DOS = _unit_d_stride(DOS)
         m = tl.program_id(0)*BM + tl.arange(0, BM)
@@ -196,7 +217,11 @@ if triton is not None:
                     (m[:, None] < S) & (d[None, :] < D), 0).to(tl.float32)
         do = tl.load(DO+b*DOS[0]+m[:, None]*DOS[1]+h*DOS[2]+d[None, :]*DOS[3],
                      (m[:, None] < S) & (d[None, :] < D), 0).to(tl.float32)
-        tl.store(DELTA+(b*HQ+h)*S+m, tl.sum(o*do, 1), m < S)
+        if QUERY_GROUP:
+            index = _query_row(b, h, m, tl.num_programs(2), S, QUERY_GROUP)
+        else:
+            index = (b*HQ+h)*S+m
+        tl.store(DELTA+index, tl.sum(o*do, 1), m < S)
 
     @triton.jit
     def _dq_piece(q, do, lse, delta, K, V, fq, fdo, KF, VF, HK, dq, b, h, m, d, length,
@@ -231,7 +256,7 @@ if triton is not None:
                     QS, KS, VS, KPS, VPS, DOS, S, P, HQ: tl.constexpr,
                     GROUP: tl.constexpr, D: tl.constexpr, SCALE: tl.constexpr,
                     HAS_LENGTHS: tl.constexpr, UNIT_D: tl.constexpr, BM: tl.constexpr,
-                    BN: tl.constexpr, BD: tl.constexpr, MX: tl.constexpr):
+                    BN: tl.constexpr, BD: tl.constexpr, MX: tl.constexpr, GROUPED: tl.constexpr):
         if UNIT_D:
             QS, KS, VS = _unit_d_stride(QS), _unit_d_stride(KS), _unit_d_stride(VS)
             KPS, VPS, DOS = _unit_d_stride(KPS), _unit_d_stride(VPS), _unit_d_stride(DOS)
@@ -240,14 +265,23 @@ if triton is not None:
         b = tl.program_id(2)
         d = tl.arange(0, BD)
         length = tl.load(LENGTHS+b) if HAS_LENGTHS else S
-        q = tl.load(Q+b*QS[0]+m[:, None]*QS[1]+h*QS[2]+d[None, :]*QS[3],
-                    (m[:, None] < S) & (d[None, :] < D), 0.)
-        do = tl.load(DO+b*DOS[0]+m[:, None]*DOS[1]+h*DOS[2]+d[None, :]*DOS[3],
-                     (m[:, None] < S) & (d[None, :] < D), 0.)
-        lse = tl.load(LSE+(b*HQ+h)*S+m, m < S, float("inf"))
-        delta = tl.load(DELTA+(b*HQ+h)*S+m, m < S, 0)
-        fq = _factors(QF, (b*S+m)*HQ+h, m < S, MX)
-        fdo = _factors(DOF, (b*S+m)*HQ+h, m < S, MX)
+        if GROUPED:
+            index = _query_row(b, h, m, tl.num_programs(2), S, GROUP)
+            offset = index[:, None]*D + d[None, :]
+            q = tl.load(Q+offset, m[:, None] < S, 0.)
+            do = tl.load(DO+offset, m[:, None] < S, 0.)
+            fq = _factors(QF, index, m < S, MX)
+            fdo = _factors(DOF, index, m < S, MX)
+        else:
+            index = (b*HQ+h)*S+m
+            q = tl.load(Q+b*QS[0]+m[:, None]*QS[1]+h*QS[2]+d[None, :]*QS[3],
+                        (m[:, None] < S) & (d[None, :] < D), 0.)
+            do = tl.load(DO+b*DOS[0]+m[:, None]*DOS[1]+h*DOS[2]+d[None, :]*DOS[3],
+                         (m[:, None] < S) & (d[None, :] < D), 0.)
+            fq = _factors(QF, (b*S+m)*HQ+h, m < S, MX)
+            fdo = _factors(DOF, (b*S+m)*HQ+h, m < S, MX)
+        lse = tl.load(LSE+index, m < S, float("inf"))
+        delta = tl.load(DELTA+index, m < S, 0)
         dq = tl.full((BM, BD), 0., tl.float32)
         dq = _dq_piece(q, do, lse, delta, KP, VP, fq, fdo, KPF, VPF, HQ//GROUP, dq, b, h//GROUP, m, d,
                        length, KPS, VPS, P, SCALE, D, BN, True, MX)
@@ -262,7 +296,8 @@ if triton is not None:
                      QS, KS, VS, DOS, B, S, COUNT, HQ: tl.constexpr, HK: tl.constexpr,
                      GROUP: tl.constexpr, D: tl.constexpr, SCALE: tl.constexpr,
                      HAS_LENGTHS: tl.constexpr, PREFIX: tl.constexpr, UNIT_D: tl.constexpr,
-                     BM: tl.constexpr, BN: tl.constexpr, BD: tl.constexpr, MX: tl.constexpr):
+                     BM: tl.constexpr, BN: tl.constexpr, BD: tl.constexpr, MX: tl.constexpr,
+                     GROUPED: tl.constexpr, FULL_TILES: tl.constexpr):
         if UNIT_D:
             QS, KS, VS, DOS = _unit_d_stride(QS), _unit_d_stride(KS), _unit_d_stride(VS), _unit_d_stride(DOS)
         n = tl.program_id(0)*BN+tl.arange(0, BN)
@@ -280,34 +315,73 @@ if triton is not None:
         fk, fv = _key_scales(KF, VF, n, row, kh, COUNT, HK, PREFIX, MX)
         dk = tl.full((BN, BD), 0., tl.float32)
         dv = tl.full((BN, BD), 0., tl.float32)
-        # Runtime loops avoid code size proportional to batch/group/sequence.
-        for batch_index in range(0, B if PREFIX else 1):
-            b = batch_index if PREFIX else row
-            length = tl.load(LENGTHS+b) if HAS_LENGTHS else S
-            for group_index in range(0, GROUP):
-                h = kh*GROUP+group_index
-                first = 0
-                if not PREFIX:
-                    first = tl.program_id(0) * BN // BM
-                for query_block in range(first, tl.cdiv(S, BM)):
-                    m = query_block*BM+tl.arange(0, BM)
-                    q = tl.load(Q+b*QS[0]+m[:, None]*QS[1]+h*QS[2]+d[None, :]*QS[3],
-                                (m[:, None] < S) & (d[None, :] < D), 0.)
-                    do = tl.load(DO+b*DOS[0]+m[:, None]*DOS[1]+h*DOS[2]+d[None, :]*DOS[3],
-                                 (m[:, None] < S) & (d[None, :] < D), 0.)
-                    lse = tl.load(LSE+(b*HQ+h)*S+m, m < S, float("inf"))
-                    delta = tl.load(DELTA+(b*HQ+h)*S+m, m < S, 0)
-                    fq = _factors(QF, (b*S+m)*HQ+h, m < S, MX)
-                    fdo = _factors(DOF, (b*S+m)*HQ+h, m < S, MX)
-                    score = tl.trans(_pair(q, k, fq, fk, MX))*SCALE
-                    visible = (n[:, None] < COUNT) & (m[None, :] < length)
+        if GROUPED:
+            # A shared KV block reduces B*GROUP heads. Private KV reduces
+            # only its own sample's GROUP heads and keeps the causal mask.
+            batches = B if PREFIX else 1
+            tiles = tl.cdiv(S, BM)
+            first = 0 if PREFIX else tl.program_id(0) * BN // BM
+            start = kh*B*GROUP*S if PREFIX else (kh*B+row)*GROUP*S
+            for i in range(0, batches*GROUP*(tiles-first)):
+                if PREFIX and FULL_TILES:
+                    # Sequential, no per-iteration division on aligned rows.
+                    r = start + i*BM + tl.arange(0, BM)
+                    valid = tl.full((BM,), True, tl.int1)
+                    visible = n[:, None] < COUNT
+                else:
+                    # Tile boundaries always restart at each sample/head.
+                    # Mask the tail instead of reading rows of the next head.
+                    head = i // (tiles-first)
+                    m = (first + i % (tiles-first))*BM + tl.arange(0, BM)
+                    r = start + head*S + m
+                    b = head // GROUP if PREFIX else row
+                    length = tl.load(LENGTHS+b) if HAS_LENGTHS else S
+                    valid = m < length
+                    visible = (n[:, None] < COUNT) & valid[None, :]
                     if not PREFIX:
-                        visible = visible & (n[:, None] <= m[None, :]) & (n[:, None] < length)
-                    p = tl.where(visible, tl.exp(score-lse[None, :]), 0.)
-                    dv += _weighted_value(p, do, fdo, MX)
-                    dp = tl.trans(_pair(do, v, fdo, fv, MX))
-                    ds = p*(dp-delta[None, :])*SCALE
-                    dk += _weighted_value(ds, q, fq, MX)
+                        visible = visible & (n[:, None] <= m[None, :])
+                offset = r[:, None]*D + d[None, :]
+                q = tl.load(Q+offset, valid[:, None], 0.)
+                do = tl.load(DO+offset, valid[:, None], 0.)
+                lse = tl.load(LSE+r, valid, float("inf"))
+                delta = tl.load(DELTA+r, valid, 0.)
+                fq = tl.load(QF+r, valid, 0.)
+                fdo = tl.load(DOF+r, valid, 0.)
+                score = tl.trans(_pair(q, k, fq, fk, True))*SCALE
+                p = tl.where(visible, tl.exp(score-lse[None, :]), 0.)
+                dv += _weighted_value(p, do, fdo, True)
+                dp = tl.trans(_pair(do, v, fdo, fv, True))
+                ds = p*(dp-delta[None, :])*SCALE
+                dk += _weighted_value(ds, q, fq, True)
+        else:
+            # Native layout for roots and reference kernels.
+            for batch_index in range(0, B if PREFIX else 1):
+                b = batch_index if PREFIX else row
+                length = tl.load(LENGTHS+b) if HAS_LENGTHS else S
+                for group_index in range(0, GROUP):
+                    h = kh*GROUP+group_index
+                    first = 0
+                    if not PREFIX:
+                        first = tl.program_id(0) * BN // BM
+                    for query_block in range(first, tl.cdiv(S, BM)):
+                        m = query_block*BM+tl.arange(0, BM)
+                        q = tl.load(Q+b*QS[0]+m[:, None]*QS[1]+h*QS[2]+d[None, :]*QS[3],
+                                    (m[:, None] < S) & (d[None, :] < D), 0.)
+                        do = tl.load(DO+b*DOS[0]+m[:, None]*DOS[1]+h*DOS[2]+d[None, :]*DOS[3],
+                                     (m[:, None] < S) & (d[None, :] < D), 0.)
+                        lse = tl.load(LSE+(b*HQ+h)*S+m, m < S, float("inf"))
+                        delta = tl.load(DELTA+(b*HQ+h)*S+m, m < S, 0)
+                        fq = _factors(QF, (b*S+m)*HQ+h, m < S, MX)
+                        fdo = _factors(DOF, (b*S+m)*HQ+h, m < S, MX)
+                        score = tl.trans(_pair(q, k, fq, fk, MX))*SCALE
+                        visible = (n[:, None] < COUNT) & (m[None, :] < length)
+                        if not PREFIX:
+                            visible = visible & (n[:, None] <= m[None, :]) & (n[:, None] < length)
+                        p = tl.where(visible, tl.exp(score-lse[None, :]), 0.)
+                        dv += _weighted_value(p, do, fdo, MX)
+                        dp = tl.trans(_pair(do, v, fdo, fv, MX))
+                        ds = p*(dp-delta[None, :])*SCALE
+                        dk += _weighted_value(ds, q, fq, MX)
         if PREFIX:
             offset = (n[:, None]*HK+kh)*D+d[None, :]
         else:
@@ -412,16 +486,19 @@ def _unit_d_layout(*tensors):
     return all(t.stride(-1) == 1 and all(st % 16 == 0 for st in t.stride()[:-1]) for t in tensors)
 
 
-def _attention_operand(x, mx):
+def _attention_operand(x, mx, query_group=0):
     if not mx:
         return x, None
     s, h, d = x.shape[-3:]
     rows = x.numel() // d
-    values = torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=x.device)
+    # Store the physical layout explicitly: no permute().contiguous() copy.
+    b = x.shape[0] if x.ndim == 4 else 1
+    shape = (h // query_group, b, query_group, s, d) if query_group else x.shape
+    values = torch.empty(shape, dtype=torch.float8_e4m3fn, device=x.device)
     factors = torch.empty(rows, dtype=torch.float32, device=x.device)
     if rows:
-        _pack_rows[(triton.cdiv(rows, 16),)](x, values, factors, x.stride(), s, rows, h, d,
-                                             triton.next_power_of_2(d), 16, num_warps=4)
+        _pack_rows[(triton.cdiv(rows, 16),)](x, values, factors, x.stride(), s, rows, b, h, d,
+                                             triton.next_power_of_2(d), 16, query_group, num_warps=4)
     return values, factors
 
 
@@ -434,7 +511,10 @@ def _check_mx(q, enabled):
 def _operands(q, k, v, kp, vp, mx, prefix_scales=None):
     """Each value has one flat FP32 scale array in token/head order."""
     with torch.cuda.device(q.device):
-        packed = [_attention_operand(x, mx) for x in (q, k, v)]
+        # Only history dK/dV benefits from grouped Q. Avoid changing the
+        # much larger root replay and the ordinary non-MX reference path.
+        group = q.shape[2] // k.shape[2] if mx and kp.shape[0] and q.shape[-1] == 256 else 0
+        packed = [_attention_operand(q, mx, group), _attention_operand(k, mx), _attention_operand(v, mx)]
         if prefix_scales is None:
             packed.extend(_attention_operand(x, mx) for x in (kp, vp))
         else:
@@ -443,11 +523,19 @@ def _operands(q, k, v, kp, vp, mx, prefix_scales=None):
     return (*values, *factors)
 
 
+def _logical_query_shape(q):
+    if q.ndim == 5:
+        hk, b, group, s, d = q.shape
+        return b, s, hk*group, d
+    return q.shape
+
+
 def _forward_packed(operands, lengths, scale, dtype, mxfp8):
     q, k_new, v_new, k_prefix, v_prefix, qf, kf, vf, kpf, vpf = operands
-    b, s, h, d = q.shape
-    out = torch.empty(q.shape, device=q.device, dtype=dtype)
-    lse = torch.empty((b, h, s), device=q.device, dtype=torch.float32)
+    b, s, h, d = _logical_query_shape(q)
+    grouped = q.ndim == 5
+    out = torch.empty((b, s, h, d), device=q.device, dtype=dtype)
+    lse = torch.empty(q.shape[:-1] if grouped else (b, h, s), device=q.device, dtype=torch.float32)
     if s:
         bm, bn, warps = (32, 64, 4) if mxfp8 else _tiles(q, k_prefix.shape[0])
         unit_d = mxfp8 or _unit_d_layout(q, k_new, v_new, k_prefix, v_prefix)
@@ -456,7 +544,7 @@ def _forward_packed(operands, lengths, scale, dtype, mxfp8):
                 qf, kf, vf, kpf, vpf, q if lengths is None else lengths, out, lse,
                 q.stride(), k_new.stride(), v_new.stride(), k_prefix.stride(), v_prefix.stride(),
                 s, k_prefix.shape[0], h, h//k_new.shape[2], d, scale, lengths is not None, unit_d,
-                bm, bn, max(16, triton.next_power_of_2(d)), mxfp8, num_warps=warps, num_stages=1)
+                bm, bn, max(16, triton.next_power_of_2(d)), mxfp8, grouped, num_warps=warps, num_stages=1)
     return out, lse
 
 
@@ -470,8 +558,11 @@ def shared_prefix_attention_forward(q, k_new, v_new, k_prefix, v_prefix, *,
     lengths, scale = _validate(q, k_new, v_new, k_prefix, v_prefix,
                                valid_suffix_lengths, softmax_scale, cuda=True)
     _check_mx(q, mxfp8)
-    return _forward_packed(_operands(q, k_new, v_new, k_prefix, v_prefix, mxfp8),
-                           lengths, scale, q.dtype, mxfp8)
+    out, lse = _forward_packed(_operands(q, k_new, v_new, k_prefix, v_prefix, mxfp8),
+                               lengths, scale, q.dtype, mxfp8)
+    if lse.ndim == 4:  # Public low-level API always exposes [B,H,S].
+        lse = lse.permute(1, 0, 2, 3).reshape(q.shape[0], q.shape[2], q.shape[1]).contiguous()
+    return out, lse
 
 
 def shared_prefix_attention_backward(q, k_new, v_new, k_prefix, v_prefix, output,
@@ -497,33 +588,39 @@ def shared_prefix_attention_backward(q, k_new, v_new, k_prefix, v_prefix, output
             buffer.numel() and _byte_ranges_overlap(buffer, value)
             for buffer in prefix_grad_buffers for value in (q, k_new, v_new, output, lse, grad_output)):
         raise ValueError("prefix gradient outputs must be exclusive of forward/backward inputs")
-    return _backward_packed(_operands(q, k_new, v_new, k_prefix, v_prefix, mxfp8),
-                            output, lse, grad_output, lengths, scale, (dkp, dvp), mxfp8)
+    packed = _operands(q, k_new, v_new, k_prefix, v_prefix, mxfp8)
+    if packed[0].ndim == 5:
+        hk = k_new.shape[2]
+        lse = lse.reshape(b, hk, h//hk, s).permute(1, 0, 2, 3).contiguous()
+    return _backward_packed(packed, output, lse, grad_output, lengths, scale, (dkp, dvp), mxfp8)
 
 
 def _backward_packed(operands, output, lse, grad_output, lengths, scale, buffers, mxfp8):
     q, k_new, v_new, k_prefix, v_prefix, qf, kf, vf, kpf, vpf = operands
-    b, s, h, d = q.shape
+    b, s, h, d = _logical_query_shape(q)
+    grouped = q.ndim == 5
     hk, p = k_new.shape[2], k_prefix.shape[0]
     dkp, dvp = buffers
-    dq, dk, dv = (torch.empty(t.shape, device=t.device, dtype=output.dtype) for t in (q, k_new, v_new))
+    dq = torch.empty_like(output)
+    dk, dv = (torch.empty(t.shape, device=t.device, dtype=output.dtype) for t in (k_new, v_new))
     if not s:
         dkp.zero_()
         dvp.zero_()
         return dq, dk, dv, dkp, dvp
-    delta = torch.empty((b, h, s), device=q.device, dtype=torch.float32)
+    delta = torch.empty_like(lse, memory_format=torch.contiguous_format)
     bd = max(16, triton.next_power_of_2(d))
     lp = q if lengths is None else lengths
     bm, bn, warps = (32, 64, 4) if mxfp8 else _tiles(q, p, backward=True)
     unit_d = mxfp8 or _unit_d_layout(q, k_new, v_new, k_prefix, v_prefix, grad_output)
     with torch.cuda.device(q.device):
         _delta[(triton.cdiv(s, 32), h, b)](output, grad_output, delta,
-            grad_output.stride(), s, h, d, _unit_d_layout(grad_output), 32, bd, num_warps=4)
-        grad_output, dof = _attention_operand(grad_output, mxfp8)
+            grad_output.stride(), s, h, d, _unit_d_layout(grad_output), 32, bd,
+            h//hk if grouped else 0, num_warps=4)
+        grad_output, dof = _attention_operand(grad_output, mxfp8, h//hk if grouped else 0)
         _backward_q[(triton.cdiv(s, bm), h, b)](q, k_new, v_new, k_prefix, v_prefix,
             qf, kf, vf, kpf, vpf, dof, lp, grad_output, lse, delta, dq, q.stride(), k_new.stride(), v_new.stride(),
             k_prefix.stride(), v_prefix.stride(), grad_output.stride(), s, p, h, h//hk,
-            d, scale, lengths is not None, unit_d, bm, bn, bd, mxfp8, num_warps=warps, num_stages=1)
+            d, scale, lengths is not None, unit_d, bm, bn, bd, mxfp8, grouped, num_warps=warps, num_stages=1)
         for prefix, k, v, dkt, dvt, count in ((True, k_prefix, v_prefix, dkp, dvp, p),
                                             (False, k_new, v_new, dk, dv, s)):
             if count:
@@ -536,6 +633,7 @@ def _backward_packed(operands, output, lse, grad_output, lengths, scale, buffers
                     lp, grad_output, lse, delta, dkt, dvt, q.stride(),
                     k.stride(), v.stride(), grad_output.stride(), b, s, count, h, hk,
                     h//hk, d, scale, lengths is not None, prefix, unit_d, 32, kv_rows, bd, mxfp8,
+                    grouped, grouped and prefix and lengths is None and s % 32 == 0,
                     num_warps=kv_warps, num_stages=1)
     return dq, dk, dv, dkp, dvp
 

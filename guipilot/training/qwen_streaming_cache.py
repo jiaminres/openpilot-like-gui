@@ -86,6 +86,8 @@ def _segment_vjp(call, saved, state, hidden_gradient, seed_gradient):
     cache = None
     try:
         with state.restore(saved.device):
+            # 这里才重建当前段的计算图。若想让反向复用 FP8 权重，应考察这次重算，
+            # 而不是让首次无梯度前向的临时张量一直存活到窗口末尾。
             output, seed, cache = call.compute(hidden, grad=True)
         outputs, gradients = [], []
         for value, gradient in ((output, hidden_gradient), (seed, seed_gradient)):

@@ -43,7 +43,6 @@ class ExecutionLaunchConfig:
     arming_phrase: str = ""
     mission: bool = False
     rescue: RescueSettings = RescueSettings()
-    profile_pearl: bool = False
     packed_preview: bool = False
     preview_image: Path | None = None
 
@@ -210,8 +209,6 @@ def execution_command(config: ExecutionLaunchConfig, *, control_file: Path, gene
         if config.rescue.mode != "off":
             command.extend(["--rescue", config.rescue.mode, "--rescue-model", config.rescue.model,
                             "--rescue-budget", str(config.rescue.budget)])
-        if config.profile_pearl and config.model == "gui-vla":
-            command.append("--profile-pearl")
         if config.source == "screen" and config.executor != "native" and config.target_hwnd:
             command.extend(["--target-hwnd", str(config.target_hwnd), "--startup-delay-seconds", "5"])
     if config.source == "screen":

@@ -558,6 +558,31 @@ def _event_batches(events, window_ms):
             yield offset, pending
 
 
+def _space_mouse_batches(batches, window_ms):
+    """Separate coincident pointer impulses, without crossing a key or the window end."""
+    # The first batch normally keeps its tick, e.g. down/up at 85 -> 85,86.
+    # Reserve ticks backwards first so a tap at 319 in a 320 ms prefix fits
+    # at 318,319 instead. A chord containing a keyboard edge is immovable.
+    scheduled = list(batches)
+    latest = window_ms
+    for i in range(len(batches) - 1, -1, -1):
+        offset, batch = batches[i]
+        latest -= MIN_DURATION_MS
+        if any(event.kind in ("key_down", "key_up") for event in batch):
+            if offset > latest:
+                return None
+            latest = offset
+        scheduled[i] = min(offset, latest), batch
+    if latest < 0:
+        return None
+    earliest = 0
+    for i, (offset, batch) in enumerate(scheduled):
+        tick = max(earliest, offset)
+        scheduled[i] = tick, batch
+        earliest = tick + MIN_DURATION_MS
+    return scheduled
+
+
 @lru_cache(maxsize=1)
 def _duration_options():
     # Shortest exact spelling of the sub-second remainder only.
@@ -638,6 +663,13 @@ def encode_window_actions(events: Iterable[WindowEvent], *, window_ms: int, init
     batches = list(_event_batches(events, window_ms))
     if len(batches) * MIN_DURATION_MS > window_ms:
         raise ValueError("too many action points for window; refusing to drop events")
+    if any(a[0] == b[0] for a, b in zip(batches, batches[1:])):
+        spaced = _space_mouse_batches(batches, window_ms)
+        if spaced is not None:
+            batches = spaced
+            # Keep the one-millisecond separation in the target, archived
+            # history and known prefix alike. Never edit source timestamps.
+            exact_offsets = True
     pairs = []
     elapsed = 0
 

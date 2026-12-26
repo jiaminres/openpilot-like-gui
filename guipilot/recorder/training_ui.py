@@ -18,7 +18,7 @@ from guipilot.config_defaults import (
     training_runtime_environment,
 )
 from guipilot.sample_contract import current_sample_contract
-from guipilot.training.token_loss_policy import NATIVE_LOSS_FORMULA
+from guipilot.training.token_loss_policy import LEGACY_TOP1_LOSS_FORMULA
 from guipilot.supervision_scope import (
     EXCLUDE_START_TOKENS, INCLUDE_START_TOKENS, MOUSE_COORDINATES_ONLY,
     normalize_supervision_scope, resolve_supervision_scope, saved_supervision_scope,
@@ -549,7 +549,7 @@ def uses_top1_loss(metrics: Mapping[str, Any]) -> bool:
     formula = metrics.get("loss_formula")
     if formula is None and isinstance(settings, Mapping):
         formula = settings.get("loss_formula")
-    return formula == NATIVE_LOSS_FORMULA
+    return formula == LEGACY_TOP1_LOSS_FORMULA
 
 
 def training_window_loss_status_line(metrics: Mapping[str, Any]) -> str:

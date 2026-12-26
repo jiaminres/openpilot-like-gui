@@ -4,7 +4,6 @@ from guipilot.training import _bootstrap as _training_bootstrap  # noqa: F401 - 
 
 import argparse
 import contextlib
-import ctypes
 import hashlib
 import json
 import logging
@@ -47,6 +46,7 @@ from guipilot.models.qwen_weight_mapping import DEFAULT_QWEN_WEIGHT_NAME_MAPPING
 from guipilot.training.config import DEFAULT_PINNED_FROZEN_PARAMETER_GB, TrainingRuntimeConfig
 from guipilot.training.continue_errors import ContinueDatasetMismatch, training_request_fingerprint
 from guipilot.training.metrics_recovery import recover_canonical_training_metrics
+from guipilot.training.output_guard import TrainingOutputBusy, output_writer_guard
 from guipilot.training.token_loss_policy import NATIVE_LOSS_FORMULA
 from guipilot.training.context_budget import validate_planned_model_context
 from guipilot.training.context_resume import (
@@ -190,10 +190,12 @@ def _log_training_start_config(config: TrainingRuntimeConfig) -> None:
         ("会话目录", [str(path) for path in config.session_dirs]),
         ("样本方案", f"双词元动作流 / {config.prediction_window_ms} ms"
          if config.prediction_window_ms else "关键决策帧 / 操作后保持"),
+        *((("历史压缩", "父任务与意图摘要；当前子任务最近 6400 词元完整组，更早只留最多 3600 帧"),)
+          if config.prediction_window_ms else ()),
         *(() if config.prediction_window_ms else (("训练起始标签", config.train_start_tokens),)),
         ("监督范围", config.resolved_supervision_scope),
         ("目标词元损失权重", config.loss_weighting),
-        *((("反传损失", "CE + 错误 Top-1 惩罚（1:1）；预测正确时仅 CE"),)
+        *((("反传损失", "普通交叉熵（有效监督词元等权）"),)
           if config.action_representation == NATIVE_TEXT_V1 else ()),
         ("训练阶段", TRAINING_MODE_LABELS[config.training_mode]),
         ("启动方式", config.training_operation),
@@ -767,6 +769,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         with _production_training_output_lock(config.output_dir), _training_source_locks(config.session_dirs):
             return run_qwen_production_session_train_locked(config)
+    except TrainingOutputBusy as error:
+        LOG.error("%s", error)
+        return 1
     except ContinueDatasetMismatch as error:
         request=training_request_fingerprint(list(sys.argv[1:] if argv is None else argv))
         print(error.marker_line(output_dir=config.output_dir,supervision_scope=config.resolved_supervision_scope,
@@ -790,51 +795,36 @@ def _training_source_locks(session_dirs: tuple[Path, ...]) -> Iterator[None]:
 
 @contextlib.contextmanager
 def _production_training_output_lock(output_dir: str | Path) -> Iterator[Path]:
-    # root 是训练输出目录，锁文件和 checkpoint 都放在这里。
     root = Path(output_dir)
-    # 确保输出目录存在，后续 open("x") 才能创建锁文件。
     root.mkdir(parents=True, exist_ok=True)
-    # lock_path 是生产训练互斥锁文件。
     lock_path = root / "training.lock"
-    # payload 写入当前进程信息，异常时可判断锁是否属于存活进程。
-    payload = {
-        "pid": os.getpid(),
-        "started_at": time.time(),
-        "kind": "gui-vla-production-train",
-    }
-    # 循环处理残留锁；只有活进程持有锁时才失败。
-    while True:
-        try:
-            # "x" 模式要求文件不存在，天然实现原子抢锁。
-            with lock_path.open("x", encoding="utf-8") as handle:
-                # 写入 JSON payload，便于下次启动识别持锁进程。
-                handle.write(json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n")
-            # 成功创建锁后退出抢锁循环。
-            break
-        except FileExistsError:
-            # 锁已存在时读取原 payload，判断是否是崩溃遗留。
+    # 系统锁覆盖整个“检查旧锁 → 写新锁 → 训练 → 清理”过程。不能让两个
+    # 继续训练的进程都读到同一份过期 PID，然后后到者删掉先到者的新锁。
+    with output_writer_guard(root):
+        if lock_path.is_symlink():
+            raise RuntimeError(f"训练锁不能是符号链接：{lock_path}")
+        if lock_path.exists():
             existing = _read_training_lock_payload(lock_path)
-            # existing_pid 为锁文件记录的进程号，缺失时用 -1 表示无效。
-            existing_pid = int(existing.get("pid", -1)) if existing else -1
-            # 活进程仍持有锁时禁止同目录并发训练。
-            if existing_pid > 0 and _process_exists(existing_pid):
-                raise RuntimeError(
-                    f"training output directory is already locked by pid {existing_pid}: {lock_path}"
-                ) from None
-            # 死进程残留锁可以删除；另一个进程已经删除时继续重试即可。
-            with contextlib.suppress(FileNotFoundError):
-                lock_path.unlink()
-    try:
-        # 把锁文件路径交给调用方，训练在 with 块内执行。
-        yield lock_path
-    finally:
-        # 退出时重新读取锁，避免误删其他进程后来创建的锁。
-        existing = _read_training_lock_payload(lock_path)
-        # 只有锁仍属于当前进程时才负责删除。
-        if existing is not None and int(existing.get("pid", -1)) == os.getpid():
-            # 锁已被外部清理时也视为释放完成。
-            with contextlib.suppress(FileNotFoundError):
-                lock_path.unlink()
+            pid = existing.get("pid") if existing else None
+            if type(pid) is not int or not 0 < pid <= 0xffffffff:
+                raise TrainingOutputBusy(f"训练锁记录不完整，无法确认原进程已退出：{lock_path}")
+            if _process_exists(pid):
+                raise TrainingOutputBusy(
+                    f"训练输出目录正在使用 (already locked by pid {pid})，"
+                    f"请等待原训练进程退出：{lock_path}"
+                )
+            LOG.info("原训练进程 PID %d 已退出，接管遗留训练锁：%s", pid, lock_path)
+            lock_path.unlink()
+
+        payload = {"pid": os.getpid(), "started_at": time.time(), "kind": "gui-vla-production-train"}
+        with lock_path.open("x", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n")
+        try:
+            yield lock_path
+        finally:
+            if _read_training_lock_payload(lock_path) == payload:
+                with contextlib.suppress(FileNotFoundError):
+                    lock_path.unlink()
 
 
 def _read_training_lock_payload(path: Path) -> dict[str, Any] | None:
@@ -852,17 +842,22 @@ def _process_exists(pid: int) -> bool:
     # 非正 pid 没有进程语义，直接视为不存在。
     if pid <= 0:
         return False
-    # Windows 下使用 OpenProcess 检查进程是否仍可打开。
     if os.name == "nt":
-        # 0x1000 是 PROCESS_QUERY_LIMITED_INFORMATION，权限需求低。
-        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))
-        # 打不开句柄通常表示进程不存在或不可访问。
-        if not handle:
-            return False
-        # 成功打开后立即关闭句柄，避免泄露系统资源。
-        ctypes.windll.kernel32.CloseHandle(handle)
-        # 能打开句柄说明 pid 对应进程仍存在。
-        return True
+        import _winapi
+
+        # 进程已退出但 GUI 等仍持有句柄时，OpenProcess 仍可能成功。
+        # 只请求等待权限，零超时检查进程是否已经终止（退出码 259 也不例外）。
+        try:
+            handle = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, pid)
+        except OSError as error:
+            # 仅 ERROR_INVALID_PARAMETER 表示 PID 不存在；权限不足时不能抢锁。
+            if error.winerror == 87:
+                return False
+            raise TrainingOutputBusy(f"无法确认训练进程 PID {pid} 已退出，已保留原锁：{error}") from error
+        try:
+            return _winapi.WaitForSingleObject(handle, 0) != _winapi.WAIT_OBJECT_0
+        finally:
+            _winapi.CloseHandle(handle)
     try:
         # POSIX kill(pid, 0) 只做存在性/权限检查，不发送真实信号。
         os.kill(int(pid), 0)
@@ -1139,7 +1134,8 @@ def run_qwen_production_session_train_locked(config: TrainingRuntimeConfig) -> i
 
     # 汇总训练数据口径和规模，避免三个机器字段分散刷屏。
     LOG.info(
-        "训练数据准备完成 | 样本方案：关键决策帧 / 操作后保持 | 样本数：%d | 每轮步数：%d",
+        "训练数据准备完成 | 样本方案：%s | 样本数：%d | 每轮步数：%d",
+        "双词元动作流 / 子任务记忆" if config.prediction_window_ms else "关键决策帧 / 操作后保持",
         len(cycler.samples),
         epoch_steps,
     )
@@ -1191,6 +1187,11 @@ def run_qwen_production_session_train_locked(config: TrainingRuntimeConfig) -> i
         )
     # saved_artifacts 收集本次进程保存出的 checkpoint metadata。
     saved_artifacts: list[ProductionCheckpointMetadata] = []
+    intent_memory = getattr(cycler.samples, "memory", None)
+    if intent_memory is not None and resume_artifact is not None and not config.start_new_data_phase:
+        saved_memory = resume_artifact.training_state.get("intent_memory")
+        if saved_memory is not None:
+            intent_memory.restore(saved_memory)
 
     def on_fixed_step_complete(
             epoch: int,
@@ -1237,6 +1238,7 @@ def run_qwen_production_session_train_locked(config: TrainingRuntimeConfig) -> i
             loss_objective=loss_objective,
             action_protocol=action_protocol,
             sample_identity_kind=getattr(cycler, "sample_identity_kind", None),
+            **({"intent_memory": intent_memory.checkpoint()} if intent_memory is not None else {}),
             **({"sample_progress": SampleProgress(
                     cycler.sample_fingerprint, cycler.sample_cursor, cycler.epoch_sample_count, global_step, epoch_step,
                     sample_progress.dataset_start_global_step),
@@ -1428,8 +1430,9 @@ def run_qwen_production_session_train_locked(config: TrainingRuntimeConfig) -> i
 
     # 汇总实际训练数据，便于核对本次运行的数据来源和规模。
     LOG.info(
-        "训练数据 | 会话目录：%s | 样本方案：关键决策帧 / 操作后保持 | 样本数：%d | 每轮步数：%d",
+        "训练数据 | 会话目录：%s | 样本方案：%s | 样本数：%d | 每轮步数：%d",
         [str(path) for path in config.session_dirs],
+        "双词元动作流 / 子任务记忆" if config.prediction_window_ms else "关键决策帧 / 操作后保持",
         len(cycler.samples),
         epoch_steps,
     )
@@ -1515,6 +1518,7 @@ def save_production_session_artifact(
         loss_objective: dict[str, Any] | None = None,
         action_protocol: Any = None,
         sample_identity_kind: str | None = None,
+        intent_memory: dict[str, Any] | None = None,
 ) -> ProductionCheckpointMetadata:
     from guipilot.action_representation import NATIVE_TEXT_V1,GUI_TOKENS_V1
     representation=getattr(config,'action_representation',GUI_TOKENS_V1)
@@ -1749,6 +1753,7 @@ def save_production_session_artifact(
         full_weight_coverage=full_weight_coverage,
         training_state={
             "training_run_id": training_run_id,
+            **({"intent_memory": intent_memory} if intent_memory is not None else {}),
             "completed_epochs": completed_epochs,
             "current_epoch_step": current_epoch_step,
             "epoch_steps_at_save": epoch_steps,
@@ -1882,7 +1887,9 @@ def validate_current_training_sample_contract(artifact: ProductionCheckpointMeta
     """Old weights remain valid sources, but old action timing is not a live plan."""
     checkpoint_action_protocol(artifact.training_state)
     try:
-        validate_sample_contract(artifact.training_state.get("sample_contract"))
+        saved = validate_sample_contract(artifact.training_state.get("sample_contract"))
+        if saved.get("version") == 4:
+            raise ValueError("旧窗口模型没有子任务摘要状态")
     except (TypeError, ValueError) as exc:
         raise RuntimeError(
             "checkpoint sample/action contract is legacy or incompatible; "

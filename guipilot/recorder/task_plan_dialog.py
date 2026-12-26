@@ -328,7 +328,7 @@ class TaskPlanDialog:
             kind = "意图" if text else "仅动作"
             if group is None:
                 kind = "子任务"
-            label = f"   ↳ {kind} · 第 {parent+1} 段"
+            label = f"   ↳ {kind} · 第 {i+1} 段"
             tag = "child" if text and group is not None else "blank"
         else:
             label, tag = "独立用户指令", "" if text else "blank"

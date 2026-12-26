@@ -8115,9 +8115,9 @@ def masked_causal_lm_loss_from_hidden(
     # .weight snapshot. Never send a partitioned head to base-only fused CE.
     if getattr(lm_head,'native_frozen_vocab',False):
         from guipilot.training.frozen_head_loss import chunked_frozen_linear_cross_entropy
-        return chunked_frozen_linear_cross_entropy(weight,supervised_hidden,supervised_labels,
-            token_weights=supervised_weights,return_unweighted_loss=return_unweighted_loss,
-            penalize_wrong_top1=True)
+        return chunked_frozen_linear_cross_entropy(
+            weight, supervised_hidden, supervised_labels,
+            token_weights=supervised_weights, return_unweighted_loss=return_unweighted_loss)
     partitioned_components = getattr(lm_head, "partitioned_loss_components", None)
     if callable(partitioned_components):
         from guipilot.training.partitioned_head_loss import chunked_partitioned_linear_cross_entropy

@@ -465,6 +465,7 @@ class GuiRecorderDesktopApp(
 
         # training_model_path 是生产训练加载的本地 Qwen 模型目录。
         form_defaults = training_form_defaults(args)
+        self.training_initial_frozen_compute = getattr(args, "training_frozen_compute", "bf16")
         self.training_model_path = tk.StringVar(
             value=str(form_defaults["model_path"])
         )
@@ -941,6 +942,8 @@ class GuiRecorderDesktopApp(
 
         # 标注页重新显示时提交后台画廊的最新状态；隐藏期间不做无效 Canvas 重绘。
         elif key == "review":
+            if self.window_review._removing:
+                return  # The progress overlay owns the viewer until the file swap completes.
             self.window_review.activate()
             # 尚未载入审核数据时按需触发首次 CLI 会话目录载入。
             if self.review_state is None:

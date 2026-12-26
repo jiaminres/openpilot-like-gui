@@ -44,23 +44,43 @@ class ReviewProgress(tk.Frame):
         self.stage.pack(fill="x")
         self.note = tk.Label(text, bg=_BG, fg="#BFCCE7", width=28, anchor="w", font=(FONT, -13))
         self.note.pack(fill="x", pady=(5, 0))
+        self.track = tk.Canvas(text, width=1, height=8, bg=_BG, bd=0, highlightthickness=0)
+        self._rail = self.track.create_line(4, 4, 4, 4, width=5, capstyle="round", fill="#384D70")
+        self._fill = self.track.create_line(4, 4, 4, 4, width=5, capstyle="round", fill="#57E4CB")
         self._timer = self._dismiss = None
         self._resources = ExitStack()
         self._value = self._target = 0
+        self._deleting = None
         self.bind("<Destroy>", lambda _: self.stop())
 
-    def start(self, scheduling=None):
+    def start(self, scheduling=None, *, deleting=None):
         self.stop()
         self._value = self._target = 0
         self._last = time.monotonic()
-        self.show(0, "载入录制素材", "准备读取…")
+        self._deleting = deleting
+        if deleting is not None:
+            self.track.pack(fill="x", pady=(9, 0))
+            self.show_deletion(0, "准备删除", "等待缩略图读取结束")
+        else:
+            self.track.pack_forget()
+            self.show(0, "载入录制素材", "准备读取…")
         self.place(relx=.5, rely=.5, anchor="center")
         self.lift()
         self._tick()
         if scheduling:
             self._resources.enter_context(scheduling)
 
+    def show_deletion(self, percent, heading, note):
+        # The last fifth belongs to reopening the verified remaining session.
+        self._set(.8 * percent, f"删除第 {self._deleting} 段  ·  {heading}", note)
+
     def show(self, percent, heading, note):
+        if self._deleting is not None:
+            percent = 80 + .2 * percent
+            heading = "删除完成  ·  载入剩余素材"
+        self._set(percent, heading, note)
+
+    def _set(self, percent, heading, note):
         self.stage.configure(text=heading)
         self.note.configure(text=note)
         self._target = max(self._target, min(99., percent))
@@ -68,6 +88,10 @@ class ReviewProgress(tk.Frame):
     def _paint(self, now):
         self._image.paste(_ring_image(self._value, now * 5))
         self.ring.itemconfigure(self.counter, text=f"{int(self._value)}%")
+        if self._deleting is not None:
+            span = max(0, self.track.winfo_width() - 8)
+            self.track.coords(self._rail, 4, 4, 4 + span, 4)
+            self.track.coords(self._fill, 4, 4, 4 + span*self._value/100, 4)
 
     def _tick(self):
         now = time.monotonic()
@@ -82,8 +106,12 @@ class ReviewProgress(tk.Frame):
             self.after_cancel(self._timer)
             self._timer = None
             self._value = self._target = 100
-            self.stage.configure(text="载入完成")
-            self.note.configure(text="画面和操作组已就绪")
+            if self._deleting is not None:
+                self.stage.configure(text=f"第 {self._deleting} 段已永久删除")
+                self.note.configure(text="剩余素材已就绪")
+            else:
+                self.stage.configure(text="载入完成")
+                self.note.configure(text="画面和操作组已就绪")
             self._paint(time.monotonic())
             self._dismiss = self.after(170, self.stop)
 
@@ -93,5 +121,6 @@ class ReviewProgress(tk.Frame):
             if token is not None:
                 self.after_cancel(token)
         self._timer = self._dismiss = None
+        self._deleting = None
         if self.winfo_exists():
             self.place_forget()

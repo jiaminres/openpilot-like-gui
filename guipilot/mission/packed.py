@@ -52,28 +52,15 @@ class PackedProjection(nn.Module):
         self.register_buffer("packed", packed)
         self.register_buffer("scales", scales)
         self.bias = original.bias
-        self._pearl = None
         if isinstance(original, LoRALinear):
             self.lora_a, self.lora_b = original.lora_a, original.lora_b
             self.scaling = original.scaling
 
-    def bind_pearl(self, projection):
-        """Caller supplies a registered, same-checkpoint projection. No automatic discovery."""
-        if projection is not None:
-            state = projection.state
-            if ((state.n, state.k) != (self.out_features, self.in_features)
-                    or state.weight.device != self.packed.device):
-                raise ValueError("Pearl 投影与当前本地矩阵不匹配")
-        self._pearl = projection
-
-    def _local_base(self, x, bias):
+    def forward(self, x):
         from guipilot.inference.w4a8_ops import w4a8_linear
         base = w4a8_linear(x, self.packed, self.scales, fast_unpack=True)
-        return base + bias if bias is not None else base
-
-    def forward(self, x):
-        base = (self._local_base(x, self.bias) if self._pearl is None else
-                self._pearl(x, self.bias, fallback=self._local_base))
+        if self.bias is not None:
+            base = base + self.bias
         if hasattr(self, "lora_a"):
             delta = F.linear(F.linear(x.to(self.lora_a.dtype), self.lora_a), self.lora_b)
             base = base + delta.to(base.dtype) * self.scaling

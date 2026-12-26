@@ -6,6 +6,15 @@ from guipilot.model_training_mode import ACTION_ONLY, history_images_enabled, no
 from guipilot.window_policy import PREDICTION_LEAD_MS, validate_prediction_window
 
 SAMPLE_CONTRACT_VERSION = 3
+WINDOW_CONTRACT_VERSION = 6  # Native Qwen role/tool boundaries without extra GUI wrappers.
+
+
+def uses_legacy_window_wrappers(version: int | None) -> bool:
+    if version is None:
+        return False
+    if type(version) is not int or version not in (4, 5, WINDOW_CONTRACT_VERSION):
+        raise ValueError("unsupported prediction-window history version")
+    return version in (4, 5)
 
 
 def current_sample_contract(training_mode: str = ACTION_ONLY, prediction_window_ms: int | None = None) -> dict[str, str | int]:
@@ -21,7 +30,8 @@ def current_sample_contract(training_mode: str = ACTION_ONLY, prediction_window_
         "compact_policy": "recent_contiguous",
     }
     if prediction_window_ms is not None:
-        contract.update(version=4, sample_selection="edge_anchored_groups",
+        contract.update(version=WINDOW_CONTRACT_VERSION, sample_selection="edge_anchored_groups",
+                        compact_policy="parent_subtask_intent_v1",
                         long_hold_policy="explicit_until_next_edge",
                         action_codec="qwen_pair_edges", prediction_lead_ms=PREDICTION_LEAD_MS,
                         prediction_window_ms=validate_prediction_window(prediction_window_ms),
@@ -39,6 +49,13 @@ def validate_sample_contract(value: object, training_mode: str | None = None) ->
         expected = current_sample_contract(mode, value.get("prediction_window_ms"))
     except ValueError as exc:
         raise ValueError("sample_contract has an invalid training_mode") from exc
+    # Keep the saved descriptor exact. V4 also used the older compact policy;
+    # V5 differs from V6 only in the serialized history, not the targets.
+    if expected["version"] == WINDOW_CONTRACT_VERSION:
+        if value.get("version") == 4:
+            expected.update(version=4, compact_policy="recent_contiguous")
+        elif value.get("version") == 5:
+            expected.update(version=5)
     if (not isinstance(value, Mapping) or set(value) != set(expected)
             or any(type(value[name]) is not type(item) or value[name] != item
                    for name, item in expected.items())):
@@ -67,7 +84,7 @@ def is_window_evaluation_report(payload: Mapping) -> bool:
     return (payload.get("input_protocol") == "qwen_window_session"
             or payload.get("token_exact_namespace") == "qwen_pair_edges_native_bpe"
             or isinstance(contract, Mapping) and (
-                contract.get("version") == 4 or "prediction_window_ms" in contract))
+                contract.get("version") in (4, 5, WINDOW_CONTRACT_VERSION) or "prediction_window_ms" in contract))
 
 
 def require_legacy_execution_model(model_path: str | Path) -> None:

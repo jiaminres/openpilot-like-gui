@@ -227,12 +227,42 @@ def test_boundaries_never_mix_task_focus_exclusion_or_next_recording(tmp_path):
     rows = build_window_samples(session, tmp_path, steps=steps, events=events)
     assert [row.target_start_us for row in rows] == [320000, 1000000, 1670000, 2410000, 2430000, 3120000, 4840000]
     assert [r.target_end_us for r in rows[:3]] == [1000000, 1670000, 2410000]
-    assert rows[0].task_id != rows[1].task_id and rows[1].observation_us == 820000
+    assert rows[0].task_id != rows[1].task_id and rows[1].observation_us == 1000000
+    assert rows[1].image_timestamp_us == 820000 and not rows[1].prefix_ids
     assert rows[0].loss_enabled and rows[1].loss_enabled and not rows[1].history_break
     assert rows[2].context_only and not rows[2].history_break
     assert all(not r.keep_in_context for r in rows[3:5])
     assert all(r.loss_enabled and r.history_break for r in rows[5:])
     assert rows[-1].recording_segment_index == 1 and _decode(rows[-1])[0].value == "E"
+
+
+@pytest.mark.parametrize("ms", [500, 750, 1000])
+def test_new_task_restarts_prediction_not_history_even_for_identical_text(tmp_path, ms):
+    start = 1_000_000
+    end = start + (ms + 320) * 1000
+    session = _session((0, 5, 0, 6, end+300000))
+    session["task_segments"] = [dict(start_step=0, end_step=1, task_id="a", user_instruction=""),
+                                dict(start_step=1, end_step=5, task_id="b", user_instruction="")]
+    steps = [_step(0, 0), _step(1, 610000), _step(2, start-5800),
+             _step(3, start-10, available=start), _step(4, end-330000)]
+    events = [_event(0, 600000, "KEY_A"), _event(1, start),
+              _event(2, start+ms*1000, "KEY_B"), _event(3, end-1),
+              _event(4, end, "KEY_C"), _event(5, end+20000)]
+    events[1]["prediction_observation"] = dict(sample_us=start-320000, capture_ended_us=start-320001,
+                                                frame=dict(path="predictions/old.png", width=16, height=8))
+    a, b, c = build_window_samples(session, tmp_path, window_ms=ms, steps=steps, events=events)
+    assert a.target_end_us == b.observation_us == b.target_start_us == start
+    assert b.source_step == b.annotation_step == 2 and b.image_timestamp_us == start-5800
+    assert b.source_state == b.initial_state == a.final_state
+    assert b.initial_state["keys_down"] == ["KEY_A"] and _decode(b)[0].kind == "key_up"
+    assert not b.prefix_ids and not b.queued_events and not b.history_break and not b.warmup
+    assert b.target_events == tuple(events[1:4]) and b.duration_ms == ms + 320
+    assert c.target_start_us == end and c.actual_lead_ms == 320
+    assert c.queued_events == tuple(events[2:4]) and c.prefix_ids and not c.history_break
+    archived = decode_window_actions((*a.executed_history_ids, WINDOW_END_ID), initial_state=a.source_state)
+    assert sum(g.duration_ms for g in archived) == 400
+    assert [e.kind for g in archived for e in g.events] == ["key_down"]
+    assert [e for row in (a, b, c) for e in row.target_events] == events
 
 
 def test_pause_resets_sealed_timeline_and_cannot_borrow_a_tail(tmp_path):
@@ -339,6 +369,24 @@ def test_same_tick_motion_keeps_endpoint_button_edge_key_up_and_scroll_in_all_pr
         decoded = decode_window_actions(ids + (WINDOW_END_ID,), initial_state=source)
         assert [(e.kind, e.value) for group in decoded for e in group.events][:len(expected)] == expected
     assert [(e.kind, e.value) for e in _decode(a)][-len(expected):] == expected
+
+
+def test_right_click_with_one_source_stamp_keeps_supervision_and_history(tmp_path):
+    from guipilot.recorder.window_replay import WindowReplay
+    events = [_event(0, 10000, "KEY_A"), _event(1, 595000, "KEY_A", buttons=("MOUSE_RIGHT",), x=734),
+              _event(2, 595000, "KEY_A", x=734), _event(3, 830000, x=734),
+              _event(4, 1400000, "KEY_C", x=734)]
+    a, b, c = build_window_samples(_session((0, 1, 0, 5, 1700000)), tmp_path,
+                                   steps=[_step(0, 0)], events=events)
+    assert [r.history_break for r in (a, b, c)] == [True, False, False]
+    assert all(r.loss_enabled and not r.skip_reason for r in (a, b, c))
+    assert [e["timestamp_us"] for e in b.queued_events] == [595000, 595000]
+    assert [e.offset_ms for e in _decode(a) if e.kind.startswith("button")] == [585, 586]
+    assert WindowReplay(b).at(85).state.mouse_buttons_down == ("right",)
+    assert WindowReplay(b).at(86).state.mouse_buttons_down == ()
+    for ids in (b.prefix_ids, b.executed_history_ids):
+        groups = decode_window_actions(ids + (WINDOW_END_ID,), initial_state=b.source_state)
+        assert [e.offset_ms for g in groups for e in g.events if e.kind.startswith("button")] == [85, 86]
 
 
 def test_pointer_reduction_never_crosses_the_prediction_cutoff_or_replaces_a_key_tap(tmp_path):

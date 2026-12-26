@@ -8,14 +8,15 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-from guipilot.action_representation import NATIVE_HISTORY_PAD_ID, NATIVE_TEXT_V1
+from guipilot.action_representation import NATIVE_TEXT_V1
 from guipilot.capture.preprocess import rgb_frame_to_qwen_native_image_features, rgb_to_yuv420_6ch
 from guipilot.inference.conversation import (
-    current_turn_prefix_ids, history_turn_ids, system_message_ids, task_message_ids,
+    current_turn_prefix_ids, history_observation_parts, history_turn_ids, system_message_ids, task_message_parts,
 )
 from guipilot.inference.prompt import GuiPrompt
 from guipilot.inference.qwen_action import QwenActionLogitsProvider
 from guipilot.model_training_mode import history_images_enabled
+from guipilot.sample_contract import uses_legacy_window_wrappers
 
 
 def fork_dynamic_cache(cache):
@@ -54,9 +55,11 @@ class History:
         self.visual = history_images_enabled(model.training_mode)
         self.protocol = model.action_protocol
         self.options = dict(schema=self.schema, action_representation=NATIVE_TEXT_V1)
-        self.fixed = (system_message_ids(self.tokenizer, config.system_prompt, schema=self.schema,
-                                         protocol=model.action_protocol)
-                      + task_message_ids(self.tokenizer, config.task_text, **self.options))
+        contract = getattr(model, "sample_contract", None) or {}
+        self.history_options = dict(self.options, legacy_gui_wrappers=uses_legacy_window_wrappers(contract.get("version")))
+        if self.visual:
+            self.pad_offset = len(history_observation_parts(self.tokenizer, **self.history_options)[0])
+        self.fixed, self.task_range = self._task_prefix(config)
         if len(self.fixed) > config.max_history_prefix_tokens:
             raise ValueError("系统提示与任务超出历史前缀上限")
         self.turns = deque()
@@ -67,13 +70,18 @@ class History:
         self.cached_turns = 0
         self.reused = 0
 
+    def _task_prefix(self, config):
+        system = system_message_ids(self.tokenizer, config.system_prompt, schema=self.schema, protocol=self.protocol)
+        left, task, right = task_message_parts(self.tokenizer, config.task_text, **self.history_options)
+        start = len(system) + len(left)
+        return system + left + task + right, (start, start + len(task))
+
     def retask(self, config):
-        self.config = config
-        fixed = (system_message_ids(self.tokenizer, config.system_prompt, schema=self.schema,
-                                    protocol=self.protocol)
-                 + task_message_ids(self.tokenizer, config.task_text, **self.options))
+        fixed, task_range = self._task_prefix(config)
         if len(fixed) > config.max_history_prefix_tokens:
             raise ValueError("替换任务超出历史前缀上限")
+        self.config = config
+        self.task_range = task_range
         self.length += len(fixed) - len(self.fixed)
         self.fixed = fixed
         self.cache, self.cached_turns = None, 0
@@ -84,7 +92,7 @@ class History:
                 raise ValueError("缺少上次观察后的执行区间")
             index, clip = self.previous
             ids = history_turn_ids(self.tokenizer, assistant_token_ids=self.previous_intention_ids + cut.executed_ids,
-                                   include_visual_memory=self.visual, **self.options)
+                                   include_visual_memory=self.visual, **self.history_options)
             self.turns.append(Turn(ids, index, clip))
             self.length += len(ids)
             cap = self.config.max_history_prefix_tokens
@@ -102,7 +110,7 @@ class History:
         indices, positions = [], []
         for turn in turns:
             if self.visual:
-                positions.append(len(ids) + turn.ids.index(NATIVE_HISTORY_PAD_ID))
+                positions.append(len(ids) + self.pad_offset)
                 indices.append(turn.index)
             ids.extend(turn.ids)
         clips = (torch.from_numpy(np.stack([turn.clip for turn in turns])).unsqueeze(0)
@@ -120,7 +128,7 @@ class History:
             return self._branch(model, local_qwen, suffix, images)
         ids, indices, positions, clips = self._materialize(0)
         prompt = GuiPrompt(token_ids=ids + suffix, frame_indices=indices, visual_memory_pad_positions=positions,
-                           task_range=(0, len(self.fixed)), action_history_range=(len(self.fixed), len(ids)),
+                           task_range=self.task_range, action_history_range=(len(self.fixed), len(ids)),
                            action_representation=NATIVE_TEXT_V1)
         types = (torch.tensor([prompt.token_ids]) == self.schema.image_pad_id).int()
         return QwenActionLogitsProvider.from_prompt(

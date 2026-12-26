@@ -127,8 +127,9 @@ def test_real_tiny_gpu_cache_matches_full_rebuild(joint, request):
             assert h.cache.get_seq_length() == h.length
 
 
+@pytest.mark.parametrize("version", [None, 4, 5, 6])
 @pytest.mark.parametrize("intent", [None, "回城交付任务"])
-def test_window_history_matches_training_including_explicit_slots_and_current_prefix(intent):
+def test_window_history_matches_training_including_explicit_slots_and_current_prefix(intent, version):
     from guipilot.capture.preprocess import rgb_to_yuv420_6ch, rgb_frame_to_qwen_native_image_features
     from guipilot.data.session_training import (
         history_entry_from_completed_turn, task_history_entry, message_start_ids,
@@ -137,8 +138,9 @@ def test_window_history_matches_training_including_explicit_slots_and_current_pr
     from guipilot.inference.conversation import system_message_ids
 
     cfg = config()
-    model = SimpleNamespace(training_mode="joint", action_protocol=None)
+    model = SimpleNamespace(training_mode="joint", action_protocol=None, sample_contract={"version": version})
     h = History(cfg, model)
+    assert h.fixed[slice(*h.task_range)] == tuple(cfg.tokenizer.encode(cfg.task_text))
     a, b = np.zeros((64, 96, 3), dtype=np.uint8), np.full((64, 96, 3), 33, dtype=np.uint8)
     cut = example()
     h.observe(a, 0, Cut())
@@ -150,10 +152,10 @@ def test_window_history_matches_training_including_explicit_slots_and_current_pr
     tok = cfg.tokenizer
     turn = SimpleNamespace(current_frame_path="a", result_frame_path="b", prediction_window_ms=500, task_text=cfg.task_text,
                            sequence_index=0, executed_history_ids=cut.executed_ids, assistant_intent_text=intent)
-    trained = history_entry_from_completed_turn(tok, turn, include_visual_memory=True,
-                                                 action_representation=NATIVE_TEXT_V1)
+    options = dict(action_representation=NATIVE_TEXT_V1, legacy_gui_wrappers=version in (4, 5))
+    trained = history_entry_from_completed_turn(tok, turn, include_visual_memory=True, **options)
     base = (system_message_ids(tok, cfg.system_prompt)
-            + task_history_entry(tok, cfg.task_text, action_representation=NATIVE_TEXT_V1).ids)
+            + task_history_entry(tok, cfg.task_text, **options).ids)
     observation = current_observation_content_ids(rgb_frame_to_qwen_native_image_features(b).image_token_count)
     target = (base + trained.ids + tool_response_message_ids(tok, observation)
               + message_start_ids(tok, "assistant") + cut.prefix_ids)

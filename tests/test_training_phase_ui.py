@@ -40,6 +40,7 @@ def resume_harness(tmp_path):
     app.training_max_resident_layers, app.training_pinned_frozen_parameter_gb = Value("1"), Value("8")
     app.training_max_context_tokens = Value("8192")
     app.training_lora_rank, app.training_head_lora_rank = Value("99"), Value("99")
+    app.training_dense_mlp_lora_rank = Value("128")
     app.training_status_text = Value()
     return app
 
@@ -49,7 +50,7 @@ def test_continue_respects_visible_B_G_and_R_pin_but_restores_locked_data_and_sh
     selected = SimpleNamespace(artifact_dir=tmp_path/"step-000000488", training_state={
         "micro_batch_size": 2, "gradient_accumulation_steps": 8,
         "max_context_tokens": 32768, "supervision_policy": "all", "lora_rank": 32,
-        "lora_recipe": {"head_rank": 32}, "history_turn_sample_ratio": 1.,
+        "lora_recipe": {"dense_mlp_rank": 32, "head_rank": 32}, "history_turn_sample_ratio": 1.,
         "progress_format": "sample_cursor", "sample_cursor": 976,
         "sample_contract": current_sample_contract(),
     })
@@ -59,6 +60,7 @@ def test_continue_respects_visible_B_G_and_R_pin_but_restores_locked_data_and_sh
     assert app.training_max_context_tokens.get() == "32768"
     assert not hasattr(app, "training_supervision_policy")
     assert app.training_lora_rank.get() == "32" and app.training_head_lora_rank.get() == "32"
+    assert app.training_dense_mlp_lora_rank.get() == "32"
     assert "当前B4/G16" in app.training_resume_plan_note and "数据/结构按检查点保持" in app.training_resume_plan_note
     assert "976" in app.training_resume_cursor_note and "下一样本" in app.training_resume_cursor_note
     assert app._training_continue_launch is True

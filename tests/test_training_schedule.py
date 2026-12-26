@@ -16,10 +16,10 @@ def test_default_schedule_builds_single_layer_resident_chunks():
   chunks = config.windows()
 
   assert [chunk.layer_indices for chunk in chunks] == [(index,) for index in range(40)]
-  assert config.resident_bucket_slots == 2
+  assert config.resident_bucket_slots == 1
   assert config.max_resident_layers == TRAINING_DEFAULTS.max_resident_layers
   assert config.checkpoint_recompute_layers == TRAINING_DEFAULTS.max_resident_layers
-  assert estimate_resident_parameter_bucket_slots(config) == 2
+  assert estimate_resident_parameter_bucket_slots(config) == 1
 
 
 def test_qwen36_layer_type_pattern():

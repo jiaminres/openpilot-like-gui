@@ -281,6 +281,7 @@ class WindowReviewPanel:
 
     def confirm_delete(self):
         from .history_edit import remove_history_page
+        from .review_loading import _responsive_review_load
         doc, page, app = self.doc, self.page, self.app
         if not doc or not self._same_source() or self.busy or self._audit or self._removing:
             return
@@ -307,13 +308,27 @@ class WindowReviewPanel:
             return
         self._removing = True
         app.suspend_review_visual_work()
-        app.status.set("正在检查历史段和素材版本…")
+        indicator = app.review_load_progress
+        indicator.start(_responsive_review_load(), deleting=page.number)
+        app.status.set(f"正在删除第 {page.number} 段  ·  等待缩略图读取结束")
         workers = list(app.gallery_cache_threads)
         thumbs = self._thumbnails
         self._cancel("_thumbnails")
 
-        def progress(text):
-            app._post_ui_callback(lambda: app.status.set(text) if self._removing else None)
+        last_update, last_stage = 0., None
+
+        def progress(percent, title, detail):
+            # Coalesce fast I/O bursts before they reach Tk's event queue.
+            nonlocal last_update, last_stage
+            now = time.monotonic()
+            if title == last_stage and now - last_update < .04:
+                return
+            last_update, last_stage = now, title
+            def update():
+                if self._removing and not self._closed:
+                    indicator.show_deletion(percent, title, detail)
+                    app.status.set(f"删除第 {page.number} 段  ·  {title}  ·  {detail}")
+            app._post_ui_callback(update)
 
         def run():
             for worker in workers:
@@ -324,33 +339,49 @@ class WindowReviewPanel:
                 thumbs.result(timeout=5)
             return remove_history_page(doc, page, progress=progress)
 
-        def done(_):
-            self._removing = False
+        def discard_view():
             self._clear_audit()
             self.page = self.doc = self.timeline = None
             self.pages = ()
             self._page_choices = {"全部录制": None}
+            self.page_picker.set_choices(tuple(self._page_choices))
             self._set_page_label()
             app.review_state = None
             app.gallery_selection.clear()
             app.quality_panel.clear()
+            app._refresh_review_edit_controls()
+
+        def done(_):
+            self._removing = False
+            discard_view()
             self._empty("已永久删除 · 正在重新载入")
             if app.session_dir.get().strip() and resolve_gui_path(app.session_dir.get()) == doc.root:
-                app.load_session(force=True)
-            messagebox.showinfo("历史段已删除", f"第 {page.number} 段已从磁盘永久删除。",
-                                detail=f"已移除 {page.frames:,} 张原图和 {page.events:,} 条输入记录。",
-                                parent=app.root)
+                app.load_session(force=True, deleted_page=page)
+            else:
+                indicator.stop()
+                app.status.set(f"第 {page.number} 段已永久删除，请载入新目录")
 
         def failed(error):
             self._removing = False
+            indicator.stop()
             app.status.set(f"删除未完成：{error}")
-            if app.current_page == "review":
+            from guipilot.capture.history_transaction import JOURNAL
+            if (doc.root / JOURNAL).exists():
+                # The switch may have committed. Do not open stale image paths.
+                discard_view()
+                self._empty("操作中断，请重新载入原目录")
+            elif app.current_page == "review":
                 app.review_visuals_suspended = False
                 app.rebuild_gallery()
                 app.render_selected_step(redraw_gallery=False)
             messagebox.showerror("删除未完成", str(error), parent=app.root)
 
-        self._submit("_saving", run, done, failed=failed)
+        try:
+            self._submit("_saving", run, done, failed=failed)
+        except RuntimeError as error:
+            if self._saving:
+                raise
+            failed(error)
 
     def build_navigation(self, parent):
         bar = tk.Frame(parent, bg=SURFACE)
@@ -401,16 +432,26 @@ class WindowReviewPanel:
         self.image_button.pack(side="right")
         self.code_button = self._btn(bar, "短码 ▾", self.toggle_codes, width=74)
         self.code_button.pack(side="right", padx=5)
-        self.phase = _label(bar, size=-12, bold=True, color=_KNOWN)
-        self.phase.pack(side="left", padx=3, fill="x", expand=True)
+        self.readout = tk.Frame(bar, bg=SURFACE, width=1, height=30)
+        self.readout.pack(side="left", padx=5, fill="x", expand=True)
+        self.readout.pack_propagate(False)
+        rail = tk.Frame(self.player, bg=SURFACE, height=26)
+        rail.pack(fill="x")
+        rail.pack_propagate(False)
+        self.phase = _label(rail, size=-12, bold=True, color=_KNOWN)
+        self.phase.pack(side="left")
+        self.new_duration = _label(rail, size=-12, bold=True, color=_TARGET)
+        self.new_duration.pack(side="right")
+        self.play_clock = _label(self.readout, size=-12, color=MUTED)
         # A fixed-height action line lives inside the transport, never above
         # it. A gallery click may show details; stepping must not reflow video.
-        self.now = _label(parent=bar, size=-12, bold=True, color=_TARGET)
+        self.now = _label(parent=self.readout, size=-12, bold=True, color=_TARGET)
         self.now.configure(anchor="w", padx=6, pady=2, bg=_TARGET_BG, width=1)
-        self.track = tk.Canvas(self.player, highlightthickness=0, bg=SURFACE,
+        self.track = tk.Canvas(rail, highlightthickness=0, bg=SURFACE,
                                width=1, height=26, cursor="hand2")
-        self.track.pack(fill="x")
+        self.track.pack(side="left", fill="x", expand=True)
         self.track.bind("<Configure>", lambda _: self._track())
+        self.readout.bind("<Configure>", lambda _: self._hint_visibility())
         self.app.progress_canvas.bind("<Motion>", self._hover_progress, add="+")
         self.app.progress_canvas.bind("<Leave>", lambda _: self.app.progress_canvas.delete("hint"), add="+")
         self.track.bind("<Button-1>", self._seek)
@@ -973,12 +1014,13 @@ class WindowReviewPanel:
         self.details.configure(state="normal")
         self.details.delete("1.0", "end")
         self.details.configure(state="disabled")
-        self.phase.configure(text="")
+        for label in (self.phase, self.new_duration, self.play_clock):
+            label.configure(text="")
         self.prefix.set("", "无已知动作")
         self.target.set("", "无训练目标")
         self._line_times = {}
         self._moment_lines = {}
-        self._track()
+        self.track.delete("all")
 
     def _labels(self):
         row = self.current
@@ -1048,14 +1090,21 @@ class WindowReviewPanel:
         self.code_button.configure(text="短码 ▴" if self._codes_open else "短码 ▾")
 
     def _hint_visibility(self):
-        if self._show_action_hint and self._view_model and self.ready:
-            if not self.now.winfo_manager():
-                self.phase.pack_forget()
-                self.now.pack(side="left", fill="x", expand=True, padx=5)
-        else:
-            self.now.pack_forget()
-            if not self.phase.winfo_manager():
-                self.phase.pack(side="left", padx=3, fill="x", expand=True)
+        self.now.pack_forget()
+        self.play_clock.pack_forget()
+        if not self.ready:
+            return
+        # These two values are fixed for the whole replay, even while the
+        # playhead crosses the split or the gallery shows an action hint.
+        lead, total = self.replay.lead, self.replay.duration
+        self.phase.configure(text=f"已知前缀 {lead} ms")
+        self.new_duration.configure(text=f"新增 {total-lead} ms")
+        hint = self._show_action_hint and self._view_model
+        if not hint or self.readout.winfo_width() >= 210:
+            self.play_clock.pack(side="left", padx=(0, 5))
+            self._clock_text()
+        if hint:
+            self.now.pack(side="left", fill="x", expand=True)
 
     def toggle_image(self):
         if not self.current or not self.current.image_path:
@@ -1091,13 +1140,12 @@ class WindowReviewPanel:
     def _clock(self):
         x = 9+max(1, self.track.winfo_width()-18)*self._time/self.replay.duration
         self.track.coords("clock", x-6, 7, x+6, 19)
-        known = self._time < self.replay.lead
-        step = "已知" if known else "新增"
-        elapsed = f"{self._time} / {self.replay.duration} ms"
-        if self.bar.winfo_width() < 485:
-            elapsed = f"{self._time}ms"
-        self.phase.configure(text=f"{step}  {elapsed}",
-                             fg=_KNOWN if known else _TARGET)
+        self._clock_text()
+
+    def _clock_text(self):
+        text = (f"播放 {self._time} / {self.replay.duration} ms" if self.readout.winfo_width() >= 145
+                else f"播放 {self._time}ms")
+        self.play_clock.configure(text=text)
 
     def _stop_both(self):
         self.pause()
@@ -1341,7 +1389,7 @@ class WindowReviewPanel:
         else:
             reason = row.history_reason or "接续上一录制段"
         if i in self._prefixes:
-            reason += f"  ·  前缀 {self._prefixes[i]:,} 词元"
+            reason += f"  ·  前缀预算（含摘要预留）{self._prefixes[i]:,} 词元"
         width = canvas.winfo_width()
         label = canvas.create_text(width//2, 14, text=f"第 {i+1} 组  ·  {reason}", fill=SURFACE,
                                    font=(FONT, -12), tags="hint")

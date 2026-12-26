@@ -27,19 +27,28 @@ def check_layout(root):
         _plain(root / name, name in ASSETS)
 
 
-def check_asset_names(root, steps, events):
+def check_asset_names(root, steps, events, *, progress=None):
     """Never sweep user files, subdirectories or unknown images into a deletion."""
     frames = {f"frame_{i:06d}.png" for i in range(len(steps))}
     predicted = {p["frame"]["path"].split("/")[-1] for event in events
                  if (p := event.get("prediction_observation")) and p["frame"]["path"].startswith("predictions/")}
-    for directory in ASSETS:
+    # One listing per directory gives an exact cleanup count, including optional
+    # thumbnails and deduplicated prediction pictures, without opening any PNGs.
+    files = {name: os.listdir(root / name) for name in ASSETS if (root / name).exists()}
+    total = sum(map(len, files.values()))
+    checked = 0
+    for directory, names in files.items():
         allowed = predicted if directory == "predictions" else frames
         folder = root / directory
-        if folder.exists():
-            for path in folder.iterdir():
-                if path.name not in allowed:
-                    raise ValueError(f"发现未登记的文件，请先移出后再删除：{path}")
-                _plain(path, False)
+        for name in names:
+            path = folder / name
+            if name not in allowed:
+                raise ValueError(f"发现未登记的文件，请先移出后再删除：{path}")
+            _plain(path, False)
+            checked += 1
+            if progress and (checked % 128 == 0 or checked == total):
+                progress(checked, total)
+    return total
 
 
 def _work_path(root, token):
@@ -81,11 +90,12 @@ def _record_phase(root, folder, present, phase):
     pending.replace(root / JOURNAL)
 
 
-def _finish_cleanup(root, folder, phase):
+def _finish_cleanup(root, folder, phase, *, progress=None):
     """Idempotent after commit. Never follow links or recursively remove an unknown path."""
     for name in LOGS:
         if not (root / name).is_file():
             raise RuntimeError("缺少已提交的录制索引，无法清理临时文件")
+    cleaned = 0
     if folder.exists():
         for sub in ("new", "original"):
             path = folder / sub
@@ -107,9 +117,14 @@ def _finish_cleanup(root, folder, phase):
                             raise RuntimeError(f"临时目录存在非录制文件：{image}")
                         _plain(image, False)
                         image.unlink()
+                        cleaned += 1
+                        if progress and cleaned % 64 == 0:
+                            progress(cleaned)
                     member.rmdir()
             path.rmdir()
         folder.rmdir()
+    if progress and cleaned % 64:
+        progress(cleaned)
     (root / JOURNAL).unlink()
 
 
@@ -146,7 +161,7 @@ def recover_interrupted_edit(root: Path):
         return True
 
 
-def publish(root, folder):
+def publish(root, folder, *, progress=None):
     """Before commit, roll back. After commit, only finish removing old files."""
     if folder != _work_path(root, folder.name.removeprefix(WORK_PREFIX)):
         raise ValueError("临时目录与当前录制不匹配")
@@ -169,6 +184,6 @@ def publish(root, folder):
         _backout(root, folder, present)
         raise
     try:
-        _finish_cleanup(root, folder, "committed")
+        _finish_cleanup(root, folder, "committed", progress=progress)
     except (OSError, RuntimeError, ValueError) as exc:
         raise RuntimeError(f"已提交删除，磁盘清理尚未完成。请重新载入原目录以继续清理：{exc}") from exc

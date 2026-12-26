@@ -60,3 +60,17 @@ def test_unknown_limit_is_reported_not_invented(tmp_path):
 def test_bad_plan_metadata_is_rejected(tmp_path, history, suffix):
     with pytest.raises(ValueError, match="lengths"):
         validate_planned_model_context(model_path=model_config(tmp_path), samples=[sample(history, suffix)])
+
+
+def test_summary_reservation_is_validated_separately_and_counted_once(tmp_path):
+    row = sample(80, 10)
+    model_path = model_config(tmp_path)
+    for value in (True, -1, "10", 0.5):
+        row.summary_reserve = value
+        with pytest.raises(ValueError, match="lengths"):
+            validate_planned_model_context(model_path=model_path, samples=[row])
+    row.summary_reserve = 10
+    assert validate_planned_model_context(model_path=model_path, samples=[row])["planned_logical_input_tokens_max"] == 100
+    row.summary_reserve = 11
+    with pytest.raises(ValueError, match="history=91 suffix=10 total=101"):
+        validate_planned_model_context(model_path=model_path, samples=[row])

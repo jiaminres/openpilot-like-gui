@@ -138,10 +138,21 @@ try:
         assert len(hover) >= 4, (chart.bind("<Motion>"), callback_errors)
         assert chart.type(hover[-1]) == "text" and "损失" in chart.itemcget(hover[-1], "text")
         assert chart.bbox("hover")[2] <= chart.winfo_width()
+        left, top, right, bottom = chart._inspect_points[0]
+        for x in range(left, right+1, 3):
+            chart.event_generate("<Motion>", x=x, y=top+10)
+        chart.event_generate("<Motion>", x=right, y=top+10)
+        ready = tk.BooleanVar(value=False)
+        root.after(35, lambda: ready.set(True))
+        root.wait_variable(ready)
+        assert chart.find_withtag("hover") == hover
+        assert "步数  479" in chart.itemcget(hover[-1], "text")
         app._training_loss_drawn = None
         app.render_training_loss_canvas()
         assert chart.find_withtag("hover") and chart.type(chart.find_withtag("hover")[-1]) == "text"
+        chart.event_generate("<Motion>", x=left, y=top+10)
         chart.event_generate("<Leave>")
+        assert chart._hover_after is None
         root.update_idletasks()
         assert not chart.find_withtag("hover")
         if width == 1420 and float(sys.argv[2]) < 1.4:
@@ -191,11 +202,12 @@ try:
     assert app.training_history_scope.get() == 'all'
     assert row[0].get() == '480' and row[3].get() == '—'
     assert '无模型计算' in app.training_history_status.get()
-    app.training_loss_range.set('最近 160 个有效步')
+    app.training_chart_range_control._select(1)
+    assert app.training_loss_range.get() == '最近 500 个有效步'
     app.render_training_loss_canvas()
     chart_labels=[app.training_loss_canvas.itemcget(item,'text') for item in app.training_loss_canvas.find_all()
         if app.training_loss_canvas.type(item)=='text']
-    assert '步数 281' in chart_labels and '最新 479' in chart_labels
+    assert '步数 1' in chart_labels and '最新 479' in chart_labels
     assert app.training_memory_canvas.find_all()
     app.training_settings_tabs._select(1)
     root.update()
@@ -236,7 +248,7 @@ try:
     app.render_training_loss_canvas()
     root.update()
     assert table.winfo_ismapped() and app.training_table_toggle.winfo_ismapped()
-    assert len(chart._inspect_points[1]) == 160
+    assert len(chart._inspect_points[1]) == 384
     assert not (base/'output').exists()
     assert callback_errors == [], callback_errors
     assert 'torch' not in sys.modules

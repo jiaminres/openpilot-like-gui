@@ -203,9 +203,8 @@ def test_missing_terminal_uses_real_timeout_not_a_frozen_frame_clock(tmp_path):
 
 
 def test_open_and_finish_do_not_request_extra_grabs(tmp_path):
-    with patch.object(ContinuousFrameTimeline, "acquire_earliest_frame",
-                      side_effect=AssertionError("unexpected standalone picture")):
-        root, _, _ = _run_boundary_session(tmp_path)
+    root, _, _ = _run_boundary_session(tmp_path)
+    assert [s["input_observation"]["capture_ended_us"] for s in iter_recording_steps(root)] == [95000, 102000]
     segment, = load_recording_session(root)["session"]["recorder"]["recording_segments"]
     assert segment == dict(start_step=0, end_step=2, start_event=0, end_event=2, end_us=110_000, history_break=True)
     assert len(tuple(iter_recording_steps(root))) == 2
@@ -278,6 +277,8 @@ def test_full_pause_boundary_saves_before_pause_but_not_paused_edges(tmp_path, f
     segments = session["session"]["recorder"]["recording_segments"]
     assert segments[0] == dict(start_step=0, end_step=2, start_event=0, end_event=2, end_us=120_126, history_break=True)
     assert session["pause_segments"][0]["duration_ms"] == 80
+    log = (root / "recording.log").read_text(encoding="utf-8")
+    assert "手动暂停" in log and ("暂停恢复就绪" in log) == (not finish_while_paused)
     if finish_while_paused:
         assert len(segments) == 1
         assert len(tuple(iter_recording_steps(root))) == 2

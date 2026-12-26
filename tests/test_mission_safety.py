@@ -2,7 +2,6 @@
 import json
 import threading
 import time
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
@@ -11,7 +10,6 @@ import pytest
 from guipilot.mission.advisor import (
     AdviceUnavailable, Advisor, Guidance, RescueSettings, build_request, parse_guidance,
 )
-from guipilot.mission.pearl import ShapeProbe, dense_tile, prefill_bucket
 from guipilot.mission.timeline import Ledger, PlanClock, describe_group, group_control
 from guipilot.actions.decoder import GuiActionDecodeConfig
 from guipilot.controls.safety import SafetyLimits
@@ -182,22 +180,6 @@ def test_failed_requests_do_not_surface_credentials():
     assert "secret-sentinel" not in str(exc.value)
 
 
-def test_pearl_uses_actual_matrix_m_not_the_total_context():
-    assert dense_tile(5120, 5120, 120) == (4, 64)
-    assert dense_tile(96, 5120, 120) is None
-    assert dense_tile(96, 5120, 100) == (16, 32)
-    assert dense_tile(5120, 256, 120) is None
-    assert dense_tile(5120, 5120, 89) is None
-    assert [prefill_bucket(m) for m in (1, 800, 1024, 2049, 8192, 32768)] == [
-        None, None, 2048, 8192, 8192, None]
-    probe = ShapeProbe(SimpleNamespace(), sm=120)
-    probe.layers[(5120, 5120)] = 42
-    for m in (32768, 810, 1, 1, 2048, 1):
-        probe.observe(m)
-    assert probe.report()["eligible"] == 1
-    assert probe.report()["prefill"] == 3 and probe.report()["decode"] == 3
-
-
 def test_late_next_plan_cannot_keep_a_key_held_forever():
     from guipilot.mission.timeline import PlanExpired
 
@@ -246,13 +228,3 @@ def test_release_is_serialized_with_partial_press():
     release.join(1)
     assert calls == [("down", 65), ("up", 65)]
     assert not executor.keys_down
-
-
-def test_no_unregistered_pearl_call_on_local_tensor():
-    import torch
-    from guipilot.mission.pearl import ResidentProjection
-    op = Mock()
-    projection = ResidentProjection(SimpleNamespace(k=1024), 120, op, Mock())
-    x = torch.zeros((2, 1024), dtype=torch.bfloat16)
-    assert projection(x, None, fallback=lambda value, bias: value) is x
-    op.assert_not_called()

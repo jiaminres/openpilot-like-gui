@@ -17,6 +17,43 @@ import math
 import os
 from pathlib import Path
 import sys
+import threading
+
+
+@contextmanager
+def sample_capacity(output, enabled):
+    """Track whole-machine pressure separately from the process allocator."""
+    if not enabled:
+        yield None
+        return
+    from tools.live_memory_dashboard import Reader
+    reader = Reader(0)
+    stop = threading.Event()
+    minima = {}
+    pressure = []
+
+    def poll():
+        while not stop.is_set():
+            snapshot = reader.sample()
+            for name in ("ram", "gpu", "commit"):
+                memory = snapshot[name]
+                if memory is not None:
+                    minima[name] = min(minima.get(name, memory.total), memory.available)
+                    floor = {"ram": 8, "commit": 4, "gpu": 0.75}[name] * (1 << 30)
+                    if memory.available < floor and not pressure:
+                        pressure.append(f"{name} free {memory.available/(1 << 30):.2f} GiB")
+            stop.wait(0.25)
+
+    worker = threading.Thread(target=poll, daemon=True)
+    worker.start()
+    try:
+        yield pressure
+    finally:
+        stop.set()
+        worker.join()
+        reader.close()
+        with (output/"minimum_free_bytes.json").open("x", encoding="utf-8") as file:
+            json.dump(minima, file)
 
 
 @contextmanager
@@ -69,12 +106,19 @@ def main(argv=None) -> int:
     parser.add_argument("--micro-batch-size", type=int, default=1, choices=range(1, 17))
     parser.add_argument("--longest-history", action="store_true",
                         help="Use the longest actual contiguous prefix in the selected recordings")
+    parser.add_argument("--worst-suffix", action="store_true",
+                        help="Stress the widest private batch (including incremental history and padding)")
+    parser.add_argument("--first-summary", action="store_true",
+                        help="Start at a real subtask summary transition with a full training window")
+    parser.add_argument("--most-frames", action="store_true",
+                        help="Start at the largest real shared history image count supporting a full window")
     parser.add_argument("--stress-fill-history", action="store_true",
                         help="Synthetic capacity test only: extend system text up to the history budget")
     parser.add_argument("--context-tokens", type=int, default=8192)
     parser.add_argument("--max-resident-layers", type=int, default=None,
                         help="Maximum resident layers R; checkpoint width equals R (shared default when omitted)")
     parser.add_argument("--min-free-vram-gib", type=float, default=20.)
+    parser.add_argument("--allocator-limit-gib", type=float, help="Isolate the probe with a PyTorch GPU cap")
     parser.add_argument("--pinned-frozen-gib", type=float, default=None,
                         help="Diagnostic override only; omitted uses the shared training default")
     parser.add_argument("--debug-log", type=Path,
@@ -87,10 +131,17 @@ def main(argv=None) -> int:
         parser.error("GPU execution is disabled. Explicitly pass --allow-gpu when ready.")
     if args.measure_replay and args.steps != args.accumulation:
         parser.error("--measure-replay requires --steps equal to --accumulation")
+    if (args.first_summary and (args.worst_suffix or args.stress_fill_history or args.longest_history or args.most_frames)
+            or args.worst_suffix and args.most_frames):
+        parser.error("Choose one diagnostic span")
+    if args.worst_suffix or args.first_summary or args.most_frames:
+        args.longest_history = True
     if args.stress_fill_history and not args.longest_history:
         parser.error("--stress-fill-history requires --longest-history")
     if not math.isfinite(args.min_free_vram_gib) or args.min_free_vram_gib < 1:
         parser.error("min-free-vram-gib must be a finite positive value")
+    if args.allocator_limit_gib is not None and not 1 <= args.allocator_limit_gib <= 128:
+        parser.error("Invalid allocator limit")
     if not 512 <= args.context_tokens <= 32768:
         parser.error("context-tokens must be in [512,32768]")
     if args.max_resident_layers is not None and args.max_resident_layers < 1:
@@ -107,8 +158,10 @@ def main(argv=None) -> int:
         if not source.is_dir():
             parser.error(f"Directory does not exist: {source}")
 
-    from guipilot.config_defaults import runtime_cache_environment
-    os.environ.update(runtime_cache_environment())
+    # Match the desktop child process before importing Torch, including the
+    # Windows CPU allocator's handling of released checkpoint inputs.
+    from guipilot.config_defaults import training_runtime_environment
+    os.environ.update(training_runtime_environment())
     from guipilot.capture import recording_output_lock
     for source in args.session_dir:
         if not (source/"session.json").is_file():
@@ -129,6 +182,11 @@ def run_smoke(args) -> int:
     free_bytes, _total_bytes = torch.cuda.mem_get_info()
     if free_bytes < args.min_free_vram_gib*1024**3:
         raise RuntimeError("Insufficient free VRAM. This tool will NOT stop mining or any other process.")
+    cap = getattr(args, "allocator_limit_gib", None)
+    if cap is not None:
+        if cap*1024**3 > free_bytes:
+            raise RuntimeError("Requested allocator limit exceeds current free VRAM")
+        torch.cuda.set_per_process_memory_fraction(cap*1024**3/_total_bytes)
     from guipilot.config_defaults import TRAINING_DEFAULTS
     from guipilot.data import (
         SessionTrainingBuildConfig, build_session_training_cycler,
@@ -178,24 +236,57 @@ def run_smoke(args) -> int:
         span = args.steps * micro
         spans = (i for i in range(len(cycler.samples)-span+1)
                  if cycler.samples[i].continuous_segment_id == cycler.samples[i+span-1].continuous_segment_id)
-        start_sample = (max(spans, key=lambda i: cycler.samples[i].continuous_prefix_token_count, default=None)
+        def pressure(i):
+            prefix = cycler.samples[i].continuous_prefix_token_count
+            if getattr(args, "most_frames", False):
+                return cycler.samples[i].history_frame_count, prefix
+            if not getattr(args, "worst_suffix", False):
+                return prefix
+            # The first row is the shared root, later batches reuse up to the
+            # last safe boundary of the preceding batch, not their first row.
+            width = max(s.continuous_prefix_token_count + s.continuous_suffix_token_count -
+                        cycler.samples[max(i, i + j // micro * micro - 1)].continuous_prefix_token_count
+                        for j, s in enumerate(cycler.samples[i:i+span]))
+            return width, prefix
+
+        start_sample = (max(spans, key=pressure, default=None)
                         if getattr(args, "longest_history", False) else next(spans, None))
         if start_sample is None:
             raise RuntimeError("No contiguous supervised span for the requested history probe")
+        if getattr(args, "first_summary", False):
+            start_sample = next((i for i in range(1, len(cycler.samples)-span+1)
+                                if cycler.samples[i].intent_request is not None
+                                and cycler.samples[i-1].continuous_segment_id != cycler.samples[i].continuous_segment_id
+                                and cycler.samples[i].continuous_segment_id == cycler.samples[i+span-1].continuous_segment_id), None)
+            if start_sample is None:
+                raise RuntimeError("No real subtask summary boundary with a full probe window")
         original_start = start_sample
+        print(json.dumps(dict(start_sample=original_start, pressure=pressure(original_start),
+                              history_frames=cycler.samples[start_sample].history_frame_count)), flush=True)
         if getattr(args, "stress_fill_history", False):
             # Exercise the same real images and boundaries. The extra IDs are
             # a synthetic workload only and never enter any persisted samples.
             from guipilot.data.session_training import SessionTrainingBatchCycler
             selected = cycler.samples[start_sample:start_sample+span]
-            synthetic = args.context_tokens - max(s.continuous_prefix_token_count for s in selected)
+            synthetic = args.context_tokens - max(s.continuous_prefix_token_count+s.summary_reserve for s in selected)
             filler = tokenizer.encode("附加的历史文本，仅供显存容量测试。", add_special_tokens=False)
             extra = tuple((filler * (1 + synthetic // len(filler)))[:synthetic])
-            samples = tuple(replace(s, base_context_ids=s.base_context_ids[:-2]+extra+s.base_context_ids[-2:],
-                                    continuous_prefix_token_count=s.continuous_prefix_token_count+synthetic)
-                            for s in selected)
+            def stress_sample(s):
+                split = len(s.base_context_ids) - len(s.current_intent_ids) - 2
+                return replace(s, base_context_ids=s.base_context_ids[:split]+extra+s.base_context_ids[split:],
+                               continuous_prefix_token_count=s.continuous_prefix_token_count+synthetic)
+            samples = tuple(stress_sample(s) for s in selected)
+            from guipilot.data.session_training import LazySessionTrainingInputPlan
+            class StressPlan(LazySessionTrainingInputPlan):
+                def clear_cached_input_plan(self):
+                    super().clear_cached_input_plan()
+                    # Already planned slices must not pick up the full raw
+                    # history before their cut when the cursor seeks to zero.
+                    self._cache.extend(self.decisions)
+
+            probe = StressPlan(samples, cycler.samples.config, tokenizer=tokenizer)
             cycler = SessionTrainingBatchCycler(
-                samples=samples, max_context_tokens=args.context_tokens, context_budget_kind="history_prefix",
+                samples=probe, max_context_tokens=args.context_tokens, context_budget_kind="history_prefix",
                 micro_batch_size=micro, training_mode="joint", train_start_tokens=True,
                 action_protocol=cycler.action_protocol)
             print(json.dumps(dict(synthetic_tokens=synthetic, original_start=start_sample)), flush=True)
@@ -215,7 +306,7 @@ def run_smoke(args) -> int:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     output = args.output_dir or Path("outputs")/f"renewal-gpu-smoke-{stamp}"
     output.mkdir(parents=True, exist_ok=True)
-    if (output/"report.json").exists():
+    if any((output/name).exists() for name in ("report.json", "metrics.jsonl", "minimum_free_bytes.json")):
         raise RuntimeError("Choose a new smoke output directory; existing report will not be overwritten")
     gradient_updates: list[dict] = []
     measurement = nullcontext()
@@ -259,7 +350,19 @@ def run_smoke(args) -> int:
     CpuResidentOptimizer.step = checked_step
     torch.cuda.reset_peak_memory_stats()
     try:
-        with measurement:
+        with measurement, sample_capacity(output, cap is not None) as pressure_warning, ExitStack() as safety:
+            if cap is not None:
+                # Abort only this isolated test at a safe layer boundary.
+                from guipilot.training.parameter_residency import ParameterBucketResidentManager
+                ensure = ParameterBucketResidentManager.ensure_bucket_ready
+
+                def guarded(manager, *a, **kw):
+                    if pressure_warning:
+                        raise MemoryError("Capacity probe stopped: " + pressure_warning[0])
+                    return ensure(manager, *a, **kw)
+
+                safety.callback(setattr, ParameterBucketResidentManager, "ensure_bucket_ready", ensure)
+                ParameterBucketResidentManager.ensure_bucket_ready = guarded
             result = train_qwen_lora_resident_schedule(
                 model_path=args.model_path, schedule=schedule, total_steps=steps,
                 text_pair_cycler=cycler, metrics_jsonl_path=output/"metrics.jsonl",
@@ -278,7 +381,12 @@ def run_smoke(args) -> int:
         required = ("history_encoder", "history_bridge", "native_vision", "backbone_lora")
     missing = [role for role in required
                if not any(update.get(role, {}).get("nonzero_tensors", 0) > 0 for update in gradient_updates)]
+    memory = getattr(cycler.samples, "memory", None)
     report = {"model_path": str(args.model_path.resolve()), "architecture": spec.manifest(),
+              "summaries_generated": len(memory.records) if memory else 0,
+              "allocator_limit_gib": cap, "max_resident_layers": schedule.max_resident_layers,
+              "max_history_prefix_tokens": args.context_tokens,
+              "root_history_frames": cycler.samples[start_sample].history_frame_count if native else None,
               "lora_recipe": recipe.to_dict(), "native_vision_checkpointing": vision_checkpointing,
               "steps": steps, "accumulation": args.accumulation, "losses": list(result.losses),
               "start_sample": start_sample, "micro_batch_size": micro,

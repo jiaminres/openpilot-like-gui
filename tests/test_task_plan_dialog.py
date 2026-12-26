@@ -49,14 +49,17 @@ def test_user_goal_assistant_output_and_empty_task_are_distinct(dialog):
     assert d.preview.cget("text") == "跟随主线升级"
     d._select_index(2)
     assert "assistant" in d.role.cget("text")
+    assert "意图 · 第 3 段" in d.tree.item("2", "values")[1]
+    assert d.range.cget("text") == "属于第 2 段的长任务"
     assert "跟随主线升级" in d.description.cget("text")
     assert "第 4 组" in d.preview_title.cget("text")
     assert "<intention>进副本刷图</intention>" in d.preview.cget("text")
     d._select_index(3)
-    assert "仅动作" in d.role.cget("text") and "仅动作" in d.tree.item("3", "values")[1]
+    assert "仅动作" in d.role.cget("text") and "仅动作 · 第 4 段" in d.tree.item("3", "values")[1]
     assert "<intention>" not in d.preview.cget("text")
     d._select_index(5)
     assert "无监督组" in d.role.cget("text")
+    assert "子任务 · 第 6 段" in d.tree.item("5", "values")[1]
     assert "无监督组" == d.tree.item("5", "values")[-1]
     d._select_index(6)
     assert "无有效操作" == d.tree.item("6", "values")[-1]
@@ -91,11 +94,15 @@ def test_live_preview_reassigns_only_until_next_start_and_saves_exact_text(dialo
     d._select_index(2)
     d.toggle_parent()
     assert "3–4" in d.range.cget("text")
-    assert "第 3 段" in d.tree.item("3", "values")[1]
-    assert "第 5 段" in d.tree.item("5", "values")[1]
+    assert "意图 · 第 4 段" in d.tree.item("3", "values")[1]
+    assert "子任务 · 第 6 段" in d.tree.item("5", "values")[1]
+    d._select_index(3)
+    assert d.range.cget("text") == "属于第 3 段的长任务"
+    d._select_index(2)
     d.toggle_parent()
-    assert "第 2 段" in d.tree.item("3", "values")[1]
+    assert "意图 · 第 4 段" in d.tree.item("3", "values")[1]
     d._step(1)
+    assert d.range.cget("text") == "属于第 2 段的长任务"
     assert d.editor.get("1.0", "end-1c") == text
     assert d.doc.session["task_segments"][3]["user_instruction"] == ""
     d.apply()

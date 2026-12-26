@@ -6,9 +6,10 @@ from guipilot.action_representation import GUI_TOKENS_V1, NATIVE_TEXT_V1, normal
 
 from guipilot.inference.conversation import (
   current_turn_prefix_ids,
+  history_observation_parts,
   history_turn_ids,
   system_message_ids,
-  task_message_ids,
+  task_message_parts,
 )
 from guipilot.models.gui_tokens import (
   DT_BUCKETS_MS,
@@ -186,19 +187,18 @@ def build_qwen_gui_conversation_prompt(
   common = {"action_representation": representation} if representation == NATIVE_TEXT_V1 else {}
   tokens.extend(system_message_ids(tokenizer, system_prompt, schema=schema, protocol=action_protocol))
 
-  task_message = task_message_ids(tokenizer, task_text, schema=schema, **common)
-  if representation == NATIVE_TEXT_V1:
-    # Native task delimiters are BPE text, never assumed to occupy one ID.
-    task_start, task_stop = len(tokens), len(tokens) + len(task_message)
-  else:
-    task_begin = task_message.index(schema.token_ids["<|gui_task_begin|>"])
-    task_end = task_message.index(schema.token_ids["<|gui_task_end|>"])
-    task_start, task_stop = len(tokens) + task_begin + 1, len(tokens) + task_end
-  tokens.extend(task_message)
+  left, task, right = task_message_parts(tokenizer, task_text, schema=schema, **common)
+  tokens.extend(left)
+  task_start = len(tokens)
+  tokens.extend(task)
+  task_stop = len(tokens)
+  tokens.extend(right)
 
   memory_pad_positions: list[int] = []
   frame_indices: list[int] = []
   history_action_start = len(tokens)
+  if include_history_visual_memory:
+    pad_offset = len(history_observation_parts(tokenizer, schema=schema, **common)[0])
   for turn_index, turn in enumerate(history_turns):
     frame_index = _validate_non_negative_int(turn.frame_index, f"history_turns[{turn_index}].frame_index")
     turn_ids = history_turn_ids(
@@ -210,11 +210,6 @@ def build_qwen_gui_conversation_prompt(
       **common,
     )
     if include_history_visual_memory:
-      try:
-        from guipilot.action_representation import NATIVE_HISTORY_PAD_ID
-        pad_offset = turn_ids.index(NATIVE_HISTORY_PAD_ID if representation == NATIVE_TEXT_V1 else schema.memory_pad_id)
-      except ValueError as exc:  # pragma: no cover - fixed protocol invariant
-        raise RuntimeError("history turn is missing GUI frame memory pad") from exc
       memory_pad_positions.append(len(tokens) + pad_offset)
       frame_indices.append(frame_index)
     tokens.extend(turn_ids)

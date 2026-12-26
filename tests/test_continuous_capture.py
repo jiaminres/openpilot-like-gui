@@ -32,6 +32,33 @@ def _publish(timeline, color, start, end, sampled=None):
     )
 
 
+def test_pause_clears_ready_watermark_without_invalidating_writer_lease():
+    timeline = ContinuousFrameTimeline(ContinuousCaptureConfig())
+    timeline.publish_frame(_frame(1), capture_started_s=.05, capture_ended_s=.06,
+                           input_snapshot=_snapshot(.06))
+    with timeline.acquire_latest_before(.07) as lease:
+        timeline.discard_before_resume()
+        assert timeline.ring_size == 0 and not lease.released
+        assert not timeline.wait_for_capture_watermark(.05, timeout_s=0)
+        assert timeline.acquire_earliest_frame(started_at_s=.05, ended_at_s=1., timeout_s=0) is None
+    assert timeline.live_frame_bytes == 0
+    timeline.close()
+
+
+def test_first_edge_must_still_have_an_eligible_picture_when_it_is_consumed():
+    timeline = ContinuousFrameTimeline(ContinuousCaptureConfig(max_buffer_bytes=_frame(1).nbytes))
+    _publish(timeline, 1, 0., .01)
+    _publish(timeline, 2, .11, .12)  # Evicts the ready frame before the delayed 100 ms event.
+    assert not timeline.open_event(event_index=0, event_timestamp_s=.1, require_primary=True)
+    assert timeline.open_event_timestamp_s is None
+    assert timeline.open_event(event_index=0, event_timestamp_s=.13, require_primary=True)
+    selected = timeline.finalize_before_next_event(next_event_timestamp_s=.14, wait_for_watermark=False)
+    assert selected.event_index == 0 and selected.primary_frame.capture_ended_s == .12
+    selected.release()
+    timeline.close()
+    assert timeline.live_frame_bytes == 0
+
+
 def test_wheel_close_keeps_writer_lease_and_already_captured_post_wheel_frames():
     timeline = ContinuousFrameTimeline(ContinuousCaptureConfig())
     assert timeline.acquire_latest_before(.3) is None

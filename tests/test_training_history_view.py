@@ -110,9 +110,9 @@ def test_loss_canvas_can_switch_full_file_to_recent_range(tmp_path):
     app.training_loss_range = Value("全部")
     app.render_training_loss_canvas()
     assert "步数 1" in app.training_loss_canvas.labels
-    app.training_loss_range.set("最近 160 个有效步")
+    app.training_loss_range.set("最近 500 个有效步")
     app.render_training_loss_canvas()
-    assert "步数 441" in app.training_loss_canvas.labels
+    assert "步数 101" in app.training_loss_canvas.labels
     assert "最新 600" in app.training_loss_canvas.labels
 
 

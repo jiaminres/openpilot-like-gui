@@ -76,7 +76,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
   parser.add_argument("--rescue", choices=("off", "text", "image"), default="off")
   parser.add_argument("--rescue-model", default=DEFAULT_MODEL)
   parser.add_argument("--rescue-budget", type=int, default=3)
-  parser.add_argument("--profile-pearl", action="store_true", help="仅分析实际预填充形状，不挖矿")
   parser.add_argument("--w4a8-preview", action="store_true", help="仅预演：在 GPU 上压缩稠密主干")
   return parser
 
@@ -269,7 +268,6 @@ def main(argv: list[str] | None = None) -> int:
 def _execute_mission(args, handle, controller, executor, config, source, guard, monitor):
   from guipilot.mission.advisor import Advisor
   from guipilot.mission.runner import Mission
-  from guipilot.mission.pearl import ShapeProbe
   from guipilot.executor.window_guard import WindowGuardWatchdog, WindowGuardViolation
   from guipilot.mission.timeline import PlanExpired
 
@@ -301,14 +299,6 @@ def _execute_mission(args, handle, controller, executor, config, source, guard, 
     model = DemoModel()
     config.tokenizer.decode = model.decode
     window_ms = DEFAULT_PREDICTION_WINDOW_MS
-  probe = None
-  if args.profile_pearl:
-    import torch
-    device = torch.device(handle.device)
-    major, minor = torch.cuda.get_device_capability(device) if device.type == "cuda" else (0, 0)
-    probe = ShapeProbe(handle.model, sm=10*major+minor)
-    handle.model.prefill_probe = probe
-    emit("backend", **probe.report())
   advisor = Advisor(RescueSettings(args.rescue, args.rescue_model, args.rescue_budget))
   emit("ready", task=config.task_text, window_ms=window_ms, backend="w4a8" if args.w4a8_preview else handle.name,
        native=args.executor == "native", rescue=args.rescue)
@@ -332,7 +322,7 @@ def _execute_mission(args, handle, controller, executor, config, source, guard, 
     job = Mission(
       model=model, executor=executor, controller=controller, config=config, capture=capture,
       emit=emit, cancel=monitor.cancel_event, window_ms=window_ms, native=args.executor == "native",
-      advisor=advisor, probe=probe)
+      advisor=advisor)
     reason = job.run(observations=args.steps, interval_ms=args.interval_ms)
   except ActionPlanCancelled:
     if not monitor.cancel_event.is_set():
@@ -482,8 +472,8 @@ def _validate_args(args) -> None:
         raise ValueError("救场仅用于绑定窗口的本地模型；演示永不联网")
       if not os.environ.get("OPENAI_API_KEY", "").strip():
         raise ValueError("未配置 OPENAI_API_KEY；请配置环境变量或关闭救场")
-  elif args.rescue != "off" or args.profile_pearl or args.w4a8_preview:
-    raise ValueError("救场和 Pearl 分析仅支持 --mission")
+  elif args.rescue != "off" or args.w4a8_preview:
+    raise ValueError("救场和 W4A8 预演仅支持 --mission")
   if not isfinite(args.startup_delay_seconds) or not 0 <= args.startup_delay_seconds <= 30:
     raise ValueError("startup-delay-seconds must be in [0, 30]")
   if args.control_file is not None and not args.control_generation.strip():

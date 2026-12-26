@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from guipilot.training.training_work import TrainingWork, attention_flops
-from tools.diagnostics.pearl_attention_probe import _online_pv, shapes
+from tests.attention_reference import _online_pv, shapes
 
 
 def test_user_example_contraction_dimensions_and_non_multiple_tails():
@@ -22,7 +22,7 @@ def test_user_example_contraction_dimensions_and_non_multiple_tails():
         shapes(-1, (1,))
 
 
-def test_online_pv_uses_one_normalizer_and_keeps_nonmining_tail():
+def test_online_pv_uses_one_normalizer_and_keeps_partial_tail():
     torch.manual_seed(7)
     q, k, v = (torch.randn(n, 16) for n in (7, 2051, 2051))
     # Make tail dominant: dropping it or individually normalizing each tile

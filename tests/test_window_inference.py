@@ -161,15 +161,15 @@ def test_exact_native_stream_distinguished_from_equivalent_hold_and_invalid_plan
         assert row["window_id"] == sample.turn.window_id
 
 
-def _model(tmp_path, *, config_contract=True, manifest_contract=True):
+def _model(tmp_path, *, config_contract=True, manifest_contract=True, version=6):
     root = tmp_path / "model"
     root.mkdir()
     metadata = dict(action_representation=NATIVE_TEXT_V1, semantic_action_schema=GuiTokenSchema().to_dict())
     state = {}
     if config_contract:
-        metadata["sample_contract"] = current_sample_contract("joint", 750)
+        metadata["sample_contract"] = dict(current_sample_contract("joint", 750), version=version)
     if manifest_contract:
-        state["sample_contract"] = current_sample_contract("joint", 750)
+        state["sample_contract"] = dict(current_sample_contract("joint", 750), version=version)
     (root/"config.json").write_text(json.dumps({"guipilot_training": metadata}), encoding="utf-8")
     (root/"guipilot_production_manifest.json").write_text(json.dumps(dict(
         training_state=state, full_weight_coverage=True)), encoding="utf-8")
@@ -177,12 +177,13 @@ def _model(tmp_path, *, config_contract=True, manifest_contract=True):
 
 
 @pytest.mark.parametrize("inspect", [True, False])
-def test_offline_cli_uses_saved_cadence_and_reports_native_ids(tmp_path, monkeypatch, case, inspect):
+@pytest.mark.parametrize("version", [5, 6])
+def test_offline_cli_uses_saved_cadence_and_reports_native_ids(tmp_path, monkeypatch, case, inspect, version):
     from guipilot.training import production_checkpoint
 
     sample, model, _ = case
     module = inspect_cli if inspect else evaluation_cli
-    root = _model(tmp_path)
+    root = _model(tmp_path, version=version)
     source = tmp_path / "session"
     source.mkdir()
     report = tmp_path / "report.json"
@@ -198,6 +199,8 @@ def test_offline_cli_uses_saved_cadence_and_reports_native_ids(tmp_path, monkeyp
     monkeypatch.setattr(module, "load_qwen_tokenizer_for_gui", lambda *a, **kw: Tokenizer())
 
     def build(*a, config, **kw):
+        assert kw["for_inference"] is True
+        assert kw["saved_window_version"] == version
         assert config.prediction_window_ms == 750
         assert config.action_protocol == build_window_action_protocol(750).to_dict()
         return [sample]
@@ -212,7 +215,7 @@ def test_offline_cli_uses_saved_cadence_and_reports_native_ids(tmp_path, monkeyp
     assert result["token_exact_namespace"] == "qwen_pair_edges_native_bpe"
     assert result["samples"][0]["token_exact_match"] and result["samples"][0]["control_exact_match"]
     if not inspect:
-        assert result["sample_contract"] == current_sample_contract("joint", 750)
+        assert result["sample_contract"] == dict(current_sample_contract("joint", 750), version=version)
 
 
 @pytest.mark.parametrize("config,manifest", [(True, False), (False, True), (True, True)])

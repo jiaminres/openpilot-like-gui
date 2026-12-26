@@ -225,7 +225,8 @@ def test_initial_frame_has_its_own_bounded_startup_budget(
 
     assert state["closed"] and poller.closed
     assert state["timeline"].live_frame_bytes == 0
-    assert not state["acquires"]  # No forced startup or terminal picture.
+    # Inspect the ring once; acquiring the ready state does not enqueue a picture.
+    assert state["acquires"] == [dict(started_at_s=0., ended_at_s=float("inf"), timeout_s=budget_s)]
     if first_frame_s is None:
         assert monotonic() - started < 1.
         assert tuple(iter_recording_steps(output_dir)) == ()
@@ -239,13 +240,17 @@ def test_initial_frame_has_its_own_bounded_startup_budget(
         assert steps[0]["input_observation"]["capture_ended_us"] == round(first_frame_s * 1_000_000)
         assert steps[0]["input_observation"]["frame_role"] == "event_primary"
     events = tuple(iter_recording_input_events(output_dir))
-    assert [event["event_index"] for event in events] == [0, 1]
-    assert [event["timestamp_us"] for event in events] == [100_000, 150_000]
-    assert [event["event_type"] for event in events] == ["key_press", "key_release"]
+    metrics = payload["recording_metrics"]
+    assert metrics["capture_warmup_count"] == 1
     if first_frame_s > .150:
-        # Both events remain in FIFO order, but the late first image is never
-        # relabelled as a picture preceding either earlier input edge.
-        assert not any(step["input_observation"]["frame_role"] == "event_primary" for step in steps)
+        assert not events and not steps
+        assert metrics["capture_warmup_events_discarded"] == 2
+        assert "未记录首图前及同刻输入 2 条" in (output_dir / "recording.log").read_text(encoding="utf-8")
+    else:
+        assert metrics["capture_warmup_events_discarded"] == 0
+        assert [event["event_index"] for event in events] == [0, 1]
+        assert [event["timestamp_us"] for event in events] == [100_000, 150_000]
+        assert [event["event_type"] for event in events] == ["key_press", "key_release"]
     capture_config = load_recording_session(output_dir)["session"]["recorder"]["continuous_capture"]
     assert "main_frame_window_ms" not in capture_config
     assert capture_config["callback_lateness_ms"] == 100

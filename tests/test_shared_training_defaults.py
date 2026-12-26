@@ -26,13 +26,15 @@ def test_mxfp8_training_starts_from_dense_model_without_changing_inference_defau
 
 def test_untouched_desktop_and_cli_resolve_all_shared_training_fields_identically(tmp_path):
     base = tmp_path / "raw-model"
+    out = tmp_path / "out"
+    initial = training_form_defaults(desktop_parser().parse_args(["--training-model-path", str(base)]))
+    assert initial["output_dir"] == build_arg_parser().parse_args([]).output_dir
     cli = config_from_args(build_arg_parser().parse_args([
         "--dry-run", "--session-dir", str(tmp_path), "--model-path", str(base),
-        "--action-representation", NATIVE_TEXT_V1]))
-    initial = training_form_defaults(desktop_parser().parse_args(["--training-model-path", str(base)]))
+        "--action-representation", NATIVE_TEXT_V1, "--output-dir", str(out)]))
     argv, metrics = build_production_training_command(
         session_dirs=[tmp_path], model_path=str(initial["model_path"]),
-        output_dir=initial["output_dir"], target_epochs=str(initial["target_epochs"]),
+        output_dir=out, target_epochs=str(initial["target_epochs"]),
         max_context_tokens=str(initial["max_context_tokens"]),
         max_resident_layers=str(initial["max_resident_layers"]),
         pinned_frozen_parameter_gb=str(initial["pinned_frozen_parameter_gb"]),
@@ -46,6 +48,10 @@ def test_untouched_desktop_and_cli_resolve_all_shared_training_fields_identicall
     # GUI supplies this otherwise implicit output path to follow subprocess logs.
     assert replace(gui, metrics_jsonl=cli.metrics_jsonl) == cli
     assert initial["max_resident_layers"] == cli.max_resident_layers
+    assert initial["micro_batch_size"] == gui.sequence.micro_batch_size == 8
+    assert initial["gradient_accumulation_steps"] == gui.schedule.gradient_accumulation_steps == 10
+    assert initial["lora_rank"] == gui.lora_recipe.attention_rank == 128
+    assert initial["dense_mlp_lora_rank"] == gui.lora_recipe.dense_mlp_rank == 128
     assert "max_resident_parameter_gb" not in initial
     assert "checkpoint_recompute_layers" not in initial
     assert "continuous_cache_block_size_tokens" not in initial
@@ -55,14 +61,17 @@ def test_untouched_desktop_and_cli_resolve_all_shared_training_fields_identicall
 
 def test_blank_optional_fields_inherit_same_defaults_and_explicit_values_survive(tmp_path):
     argv, _ = build_production_training_command(
-        session_dirs=[tmp_path], model_path="", output_dir=TRAINING_DEFAULTS.output_dir,
+        session_dirs=[tmp_path], model_path="", output_dir=tmp_path / "out",
         target_epochs="", max_context_tokens="", max_resident_layers="",
         pinned_frozen_parameter_gb="",
         micro_batch_size="", full_save_interval_windows="",
         learning_rate="", lora_rank="", gradient_accumulation_steps="",
-        expert_lora_rank="4", head_lora_rank="",
+        dense_mlp_lora_rank="", expert_lora_rank="4", head_lora_rank="",
         max_steps="7")
     config = config_from_args(build_arg_parser().parse_args(argv[3:]+["--dry-run"]))
+    assert config.sequence.micro_batch_size == 8
+    assert config.schedule.gradient_accumulation_steps == 10
+    assert config.lora_rank == config.dense_mlp_lora_rank == 128
     assert config.expert_lora_rank == 4
     assert config.head_lora_rank == 32
     assert config.full_save_interval_windows == 24 and config.full_save_interval_steps == 0
@@ -82,7 +91,7 @@ def test_desktop_launch_overrides_do_not_modify_global_defaults():
     assert values["max_resident_layers"] == 5
     assert TRAINING_DEFAULTS.expert_lora_rank == 8
     assert TRAINING_DEFAULTS.target_epochs == 1
-    assert TRAINING_DEFAULTS.max_resident_layers == 2
+    assert TRAINING_DEFAULTS.max_resident_layers == 1
 
 
 @pytest.mark.parametrize("old_option", [
@@ -105,11 +114,15 @@ def test_reset_parameter_form_preserves_model_output_and_session_paths():
             return self.value
     form = SimpleNamespace(training_process=None, training_model_path=Var("my-model"),
         training_output_dir=Var("my-output"), training_session_dirs=Var("my-session"),
-        training_lora_rank=Var("2816"), training_expert_lora_rank=Var("64"),
+        training_micro_batch_size=Var("4"), training_gradient_accumulation_steps=Var("6"),
+        training_lora_rank=Var("64"), training_dense_mlp_lora_rank=Var("96"),
+        training_expert_lora_rank=Var("64"),
         training_max_resident_layers=Var("8"), training_full_save_interval_windows=Var("36"),
         training_debug_profile=Var(True))
     TrainingPageMixin.reset_training_defaults(form)
-    assert form.training_lora_rank.get() == "32"
+    assert form.training_micro_batch_size.get() == "8"
+    assert form.training_gradient_accumulation_steps.get() == "10"
+    assert form.training_lora_rank.get() == form.training_dense_mlp_lora_rank.get() == "128"
     assert form.training_expert_lora_rank.get() == "8"
     assert form.training_debug_profile.get() is False
     assert form.training_max_resident_layers.get() == str(TRAINING_DEFAULTS.max_resident_layers)

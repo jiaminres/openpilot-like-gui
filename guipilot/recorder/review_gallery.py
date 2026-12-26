@@ -207,6 +207,8 @@ class ReviewGalleryMixin:
 
     def render_gallery(self: GuiRecorderDesktopApp) -> None:
         """按当前横向视口虚拟化绘制关键帧卡片、缓存进度和选中状态。"""
+        if getattr(getattr(self, "window_review", None), "_removing", False):
+            return
 
         # ------------------------------- 合并待执行重绘 -------------------------------
 

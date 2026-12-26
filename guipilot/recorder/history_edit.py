@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -26,6 +27,17 @@ from .window_review import _versions
 
 
 _WINDOW = re.compile(r"(edge-w\d+-l\d+-s)(\d+)-e(\d+)-t(\d+)")
+_LOG = logging.getLogger(__name__)
+
+
+def _counted(rows, total, report, start, end, title, unit):
+    """Report after the item was consumed, e.g. after writing its log entry."""
+    report(start, title, f"共 {total:,} {unit}")
+    stride = max(1, min(128, total // 100))
+    for n, row in enumerate(rows, 1):
+        yield row
+        if n % stride == 0 or n == total:
+            report(start + (end-start)*min(1, n/max(1, total)), title, f"{n:,} / {total:,} {unit}")
 
 
 def _collapse(index, lo, hi):
@@ -238,18 +250,26 @@ def _check_source(doc):
             raise RuntimeError(f"有未提交的素材修改，不能删除：{name}")
 
 
-def _verify(stage, page, original, shift, count, events):
+def _verify(stage, page, original, shift, count, events, report):
     """Re-read with production readers and compare the remaining training examples."""
     session = load_recording_session(stage)
-    st = tuple(iter_recording_steps(stage, recording_session=session))
-    ev = tuple(iter_recording_input_events(stage, recording_session=session))
+    st = tuple(_counted(iter_recording_steps(stage, recording_session=session),
+                        count-page.frames, report, 51, 55, "复核保留画面", "张原图"))
+    ev = tuple(_counted(iter_recording_input_events(stage, recording_session=session),
+                        events-page.events, report, 55, 63, "复核保留操作", "条输入"))
     if len(st) != count - page.frames or len(ev) != events - page.events:
         raise ValueError("重建后的素材数量不一致")
     recording_spans(session, st, tuple(map(recording_input_event_timestamp_us, ev)))
-    rows = build_window_samples(session, stage, steps=st, events=ev, window_ms=original.window_ms)
+    def groups(done, total, number):
+        report(63 + 12*done/max(1, total), "重建训练样本", f"已整理 {number:,} 个操作组")
+
+    report(63, "重建训练样本", f"合并窗口 {original.window_ms} ms")
+    rows = build_window_samples(session, stage, steps=st, events=ev, window_ms=original.window_ms,
+                                progress=groups)
     expected = (r for r in original.effective
                 if not page.first_span <= r.recording_segment_index < page.end_span)
-    for prior, current in zip(expected, rows, strict=True):
+    for prior, current in _counted(zip(expected, rows, strict=True), len(rows), report, 75, 78,
+                                   "核对训练目标与意图", "个操作组"):
         delta = shift if prior.recording_segment_index >= page.end_span else 0
         if (prior.target_start_us-delta != current.target_start_us
                 or prior.target_end_us-delta != current.target_end_us
@@ -268,6 +288,16 @@ def _verify(stage, page, original, shift, count, events):
 
 def remove_history_page(doc, page: HistoryPage, *, progress=None):
     """Only called after explicit confirmation of permanent deletion."""
+    def report(percent, title, detail):
+        nonlocal progress
+        if progress is not None:
+            try:
+                progress(percent, title, detail)
+            except Exception:
+                # UI disposal must not interrupt committed on-disk cleanup.
+                _LOG.warning("停止推送删除进度，继续当前文件事务", exc_info=True)
+                progress = None
+
     if doc.read_only:
         raise RuntimeError("当前会话只读，不能删除")
     root = doc.root
@@ -276,15 +306,22 @@ def remove_history_page(doc, page: HistoryPage, *, progress=None):
     check_layout(root)
     with recording_output_lock(root, kind="guipilot-history-edit"):
         _check_source(doc)
-        steps = tuple(iter_recording_steps(root, recording_session=doc.session))
-        events = tuple(iter_recording_input_events(root, recording_session=doc.session))
+        spans = doc.session["session"]["recorder"].get("recording_segments")
+        if not spans:
+            raise ValueError("没有已封口的历史段，不能删除")
+        steps = tuple(_counted(iter_recording_steps(root, recording_session=doc.session),
+                               spans[-1]["end_step"], report, 1, 5, "检查原图索引", "张原图"))
+        events = tuple(_counted(iter_recording_input_events(root, recording_session=doc.session),
+                                spans[-1]["end_event"], report, 5, 13, "检查键鼠记录", "条输入"))
         pages = history_pages(doc.session, steps, events)
         reason = removal_blocker(doc.session, pages, page)
         if reason:
             raise ValueError(reason)
         shift = _clock_shift(page, steps, events)
         updated = _session_after(doc.session, page, len(steps), len(events), shift)
-        check_asset_names(root, steps, events)
+        report(13, "核对素材文件", "检查图片路径和文件类型")
+        file_count = check_asset_names(root, steps, events, progress=lambda n, total:
+            report(13 + 11*n/total, "核对素材文件", f"{n:,} / {total:,} 个文件"))
         folder = root / (WORK_PREFIX + uuid4().hex)
         folder.mkdir()
         stage = folder / "new"
@@ -292,18 +329,16 @@ def remove_history_page(doc, page: HistoryPage, *, progress=None):
         try:
             for name in ASSETS:
                 (stage / name).mkdir()
-            if progress:
-                progress("正在整理保留画面和操作…")
-            _write_log(stage / "steps.jsonl", _kept_steps(steps, page, shift, root, stage))
-            _write_log(stage / "events.jsonl", _kept_events(events, page, shift, root, stage))
+            _write_log(stage / "steps.jsonl", _counted(_kept_steps(steps, page, shift, root, stage),
+                       len(steps)-page.frames, report, 24, 41, "整理保留画面", "张原图"))
+            _write_log(stage / "events.jsonl", _counted(_kept_events(events, page, shift, root, stage),
+                       len(events)-page.events, report, 41, 51, "整理保留操作", "条输入"))
             _write_log(stage / "session.json", (updated,))
-            if progress:
-                progress("正在核对保留的训练样本…")
-            _verify(stage, page, doc, shift, len(steps), len(events))
+            _verify(stage, page, doc, shift, len(steps), len(events), report)
             _check_source(doc)
-            if progress:
-                progress("正在提交并永久删除选中段的文件…")
-            publish(root, folder)
+            report(78, "提交删除", "正在切换已核验的索引")
+            publish(root, folder, progress=lambda n:
+                    report(79 + 20*min(n/max(1, file_count), 1), "清理旧文件", f"{n:,} / {file_count:,} 个文件"))
         except BaseException:
             # Only dispose of our own unpublished staging area. An original
             # or a pending journal always wins over cleanup.
@@ -312,3 +347,4 @@ def remove_history_page(doc, page: HistoryPage, *, progress=None):
                 if folder.resolve().parent == root and not folder.is_symlink() and not folder.is_junction():
                     shutil.rmtree(folder, ignore_errors=True)
             raise
+    report(100, "删除完成", f"已移除第 {page.number} 段")

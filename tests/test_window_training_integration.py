@@ -56,6 +56,46 @@ def _task_material(root):
     return load_window_review(root, 500)
 
 
+@pytest.mark.parametrize("version", [4, 5, 6])
+def test_window_history_serialization_keeps_targets_order_and_visual_slots(tmp_path, monkeypatch, version):
+    _task_material(tmp_path)
+    current = _build(tmp_path, 500, monkeypatch)
+    t = DeterministicTextTokenizer()
+    replay = training.build_session_training_samples(
+        [tmp_path], tokenizer=t, config=current.config, for_inference=True, saved_window_version=version)
+    assert len(current) == len(replay) > 1
+    assert current[0].ordered_data_fingerprint == replay[0].ordered_data_fingerprint
+    assert training.session_training_sample_fingerprint(current, max_context_tokens=32768) == (
+        training.session_training_sample_fingerprint(replay, max_context_tokens=32768))
+    for train, saved in zip(current, replay, strict=True):
+        assert train.current_suffix_ids == saved.current_suffix_ids
+        assert train.target_ids == saved.target_ids
+        assert train.turn.executed_history_ids == saved.turn.executed_history_ids
+        assert train.history_frame_count == saved.history_frame_count
+        for row in (train, saved):
+            slots = training.session_sample_history_memory_positions(row)
+            assert len(slots) == row.history_frame_count
+            assert all(row.context_ids[p] == training.NATIVE_HISTORY_ANCHOR_ID for p in slots)
+        if version == 6:
+            assert train.context_ids == saved.context_ids
+
+    def text(s):
+        return tuple(t.encode(s))
+    task = text(current[0].turn.task_text)
+    pad = (training.NATIVE_HISTORY_ANCHOR_ID,)
+    for plan, wrapped in ((current, False), (replay, version < 6)):
+        user, turn = training.history_context_entries(plan[1].history_state)
+        expected_task = text("<|gui_task_begin|>") + task + text("<|gui_task_end|>") if wrapped else task
+        expected_slot = (text("<|gui_visual_memory_begin|>") + pad + text("<|gui_visual_memory_end|>")
+                         if wrapped else pad)
+        assert user.ids == training.message_ids(t, "user", expected_task)
+        assert turn.ids == (training.tool_response_message_ids(t, expected_slot)
+                            + training.message_ids(t, "assistant", plan[0].turn.executed_history_ids))
+    with pytest.raises(ValueError, match="only for prediction-window inference"):
+        training.build_session_training_samples([tmp_path], tokenizer=t, config=current.config,
+                                                saved_window_version=version)
+
+
 @pytest.mark.parametrize("ms", [500, 750, 1000])
 def test_user_goal_once_and_child_intention_only_at_first_supervised_response(tmp_path, monkeypatch, ms):
     from guipilot.recorder.window_review import load_window_review, save_task_plan
@@ -73,6 +113,11 @@ def test_user_goal_once_and_child_intention_only_at_first_supervised_response(tm
     for i, sample in enumerate(plan):
         row = reloaded.row(i)
         segment = next(j for j, seg in enumerate(segments) if seg["task_id"] == row.task_id)
+        if segment not in seen:
+            assert row.actual_lead_us == 0 and not row.prefix_ids and not row.queued_events
+            assert not sample.turn.assistant_prefix_ids and row.history_break == (i == 0)
+        else:
+            assert row.actual_lead_ms == 320 and row.prefix_ids
         goal = segments[0 if segment < 3 else 3]
         assert sample.turn.task_id == row.parent_task_id == goal["task_id"]
         assert sample.turn.task_text == row.task_text == goal["user_instruction"]
@@ -369,6 +414,50 @@ def test_window_samples_align_review_history_masks_and_token_clock(
         assert batch.labels[i, split+len(sample.target_ids)-1] == WINDOW_END_ID
 
 
+def test_three_overlapping_predictions_archive_each_edge_once_and_mask_queue(tmp_path, monkeypatch):
+    import numpy as np
+    from guipilot.capture import GuiInputSnapshot, RecordingSessionWriter
+
+    with RecordingSessionWriter(tmp_path, system_prompt="测试", initial_task="依次按键",
+                                capture_width=16, capture_height=8) as writer:
+        for ms in (0, 595, 1095, 1595, 2200):
+            writer.write_step(np.zeros((8, 16, 3), dtype=np.uint8), timestamp_ms=ms,
+                              input_snapshot=GuiInputSnapshot(ms/1000, 0, 0))
+        # After the cold start, A/B/C are observed at 600/1100/1600 ms.
+        # A and B each predict a press before, and a release after, the next observation.
+        for ms, key in ((100, "X"), (200, ""), (920, "A"), (1170, ""),
+                        (1420, "B"), (1670, ""), (1920, "C")):
+            writer.write_input_event(timestamp_ms=ms, event_type="fixture",
+                input_snapshot=GuiInputSnapshot(ms/1000, 0, 0, keys_down=("KEY_"+key,) if key else ()))
+        writer.finish_active_task()
+    plan = _build(tmp_path, 500, monkeypatch)
+    _, a, b, c = plan
+    assert [s.turn.source_observation_us for s in (a,b,c)] == [600000,1100000,1600000]
+
+    def events(ids, held, duration):
+        groups = decode_window_actions((*ids, WINDOW_END_ID), initial_state={"keys_down":held})
+        assert sum(g.duration_ms for g in groups) == duration
+        return [(e.kind,e.value) for g in groups for e in g.events]
+
+    assert events(a.turn.executed_history_ids, (), 500) == [("key_down","A")]
+    assert events(b.turn.assistant_prefix_ids, ("A",), 320) == [("key_up","A")]
+    assert events(b.turn.executed_history_ids, ("A",), 500) == [("key_up","A"), ("key_down","B")]
+    assert events(c.turn.assistant_prefix_ids, ("B",), 320) == [("key_up","B")]
+    archived = training.history_context_entries(c.history_state)[-2:]
+    for item, earlier in zip(archived, (a,b), strict=True):
+        suffix = earlier.turn.executed_history_ids + training.message_end_ids(DeterministicTextTokenizer())
+        assert item.ids[-len(suffix):] == suffix
+    batch = training.build_session_training_batch((b,c), max_context_tokens=32768,
+        context_budget_kind="history_prefix", shared_prefix_token_count=0, shared_prefix_history_count=0,
+        continuous_segment_id=b.continuous_segment_id)
+    for i, sample in enumerate((b,c)):
+        offset = batch.context_lengths[i]
+        prefix = sample.turn.assistant_prefix_ids
+        assert tuple(batch.input_ids[i, offset-len(prefix):offset].tolist()) == prefix
+        assert batch.labels[i,:offset].eq(-100).all()
+        assert tuple(batch.labels[i,offset:offset+len(sample.target_ids)].tolist()) == sample.target_ids
+
+
 def test_excluded_window_preserves_earlier_context_and_timing_changes_identity(
     tmp_path, monkeypatch
 ):
@@ -462,7 +551,8 @@ def test_switch_task_during_dense_inputs_keeps_both_tasks_but_separates_targets(
     a, b = review.rows
     assert a.task_id != b.task_id and b.task_text == "整理背包"
     assert (a.target_start_us, a.target_end_us, b.target_start_us) == (100000, 400000, 400000)
-    assert b.observation_us == 395000 and b.actual_lead_us == 5000
+    assert b.observation_us == 400000 and b.image_timestamp_us == 395000
+    assert b.actual_lead_us == 0 and not b.prefix_ids and not b.queued_events
     assert not b.history_break and a.keep_in_context and b.loss_enabled
     assert [e.value for e in a.target_changes] == ["A", "A"]
     assert [e.value for e in b.target_changes] == ["B"]

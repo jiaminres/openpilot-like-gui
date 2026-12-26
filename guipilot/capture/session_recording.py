@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import json
 import re
 import shutil
@@ -55,6 +56,25 @@ WHEEL_DELTA_INTERVAL = "previous_step_to_current_step"
 def _pixel_key(frame: np.ndarray) -> tuple:
     """Exact RGB identity for this recording segment, without retaining pixels."""
     return (*frame.shape, sha256(np.ascontiguousarray(frame)).digest())
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedRecordingPNG:
+    """Immutable PNG bytes and deduplication key, never a published file."""
+    pixels: np.ndarray
+    key: tuple
+    data: bytes
+
+
+def prepare_recording_png(frame: np.ndarray, compress_level: int) -> PreparedRecordingPNG:
+    # Workers read leased RGB only. Names, de-duplication, writes and rollback
+    # stay with the single FIFO commit thread.
+    from PIL import Image
+
+    frame = validate_rgb_frame(frame)
+    with Image.fromarray(frame) as image, io.BytesIO() as stream:
+        image.save(stream, format="PNG", compress_level=compress_level)
+        return PreparedRecordingPNG(frame, _pixel_key(frame), stream.getvalue())
 
 
 def normalize_task_presets(values: Sequence[str]) -> tuple[str, ...]:
@@ -710,6 +730,7 @@ class RecordingSessionWriter:
             assistant_intent: Mapping[str, Any] | None = None,
             input_observation: Mapping[str, Any] | None = None,
             timestamp_ms: int | None = None,
+            prepared_png: PreparedRecordingPNG | None = None,
     ) -> RecordingStep:
         # 写 step 前必须确认 writer 仍处于打开状态。
         self.ensure_open()
@@ -773,7 +794,7 @@ class RecordingSessionWriter:
 
         # ------------------------------- 写入帧文件 -------------------------------
         # 元数据全部合法后才原子写 PNG；随后 JSONL 提交失败时由下方事务回滚文件。
-        frame_ref, frame_path, thumbnail_path = self.write_frame(frame, step_index)
+        frame_ref, frame_path, thumbnail_path = self.write_frame(frame, step_index, prepared_png=prepared_png)
 
         # RecordingStep 是 steps.jsonl 的单行结构。
         step = RecordingStep(
@@ -809,7 +830,7 @@ class RecordingSessionWriter:
         self._valid_step_count += 1
         self._last_timestamp_ms = resolved_timestamp_ms
         if "prediction_window_ms" in self.continuous_capture:
-            self._prediction_images.setdefault(_pixel_key(frame), dict(
+            self._prediction_images.setdefault(prepared_png.key if prepared_png else _pixel_key(frame), dict(
                 path=frame_ref.path, width=frame_ref.width, height=frame_ref.height))
 
         # 时间轴摘要只保存首尾 payload 和 transition dt 标量，内存不会随录制时长增长。
@@ -840,6 +861,7 @@ class RecordingSessionWriter:
             input_state: Mapping[str, Any] | None = None,
             prediction_frame: np.ndarray | None = None,
             prediction_capture_us: int | None = None,
+            prepared_png: PreparedRecordingPNG | None = None,
             context_only: bool = False,
     ) -> RecordingInputEvent:
         """Append one input edge independently from captured frames."""
@@ -926,19 +948,21 @@ class RecordingSessionWriter:
             if type(prediction_capture_us) is not int or not 0 <= prediction_capture_us <= target_us:
                 raise ValueError("prediction image must be available by the prediction cutoff")
             pixels = validate_rgb_frame(prediction_frame)
-            key = _pixel_key(pixels)
+            if prepared_png is not None and prepared_png.pixels is not pixels:
+                raise ValueError("prepared prediction does not belong to this frame")
+            key = prepared_png.key if prepared_png else _pixel_key(pixels)
             ref = self._prediction_images.get(key)
             if ref is None:
                 self.predictions_dir.mkdir(exist_ok=True)
                 new_path = self.predictions_dir / f"event_{self._valid_event_count:08d}.png"
                 if new_path.exists():
                     raise FileExistsError(f"prediction image already exists: {new_path}")
-                save_png_atomically(new_path, pixels, compress_level=2)
+                save_png_atomically(new_path, pixels, compress_level=2, prepared_png=prepared_png)
                 ref = dict(path=relative_posix(new_path, self.output_dir),
                            width=int(pixels.shape[1]), height=int(pixels.shape[0]))
             prediction = dict(sample_us=target_us, capture_ended_us=prediction_capture_us,
                               observation_timestamp_us=prediction_capture_us, frame=dict(ref))
-        elif prediction_capture_us is not None:
+        elif prediction_capture_us is not None or prepared_png is not None:
             raise ValueError("prediction capture time requires an image")
         event = RecordingInputEvent(
             event_index=self._valid_event_count,
@@ -1375,7 +1399,8 @@ class RecordingSessionWriter:
         if primary_error is not None:
             raise primary_error.with_traceback(primary_traceback)
 
-    def write_frame(self, frame: np.ndarray, step_index: int) -> tuple[RecordingFrameRef, Path, Path | None]:
+    def write_frame(self, frame: np.ndarray, step_index: int, *,
+                    prepared_png: PreparedRecordingPNG | None = None) -> tuple[RecordingFrameRef, Path, Path | None]:
         # frame_path 使用 step_index 零填充命名，保证文件排序和 step 顺序一致。
         height, width, _ = frame.shape
         frame_path = self.frames_dir / f"frame_{step_index:06d}.png"
@@ -1383,7 +1408,8 @@ class RecordingSessionWriter:
             raise FileExistsError(f"recording frame already exists: {frame_path}")
 
         # 先写同目录临时文件再原子 replace，进程中断不会留下半张最终 PNG。
-        save_png_atomically(frame_path, frame, compress_level=self.png_compression_level)
+        save_png_atomically(frame_path, frame, compress_level=self.png_compression_level,
+                            prepared_png=prepared_png)
 
         # 可选保存缩略图，用于 GUI 画廊快速浏览。
         thumbnail_path = None
@@ -2428,13 +2454,19 @@ def validate_rgb_frame(frame: np.ndarray) -> np.ndarray:
     return array
 
 
-def save_png_atomically(path: Path, frame: np.ndarray, *, compress_level: int) -> None:
+def save_png_atomically(path: Path, frame: np.ndarray, *, compress_level: int,
+                        prepared_png: PreparedRecordingPNG | None = None) -> None:
     # 临时文件与最终文件位于同一目录，Path.replace 才能使用同一文件系统内的原子重命名。
     temp_path = path.with_name(f"{path.name}.tmp")
 
     try:
         # 临时文件仍显式指定 PNG format，因此 .tmp 后缀不会影响 Pillow 编码器选择。
-        save_png(temp_path, frame, compress_level=compress_level)
+        if prepared_png is None:
+            save_png(temp_path, frame, compress_level=compress_level)
+        else:
+            if prepared_png.pixels is not frame:
+                raise ValueError("prepared PNG does not belong to this frame")
+            temp_path.write_bytes(prepared_png.data)
 
         # replace 只有在 PNG 完整关闭后执行，读取方只会看到旧完整文件或新完整文件。
         temp_path.replace(path)

@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import math
 import os
 import queue
 import sys
 import threading
 import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from datetime import datetime
 from numbers import Integral
 from pathlib import Path
+from time import monotonic
 from typing import Callable, Iterator
 
 import numpy as np
@@ -33,6 +38,7 @@ from guipilot.capture import (
     recording_output_lock,
 )
 from guipilot.capture.recording_source import RecordingSource, create_recording_source
+from guipilot.capture.session_recording import prepare_recording_png
 from guipilot.window_policy import (
     DEFAULT_PREDICTION_WINDOW_MS, PREDICTION_LEAD_MS, PREDICTION_WINDOWS_MS, validate_prediction_window,
 )
@@ -59,7 +65,41 @@ from .recording_focus import RecordingFocus
 
 # Wait for the capture ring to be ready, never persist a startup/stop picture.
 _INITIAL_FRAME_WAIT_SECONDS = 2.0
-_RESUME_FRAME_WAIT_SECONDS = 0.5
+
+
+@contextmanager
+def _capture_log(directory: Path):
+    """Keep boundary diagnostics readable while the GUI captures the child's stdout."""
+    path = Path(directory) / "recording.log"
+    stream = None
+    try:
+        if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_nlink > 1)):
+            raise OSError("路径不是独立的常规文件")
+        stream = path.open("a", encoding="utf-8", buffering=1)
+    except OSError as exc:
+        print(f"录制日志不可写：{exc}", file=sys.stderr, flush=True)
+
+    def log(message):
+        nonlocal stream
+        line = f"{datetime.now().astimezone().isoformat(timespec='milliseconds')}  {message}"
+        if stream is not None:
+            try:
+                print(line, file=stream, flush=True)
+                return
+            except OSError:
+                # A diagnostic failure must not interrupt recording or corrupt --json.
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+                stream = None
+        print(line, file=sys.stderr, flush=True)
+
+    try:
+        yield log
+    finally:
+        if stream is not None:
+            stream.close()
 
 
 class RecorderControlCommand(str):
@@ -439,12 +479,17 @@ def _run_continuous_recording_session(
             )
         )
 
+        log = resources.enter_context(_capture_log(args.output_dir))
         initial_snapshot = snapshot_after_discarding_pending_events(
             poller,
             ignored_key=args.annotation_hotkey,
         )
         timeline_origin_s = float(initial_snapshot.timestamp_s)
         input_source_accept_after_s = timeline_origin_s
+        frame_ready_us: int | None = None
+        warmup_drops = 0
+        warmup_count = 0
+        unanchored_drops = 0
         late_source_boundary_events_discarded = 0
         persisted_timeline_end_ms = max(
             -1 if writer.last_timestamp_ms is None else writer.last_timestamp_ms,
@@ -463,6 +508,8 @@ def _run_continuous_recording_session(
         # A resumed session appends to the existing files. The desktop needs
         # this invocation's bounds, not just the grand totals.
         run_start_step, run_start_event = enqueued_step_count, next_event_index
+        start_kind = "续录" if run_start_step or run_start_event else "开录"
+        log(f"{start_kind} · 首帧索引={run_start_step} 起始事件={run_start_event} · 等待本段画面和输入状态")
         initial_task_count = len(writer.session_payload["task_segments"])
         pending_presets = getattr(args, "initial_preset_command", None)
         baseline_snapshot = initial_snapshot
@@ -486,7 +533,11 @@ def _run_continuous_recording_session(
             timeline=timeline,
             config=config,
         )
-        async_writer = AsyncRecordingStepWriter(writer)
+        capacity, timeout = _writer_limits(config, writer_capture_width, writer_capture_height)
+        async_writer = AsyncRecordingStepWriter(writer, max_queue_size=capacity,
+                                                recovery_timeout=timeout, log=log)
+        log(f"异步写入 · 队列容量={capacity} · 编码线程={async_writer.worker_count}"
+            f" · 入队超时={timeout * 1000:.0f} ms")
         try:
             async_writer.start()
             sampler.start()
@@ -502,6 +553,12 @@ def _run_continuous_recording_session(
                 round((float(timestamp_s) - timeline_origin_s) * 1_000_000.0)
             )
             return segment_offset_us + max(0, elapsed_us)
+
+        def frame_cutoff(timestamp_s: float) -> float:
+            # A float infinitesimally before the edge can still round to the
+            # same stored microsecond. Pin the previous eligible image instead.
+            tick = session_timestamp_us(timestamp_s) - segment_offset_us
+            return min(timestamp_s, timeline_origin_s + (tick - .5) / 1_000_000)
 
         def enqueue_frame(
             lease: CapturedFrameLease,
@@ -633,6 +690,10 @@ def _run_continuous_recording_session(
                     primary_missing=selection.primary_frame is None,
                     watermark_reached=selection.capture_watermark_reached,
                 )
+                if selection.primary_frame is None and metrics.missing_primary_event_count <= 5:
+                    log(f"事件={selection.event_index} · 缓存内没有早于操作的完整画面"
+                        f" · 操作时间={session_timestamp_us(selection.event_timestamp_s)} us"
+                        f" · 缓存帧数={timeline.ring_size} · 等待下一帧超时={not selection.capture_watermark_reached}")
             transferred_ids: set[int] = set()
             try:
                 for role, lease in selection.leases_in_timestamp_order():
@@ -669,19 +730,47 @@ def _run_continuous_recording_session(
                 following_event_index=following_event_index,
             )
 
-        def target_frame_ready():
-            nonlocal pending_presets
-            if pending_presets is not None:
-                apply_live_task_control_command(pending_presets, writer=writer, async_writer=async_writer, args=args)
-                pending_presets = None
-            focus.publish("recording")
+        def arm_input(kind: str) -> None:
+            """Observe a fresh ring entry, never create a standalone startup picture."""
+            nonlocal pending_presets, baseline_snapshot, input_source_accept_after_s
+            nonlocal frame_ready_us, warmup_count, warmup_drops
+            frame_ready_us = None
+            timeout = _INITIAL_FRAME_WAIT_SECONDS
+            lease = timeline.acquire_earliest_frame(
+                started_at_s=timeline_origin_s, ended_at_s=float("inf"), timeout_s=timeout)
+            if focus is not None and focus.loss() is not None:
+                if lease is not None:
+                    lease.release()
+                log(f"{kind} · 等待期间目标离开前台，输入未启用")
+                return
+            if lease is None:
+                log(f"{kind}失败 · 等待 {timeout:g} 秒仍没有本段完整画面，输入未启用")
+                raise RuntimeError(f"continuous capture did not start within {timeout:g} seconds")
+            with lease:
+                ready_s = max(lease.capture_ended_s, lease.input_sample_timestamp_s)
+                frame_ready_us = session_timestamp_us(ready_s)
+                ready_snapshot = snapshot_without_ignored_key(
+                    lease.input_snapshot, getattr(args, "annotation_hotkey", None))
+            # Raw Input was already tracking holds while the capture backend initialized.
+            # Seal only the unavailable interval, preserving any *later* queued event.
+            input_source_accept_after_s = max(input_source_accept_after_s, ready_s)
+            discarded = len(poller.drain_pending_events_through(input_source_accept_after_s))
+            # A wheel is not a new segment. Keep its ordered release ledger
+            # unless the gate actually skipped input while waiting for pixels.
+            if first_edge_us is None or discarded:
+                baseline_snapshot = ready_snapshot
+            warmup_count += 1
+            warmup_drops += discarded
+            log(f"{kind}就绪 · 画面及状态采样耗时 {(ready_s-timeline_origin_s)*1000:.3f} ms"
+                f" · 就绪时间={frame_ready_us} us · 未记录首图前及同刻输入 {discarded} 条")
+            if focus is not None:
+                if pending_presets is not None:
+                    apply_live_task_control_command(pending_presets, writer=writer, async_writer=async_writer, args=args)
+                    pending_presets = None
+                focus.publish("recording")
 
         try:
-            if not timeline.wait_for_capture_watermark(timeline_origin_s, timeout_s=_INITIAL_FRAME_WAIT_SECONDS):
-                raise RuntimeError("continuous capture did not start within "
-                                   f"{_INITIAL_FRAME_WAIT_SECONDS:g} seconds")
-            if focus is not None and focus.loss() is None:
-                target_frame_ready()
+            arm_input(start_kind)
         except BaseException as exc:
             _close_capture_resources(sampler, timeline, async_writer, primary_error=exc)
             raise
@@ -720,10 +809,15 @@ def _run_continuous_recording_session(
                 raise
 
         def publish_input(snapshot: GuiInputSnapshot) -> None:
-            nonlocal next_event_index, baseline_snapshot, late_source_boundary_events_discarded
+            nonlocal next_event_index, baseline_snapshot, late_source_boundary_events_discarded, warmup_drops
+            nonlocal unanchored_drops
             if not _snapshot_requires_capture(baseline_snapshot, snapshot):
                 return
             event_timestamp_s = float(snapshot.timestamp_s)
+            event_timestamp_us = session_timestamp_us(event_timestamp_s)
+            if frame_ready_us is None or event_timestamp_us <= frame_ready_us:
+                warmup_drops += 1
+                return
             # A delayed mapped message must not be clamped into time zero or
             # attached to a task/resume epoch that began after its source time.
             # The production poller normally catches this before enqueuing;
@@ -731,10 +825,17 @@ def _run_continuous_recording_session(
             if event_timestamp_s <= input_source_accept_after_s:
                 late_source_boundary_events_discarded += 1
                 return
-            event_timestamp_us = session_timestamp_us(event_timestamp_s)
             finalize_open_interval(event_timestamp_s, following_event_index=next_event_index)
+            if not timeline.open_event(event_index=next_event_index, event_timestamp_s=event_timestamp_s,
+                                       require_primary=first_edge_us is None,
+                                       frame_cutoff_s=frame_cutoff(event_timestamp_s)):
+                unanchored_drops += 1
+                if unanchored_drops <= 5:
+                    log(f"忽略首操作 · 早于 {event_timestamp_us} us 的画面已不在缓存"
+                        f" · 缓存帧数={timeline.ring_size}")
+                baseline_snapshot = snapshot
+                return
             queue_input(snapshot, event_timestamp_us)
-            timeline.open_event(event_index=next_event_index, event_timestamp_s=event_timestamp_s)
             next_event_index += 1
             baseline_snapshot = snapshot
 
@@ -792,7 +893,7 @@ def _run_continuous_recording_session(
             # If a held game key is released over the wheel only an image
             # taken BEFORE opening is eligible. Keep one lease, not the ring.
             held = baseline_snapshot.keys_down or baseline_snapshot.mouse_buttons_down
-            before = timeline.acquire_latest_before(begin) if held else None
+            before = timeline.acquire_latest_before(frame_cutoff(begin)) if held else None
             after_wheel = context_only
             releases = []
             last_drain = begin
@@ -857,6 +958,10 @@ def _run_continuous_recording_session(
                                 break
                             time.sleep(.005)
                 drain_wheel(end)
+                if releases and before is None and first_edge_us is None:
+                    log(f"圆盘打开前无可用画面 · 首次松开仅更新保持状态，共 {len(releases)} 条")
+                    baseline_snapshot = releases[-1]
+                    releases.clear()
                 for release in releases:
                     if before is not None:
                         lease, before = before, None
@@ -887,6 +992,7 @@ def _run_continuous_recording_session(
                             "user_instruction": command.data["task"],
                             "color": command.data.get("color", ""),
                         }), writer=writer, async_writer=async_writer, args=args)
+                arm_input("圆盘关闭")
                 return None
             return command
 
@@ -943,6 +1049,9 @@ def _run_continuous_recording_session(
                     break
 
                 if control_action == "pause":
+                    reason = getattr(control_action, "data", {}).get("focus_reason") or "manual"
+                    label = {"manual": "手动暂停", "background": "目标离开前台",
+                             "minimized": "目标窗口最小化", "unknown": "目标窗口状态未知"}.get(reason, reason)
                     pause_started_wall_time = datetime.now().astimezone()
                     pause_started_perf = getattr(control_action, "boundary_timestamp_s", None)
                     if pause_started_perf is None:
@@ -952,6 +1061,7 @@ def _run_continuous_recording_session(
                         following_event_index=None,
                     )
                     sampler.set_paused(True)
+                    log(f"暂停 · {label} ({reason}) · 清空画面缓存 · 下一事件={next_event_index}")
                     async_writer.flush()
                     capture_is_paused = True
                     pause_us = session_timestamp_us(pause_started_perf)
@@ -987,24 +1097,19 @@ def _run_continuous_recording_session(
                     segment_offset_us = pause_us
                     sampler.set_paused(False)
                     baseline_snapshot = resume_snapshot
-                    input_source_accept_after_s = max(
-                        input_source_accept_after_s, float(resume_snapshot.timestamp_s)
-                    )
-                    if focus is not None:
-                        ready = timeline.wait_for_capture_watermark(timeline_origin_s, timeout_s=max(
-                            _RESUME_FRAME_WAIT_SECONDS, 2.0 / config.frames_per_second))
-                        if ready and focus.loss() is None:
-                            target_frame_ready()
-                        elif not ready and focus.loss() is None:
-                            raise RuntimeError("目标窗口恢复后画面缓冲未就绪，录制已停止")
+                    arm_input("暂停恢复")
                     continue
 
                 publish_input(next_snapshot)
         except BaseException as exc:
             loop_error = exc
+            log(f"录制中断 · 下一事件={next_event_index} · {exc!r} · {async_writer.diagnostics()}")
             raise
         finally:
-            _close_capture_resources(sampler, timeline, async_writer, primary_error=loop_error)
+            try:
+                _close_capture_resources(sampler, timeline, async_writer, primary_error=loop_error)
+            finally:
+                log(f"写入收尾 · {async_writer.diagnostics()}")
 
         # If the target vanished before our first frame, the active task (if any)
         # still belongs to the previous invocation. Never close it on a no-op append.
@@ -1013,6 +1118,9 @@ def _run_continuous_recording_session(
             writer.finish_active_task()
         summary = writer.timeline_summary
         session = writer.session_payload
+        log(f"结束 · 新增 {next_event_index-run_start_event} 条操作 · 就绪 {warmup_count} 次"
+            f" · 首图前及同刻忽略 {warmup_drops} 条 · 无图首操作 {unanchored_drops} 条"
+            f" · 迟到边界输入 {late_source_boundary_events_discarded} 条")
 
     recording_metrics = _recording_metrics_payload(summary, metrics)
     if hasattr(sampler, "capture_metrics"):
@@ -1027,11 +1135,18 @@ def _run_continuous_recording_session(
             "prediction_candidates": prediction_candidates,
             "prediction_observations": writer.prediction_observation_count,
             "prediction_new_images": writer.prediction_new_image_count,
+            "writer_queue_capacity": async_writer.queue.maxsize,
+            "writer_queue_peak": async_writer.peak_depth,
+            "writer_queue_delay_max_ms": max(metrics.writer_queue_delay_max_ms, round(async_writer.max_wait_ms)),
+            "writer_commit_max_ms": round(async_writer.max_commit_ms, 2),
             "run_start_event": run_start_event,
             "continuous_capture_peak_live_bytes": timeline.peak_live_frame_bytes,
             "continuous_capture_rejected_frames": timeline.rejected_frame_count,
             "continuous_capture_byte_budget": config.max_buffer_bytes,
             "capture_policy": "raw_input_edges",
+            "capture_warmup_count": warmup_count,
+            "capture_warmup_events_discarded": warmup_drops,
+            "capture_unanchored_events_discarded": unanchored_drops,
             "recorder_late_source_boundary_events_discarded": late_source_boundary_events_discarded,
         }
     )
@@ -1149,8 +1264,20 @@ class RecordingLoopMetrics:
             self.capture_watermark_timeout_count += 1
 
 
+def _writer_limits(config: ContinuousCaptureConfig, width: int | None, height: int | None):
+    """Limit queued leases so the capture ring still has room for lookback."""
+    frame_bytes = width * height * 3 if width and height else 3840 * 2160 * 3
+    frames = min(config.ring_capacity, config.max_buffer_bytes // frame_bytes)
+    capacity = max(1, min(64, frames // 3))
+    # 留足预测提前量、消息延迟和采样余量；小缓冲不能直接等满半秒。
+    headroom = ((frames - capacity - 3) / config.frames_per_second
+                - (PREDICTION_LEAD_MS + config.callback_lateness_ms) / 1000)
+    # Never shorten the previous allowance, even when desktop size is unknown.
+    return capacity, max(.1, min(headroom, RECORDING_WRITER_QUEUE_RECOVERY_TIMEOUT_SECONDS))
+
+
 class AsyncRecordingStepWriter:
-    """使用一个有界队列把 PNG/JSONL 串行写盘移出实时输入采集线程。"""
+    """有界并行编码，单线程按入队次序提交文件和元数据。"""
 
     # _STOP 是只在本进程内使用的唯一队列结束哨兵。
     _STOP = object()
@@ -1159,7 +1286,9 @@ class AsyncRecordingStepWriter:
         self,
         writer: RecordingSessionWriter,
         *,
-        max_queue_size: int = 4,
+        max_queue_size: int = 32,
+        recovery_timeout: float = RECORDING_WRITER_QUEUE_RECOVERY_TIMEOUT_SECONDS,
+        log: Callable[[str], None] | None = None,
     ) -> None:
         # ------------------------------- 校验队列配置 -------------------------------
 
@@ -1174,7 +1303,20 @@ class AsyncRecordingStepWriter:
         # ------------------------------- 保存 Writer 与队列 -------------------------------
 
         # writer 只在后台线程调用，避免主录制循环被 PNG 编码和磁盘 flush 阻塞。
+        if (isinstance(recovery_timeout, bool) or not isinstance(recovery_timeout, (int, float))
+                or not math.isfinite(recovery_timeout) or recovery_timeout <= 0):
+            raise ValueError("recovery_timeout must be positive and finite")
         self.writer = writer
+        self.worker_count = min(6, max_queue_size, max(1, (os.cpu_count() or 2) // 2))
+        self.encoder = ThreadPoolExecutor(max_workers=self.worker_count, thread_name_prefix="recording-png")
+        self.recovery_timeout = recovery_timeout
+        self.log = log
+        self.max_wait_ms = self.max_commit_ms = 0.
+        self.peak_depth = self.congestion_count = 0
+        self._active: tuple[str, float] | None = None
+        # 仅生产线程维护近期已入队的主图编号，不持有像素或 PNG。
+        # 连续鼠标移动时，提前 320 ms 的图往往已作为主图排在 FIFO 前面。
+        self._primary_ids: deque[int] = deque(maxlen=256)
 
         # queue 对录制速度施加背压，磁盘持续落后时不会无限堆积 RGB 帧。
         self.queue: queue.Queue[dict[str, object] | object] = queue.Queue(
@@ -1267,8 +1409,7 @@ class AsyncRecordingStepWriter:
             wait_when_full=False,
         )
 
-        # 入队后再次检查可并发发生的消费者异常。
-        self._raise_if_failed()
+        # 入队后由写入线程独占帧引用。下一次入队或 flush/close 再转发后台异常。
 
     def write_input_event(
         self,
@@ -1305,7 +1446,6 @@ class AsyncRecordingStepWriter:
             },
             wait_when_full=False,
         )
-        self._raise_if_failed()
 
     def flush(self) -> None:
         """等待当前队列内全部帧完成提交，并传播后台写入错误。"""
@@ -1343,15 +1483,14 @@ class AsyncRecordingStepWriter:
 
         # ------------------------------- 停止已经启动的消费线程 -------------------------------
 
-        if self.started:
-            # 即使后台已经记录错误，也必须投递 STOP 让线程结束；失败项会在 worker 中被丢弃并 task_done。
-            self._put_with_failure_checks(self._STOP, check_failure=False)
-
-            # STOP 位于 FIFO 尾部，join 返回时所有先前 payload 都已经提交或记录失败。
-            self.queue.join()
-
-            # 消费线程收到 STOP 后应立即退出；无超时 join 保证 writer 不与资源关闭并发。
-            self.thread.join()
+        try:
+            if self.started:
+                # STOP 必须排在最后；先排空已提交的任务，再关闭编码池。
+                self._put_with_failure_checks(self._STOP, check_failure=False)
+                self.queue.join()
+                self.thread.join()
+        finally:
+            self.encoder.shutdown(wait=True, cancel_futures=True)
 
         # ------------------------------- 传播后台根因 -------------------------------
 
@@ -1367,6 +1506,9 @@ class AsyncRecordingStepWriter:
         while True:
             # queue.get 阻塞等待下一帧或停止信号。
             item = self.queue.get()
+            started = monotonic()
+            prepared = None
+            work = item.pop("png_work", None) if isinstance(item, dict) else None
 
             try:
                 # STOP 位于 FIFO 尾部，看到它时前面的所有 payload 都已处理。
@@ -1385,6 +1527,9 @@ class AsyncRecordingStepWriter:
                     raise TypeError("invalid async recording payload")
 
                 kind = payload.get("kind", "step")
+                self._active = (str(kind), started)
+                if work is not None:
+                    prepared = work.result()
                 if kind == "event":
                     prediction = payload.get("frame_lease")
                     self.writer.write_input_event(
@@ -1394,7 +1539,8 @@ class AsyncRecordingStepWriter:
                         context_only=payload["context_only"],
                         input_snapshot=payload["input_snapshot"],
                         **({"prediction_frame": prediction.rgb_frame,
-                            "prediction_capture_us": payload["prediction_capture_us"]}
+                            "prediction_capture_us": payload["prediction_capture_us"],
+                            "prepared_png": prepared}
                            if prediction is not None else {}),
                     )
                 elif kind == "step":
@@ -1408,6 +1554,7 @@ class AsyncRecordingStepWriter:
                         timestamp_ms=int(payload["timestamp_ms"]),
                         # input_observation 保存触发截图的输入边缘及采样延迟。
                         input_observation=payload["input_observation"],
+                        **({"prepared_png": prepared} if prepared is not None else {}),
                     )
                 else:
                     raise TypeError(f"invalid async recording payload kind: {kind}")
@@ -1418,6 +1565,14 @@ class AsyncRecordingStepWriter:
                     if self.error is None:
                         self.error = exc
             finally:
+                # On a failed write, other workers may still be reading their
+                # leases. Never acknowledge a frame that is still being encoded.
+                if work is not None and not work.cancel():
+                    with contextlib.suppress(BaseException):
+                        work.result()
+                work = prepared = None
+                self.max_commit_ms = max(self.max_commit_ms, (monotonic() - started) * 1000)
+                self._active = None
                 if isinstance(item, dict):
                     lease = item.get("frame_lease")
                     if isinstance(lease, CapturedFrameLease):
@@ -1426,6 +1581,7 @@ class AsyncRecordingStepWriter:
                         lease.release()
                 # 每个 get 都必须配对 task_done，Queue.join 才能形成可靠提交屏障。
                 self.queue.task_done()
+                item = payload = None
 
     def _raise_if_failed(self) -> None:
         """把后台线程保存的第一条异常包装后抛到调用线程。"""
@@ -1450,6 +1606,14 @@ class AsyncRecordingStepWriter:
         with self.error_lock:
             return self.error
 
+    def diagnostics(self) -> str:
+        current = self._active
+        active = (f"{current[0]} {(monotonic()-current[1])*1000:.1f} ms"
+                  if current else "空闲")
+        return (f"队列={self.queue.qsize()}/{self.queue.maxsize} · 峰值={self.peak_depth}"
+                f" · 拥塞={self.congestion_count} · 最长入队等待={self.max_wait_ms:.1f} ms"
+                f" · 最长单项提交(含等待编码)={self.max_commit_ms:.1f} ms · 当前={active}")
+
     def _put_with_failure_checks(
         self,
         item: dict[str, object] | object,
@@ -1457,45 +1621,60 @@ class AsyncRecordingStepWriter:
         check_failure: bool = True,
         wait_when_full: bool = True,
     ) -> None:
-        """向有界队列提交对象，并在等待期间持续检查消费者健康状态。"""
-
-        # ------------------------------- 重试有界队列提交 -------------------------------
-
-        # 有界队列满时以 100ms 为周期重试，期间检查后台写线程是否已经失败。
-        while True:
-            # 普通 payload 在每轮等待前传播消费者错误；STOP 可以显式跳过。
-            if check_failure:
-                self._raise_if_failed()
-
-            # started worker 若已退出，队列不再有消费者；必须失败而不是永久等待空槽。
-            if self.started and not self.thread.is_alive():
-                self._raise_if_failed()
-                raise RuntimeError("async recording writer thread exited unexpectedly")
-
-            # ------------------------------- 尝试入队 -------------------------------
-
-            try:
-                # 两种模式都使用短超时，让瞬时调度或磁盘抖动有机会恢复，同时仍可检查消费者错误。
-                if wait_when_full:
-                    self.queue.put(item, timeout=0.1)
-                else:
-                    self.queue.put(
-                        item,
-                        timeout=RECORDING_WRITER_QUEUE_RECOVERY_TIMEOUT_SECONDS,
-                    )
-
-                # 入队成功后结束重试循环。
-                return
-            except queue.Full:
-                # 实时模式只允许上面的有界恢复窗口，不能因持续写盘落后而无限延迟后续截图。
-                if not wait_when_full:
-                    # 已经捕获的当前帧不提交，finally 会排空此前队列；session 保持连续并可用相同任务续录。
+        # A single producer can be at most one item ahead of this bounded FIFO.
+        work = None
+        lease = item.get("frame_lease") if isinstance(item, dict) else None
+        primary = isinstance(lease, CapturedFrameLease) and item["kind"] == "step"
+        if isinstance(lease, CapturedFrameLease) and (primary or lease.frame_id not in self._primary_ids):
+            compression = self.writer.png_compression_level if primary else 2
+            work = self.encoder.submit(prepare_recording_png, lease.rgb_frame, compression)
+            item["png_work"] = work
+        started = monotonic()
+        deadline = started + self.recovery_timeout
+        try:
+            while True:
+                if check_failure:
+                    self._raise_if_failed()
+                if self.started and not self.thread.is_alive():
+                    self._raise_if_failed()
+                    raise RuntimeError("async recording writer thread exited unexpectedly")
+                try:
+                    remaining = max(0., deadline - monotonic())
+                    self.queue.put(item, timeout=.05 if wait_when_full else min(.05, remaining))
+                    break
+                except queue.Full:
+                    if wait_when_full or monotonic() < deadline:
+                        continue
+                    self._raise_if_failed()
+                    self.max_wait_ms = max(self.max_wait_ms, (monotonic()-started)*1000)
+                    self.congestion_count += 1
                     raise RuntimeError(
                         "recording writer queue is full; stopped to prevent input/frame misalignment"
-                    )
-
-                # STOP 等生命周期消息允许继续等待，消费者正常时最终会释放队列空槽。
-                continue
+                        f" · {self.diagnostics()}"
+                    ) from None
+        except BaseException:
+            # A failed enqueue leaves the lease with the caller.
+            if work is not None and not work.cancel():
+                with contextlib.suppress(BaseException):
+                    work.result()
+            raise
+        # 命中编号只跳过预编码。提交时仍按实际像素去重；未命中则正常编码，
+        # 不会因编号重用、任务切换或编解码失败引用另一张图。
+        if primary:
+            self._primary_ids.append(lease.frame_id)
+        if not wait_when_full:
+            elapsed = (monotonic()-started)*1000
+            self.max_wait_ms = max(self.max_wait_ms, elapsed)
+            self.peak_depth = max(self.peak_depth, self.queue.qsize())
+            if elapsed >= 50:
+                self.congestion_count += 1
+                if self.log and (self.congestion_count <= 3 or self.congestion_count % 100 == 0):
+                    # 入队成功后 lease 已归写线程。日志失败不得让调用方误判
+                    # 为入队失败并在后台使用像素时提前释放 lease。
+                    try:
+                        self.log(f"写入恢复 · 等待 {elapsed:.1f} ms · {self.diagnostics()}")
+                    except Exception:
+                        self.log = None
 
 
 @contextmanager

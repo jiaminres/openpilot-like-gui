@@ -1,6 +1,6 @@
 # 文档导航
 
-当前训练入口见 [训练与恢复](training.md)。QDA W4、视觉 LoRA、冻结投影加速及独立验证工具见 [MXFP8 训练与独立的 Pearl 验证](pearl-training.md)。
+当前训练入口见 [训练与恢复](training.md)。QDA W4、视觉 LoRA、冻结投影加速与验证方法见 [单卡 MXFP8 训练与容量验证](mxfp8-training.md)。
 
 这里同时保存两类资料：
 
@@ -23,7 +23,7 @@
 | [训练与恢复](training.md) | 当前样本合同、共享操作协议、损失配置、资源预算、严格恢复与新阶段衔接 |
 | [动作时序与合并](prediction-windows.md) · [短码速查](window_action_pairs.md) | 如何表示键鼠状态、拖拽轨迹和排队动作 |
 | [执行页与长任务](execution-missions.md) | 如何预演、停止任务和检查真实执行条件 |
-| [DNF 标注规范](recorder/2026-06-12-dnf-annotation-guidelines-v0.1.md) | DNF 数据应按什么粒度划分局部任务和意图 |
+| [DNF 子任务意图工作要求](recorder/dnf-intention-guidelines.md) | F7 切段、技能和键位核实、NPC 对话、异常恢复与验收示例 |
 
 ## 架构与协议记录
 

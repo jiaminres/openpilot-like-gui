@@ -50,7 +50,7 @@ class TrainingScheduleConfig:
     num_layers: int = 40
 
     # 通用桶 API 的内部兼容字段；生产解析时固定等于 R，不是第二个用户配置。
-    resident_bucket_slots: int = 2
+    resident_bucket_slots: int = TRAINING_DEFAULTS.max_resident_layers
 
     # 生产调度只配置最大常驻层数 R；激活重算段宽始终等于同一个 R。
     max_resident_layers: int = TRAINING_DEFAULTS.max_resident_layers

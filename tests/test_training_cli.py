@@ -35,6 +35,12 @@ def build_arg_parser():
 
 
 @pytest.fixture(autouse=True)
+def isolated_default_output(monkeypatch, tmp_path):
+  # CLI defaults tests must not inspect the user's real training checkpoints.
+  monkeypatch.setattr(cli, "TRAINING_DEFAULTS", replace(cli.TRAINING_DEFAULTS, output_dir=tmp_path / "default"))
+
+
+@pytest.fixture(autouse=True)
 def restore_training_logger_after_cli_test():
   """CLI tests must not disable caplog propagation in later test modules."""
   previous_handlers = tuple(cli.LOG.handlers)
@@ -63,12 +69,13 @@ def test_training_cli_defaults_match_confirmed_plan():
   args = build_arg_parser().parse_args(["--dry-run"])
   config = config_from_args(args)
 
-  assert config.schedule.resident_bucket_slots == 2
+  assert config.schedule.resident_bucket_slots == 1
   assert config.schedule.checkpoint_recompute_layers == cli.TRAINING_DEFAULTS.max_resident_layers
-  assert config.schedule.gradient_accumulation_steps == 1
+  assert config.schedule.gradient_accumulation_steps == 10
+  assert config.lora_recipe.attention_rank == config.lora_recipe.dense_mlp_rank == 128
   assert config.sequence.max_context_tokens == 32_768
   assert config.sequence.max_target_loss_tokens == 1_024
-  assert config.sequence.micro_batch_size == 1
+  assert config.sequence.micro_batch_size == 8
   assert config.max_resident_layers == cli.TRAINING_DEFAULTS.max_resident_layers
   assert config.pinned_frozen_parameter_gb == 60.0
   assert config.metrics_jsonl is None
@@ -151,7 +158,10 @@ def test_checkpoint_window_flag_rejects_negative_and_conflicting_legacy_values()
     config_from_args(parser.parse_args(["--dry-run", "--full-save-interval-windows", "-1"]))
   with pytest.raises(SystemExit):
     parser.parse_args(["--full-save-interval-windows", "24", "--full-save-interval-steps", "36"])
-  old = config_from_args(parser.parse_args(["--dry-run", "--full-save-interval-steps", "36"]))
+  with pytest.raises(ValueError, match="must be divisible"):
+    config_from_args(parser.parse_args(["--dry-run", "--full-save-interval-steps", "36"]))
+  old = config_from_args(parser.parse_args([
+    "--dry-run", "--gradient-accumulation-steps", "6", "--full-save-interval-steps", "36"]))
   assert old.full_save_interval_steps == 36 and old.full_save_interval_windows == 0
 
 
@@ -802,6 +812,8 @@ def test_qwen_production_session_train_fixed_step_callback_saves_step_artifact(m
       "cpu",
       "--max-resident-layers",
       "4",
+      "--gradient-accumulation-steps",
+      "1",
       "--full-save-interval-steps",
       "10",
     ]

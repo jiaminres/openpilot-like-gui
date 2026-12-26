@@ -194,6 +194,7 @@ class GuiVLARuntimeModel:
     self.model_path = Path(model_path)
     manifest_path = self.model_path / "guipilot_production_manifest.json"
     self.action_protocol = None
+    self.sample_contract = None
     self.train_start_tokens = True
     from guipilot.model_training_mode import resolve_saved_training_mode
     config_payload = json.loads((self.model_path / "config.json").read_text(encoding="utf-8")) if (
@@ -209,9 +210,10 @@ class GuiVLARuntimeModel:
       from guipilot.sample_contract import validate_sample_contract
       manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
       state = manifest.get("training_state", {})
-      validate_sample_contract(state.get("sample_contract"), self.training_mode)
+      self.sample_contract = validate_sample_contract(state.get("sample_contract"), self.training_mode)
       metadata = json.loads((self.model_path / "config.json").read_text(encoding="utf-8")).get("guipilot_training", {})
-      validate_sample_contract(metadata.get("sample_contract"), self.training_mode)
+      if validate_sample_contract(metadata.get("sample_contract"), self.training_mode) != self.sample_contract:
+        raise ValueError("config and manifest sample_contract disagree")
       saved_protocol = load_checkpoint_action_protocol(self.model_path)
       if saved_protocol is not None:
         self.action_protocol = validate_action_protocol_for_schema(saved_protocol,
@@ -316,10 +318,6 @@ class GuiVLARuntimeModel:
 
     # 每次模型调用都计数，用于 live runtime 观测。
     self.call_count += 1
-
-    probe = getattr(self, "prefill_probe", None)
-    if probe is not None:
-      probe.observe(int(kwargs["input_ids"].numel()))
 
     # 读取并记录视觉历史 side metadata；真实 forward 仍通过 kwargs 原样传入。
     history_clips = kwargs.get("history_clips")
@@ -457,7 +455,9 @@ def _configure_runtime_training_modules(model: GuiVLAModel, model_path: Path) ->
       raise RuntimeError(
         "Training artifact is missing its LoRA recipe; explicitly migrate the legacy QKV-only artifact"
       )
-  recipe = LoRARecipe.from_dict(recipe_payload) if recipe_payload is not None else LoRARecipe()
+  # 裸模型推理没有保存的适配器，保持原来的占用，不随新训练的默认秩增大。
+  recipe = (LoRARecipe.from_dict(recipe_payload) if recipe_payload is not None
+            else LoRARecipe(attention_rank=32, dense_mlp_rank=32))
   configure_gui_training_modules(model, recipe=recipe, base_vocab_size=base_vocab_size,
                                  output_head_kind=output_head_kind)
 

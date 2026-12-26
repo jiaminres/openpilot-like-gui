@@ -86,3 +86,26 @@ def test_qwen_conversation_prompt_interleaves_history_and_native_current_image()
   assert prompt.visual_memory_pad_positions == (
     prompt.token_ids.index(GUI_FRAME_MEMORY_PAD_ID),
   )
+
+
+def test_native_task_and_observation_keep_only_qwen_envelopes():
+  from guipilot.action_representation import NATIVE_HISTORY_PAD_ID, NATIVE_TEXT_V1
+  from guipilot.inference import conversation as c
+
+  t = TinyTokenizer()
+  goal = "继续主线"
+  target = tuple(t.encode("<intention>进图</intention> Right3"))
+  prompt = build_qwen_gui_conversation_prompt(
+    tokenizer=t, system_prompt="助手", task_text=goal,
+    history_turns=(GuiConversationHistoryTurn(7, target),), current_image_token_count=3,
+    action_representation=NATIVE_TEXT_V1,
+  )
+  user = c.message_ids(t, "user", t.encode(goal))
+  history = c.message_ids(t, "user", tuple(t.encode("<tool_response>\n")) + (NATIVE_HISTORY_PAD_ID,)
+                          + tuple(t.encode("\n</tool_response>"))) + c.message_ids(t, "assistant", target)
+  assert prompt.token_ids == (c.system_message_ids(t, "助手") + user + history
+                              + c.current_turn_prefix_ids(t, image_token_count=3, action_representation=NATIVE_TEXT_V1))
+  assert prompt.token_ids[slice(*prompt.task_range)] == tuple(t.encode(goal))
+  assert prompt.token_ids[slice(*prompt.action_history_range)] == history
+  assert prompt.visual_memory_pad_positions == (prompt.token_ids.index(NATIVE_HISTORY_PAD_ID),)
+  assert prompt.frame_indices == (7,)

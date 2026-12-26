@@ -344,7 +344,8 @@ def main(argv=None):
     expected_order = manifest.get("training_state", {}).get("ordered_data_fingerprint")
     # The fingerprint includes the COMPLETE ordered raw stream. A limit here
     # would create a different dataset identity, not an unseen sample subset.
-    samples = build_session_training_samples(sessions, tokenizer=tokenizer, config=build_config,
+    samples = build_session_training_samples(sessions, tokenizer=tokenizer, config=build_config, for_inference=True,
+        **({"saved_window_version": manifest["training_state"]["sample_contract"]["version"]} if window_ms else {}),
         limit=None if expected_order else max(args.sample_index)+1)
     if max(args.sample_index) >= len(samples):
         parser.error("sample-index is outside the selected Session sample sequence")
@@ -364,7 +365,8 @@ def main(argv=None):
 
     payload = dict(format="guipilot.offline_free_generation_inspection.v1", checkpoint=str(model_path),
         checkpoint_manifest_sha256=hashlib.sha256(manifest_bytes).hexdigest(),
-        checkpoint_global_step=manifest.get("global_step"), checkpoint_training_state=manifest.get("training_state", {}),
+        checkpoint_global_step=manifest.get("global_step"),
+        checkpoint_training_state={k: v for k, v in manifest.get("training_state", {}).items() if k != "intent_memory"},
         session_dirs=list(map(str, sessions)), input_protocol="qwen_session", build_config=asdict(build_config),
         history_teacher_forced=True, current_generation_unconstrained=args.output_mode == "free",
         generated_tokens_unconstrained=True, output_mode=args.output_mode, executes_actions=False, captures_screen=False,
@@ -391,7 +393,15 @@ def main(argv=None):
                 payload["stopped_before_sample"] = index
                 payload["stop_reason"] = "cancelled" if cancelled() else "wall_time_limit"
                 break
-            result = inspect_session_sample(handle.model, samples[index], tokenizer, device=handle.device,
+            from guipilot.training.intent_summary import resolve_evaluation_sample
+            try:
+                sample = resolve_evaluation_sample(samples, index, handle.model, handle.device,
+                                                   cancelled=cancelled, deadline=deadline)
+            except InterruptedError:
+                payload["stopped_before_sample"] = index
+                payload["stop_reason"] = "cancelled" if cancelled() else "wall_time_limit"
+                break
+            result = inspect_session_sample(handle.model, sample, tokenizer, device=handle.device,
                 max_history_prefix_tokens=args.max_history_prefix_tokens, max_new_tokens=args.max_new_tokens,
                 stop_on_step_end=args.stop_on_step_end, cancelled=cancelled, deadline=deadline,
                 output_mode=args.output_mode)

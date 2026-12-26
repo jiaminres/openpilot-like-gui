@@ -105,15 +105,19 @@ def _mx_unpack(W, S, Q, QS, N: tl.constexpr, K: tl.constexpr, TRANS: tl.constexp
 
 
 def mx_packed(packed, scale, transpose=False, *, cached=None):
+    # 原始逻辑矩阵 W[N,K]：一个 INT32 打包 8 个 W4；scale 形状是 [N,K/128]。
     n, words = packed.shape
     k = words * 8
     if (not packed.is_cuda or packed.dtype != torch.int32 or scale.dtype != torch.bfloat16
             or not n or not k or n % 32 or k % 128 or scale.shape != (n, k // 128) or scale.device != packed.device):
         raise ValueError("Expected SM120 W4 group-128 packed weights and BF16 scales")
     rows, cols = (k, n) if transpose else (n, k)
+    # 即使命中行缩放缓存，本次调用仍申请完整 FP8 输出 q（全局显存）。
     q = torch.empty((rows, cols), device=packed.device, dtype=torch.float8_e4m3fn)
     packed, scale = packed.contiguous(), scale.contiguous()
     grid = (n // 32, k // 128)
+    # 每个 program 处理原矩阵的 32×128 小块。True 只统计缩放，False 才写 q。
+    # 缓存命中只跳过第一次扫描，不跳过下面的解包、量化和写回。
     if cached is None:
         cached = torch.zeros(rows, dtype=torch.float32, device=packed.device)
         _mx_unpack[grid](packed, scale, q, cached, n, k, transpose, True)
@@ -140,6 +144,8 @@ def _mx_mm(A, AS, B, BS, C, M, N: tl.constexpr, K: tl.constexpr,
         i = tl.program_id(0) * BM + tl.arange(0, BM)
         j = tl.program_id(1) * BN + tl.arange(0, BN)
     acc = tl.full((BM, BN), 0., tl.float32)
+    # 小写 sa/sb 是 MMA 的分组缩放，E8M0 编码 127 表示 1。
+    # 真正的逐行缩放来自大写 AS/BS，沿 K 累加结束后才乘回去。
     sa = tl.full((BM, BK // 32), 127, tl.uint8)
     sb = tl.full((BN, BK // 32), 127, tl.uint8)
     for step in range(K // BK):

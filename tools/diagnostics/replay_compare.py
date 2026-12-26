@@ -37,10 +37,8 @@ def summarize(folder):
     if not rows or len(rows) != run["steps"] or len(details["captures"]) != 1:
         raise ValueError("Expected one complete measured update")
     last = rows[-1]
-    # Archived offline reports remain readable. New runs are pure MX projections.
     mode = run.get("frozen_compute")
-    measured = (mode == "mxfp8" and run.get("measure_replay") is True
-                or mode == "pearl" and run.get("offline_v4") is True)
+    measured = mode == "mxfp8" and run.get("measure_replay") is True
     if (not measured
             or not last["resident_optimizer_step_applied"]
             or sum(row["resident_optimizer_step_applied"] for row in rows) != 1
@@ -57,8 +55,6 @@ def summarize(folder):
     full = last.get("training_flops")
     counts = last["projection_counts"]
     tuning = details.get("fla_tuning")
-    if bool(run.get("two_jobs")) != bool(counts.get("alternate_replay", 0)):
-        raise ValueError("Alternate work requested and measured replay activity disagree")
     if (last.get("history_checkpoint_live_segments", 0) or last["cache_cpu_bytes_at_step_end"]
             or last.get("checkpoint_pinned_live_bytes", 0)):
         raise ValueError("History cache or checkpoint inputs still live after the update")

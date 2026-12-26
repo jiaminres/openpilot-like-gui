@@ -73,7 +73,7 @@ class ReviewLoadingMixin:
     """异步载入审核会话并构建可取消的画廊缩略图缓存。"""
 
     def load_session(
-        self: GuiRecorderDesktopApp, *, preserve_step: bool = False, force: bool = False
+        self: GuiRecorderDesktopApp, *, preserve_step: bool = False, force: bool = False, deleted_page=None
     ) -> None:
         """异步载入当前目录中的审核会话，并合并快速目录切换请求。"""
         windows = getattr(self, "window_review", None)
@@ -111,7 +111,10 @@ class ReviewLoadingMixin:
 
         indicator = getattr(self, "review_load_progress", None)
         if indicator:
-            indicator.start(_responsive_review_load())
+            if deleted_page is not None:
+                indicator.show(0, "载入剩余素材", "正在读取新索引")
+            else:
+                indicator.start(_responsive_review_load())
             if self.review_state is None:
                 self.player_canvas.delete("all")
         if getattr(self, "playing", False):
@@ -187,7 +190,8 @@ class ReviewLoadingMixin:
         self.review_load_pending_preserve_step = bool(preserve_step)
 
         # 载入过程在底部状态栏可见。
-        self.status.set(f"正在载入会话 | 目录：{requested_dir}")
+        self.status.set(f"第 {deleted_page.number} 段已删除  ·  正在载入剩余素材" if deleted_page
+                        else f"正在载入会话 | 目录：{requested_dir}")
         if windows:
             windows.pause()
             windows._cancel("_loading")
@@ -333,6 +337,7 @@ class ReviewLoadingMixin:
                     error_message=error_message,
                     timeline=timeline,
                     pages=pages,
+                    deleted_page=deleted_page,
                 )
             )
 
@@ -362,10 +367,12 @@ class ReviewLoadingMixin:
                 self.review_load_cancel_event = None
 
             # 同步状态和模态错误提示。
-            self.status.set("会话载入线程启动失败")
+            reason = (f"第 {deleted_page.number} 段已永久删除，重新载入失败" if deleted_page
+                      else "会话载入线程启动失败")
+            self.status.set(reason)
             if indicator:
                 indicator.stop()
-            messagebox.showerror("载入失败", str(exc))
+            messagebox.showerror("载入失败", f"{reason}。\n{exc}")
 
     def _restart_session_load_after_previous(self: GuiRecorderDesktopApp) -> None:
         """等待被取消的旧会话载入线程退出，再启动最后一次目录请求。"""
@@ -469,6 +476,7 @@ class ReviewLoadingMixin:
         error_message: str,
         timeline=None,
         pages=None,
+        deleted_page=None,
     ) -> None:
         """在 Tk 主线程提交会话载入结果并重建可见审核状态。"""
 
@@ -517,7 +525,11 @@ class ReviewLoadingMixin:
 
         if error_message:
             # 载入失败保留当前已打开会话，避免空白状态覆盖仍可工作的审核界面。
-            self.status.set("会话载入失败")
+            if deleted_page:
+                if getattr(self, "window_review", None):
+                    self.window_review._empty("已永久删除 · 请重新载入剩余素材")
+                error_message = f"第 {deleted_page.number} 段已永久删除，但重新载入剩余素材失败。\n{error_message}"
+            self.status.set("删除已完成，重新载入失败" if deleted_page else "会话载入失败")
             messagebox.showerror("载入失败", error_message)
             return
 
@@ -645,6 +657,10 @@ class ReviewLoadingMixin:
 
         if indicator:
             indicator.finish()
+        if deleted_page:
+            messagebox.showinfo("历史段已删除", f"第 {deleted_page.number} 段已从磁盘永久删除。",
+                                detail=f"已移除 {deleted_page.frames:,} 张原图和 {deleted_page.events:,} 条输入记录。",
+                                parent=self.root)
 
     def rebuild_gallery(
         self: GuiRecorderDesktopApp, *, preserve_selection: bool = False

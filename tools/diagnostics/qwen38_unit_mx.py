@@ -1,6 +1,6 @@
 """Diagnostic-only RTX 5090 W4A8 A/B: isolate the FP8 MMA change.
 
-Quack v0.6.4 (quack/gemm_sm120.py) and Pearl SM120 use unit UE8M0
+Quack v0.6.4 (quack/gemm_sm120.py) uses unit UE8M0
 scales for the higher-throughput instruction. Retain QDA's exact integer
 layout, activation scale and per-128 weight scales; no model conversion.
 """

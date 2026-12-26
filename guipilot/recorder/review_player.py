@@ -166,6 +166,8 @@ class ReviewPlayerMixin:
 
         # player_canvas 是当前帧唯一绘制表面。
         canvas = self.player_canvas
+        if getattr(getattr(self, "window_review", None), "_removing", False):
+            return
 
         # 删除上一帧图片、光标和导航图元。
         canvas.delete("all")

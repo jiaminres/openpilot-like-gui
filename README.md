@@ -2,21 +2,18 @@
 
 [简体中文](#简体中文) · [English](#english) · [安装与预演 / Quick start](#quick-start) · [文档 / Guides](#guides)
 
-**用自己的桌面操作训练 Windows 智能体，在单卡上探索 MXFP8 推理与 PRL 协同挖矿。**
+**用自己的桌面操作训练 Windows 智能体，单卡完成录制、标注、训练和推理预演。**
 
-**Train a Windows agent from your own demonstrations and explore MXFP8 inference with PRL mining on a single GPU.**
+**Train a Windows desktop agent from your own demonstrations, from recording and annotation to single-GPU training and inference previews.**
 
 ## 简体中文
 
 我的开发和训练环境是 **1 张 RTX 5090（32 GB 显存）+ 160 GB DDR5 内存**，不是最低配置。工作台包括录制、标注、训练和执行四页，支持 Qwen3.8-27B（稠密）和 Qwen3.6-35B-A3B（MoE）。没有模型也可以先[录一段操作或运行合成预演](#quick-start)。
 
-### PRL 协同挖矿与 FP8 推理
+### 单卡 FP8 推理与训练
 
-模型在看图、预测动作的同时，能不能用同一次矩阵乘法参与 **Pearl（PRL）V4** 的工作量证明？我把 PRL 的 FP8 计算接进了推理算子，测试时关闭了独立矿工。
-
-- **推理**：实验使用 QDA-Qwen3.8-27B-W4A8，文本权重以 4 位存放，采用 MXFP8 注意力和 FP8 KV 缓存。处理新画面（Prefill）时，视觉塔和文本主干中符合条件的投影会对输入加噪，执行 FP8 矩阵乘法并检测命中，再校正噪声对推理结果的影响。逐词解码、注意力计算和输出头不参与挖矿。
-- **训练**：面向 RTX 5090 等 SM120 显卡和支持的稠密基座，固定使用 MXFP8 加速冻结投影与文本全注意力，历史 K/V 用 FP8 加 FP32 行系数保存。视觉注意力核心与 LoRA 保持 BF16。训练器不挖矿，也不连接矿池。
-- **验证**：视觉和文本各有一份 V4 明文证明通过了本地验证。使用合成任务，未向矿池提交，不代表主网收益。联合推理是独立实验，不是工作台默认后端。
+- **推理**：下方离线测速使用 QDA-Qwen3.8-27B-W4A8，文本权重以 4 位存放，采用 MXFP8 注意力和 FP8 KV 缓存。工作台的[本地预演](docs/execution-missions.md#本地推理与-w4a8-预演)与离线测速的配置不完全相同。
+- **训练**：面向 RTX 5090 等 SM120 显卡和支持的稠密基座，固定使用 MXFP8 加速冻结投影与文本全注意力，历史 K/V 用 FP8 加 FP32 行系数保存。视觉注意力核心与 LoRA 保持 BF16。
 
 ### 5090 能多快看图、出动作？
 
@@ -25,8 +22,6 @@
 | 推理路径 | 首词元 | 第 2 个词元 | 第 9 个词元 |
 |---|---:|---:|---:|
 | MXFP8 推理 | 220.75 ms | 242.04 ms | 385.91 ms |
-| 仅文本主干参与 PRL | 271.65 ms | 292.95 ms | 436.92 ms |
-| 视觉塔和文本主干参与 PRL | 274.23 ms | 295.47 ms | 440.39 ms |
 
 例如，半秒内按下 A、松开 A、按下 B、松开 B，每次变化后保持 125 ms：
 
@@ -36,15 +31,14 @@
 
 `|` 标出词元边界，`·` 表示前导空格，两者都不是额外词元。每次变化用 2 个词元，4 次变化加 1 个结束符，共 **9 个词元**。每秒两轮就是 8 次变化，即 4 次完整按键。坐标、拖拽和更复杂的组合会占用更多词元。
 
-视觉塔和文本主干同时参与 PRL 时，连续回放 20 轮，每轮生成 9 个词元，实测 **2.26 轮/秒**，最慢一轮 448.92 ms。这里测的是生成速度，未在游戏中实际发送按键。执行器目前要等完整回复通过校验，后续将改为[每个动作完整后立即校验入队、到点执行](docs/execution-missions.md#后续开发要求按动作流式执行)。
+这里测的是生成速度，未在游戏中实际发送按键。执行器目前要等完整回复通过校验，后续将改为[每个动作完整后立即校验入队、到点执行](docs/execution-missions.md#后续开发要求按动作流式执行)。
 
 <details>
 <summary>测试条件与限制</summary>
 
-- 单张 RTX 5090，功耗上限 600 W，独立矿工关闭。复用同一张截图和 32,759 个历史词元，新增 734 个位置，其中 720 个是视觉词元。三组交替各测 20 次，另测 20 轮连续短回放。
-- 图像预处理、上传、视觉编码、主干推理和词元回读都计时。模型加载、首次编译、历史构建、实时抓屏、游戏渲染竞争、输入调度及命中后的证明提交不计入。旧标签样本的完整自由回复用了 28 个词元；9 词元是定长测速。
-- 视觉和文本联合组的首词延迟比基线增加 24.2%。20 次测试都在 320 ms 提前量内拿到了第 2 个词元，但没有一次能在这段时间内拿到第 9 个。每秒能完成两轮计算，不代表现有执行器能无缝衔接。
-- [测试脚本](tools/diagnostics/qwen38_pearl_prefill.py)使用固定输入校验，需要单独准备兼容的模型、历史素材和旋转矩阵。仓库不分发这些文件。参见 [Pearl 环境与验证](docs/pearl-training.md)。
+- 单张 RTX 5090，功耗上限 600 W。复用同一张截图和 32,759 个历史词元，新增 734 个位置，其中 720 个是视觉词元。表格为 20 次基线测量的中位数。
+- 计时涵盖图像预处理、上传、视觉编码、文本推理和词元回读，不含模型加载、首次编译、历史构建、实时抓屏、游戏渲染竞争和输入调度。9 个词元是定长测速，不是自由生成长度。
+- 按中位数计算，第 2 个词元在 320 ms 提前量内到达，第 9 个词元晚于这一时刻。两轮计算能在一秒内完成不等于动作无缝衔接。参见[独立推理对照工具](tools/diagnostics/qwen38_mx_ab.py)。
 
 </details>
 
@@ -78,25 +72,22 @@
 
 **训练、显存和主机内存管理的主要流程已完成基础验证，项目仍在持续开发。** CPU 保存参数主副本、优化器状态和历史缓存；GPU 只按需装入有限层的冻结主干，原生视觉塔按阶段整体装卸。全注意力共享历史前缀，参数更新后重建缓存。
 
-一次 [MXFP8 容量短测](docs/pearl-training.md#离线训练容量验证)使用微批 4、梯度累积 6 步、常驻 1 层，历史最长 32,768 个词元（含 5,312 个补长词元）。24 个样本完成一次参数更新，训练进程显存采样峰值约 **23.6 GiB**。这不是整卡总用量，也不能代替数周稳定性和模型收敛验证。
+一次 [MXFP8 容量短测](docs/mxfp8-training.md#离线训练容量验证)使用微批 4、梯度累积 6 步、常驻 1 层，历史最长 32,768 个词元（含 5,312 个补长词元）。24 个样本完成一次参数更新，训练进程显存采样峰值约 **23.6 GiB**。这不是整卡总用量，也不能代替数周稳定性和模型收敛验证。
 
 ### 用自己的数据做一个工具
 
 如果你有相近的硬件，可以先挑一个自己熟悉、能判断成败的小任务。例如，在允许自动化的游戏里测试背包拖拽，或在自营店铺后台核对商品规格、生成待审核草稿。先录一段成功示范，再留一段不参加训练的会话做评估。让 **Codex、Claude Code** 等编程智能体帮你读懂数据格式、写回放测试，再按自己的工作流改造执行器。
 
-如果 PRL 的 FP8 方案在主网落地，并且有兼容的矿池和提交接口，我希望个人开发者能让同一张显卡既运行自己的工具，又参与挖矿。先用自己的数据训练模型，再让推理产生的计算参与证明。即使不计挖矿，减少重复劳动、提供定制自动化服务，本身也可能创造价值。请只在获得授权且平台允许的场景使用，分享前检查截图和键鼠记录中的隐私信息。
+请只在获得授权且平台允许的场景使用，分享前检查截图和键鼠记录中的隐私信息。
 
 ## English
 
 I develop and train this project on **one RTX 5090 with 32 GB of VRAM and 160 GB of DDR5 system memory**. That's my test machine, not a minimum requirement. The Windows workbench combines recording, annotation, training and execution. It supports Qwen3.8-27B (dense) and Qwen3.6-35B-A3B (MoE). You can [record a session or try the synthetic demo](#quick-start) without model weights.
 
-### FP8 inference with Pearl (PRL) mining
+### Single-GPU FP8 inference and training
 
-Can the same GPU work that predicts a desktop action also contribute to proof of work? This experiment integrates **Pearl V4** into eligible matrix multiplications during inference. It does not run a separate miner alongside the model.
-
-- **Inference:** The benchmark uses QDA-Qwen3.8-27B-W4A8 with 4-bit text weights, MXFP8 attention and an FP8 KV cache. During prefill, eligible vision and language projections add noise to their inputs, run FP8 matrix multiplication, check for hits and correct for the noise in the model output. Single-token decoding, attention and the output head do not mine.
-- **Training:** Supported dense models on SM120 GPUs such as the RTX 5090 use MXFP8 for frozen projections and text full attention. History K/V uses FP8 with FP32 row factors. Vision attention and LoRA stay in BF16. The trainer does not mine or connect to a pool.
-- **Validation:** One vision proof and one language proof passed local V4 plain-proof verification using a synthetic job. This is a standalone experiment, not the default desktop backend. No shares were submitted and no mainnet earnings were measured.
+- **Inference:** The offline benchmark uses QDA-Qwen3.8-27B-W4A8 with 4-bit text weights, MXFP8 attention and an FP8 KV cache. The desktop preview uses a different runtime configuration.
+- **Training:** Supported dense models on SM120 GPUs such as the RTX 5090 use MXFP8 for frozen projections and text full attention. History K/V uses FP8 with FP32 row factors. Vision attention and LoRA stay in BF16.
 
 ### RTX 5090 latency and action budget
 
@@ -105,8 +96,6 @@ Can the same GPU work that predicts a desktop action also contribute to proof of
 | Inference path | First token | Token 2 | Token 9 |
 |---|---:|---:|---:|
 | MXFP8 baseline | 220.75 ms | 242.04 ms | 385.91 ms |
-| PRL on language projections | 271.65 ms | 292.95 ms | 436.92 ms |
-| PRL on vision and language projections | 274.23 ms | 295.47 ms | 440.39 ms |
 
 For example, press A, release A, press B, then release B. Each change advances the clock by 125 ms:
 
@@ -116,15 +105,14 @@ For example, press A, release A, press B, then release B. Each change advances t
 
 The bars mark token boundaries and the dots show leading spaces. Four state changes at two tokens each, plus one end token, cost **nine tokens per observation**. Two such observations cover four press–release pairs. Pointer coordinates and drag paths cost more tokens.
 
-In 20 consecutive nine-token replays, the combined path sustained **2.26 rounds/s**. The slowest round took 448.92 ms. This measures generation capacity, not successful live gameplay. The executor still validates a complete reply before accepting it. The next step is to validate and queue each complete action as it arrives and dispatch it when due.
+This measures generation capacity, not successful live gameplay. The executor still validates a complete reply before accepting it. The next step is to validate and queue each complete action as it arrives and dispatch it when due.
 
 <details>
 <summary>Benchmark conditions and limitations</summary>
 
-- One RTX 5090, 600 W power limit, separate miner stopped. Same image and 32,759 cached history tokens, plus 734 new positions including 720 visual tokens. We interleaved 20 trials per path and ran 20 additional nine-token replays.
-- Timing includes preprocessing, upload, vision encoding, language inference and token readback. It excludes model loading, compilation, history construction, live capture, game rendering, input dispatch and proof submission. The original sample's unconstrained response used 28 tokens in the older format. Nine tokens was a fixed timing cutoff.
-- Joint prefill added 24.2% to first-token latency. Token 2 arrived within the 320 ms lookahead in all 20 trials. Token 9 arrived after that deadline in every trial. Two rounds per second does not guarantee gapless execution.
-- The [benchmark](tools/diagnostics/qwen38_pearl_prefill.py) checks a fixed fixture. It requires a compatible model, history sample and rotation matrix, none of which are distributed here. See [Pearl setup and checks](docs/pearl-training.md) (Chinese).
+- One RTX 5090, 600 W power limit. We reused the same image and 32,759 cached history tokens, adding 734 positions including 720 visual tokens. The table reports medians over 20 baseline trials.
+- Timing includes preprocessing, upload, vision encoding, language inference and token readback. It excludes model loading, compilation, history construction, live capture, game rendering and input dispatch. Nine tokens was a fixed timing cutoff.
+- The median for token 2 was within the 320 ms lookahead; the median for token 9 was not. Two rounds per second does not guarantee gapless execution. See the [standalone inference comparison](tools/diagnostics/qwen38_mx_ab.py).
 
 </details>
 
@@ -158,21 +146,21 @@ All 24 samples contribute to learning without 24 separate backward passes throug
 
 **The core training and memory-management paths have passed initial validation. Development continues.** The CPU holds master parameters, optimizer state and historical caches. The GPU streams frozen language layers and loads the vision tower by phase. The model shares attention prefixes across samples and rebuilds them after weight updates.
 
-An [MXFP8 capacity test](docs/pearl-training.md#离线训练容量验证) completed one optimizer update over 24 samples with microbatch 4, six accumulation steps and one resident language layer. History reached 32,768 tokens, including 5,312 added for stress testing. The training process peaked at about **23.6 GiB of sampled VRAM**. This is not total board usage or evidence of convergence or weeks of stability.
+An [MXFP8 capacity test](docs/mxfp8-training.md#离线训练容量验证) completed one optimizer update over 24 samples with microbatch 4, six accumulation steps and one resident language layer. History reached 32,768 tokens, including 5,312 added for stress testing. The training process peaked at about **23.6 GiB of sampled VRAM**. This is not total board usage or evidence of convergence or weeks of stability.
 
 ### Build something you would use
 
 With similar hardware, start with a small task you can score: an inventory drag in a game that allows automation, a product-variant check in your own store, or drafting a listing for review. Record successes and failures. Hold out a session for evaluation. Ask **Codex, Claude Code** or another coding agent to trace the data format, write a replay test and adapt the workflow to your application.
 
-If PRL brings FP8 to mainnet and compatible pool interfaces become available, you could train a model for your own workflows, then use its inference work to contribute proofs instead of dedicating the GPU solely to mining. Saving time or building custom automation for others can have value even without mining rewards. Only automate authorized workflows permitted by the platform, and review screenshots and input logs before sharing them.
+Only automate authorized workflows permitted by the platform, and review screenshots and input logs before sharing them.
 
 ## Quick start
 
 ### 1. 安装工作台 / Install the workbench
 
-在 Windows PowerShell 中运行。使用 Python 3.12 和项目虚拟环境。录制和合成预演不需要模型、Pearl 或矿池账户。
+在 Windows PowerShell 中运行。使用 Python 3.12 和项目虚拟环境。录制和合成预演不需要模型。
 
-Run in Windows PowerShell with Python 3.12. Recording and the synthetic demo need no model weights, Pearl installation or pool account.
+Run in Windows PowerShell with Python 3.12. Recording and the synthetic demo need no model weights.
 
 ```powershell
 git clone https://github.com/jiaminres/openpilot-like-gui.git
@@ -234,10 +222,10 @@ List supported architectures, then replace the example path with your local Hugg
 
 | 主题 / Topic | 文档与代码 / Documentation and code |
 |---|---|
-| 采集与标注 / Capture and review | [录制与标注](docs/recording.md) · [DNF 标注示例](docs/recorder/2026-06-12-dnf-annotation-guidelines-v0.1.md) · [Workbench](guipilot/recorder/) |
+| 采集与标注 / Capture and review | [录制与标注](docs/recording.md) · [DNF 标注示例](docs/recorder/dnf-intention-guidelines.md) · [Workbench](guipilot/recorder/) |
 | 动作协议 / Action format | [时序](docs/prediction-windows.md) · [短码速查](docs/window_action_pairs.md) · [Codec](guipilot/window_actions.py) |
-| 训练与恢复 / Training and resume | [训练手册](docs/training.md) · [MXFP8](docs/pearl-training.md) · [Trainer](guipilot/training/) |
-| 推理与执行 / Inference and execution | [长任务与预演](docs/execution-missions.md) · [Runtime](guipilot/mission/) · [PRL benchmark](tools/diagnostics/qwen38_pearl_prefill.py) |
-| 设计和实验 / Design and experiments | [文档导航](docs/README.md) · [Static W4 weights](docs/2026-12-15-pearl-static-weight.md) · [Checkpoint replay](docs/training/2026-12-15-history-replay-ab.md) |
+| 训练与恢复 / Training and resume | [训练手册](docs/training.md) · [MXFP8](docs/mxfp8-training.md) · [Trainer](guipilot/training/) |
+| 推理与执行 / Inference and execution | [长任务与预演](docs/execution-missions.md) · [Runtime](guipilot/mission/) · [MXFP8 benchmark](tools/diagnostics/qwen38_mx_ab.py) |
+| 设计和实验 / Design and experiments | [文档导航](docs/README.md) · [Attention](docs/training/mxfp8-attention.md) · [Checkpoint replay](guipilot/training/qwen_streaming_cache.py) |
 
 模型、个人录制素材和训练检查点不随仓库分发。 Model weights, private recordings and training checkpoints are not included.

@@ -67,6 +67,8 @@ def main(argv=None) -> int:
   manifest_path = model_path / "guipilot_production_manifest.json"
   manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
   window_ms = saved_prediction_window_ms(saved_config, manifest, training_mode=config.training_mode)
+  saved_contract = (manifest.get("training_state", {}).get("sample_contract")
+                    or saved_config.get("guipilot_training", {}).get("sample_contract"))
   if window_ms is not None:
     if args.model != "gui-vla" or representation != NATIVE_TEXT_V1:
       parser.error("Prediction windows require a native-text GUI VLA checkpoint")
@@ -79,7 +81,8 @@ def main(argv=None) -> int:
     for source in sorted(set(session_dirs)):
       source_locks.enter_context(recording_output_lock(source, kind="guipilot-offline-evaluation"))
     samples = build_session_training_samples(
-      session_dirs, tokenizer=tokenizer, limit=args.limit,
+      session_dirs, tokenizer=tokenizer, limit=args.limit, for_inference=True,
+      **({"saved_window_version": saved_contract["version"]} if window_ms else {}),
       config=SessionTrainingBuildConfig(max_history_prefix_tokens=args.max_history_prefix_tokens,
         history_frame_height=config.vision.image_height*2, history_frame_width=config.vision.image_width*2,
         action_protocol=action_protocol, training_mode=config.training_mode, action_representation=representation,
@@ -106,7 +109,7 @@ def main(argv=None) -> int:
   payload.update(input_protocol="qwen_session", evaluation_mode="offline_teacher_forced",
                  environment_feedback=False, session_dirs=[str(path) for path in session_dirs],
                  max_history_prefix_tokens=args.max_history_prefix_tokens,
-                 intention_mode=args.intention_mode, sample_contract=current_sample_contract(config.training_mode, window_ms),
+                 intention_mode=args.intention_mode, sample_contract=saved_contract or current_sample_contract(config.training_mode, window_ms),
                  action_protocol=None if action_protocol is None else action_protocol.to_dict(),
                  action_representation=representation,
                  semantic_action_schema=(saved_config.get("guipilot_training", {}).get("semantic_action_schema")

@@ -192,6 +192,9 @@ def test_unified_review_uses_shared_image_and_real_group_and_keeps_raw_controls(
         panel._jump_time(0)
         assert panel.training_image == panel.current.image_path
         assert not panel.current.prefix_ids and panel.replay.lead == 0
+        assert panel.phase.cget("text") == "已知前缀 0 ms"
+        assert panel.new_duration.cget("text") == f"新增 {panel.replay.duration} ms"
+        assert not panel.track.find_withtag("split")
         assert not panel._last_state.known and panel._last_state.state.keys_down == ("A",)
         assert "KEY_A" in app.keyboard_render_signature[0]
         panel.tick_action(1)
@@ -201,6 +204,25 @@ def test_unified_review_uses_shared_image_and_real_group_and_keeps_raw_controls(
         panel.move(1)
         assert panel.index == 1 and panel._timer is None
         assert panel.training_image and "组 2" in panel.status.cget("text")
+        root.update()
+        duration = panel.replay.duration
+        assert panel.replay.lead == 320 and panel.track.find_withtag("split")
+        assert panel.play_clock.cget("text") == f"播放 0 / {duration} ms"
+        for ms in (0, 319, 320, duration):
+            panel._jump_time(ms)
+            root.update()
+            assert panel.phase.cget("text") == "已知前缀 320 ms"
+            assert panel.new_duration.cget("text") == f"新增 {duration-320} ms"
+            assert panel.play_clock.cget("text") == f"播放 {ms} / {duration} ms"
+            assert panel.phase.winfo_ismapped() and panel.now.winfo_ismapped()
+            assert panel._last_state.known == (ms < 320)
+        root.geometry("1180x760+0+0")
+        root.update()
+        for label in (panel.phase, panel.new_duration):
+            assert label.winfo_ismapped() and label.winfo_width() >= label.winfo_reqwidth()
+        assert panel.track.winfo_width() > 100 and panel.now.winfo_width() > 40
+        root.geometry("1440x920+0+0")
+        root.update()
         original = panel.timeline
         index = original.by_group[panel.index]
         app.gallery_selection = {index}
@@ -244,6 +266,7 @@ def test_unified_review_uses_shared_image_and_real_group_and_keeps_raw_controls(
         assert not hasattr(panel, "quiet") and not hasattr(panel, "annotate")
         app.select_step(app.review_state.navigation_steps[-1])
         assert panel.current is None and not panel.training_image and not panel.target.text
+        assert all(not label.cget("text") for label in (panel.phase, panel.new_duration, panel.play_clock))
         assert not errors
     finally:
         app.on_close()

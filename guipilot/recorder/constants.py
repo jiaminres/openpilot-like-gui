@@ -96,8 +96,8 @@ RECORDING_CONTROL_POLL_INTERVAL_MS = 5
 # 拖拽中间态最多按 20 FPS 截图；按下、释放和其它离散输入边沿不受该间隔限制。
 MOUSE_DRAG_CAPTURE_MIN_INTERVAL_MS = 50
 
-# 写盘队列瞬时满时允许消费者恢复的时间；持续拥塞仍会中止以保护图像与输入时序。
-RECORDING_WRITER_QUEUE_RECOVERY_TIMEOUT_SECONDS = 0.1
+# 短暂的系统调度或磁盘抖动可恢复。实际等待还要受截图回看时长约束。
+RECORDING_WRITER_QUEUE_RECOVERY_TIMEOUT_SECONDS = 0.5
 
 # ------------------------------- 桌面预览时序 -------------------------------
 

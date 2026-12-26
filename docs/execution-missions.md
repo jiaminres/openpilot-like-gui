@@ -44,21 +44,15 @@
 - 求助前释放保持键，确认已释放才继续。只发任务（前 1000 字）、受阻原因和最近最多 5 条本地动作摘要；图片档另发当前目标区域 JPEG（最多 960×540）。截图按桌面区域采集，可能包含遮挡物、通知、游戏内聊天。只在可分享画面启用。不会发整个历史、模型权重、用户的场景系统提示词或日志。请求指定 `store:false`，这不是零保留保证。
 - [Responses API](https://developers.openai.com/api/docs/quickstart) 使用[结构化输出](https://developers.openai.com/api/docs/guides/structured-outputs)和可选[图片输入](https://developers.openai.com/api/docs/guides/images-vision)。只接收 `suggest / blocked / complete` 和一句建议，不声明工具。建议不能直接变成输入；它会影响接下来 4 轮本地决策，再回到原任务。求助默认最多 3 次，冷却 60 秒，超时 25 秒。停止后不采纳迟到结果，已发出去的请求不能撤回。未授权、冷却期、次数用尽、回复异常或需要人工时，任务停止而非重复请求。没有接入微信。
 
-## 本地算子与 Pearl（PRL）
+## 本地推理与 W4A8 预演
 
-**运行方式**：本机 PyTorch。默认 BF16 分层装载；可选 `--w4a8-preview` 只供 SM120 稠密训练产物预演，不能武装、不能复用原精度评估。对冻结主干按 128 列分组对称量化为 INT4，每个词元动态量化到 FP8。保留输入/输出、两座视觉相关模块、LoRA 和小型门控的原精度。压缩结果只存在本次进程中，不导出文件。它不是已校准的 QDA 权重，不使用 QDA 的旋转矩阵；准确率需重新测。首次转换、JIT 编译与显卡上其他负载都会影响结果。
+**运行方式**：本机 PyTorch。默认 BF16 分层装载；可选 `--w4a8-preview` 仅供 SM120 上的稠密训练产物预演，不能发送真实输入或复用原精度评估。若检查点提供兼容的 W4 权重和缩放，直接使用；否则按每 128 列一组把冻结投影临时打包为 INT4。激活按词元动态量化到 FP8，偏置和 LoRA 增量各加一次。预演不改写检查点，也不引入其他模型的旋转矩阵。首次转换、JIT 编译与显卡上其他负载都会影响结果。
 
-**官方代码核对**：对应 [Pearl FP8 分支的固定提交](https://github.com/pearl-research-labs/pearl/tree/1406165cbf74f7d90d9fbfb11ee77ebdb4968942/miner/vllm-miner)。仅拉取和阅读，没有安装、运行官方矿工或网关。生产进程不导入 vLLM。项目的 [pearl.py](../guipilot/mission/pearl.py) 分开处理三件事：
-
-1. [settings.py](https://github.com/pearl-research-labs/pearl/blob/1406165cbf74f7d90d9fbfb11ee77ebdb4968942/miner/vllm-miner/src/vllm_miner/settings.py)、[linear_op.py](https://github.com/pearl-research-labs/pearl/blob/1406165cbf74f7d90d9fbfb11ee77ebdb4968942/miner/vllm-miner/src/vllm_miner/linear_op.py)：默认 M ≥ 1024，桶为 2048 和 8192。只统计实际本次前向行数，不能按可见历史长度计算。M=1 解码、过小或超过最大桶、无任务、预热/捕获、变体未就绪等会使用回退路径。不要为了提高命中率而填充无用历史。
-2. [mining_config.py](https://github.com/pearl-research-labs/pearl/blob/1406165cbf74f7d90d9fbfb11ee77ebdb4968942/miner/vllm-miner/src/vllm_miner/mining_config.py)、[state.py](https://github.com/pearl-research-labs/pearl/blob/1406165cbf74f7d90d9fbfb11ee77ebdb4968942/miner/vllm-miner/src/vllm_miner/state.py)：以实际 tile 选择和设备支持做稠密层初筛。只分析形状不代表内核可用，更不等于收益或真实工作量。SM120 不使用 16 行高 tile。线上仍要复核内核、任务、显存和版本。
-3. 官方 [权重装载](https://github.com/pearl-research-labs/pearl/blob/1406165cbf74f7d90d9fbfb11ee77ebdb4968942/miner/vllm-miner/src/vllm_miner/vllm_pearl_config.py)需要登记稳定常驻的 FP10 平面、FP8 回退和作业缓冲。对每个被选中的权重，仅 int8 码、每 8 个值一个 BF16 scale、FP8 回退权重与 b_prime 就约 3.25 字节，尚未算其它缓冲。不能把 27B 全层直接套到 32 GiB。预留 `ResidentProjection.from_registered` → `PackedProjection.bind_pearl` 接口，只替换同权重、同形状的基础投影；上层必须负责同一检查点、有效登记、作业和释放。未绑定始终使用本地 W4A8，失效回退；LoRA 在两条路径上都只加一次。没有登记权重、提交证明、配置钱包或启动联合挖矿。
-
-验证入口：`tests/test_mission_*.py`。包括虚拟 1 小时 7200 轮/28800 次变化、窗口边缘与停止、替身救场、真实 Tk 控件、合成 CLI、CPU 及可选 CUDA 缓存/量化对照。GPU 用例需该仓库的 Flash/FLA/Triton 环境。模拟不等于长时实战；未训练本协议、未实测真实输入、未联网获取建议或未验证官方联合算子时，不应据此承诺无人值守运行。
+验证入口：`tests/test_mission_*.py`。覆盖停止和按键释放、窗口边界、救场响应、Tk 控件、合成 CLI、CPU 及可选 CUDA 缓存与量化对照。GPU 用例需本项目的 Flash/FLA/Triton 环境。模拟结果不能代替真实场景的长时验证。
 
 ## 首次验收记录（非性能基准）
 
 - 真实窗口：选 1 小时的合成演示，第 23 次观察手动停止。虚拟时钟 3600 秒，7200 批、28800 个键盘边沿，两个历史区间没有重复发指令。
 - RTX 5090 两层小模型：文本模式及联合视觉、单层主干驻留模式分别比较跨图复用和全量重算，3 张图各 3 个位置。联合模式输出向量余弦相似度最小约 0.999990，单元素最大差约 0.00391。浮点差异仍可能改变接近并列的首选词。
-- 实际旧模型：Session 1 joint step 410，原生文本逐帧协议，W4A8 本机临时压缩 400 个投影；1344×768，原场景提示、技能整理任务，单张 `frames/frame_000074.png`，不拼历史、不提供引导标签。首词约 24.34 s（首轮含编译，另计加载），30 词元，解码约 2.45 词元/s。已有高负载程序同时运行，非纯推理、非联合挖矿。M=3338，仅一次预填充满足桶初筛，29 次逐词解码不符合。
+- 实际旧模型：Session 1 joint step 410，原生文本逐帧协议，W4A8 本机临时压缩 400 个投影；1344×768，原场景提示、技能整理任务，单张 `frames/frame_000074.png`，不拼历史、不提供引导标签。首词约 24.34 s（首轮含编译，另计加载），30 词元，解码约 2.45 词元/s。测试时有其他高负载进程，不能直接与独占显卡时的推理比较。
 - 模型生成空的 `<think>…</think>` 后跟 `<|gui_action_step_begin|><|gui_dt_100ms|><|gui_action_step_end|><|im_end|>`。前者不是合法意图标签，整段被拒绝，没有输入。不能从此样本判断是模型自身、场景还是量化引入的问题；也不代表双词元训练效果。

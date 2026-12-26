@@ -80,9 +80,9 @@ def test_packed_forward_backward_reuses_quantized_rows_and_exact_history(monkeyp
     buf = tuple(torch.full_like(x, float("nan")) for x in (kp, vp))
     calls, done, captured = [], [], []
     original = attn._attention_operand
-    def counted(x, mx):
+    def counted(x, mx, query_group=0):
         calls.append(x.data_ptr())
-        return original(x, mx)
+        return original(x, mx, query_group)
     monkeypatch.setattr(attn, "_attention_operand", counted)
     out = attn.shared_prefix_attention(q, k, v, *codes, prefix_scales=scales,
         prefix_grad_buffers=buf, prefix_grad_mode="direct", prefix_grad_ready=lambda: done.append(1),
@@ -104,6 +104,38 @@ def test_packed_forward_backward_reuses_quantized_rows_and_exact_history(monkeyp
     with pytest.raises(ValueError, match="scale"):
         attn.shared_prefix_attention(q, k, v, *codes, prefix_grad_mode="direct",
             prefix_grad_buffers=buf, prefix_scales=(scales[0].half(), scales[1]), **opts)
+
+
+@CUDA
+@pytest.mark.parametrize("s,p,padded", [(64, 4097, False), (67, 129, True)])
+def test_grouped_query_pack_matches_unfolded_mx_for_all_five_gradients(monkeypatch, s, p, padded):
+    """Keep head sharing, causal boundaries and masked tail rows sample-local."""
+    torch.manual_seed(811)
+    b, hk, group, d = 3, 2, 6, 256
+
+    def rand(*dims):
+        return torch.randn(dims, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+
+    q = rand(b, hk * group, s, d).transpose(1, 2)
+    inputs = q, rand(b, s, hk, d), rand(b, s, hk, d), rand(p, hk, d), rand(p, hk, d)
+    do = torch.randn_like(q)
+    lengths = torch.tensor([s, 35, 0], device="cuda", dtype=torch.int32) if padded else None
+    opts = dict(valid_suffix_lengths=lengths, mxfp8=True)
+    actual = attn.shared_prefix_attention(*inputs, **opts)
+    packed_q = actual.grad_fn.saved_tensors[0]
+    assert packed_q.is_contiguous() and packed_q.shape == (hk, b, group, s, d)
+    grads = torch.autograd.grad(actual, inputs, do)
+    output, lse = attn.shared_prefix_attention_forward(*inputs, **opts)
+    assert lse.shape == (b, hk * group, s) and lse.is_contiguous()
+    assert torch.equal(output, actual)
+
+    # Exercise the original MX layout without storing a second copy of the kernel.
+    pack = attn._attention_operand
+    monkeypatch.setattr(attn, "_attention_operand", lambda x, mx, query_group=0: pack(x, mx))
+    ref, ref_lse = attn.shared_prefix_attention_forward(*inputs, **opts)
+    expected = attn.shared_prefix_attention_backward(*inputs, ref, ref_lse, do, **opts)
+    for a, b_ref in zip((output, lse, *grads), (ref, ref_lse, *expected), strict=True):
+        assert torch.equal(a, b_ref)
 
 
 @CUDA

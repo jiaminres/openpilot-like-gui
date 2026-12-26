@@ -2,6 +2,8 @@
 
 from collections import deque
 import json
+import threading
+import time
 from unittest.mock import patch
 
 import numpy as np
@@ -80,6 +82,145 @@ def _record(root, *, window_ms=500, stamps, controls, events=(), overwrite=False
 
 def _pictures(raw):
     return {e["event_index"]: e["prediction_observation"] for e in raw if "prediction_observation" in e}
+
+
+@pytest.mark.parametrize("stall_at", [0, 95])
+def test_delayed_commit_at_start_or_mid_recording_keeps_pixels_events_and_append(
+        tmp_path, monkeypatch, stall_at):
+    original = recorder.RecordingSessionWriter.write_input_event
+
+    def slow(writer, **kwargs):
+        if writer.event_count == stall_at:
+            time.sleep(.18)  # Longer than the old failure threshold.
+        return original(writer, **kwargs)
+
+    monkeypatch.setattr(recorder.RecordingSessionWriter, "write_input_event", slow)
+    monkeypatch.setattr(recorder, "_writer_limits", lambda *args: (6, .5))
+    events = [GuiInputSnapshot((50+i*8)/1000, i%16, i%8, capture_reason="mouse_move")
+              for i in range(145)]
+    options = dict(stamps=list(range(1, 1250, 8)), controls=[("finish", 1230)], events=events)
+    metrics, first = _record(tmp_path, **options)
+    assert metrics["writer_queue_peak"] == 6
+    assert metrics["writer_queue_delay_max_ms"] >= 100
+    assert "写入恢复" in (tmp_path/"recording.log").read_text(encoding="utf-8")
+    assert [e["timestamp_us"] for e in first] == [(50+i*8)*1000 for i in range(len(events))]
+    for step in iter_recording_steps(tmp_path):
+        obs = step["input_observation"]
+        assert obs["capture_ended_us"] < obs["event_timestamp_us"]
+        with Image.open(tmp_path/step["frame"]["path"]) as im:
+            assert im.getpixel((0, 0))[0] == (obs["capture_ended_us"]//1000-1)//8+1
+    _, second = _record(tmp_path, **options)
+    assert second[:len(first)] == first
+    assert [e["event_index"] for e in second] == list(range(2*len(events)))
+    assert not list(tmp_path.rglob("*.tmp"))
+
+
+def test_long_stall_keeps_only_the_committed_prefix_and_reports_congestion(tmp_path, monkeypatch):
+    original = recorder.RecordingSessionWriter.write_input_event
+
+    def slow(writer, **kwargs):
+        if writer.event_count == 3:
+            time.sleep(.35)
+        return original(writer, **kwargs)
+
+    monkeypatch.setattr(recorder.RecordingSessionWriter, "write_input_event", slow)
+    monkeypatch.setattr(recorder, "_writer_limits", lambda *args: (2, .08))
+    events = [GuiInputSnapshot(t/1000, n, 0, capture_reason="mouse_move")
+              for n, t in enumerate(range(15, 145, 10), 1)]
+    with pytest.raises(RuntimeError, match="queue is full.*队列=.*峰值="):
+        _record(tmp_path, stamps=range(10, 161, 10), controls=[("finish", 150)], events=events)
+    saved = tuple(iter_recording_input_events(tmp_path))
+    frames = tuple(iter_recording_steps(tmp_path))
+    assert 3 <= len(saved) < len(events)
+    assert [e["event_index"] for e in saved] == list(range(len(saved)))
+    assert [f["step_index"] for f in frames] == list(range(len(frames)))
+    assert all((tmp_path / f["frame"]["path"]).is_file() for f in frames)
+    assert not list(tmp_path.rglob("*.tmp"))
+    assert "录制中断" in (tmp_path/"recording.log").read_text(encoding="utf-8")
+
+
+def test_recovery_log_failure_does_not_reject_an_accepted_item(tmp_path, monkeypatch):
+    calls = []
+
+    def bad_log(message):
+        calls.append(message)
+        raise OSError("log unavailable")
+
+    with recorder.RecordingSessionWriter(tmp_path, system_prompt="测试", overwrite=True) as writer:
+        queue = recorder.AsyncRecordingStepWriter(writer, log=bad_log)
+        queue.start()
+        original_put = queue.queue.put
+
+        def slow_put(item, **kwargs):
+            if item is not queue._STOP:
+                time.sleep(.09)
+            return original_put(item, **kwargs)
+
+        monkeypatch.setattr(queue.queue, "put", slow_put)
+        try:
+            queue.write_input_event(timestamp_ms=15, event_type="mouse_move",
+                                    input_snapshot=GuiInputSnapshot(.015, 1, 0))
+        finally:
+            queue.close()
+        assert writer.event_count == 1
+        assert len(calls) == 1 and "写入恢复" in calls[0]
+
+
+def test_reused_primary_needs_no_second_png_but_distinct_lookback_is_saved(tmp_path, monkeypatch):
+    calls = []
+    original = recorder.prepare_recording_png
+
+    def counted(frame, level):
+        calls.append(int(frame[0, 0, 0]))
+        return original(frame, level)
+
+    monkeypatch.setattr(recorder, "prepare_recording_png", counted)
+    # 335-320=15 → 第 1 帧也是第一个事件的主图；355-320=35 → 第 2 帧仅供回看。
+    _, raw = _record(tmp_path, stamps=[10, 30, 330, 350, 360], controls=[("finish", 359)],
+                     events=[GuiInputSnapshot(t/1000, x, 0, capture_reason="mouse_move")
+                             for x, t in enumerate((15, 335, 355), 1)])
+    main = list(iter_recording_steps(tmp_path))
+    assert sorted(calls) == [1, 2, 3, 4]
+    assert raw[1]["prediction_observation"]["frame"]["path"] == main[0]["frame"]["path"]
+    fresh = raw[2]["prediction_observation"]["frame"]["path"]
+    assert fresh not in {s["frame"]["path"] for s in main}
+    with Image.open(tmp_path / fresh) as im:
+        assert im.getpixel((0, 0)) == (2, 2, 2)
+
+
+def test_out_of_order_png_completion_is_published_in_order(tmp_path, monkeypatch):
+    monkeypatch.setattr(recorder.os, "cpu_count", lambda: 8)
+    original, barrier = recorder.prepare_recording_png, threading.Event()
+    def shuffled(frame, level):
+        if frame[0, 0, 0] == 1:
+            assert barrier.wait(2)
+        result = original(frame, level)
+        if frame[0, 0, 0] == 2:
+            barrier.set()
+        return result
+    monkeypatch.setattr(recorder, "prepare_recording_png", shuffled)
+    _record(tmp_path, stamps=[10, 20, 30, 40], controls=[("finish", 39)],
+            events=[GuiInputSnapshot(t/1000, t, 0, capture_reason="mouse_move") for t in (15,25,35)])
+    frames = tuple(iter_recording_steps(tmp_path))
+    assert len(frames) == 3
+    for i, step in enumerate(frames):
+        with Image.open(tmp_path/step["frame"]["path"]) as im:
+            assert im.getpixel((0, 0)) == (i+1,)*3
+
+
+def test_png_worker_error_surfaces_and_does_not_publish_later_frames(tmp_path, monkeypatch):
+    original = recorder.prepare_recording_png
+    def broken(frame, level):
+        if frame[0, 0, 0] == 2:
+            raise OSError("encoder failed")
+        return original(frame, level)
+    monkeypatch.setattr(recorder, "prepare_recording_png", broken)
+    with pytest.raises(RuntimeError, match="background recording writer failed") as error:
+        _record(tmp_path, stamps=[10, 20, 30, 40], controls=[("finish", 39)],
+                events=[GuiInputSnapshot(t/1000, t, 0, capture_reason="mouse_move") for t in (15,25,35)])
+    assert isinstance(error.value.__cause__, OSError)
+    assert [s["step_index"] for s in iter_recording_steps(tmp_path)] == [0]
+    assert not list(tmp_path.rglob("*.tmp"))
 
 
 @pytest.mark.parametrize("drag", [False, True])
@@ -192,6 +333,43 @@ def test_long_hold_has_just_press_and_release_direct_start_and_no_periodic_pictu
     assert not first.prefix_ids and first.observation_us == 100000 and first.image_timestamp_us == 95000
     assert first.target_end_us - first.target_start_us == 5_000_000
     assert last.image_timestamp_us == 4_780_000
+
+
+@pytest.mark.parametrize("append", [False, True])
+def test_arm_only_after_pixels_and_input_sample_even_on_append(tmp_path, append):
+    if append:
+        _record(tmp_path, stamps=[5, 55, 105], controls=[("finish", 100)],
+                events=[GuiInputSnapshot(.06, 1, 0, capture_reason="mouse_move")])
+    metrics, events = _record(
+        tmp_path, stamps=[100, 120, 140], initial_lag_us=5000, controls=[("finish", 130)],
+        events=[GuiInputSnapshot(t, i+1, 0, capture_reason="mouse_move")
+                for i, t in enumerate((.099, .101, .105, .1050001, .105001, .125))])
+    assert metrics["capture_warmup_events_discarded"] == 4
+    recent = events[int(append):]
+    assert len(recent) == 2 and recent[1]["timestamp_us"] - recent[0]["timestamp_us"] == 19999
+    steps = list(iter_recording_steps(tmp_path))[int(append):]
+    o = steps[0]["input_observation"]
+    assert o["event_timestamp_us"] - o["input_sample_timestamp_us"] == 1
+    assert all(not r.skip_reason for r in build_window_samples(load_recording_session(tmp_path), tmp_path))
+    log = (tmp_path / "recording.log").read_text(encoding="utf-8")
+    assert ("续录就绪" if append else "开录就绪") in log
+
+
+def test_submicrosecond_gap_selects_a_strictly_earlier_stored_picture(tmp_path):
+    _, events = _record(tmp_path, stamps=[5, 99.9999, 110], controls=[("finish", 110)],
+                        events=[GuiInputSnapshot(.100, 1, 0, capture_reason="mouse_move")])
+    step, = iter_recording_steps(tmp_path)
+    assert step["input_observation"]["capture_ended_us"] == 5000
+    assert events[0]["timestamp_us"] == 100000
+
+
+def test_wheel_close_does_not_record_unobservable_movements(tmp_path):
+    metrics, raw = _record(tmp_path, stamps=[5, 295, 504, 1200, 1305, 1395, 1505],
+        controls=[("wheel_open", 310, 300), ("wheel_close", 1300, 1300), ("finish", 1500)],
+        events=[GuiInputSnapshot(t, 1, 0, capture_reason="mouse_move") for t in (1.301, 1.305, 1.4)])
+    assert [e["timestamp_us"] for e in raw] == [400000]
+    assert metrics["capture_warmup_events_discarded"] == 2
+    assert len(list(iter_recording_steps(tmp_path))) == 1
 
 
 def test_wheel_freeze_rebases_lookback_without_using_covered_pixels(tmp_path):

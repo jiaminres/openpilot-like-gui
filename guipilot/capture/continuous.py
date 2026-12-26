@@ -241,6 +241,7 @@ class EventFrameSelection:
 class _OpenEventInterval:
     event_index: int
     event_timestamp_s: float
+    frame_cutoff_s: float
     primary_frame: CapturedFrameLease | None = None
 
 
@@ -369,7 +370,7 @@ class ContinuousFrameTimeline:
             if interval is not None:
                 # A delayed capture callback may publish an older frame after
                 # the input callback. Never use a frame crossing the event.
-                if max(ended, sampled) < interval.event_timestamp_s and (
+                if max(ended, sampled) < interval.frame_cutoff_s and (
                     interval.primary_frame is None
                     or ended > interval.primary_frame.capture_ended_s
                 ):
@@ -386,23 +387,33 @@ class ContinuousFrameTimeline:
         *,
         event_index: int,
         event_timestamp_s: float,
-    ) -> None:
+        require_primary: bool = False,
+        frame_cutoff_s: float | None = None,
+    ) -> bool:
+        """Atomically pin a pre-event image, optionally rejecting an unanchored first edge."""
         timestamp = float(event_timestamp_s)
         if not math.isfinite(timestamp):
             raise ValueError("event timestamp must be finite")
+        cutoff = timestamp if frame_cutoff_s is None else float(frame_cutoff_s)
+        if not math.isfinite(cutoff) or cutoff > timestamp:
+            raise ValueError("frame cutoff must be finite and no later than the event")
         with self._condition:
             self._raise_if_unavailable_locked()
             if self._open_interval is not None:
                 raise RuntimeError("previous event interval must be finalized first")
+            primary = self._find_latest_before_locked(cutoff)
+            if primary is None and require_primary:
+                return False
             self._open_interval = _OpenEventInterval(
                 event_index=int(event_index),
                 event_timestamp_s=timestamp,
+                frame_cutoff_s=cutoff,
             )
             # Choose the latest eligible observation regardless of its age.
             # Falling back to a post-event picture would leak the answer.
-            primary = self._find_latest_before_locked(timestamp)
             if primary is not None:
                 self._open_interval.primary_frame = CapturedFrameLease(primary)
+            return True
 
     def finalize_before_next_event(
         self,
@@ -520,9 +531,11 @@ class ContinuousFrameTimeline:
     def discard_before_resume(self) -> None:
         """The previous segment may still have outstanding disk leases."""
         with self._condition:
+            self._capture_watermark_s = float("-inf")
             while self._records:
                 _, record = self._records.popitem(last=False)
                 record.release()
+            self._condition.notify_all()
 
     def ignore_capture_interval(self, started_at_s: float, ended_at_s: float) -> None:
         """Keep only post-wheel candidates, without cutting the training segment.

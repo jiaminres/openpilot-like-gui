@@ -83,22 +83,22 @@ class TrainingDefaults:
     # native-image/context suffix and the current prediction target.
     max_history_prefix_tokens: int = 32768
     max_target_loss_tokens: int = 1024
-    micro_batch_size: int = 1
-    gradient_accumulation_steps: int = 1
+    micro_batch_size: int = 8
+    gradient_accumulation_steps: int = 10
     learning_rate: float = 1e-5
     train_start_tokens: bool = True
     supervision_scope: str = "include_start_tokens"
     loss_weighting: str = "uniform"
     training_mode: str = "action_only"
     inherit_optimizer: bool = True
-    max_resident_layers: int = 2
+    max_resident_layers: int = 1
     pinned_frozen_parameter_gb: float = 60.0
     full_save_interval_steps: int = 0  # Explicit legacy CLI option only.
     full_save_interval_windows: int = 24
-    lora_rank: int = 32
+    lora_rank: int = 128
     shared_mlp_lora_rank: int = 16
     expert_lora_rank: int = 8
-    dense_mlp_lora_rank: int = 32
+    dense_mlp_lora_rank: int = 128
     head_lora_rank: int = 32
     native_vision_checkpointing: bool = True
     profile_steps: int = 3

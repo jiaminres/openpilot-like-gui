@@ -82,29 +82,21 @@ def test_packed_lora_and_restoration(tmp_path):
     assert layer.q_proj is before
     assert torch.equal(before.weight.cpu(), w)
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+
 @torch.inference_mode()
-def test_registered_projection_does_not_drop_or_double_lora():
+def test_packed_preview_adds_bias_and_scaled_lora_once(monkeypatch):
+    import sys
     from types import SimpleNamespace
     from unittest.mock import Mock
-    from guipilot.mission.pearl import ResidentProjection
-    if torch.cuda.get_device_capability() != (12, 0):
-        pytest.skip("requires SM120")
-    layer = LoRALinear(torch.nn.Linear(1024, 128, device="cuda", dtype=torch.bfloat16), rank=8)
-    layer.lora_b.normal_(0, .03)
+
+    layer = LoRALinear(torch.nn.Linear(128, 16, bias=True), rank=4, alpha=2, lora_dtype=torch.float32)
+    layer.lora_b.fill_(.25)
     local = PackedProjection(layer, layer.weight)
-    x = torch.randn((2, 1024), device="cuda", dtype=torch.bfloat16)
-    normal = local(x)
-    state = SimpleNamespace(n=128, k=1024, weight=torch.zeros((128, 1024), device="cuda", dtype=torch.int8))
-    operation = Mock(return_value=torch.zeros_like(normal))
-    registry = Mock(return_value=state)
-    local.bind_pearl(ResidentProjection(state, 120, operation, registry))
-    got = local(x)
-    expected = ((x @ layer.lora_a.T) @ layer.lora_b.T) * layer.scaling
-    torch.testing.assert_close(expected, got)
-    assert operation.call_count == 1
-    registry.side_effect = RuntimeError("registration expired")
-    torch.testing.assert_close(normal, local(x))
-    assert operation.call_count == 1
-    local.bind_pearl(None)
-    torch.testing.assert_close(normal, local(x))
+    x = torch.randn(2, 3, 128)
+    base = torch.randn(2, 3, 16)
+    linear = Mock(return_value=base)
+    monkeypatch.setitem(sys.modules, "guipilot.inference.w4a8_ops", SimpleNamespace(w4a8_linear=linear))
+    result = local(x)
+    linear.assert_called_once_with(x, local.packed, local.scales, fast_unpack=True)
+    delta = (x @ layer.lora_a.T) @ layer.lora_b.T
+    torch.testing.assert_close(result, base + layer.bias + delta * .5)

@@ -105,8 +105,9 @@ def _new_state(env, prepared, receipts, progress, adam=3):
             "epoch_steps_at_save": env.cycler.epoch_step_count, "gradient_window_complete": True}
 
 
-def test_start_continue_replace_the_retired_new_phase_flag():
+def test_start_continue_replace_the_retired_new_phase_flag(tmp_path):
     parser = cli.build_arg_parser()
+    parser.set_defaults(output_dir=tmp_path / "out")
     assert not cli.config_from_args(parser.parse_args(["--dry-run"])).start_new_data_phase
     with pytest.raises(ValueError, match="已移除"):
         cli.config_from_args(parser.parse_args(["--dry-run", "--start-new-data-phase"]))

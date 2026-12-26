@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from guipilot.action_representation import GUI_TOKENS_V1, NATIVE_TEXT_V1, normalize_action_representation
+from guipilot.action_representation import (
+    GUI_TOKENS_V1, NATIVE_HISTORY_PAD_ID, NATIVE_TEXT_V1, normalize_action_representation,
+)
 
 from guipilot.action_protocol import (has_full_mouse_coordinate_protocol,
     validate_coordinate_system_prompt_budget)
@@ -54,35 +56,53 @@ def system_message_ids(tokenizer, system_prompt: str, *, schema: GuiTokenSchema 
     return message_ids(tokenizer, "system", encode_raw_text(tokenizer, system_prompt), schema=schema)
 
 
-def task_message_ids(tokenizer, task_text: str, *, schema: GuiTokenSchema | None = None,
-                     action_representation: str = GUI_TOKENS_V1) -> tuple[int, ...]:
+def _gui_delimiters(tokenizer, kind, schema, action_representation, legacy_gui_wrappers):
+    """Native Qwen role/tool boundaries already delimit both tasks and observations."""
+    native = normalize_action_representation(action_representation) == NATIVE_TEXT_V1
+    if native and not legacy_gui_wrappers:
+        return (), ()
+    # Only archived window checkpoints and the original extended-token codec
+    # used extra delimiters. Never strip tag-like text from the user's content.
+    begin, end = f"<|gui_{kind}_begin|>", f"<|gui_{kind}_end|>"
+    if native:
+        return encode_raw_text(tokenizer, begin), encode_raw_text(tokenizer, end)
+    token_ids = _resolved_schema(schema).token_ids
+    return (token_ids[begin],), (token_ids[end],)
+
+
+def task_delimiters(tokenizer, *, schema: GuiTokenSchema | None = None,
+                    action_representation: str = GUI_TOKENS_V1, legacy_gui_wrappers: bool = False):
+    return _gui_delimiters(tokenizer, "task", schema, action_representation, legacy_gui_wrappers)
+
+
+def task_message_parts(tokenizer, task_text: str, *, schema: GuiTokenSchema | None = None,
+                       action_representation: str = GUI_TOKENS_V1, legacy_gui_wrappers: bool = False):
+    """Return prefix, original task text, suffix so ranges never include role markers."""
     task = str(task_text).strip()
     if not task:
         raise ValueError("task_text cannot be empty")
-    representation = normalize_action_representation(action_representation)
-    if representation == NATIVE_TEXT_V1:
-        content = (encode_raw_text(tokenizer, "<|gui_task_begin|>") + encode_raw_text(tokenizer, task)
-                   + encode_raw_text(tokenizer, "<|gui_task_end|>"))
-        return message_ids(tokenizer, "user", content, schema=schema)
-    token_ids = _resolved_schema(schema).token_ids
-    content = (
-        (token_ids["<|gui_task_begin|>"],)
-        + encode_raw_text(tokenizer, task)
-        + (token_ids["<|gui_task_end|>"],)
-    )
-    return message_ids(tokenizer, "user", content, schema=schema)
+    left, right = task_delimiters(tokenizer, schema=schema, action_representation=action_representation,
+                                  legacy_gui_wrappers=legacy_gui_wrappers)
+    return (message_start_ids(tokenizer, "user", schema=schema) + left,
+            encode_raw_text(tokenizer, task), right + message_end_ids(tokenizer, schema=schema))
+
+
+def task_message_ids(tokenizer, task_text: str, *, schema: GuiTokenSchema | None = None,
+                     action_representation: str = GUI_TOKENS_V1, legacy_gui_wrappers: bool = False) -> tuple[int, ...]:
+    left, task, right = task_message_parts(tokenizer, task_text, schema=schema,
+        action_representation=action_representation, legacy_gui_wrappers=legacy_gui_wrappers)
+    return left + task + right
+
+
+def tool_response_parts(tokenizer, *, schema: GuiTokenSchema | None = None):
+    """Qwen's observation envelope, shared by current images and history."""
+    return (message_start_ids(tokenizer, "user", schema=schema) + encode_raw_text(tokenizer, QWEN_TOOL_RESPONSE_BEGIN_TEXT),
+            encode_raw_text(tokenizer, QWEN_TOOL_RESPONSE_END_TEXT) + message_end_ids(tokenizer, schema=schema))
 
 
 def tool_response_message_ids(tokenizer, content_ids: Sequence[int], *, schema: GuiTokenSchema | None = None) -> tuple[int, ...]:
-    """Render an observation with the same Qwen tool-response envelope as training."""
-
-    return (
-        message_start_ids(tokenizer, "user", schema=schema)
-        + encode_raw_text(tokenizer, QWEN_TOOL_RESPONSE_BEGIN_TEXT)
-        + tuple(int(token_id) for token_id in content_ids)
-        + encode_raw_text(tokenizer, QWEN_TOOL_RESPONSE_END_TEXT)
-        + message_end_ids(tokenizer, schema=schema)
-    )
+    left, right = tool_response_parts(tokenizer, schema=schema)
+    return left + tuple(int(token_id) for token_id in content_ids) + right
 
 
 def current_observation_content_ids(image_token_count: int, *, schema: GuiTokenSchema | None = None) -> tuple[int, ...]:
@@ -97,21 +117,24 @@ def current_observation_content_ids(image_token_count: int, *, schema: GuiTokenS
     )
 
 
+def _history_content_parts(tokenizer, schema, action_representation, legacy_gui_wrappers):
+    left, right = _gui_delimiters(tokenizer, "visual_memory", schema, action_representation, legacy_gui_wrappers)
+    pad = NATIVE_HISTORY_PAD_ID if action_representation == NATIVE_TEXT_V1 else _resolved_schema(schema).memory_pad_id
+    return left, pad, right
+
+
+def history_observation_parts(tokenizer, *, schema: GuiTokenSchema | None = None,
+        action_representation: str = GUI_TOKENS_V1, legacy_gui_wrappers: bool = False):
+    """Split at the actual embedding slot. Its offset is len(left), not a search in prose."""
+    before, after = tool_response_parts(tokenizer, schema=schema)
+    left, pad, right = _history_content_parts(tokenizer, schema, action_representation, legacy_gui_wrappers)
+    return before + left, pad, right + after
+
+
 def history_observation_content_ids(tokenizer=None, *, schema: GuiTokenSchema | None = None,
         action_representation: str = GUI_TOKENS_V1) -> tuple[int, ...]:
-    if normalize_action_representation(action_representation) == NATIVE_TEXT_V1:
-        if tokenizer is None:
-            raise ValueError("native history observation needs its original tokenizer")
-        from guipilot.native_gui_codec import NATIVE_HISTORY_ANCHOR_ID
-        return (encode_raw_text(tokenizer, "<|gui_visual_memory_begin|>")
-                + (NATIVE_HISTORY_ANCHOR_ID,)
-                + encode_raw_text(tokenizer, "<|gui_visual_memory_end|>"))
-    token_ids = _resolved_schema(schema).token_ids
-    return (
-        token_ids["<|gui_visual_memory_begin|>"],
-        token_ids["<|gui_frame_memory_pad|>"],
-        token_ids["<|gui_visual_memory_end|>"],
-    )
+    left, pad, right = _history_content_parts(tokenizer, schema, action_representation, False)
+    return left + (pad,) + right
 
 
 def assistant_payload_ids(
@@ -152,6 +175,7 @@ def history_turn_ids(
     assistant_token_ids_are_gui_only: bool = False,
     include_visual_memory: bool = True,
     action_representation: str = GUI_TOKENS_V1,
+    legacy_gui_wrappers: bool = False,
 ) -> tuple[int, ...]:
     """Build one compressed historical observation followed by its assistant output."""
 
@@ -163,12 +187,13 @@ def history_turn_ids(
     else:
         assistant = (resolved.remap_gui_ids(assistant_token_ids) if assistant_token_ids_are_gui_only
                      else tuple(int(token_id) for token_id in assistant_token_ids))
+    observation = ()
+    if include_visual_memory:
+        left, pad, right = history_observation_parts(tokenizer, schema=resolved,
+            action_representation=representation, legacy_gui_wrappers=legacy_gui_wrappers)
+        observation = left + (pad,) + right
     return (
-        (tool_response_message_ids(
-            tokenizer,
-            history_observation_content_ids(tokenizer,schema=resolved,action_representation=representation),
-            schema=resolved,
-        ) if include_visual_memory else ())
+        observation
         + message_start_ids(tokenizer, "assistant", schema=resolved)
         + assistant
         + message_end_ids(tokenizer, schema=resolved)

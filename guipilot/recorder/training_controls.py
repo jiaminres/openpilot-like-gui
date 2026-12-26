@@ -10,7 +10,7 @@ from PIL import Image, ImageDraw, ImageTk
 
 from .desktop_widgets import RoundedDropdown
 from .aurora import pill
-from .theme import ACCENT, CANVAS, FONT, INK, MUTED, SURFACE, TEXT
+from .theme import ACCENT, BORDER, CANVAS, FONT, INK, MUTED, SURFACE, TEXT
 
 
 VIOLET = "#7159D7"
@@ -245,9 +245,15 @@ def draw_loss_series(canvas, bounds, raw, trend):
     """Render antialiased CE traces in one Tk image; never connect distinct runs."""
     left, top, right, bottom = bounds
     width, height = right-left+16, bottom-top+16
-    scale = 3 if width*height < 400_000 else 2 if width*height < 1_500_000 else 1
-    image = Image.new("RGBA", (width*scale, height*scale))
-    pen = ImageDraw.Draw(image)
+    # Windows Tk builds a very expensive transparency region for a large,
+    # sparse RGBA plot. Blend the curves over the grid before the Tk upload.
+    scale = 2 if width*height < 1_500_000 else 1
+    image = Image.new("RGB", (width*scale, height*scale), SURFACE)
+    pen = ImageDraw.Draw(image, "RGBA")
+    for index in range(5):
+        y = round((8 + index*(bottom-top)/4)*scale)
+        pen.line((8*scale, y, (width-8)*scale, y),
+                 fill=BORDER if index == 4 else "#EBEFF5", width=scale)
 
     def segments(points):
         for _segment, items in groupby(points, key=lambda p: p[2]):
@@ -275,54 +281,88 @@ def draw_loss_series(canvas, bounds, raw, trend):
             pen.line(group, fill=MINT, width=round(2.75*scale), joint="curve")
         marker(group[-1], MINT)
     if scale > 1:
-        image = image.resize((width, height), Image.Resampling.LANCZOS)
+        image = image.resize((width, height), Image.Resampling.BILINEAR)
     canvas._loss_series = ImageTk.PhotoImage(image, master=canvas)
     canvas.create_image(left-8, top-8, anchor="nw", image=canvas._loss_series)
 
 
 def show_loss_at_cursor(event):
-    event.widget._hover_xy = (event.x, event.y)
-    refresh_loss_hover(event.widget)
+    """Paint the first point immediately, then keep only the newest motion per frame."""
+    canvas = event.widget
+    canvas._hover_xy = (event.x, event.y)
+    if getattr(canvas, "_hover_after", None) is not None:
+        return
+    if getattr(canvas, "_hover_items", None) is None:
+        refresh_loss_hover(canvas)
+        return
+
+    def paint():
+        canvas._hover_after = None
+        refresh_loss_hover(canvas)
+
+    canvas._hover_after = canvas.after(16, paint)
+
+
+def _remove_loss_hover(canvas):
+    if getattr(canvas, "_hover_items", None) is not None:
+        canvas.delete("hover")
+        canvas._hover_items = None
+    canvas._hover_index = None
 
 
 def clear_loss_hover(event):
-    event.widget._hover_xy = None
-    event.widget.delete("hover")
+    canvas = event.widget
+    if getattr(canvas, "_hover_after", None) is not None:
+        canvas.after_cancel(canvas._hover_after)
+        canvas._hover_after = None
+    canvas._hover_xy = None
+    _remove_loss_hover(canvas)
 
 
 def refresh_loss_hover(canvas):
     """Inspect original records and keep the readout across live redraws."""
-    canvas.delete("hover")
     series = getattr(canvas, "_inspect_points", None)
     cursor = getattr(canvas, "_hover_xy", None)
     if not series or not cursor:
+        _remove_loss_hover(canvas)
         return
     bounds, values = series
     left, top, right, bottom = bounds
     cursor_x, cursor_y = cursor
     if not (left <= cursor_x <= right and top <= cursor_y <= bottom):
+        _remove_loss_hover(canvas)
         return
     index = round((cursor_x-left)*(len(values)-1)/max(1, right-left))
+    if getattr(canvas, "_hover_index", None) == index:
+        return
     x, y, step, loss, ema, seconds = values[index]
     parts = [f"步数  {step}", f"损失  {loss:.4f}"]
     if ema is not None:
         parts.append(f"CE EMA  {ema:.4f}")
     if isinstance(seconds, (float, int)) and math.isfinite(seconds) and seconds >= 0:
         parts.append(f"整步  {seconds:.2f} s")
-    canvas.create_line(x, top, x, bottom, fill="#A8AFD6", dash=(3, 3), tags="hover")
-    canvas.create_oval(x-4, y-4, x+4, y+4, width=2, outline=SURFACE, fill=ACCENT, tags="hover")
-    label = canvas.create_text(0, 0, text="\n".join(parts), anchor="nw", fill=SURFACE,
-                               font=(FONT, -ui_px(canvas, 13)), tags="hover")
+    # Reuse four native items. The popup changes size with the numbers, but
+    # its background does not need a new gradient bitmap on every mouse event.
+    if getattr(canvas, "_hover_items", None) is None:
+        canvas._hover_items = (
+            canvas.create_line(0, 0, 0, 0, fill="#A8AFD6", dash=(3, 3), tags="hover"),
+            canvas.create_oval(0, 0, 0, 0, width=2, outline=SURFACE, fill=ACCENT, tags="hover"),
+            canvas.create_polygon(0, 0, 0, 0, 0, 0, fill="#252D4C", smooth=True, tags="hover"),
+            canvas.create_text(0, 0, anchor="nw", fill=SURFACE,
+                               font=(FONT, -ui_px(canvas, 13)), tags="hover"),
+        )
+    line, dot, bg, label = canvas._hover_items
+    canvas.coords(line, x, top, x, bottom)
+    canvas.coords(dot, x-4, y-4, x+4, y+4)
+    canvas.itemconfigure(label, text="\n".join(parts))
     x0, y0, x1, y1 = canvas.bbox(label)
     w, h = x1-x0, y1-y0
     tx = x + 22 if x + w + 34 <= right else max(12, x - 22 - w)
-    ty = min(max(top+8, y - h/2), bottom - h - 8)
+    ty = max(8, min(max(top+8, y - h/2), bottom - h - 8))
     canvas.coords(label, tx, ty)
-    if getattr(canvas, "_hover_size", None) != (w, h):
-        canvas._hover_size = (w, h)
-        canvas._hover_photo = ImageTk.PhotoImage(pill(w+22, h+14, "#202744", "#323558", radius=9), master=canvas)
-    bg = canvas.create_image(tx-11, ty-7, image=canvas._hover_photo, anchor="nw", tags="hover")
-    canvas.tag_lower(bg, label)
+    a, b, c, d = tx-11, ty-7, tx+w+11, ty+h+7
+    canvas.coords(bg, a+9,b, c-9,b, c,b, c,b+9, c,d-9, c,d, c-9,d, a+9,d, a,d, a,d-9, a,b+9, a,b)
+    canvas._hover_index = index
 
 
 def choice_control(parent, text, variable, *, value=None, command=None):

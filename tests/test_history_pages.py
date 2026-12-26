@@ -42,7 +42,15 @@ def test_remove_chain_reindex_reload_and_append(tmp_path, index, keep):
     assert [list(p.row_range(doc.rows)) for p in pages] == [[0], [1,2], [3]]
     assert pages[1].task_indices(doc.session["task_segments"]) == (1, 2)
     source = {r.task_text: (root / r.image_path).stat().st_ino for r in doc.rows}
-    assert remove_history_page(doc, pages[index]) is None
+    reports = []
+    assert remove_history_page(doc, pages[index], progress=lambda *args: reports.append(args)) is None
+    numbers = [n for n, _, _ in reports]
+    assert numbers == sorted(numbers) and 0 <= numbers[0] < numbers[-1] == 100
+    assert all(n < 100 for n in numbers[:-1])
+    assert {"检查原图索引", "检查键鼠记录", "核对素材文件", "整理保留画面", "整理保留操作",
+            "核对训练目标与意图", "清理旧文件"} <= {name for _, name, _ in reports}
+    assert any(name == "整理保留画面" and text == f"{len(keep)*2} / {len(keep)*2} 张原图"
+               for _, name, text in reports)
     assert not list(root.glob(".guipilot-history-*"))
     assert len(list((root / "frames").iterdir())) == 2*len(keep)
     after = load_window_review(root, 500)
@@ -193,10 +201,12 @@ def test_cleanup_interruption_does_not_restore_partial_recording(tmp_path, monke
         if self.parent.parent.name == "original" and self.name == "frame_000002.png":
             raise PermissionError("file in use")
         return original(self, *args, **kw)
+    reported = []
     with monkeypatch.context() as patch:
         patch.setattr(Path, "unlink", stop)
         with pytest.raises(RuntimeError, match="清理尚未完成"):
-            remove_history_page(doc, _pages(doc)[1])
+            remove_history_page(doc, _pages(doc)[1], progress=lambda n, *_: reported.append(n))
+    assert reported and max(reported) < 100
     assert (tmp_path / transaction.JOURNAL).is_file()
     assert transaction.recover_interrupted_edit(tmp_path)
     assert not list(tmp_path.glob(".guipilot-history-*"))
@@ -228,6 +238,21 @@ def test_interrupted_publish_recovered_before_further_writes(tmp_path, monkeypat
     assert not transaction.recover_interrupted_edit(root)
     assert _bytes(root) == initial
     assert load_window_review(root, 500).effective == doc.effective
+
+
+def test_failed_progress_observer_never_aborts_committed_cleanup(tmp_path):
+    doc = _series(tmp_path)
+    stages = []
+
+    def broken_observer(n, title, detail):
+        stages.append(title)
+        if title == "清理旧文件":
+            raise RuntimeError("viewer closed")
+
+    remove_history_page(doc, _pages(doc)[1], progress=broken_observer)
+    assert stages[-1] == "清理旧文件"
+    assert not list(tmp_path.glob(".guipilot-history-*"))
+    assert [r.task_text for r in load_window_review(tmp_path, 500).rows] == ["任务 A", "任务 D"]
 
 
 def test_client_filters_first_then_cancel_delete_and_confirm_on_disposable_session(tmp_path, monkeypatch):
@@ -342,11 +367,24 @@ def test_client_filters_first_then_cancel_delete_and_confirm_on_disposable_sessi
         wait()
         assert panel.page.number == 2 and panel.visible_groups == range(1, 3)
         original = _bytes(root_dir)
+        progress = app.review_load_progress
+        targets = []
+        update = progress._set
+        def observe(value, stage, detail):
+            update(value, stage, detail)
+            targets.append((progress._target, stage))
+        monkeypatch.setattr(progress, "_set", observe)
         panel.delete_page._command()
         assert requests[0]["default"] == "no" and "接续" in requests[0]["detail"]
-        assert _bytes(root_dir) == original and not results
+        assert _bytes(root_dir) == original and not results and not targets
         panel.delete_page._command()
+        root.update_idletasks()
+        assert progress.track.winfo_ismapped() and progress._deleting == 2
         wait()
+        assert [n for n, _ in targets] == sorted(n for n, _ in targets)
+        assert any("删除第 2 段" in stage for _, stage in targets)
+        assert any(n >= 80 and "载入剩余素材" in stage for n, stage in targets)
+        assert progress.ring.itemcget(progress.counter, "text") == "100%"
         assert results and "已移除" in results[0]
         assert "无法撤销" in requests[0]["detail"] and not list(root_dir.glob(".guipilot-history-*"))
         assert panel.page is None and len(panel.pages) == 2
@@ -356,6 +394,7 @@ def test_client_filters_first_then_cancel_delete_and_confirm_on_disposable_sessi
         # or version change must not return the cached projection.
         initial = panel.timeline
         app.load_session()
+        assert not progress.track.winfo_manager() and progress._deleting is None
         wait()
         assert panel.timeline is initial
         app.load_session(force=True)
@@ -368,6 +407,33 @@ def test_client_filters_first_then_cancel_delete_and_confirm_on_disposable_sessi
         panel._select(1)
         assert panel.instruction.cget("text") == "任务 D"
         assert panel.intention.cget("text") == "—"
+
+        # Distinguish a pre-commit failure (nothing changed) from a refresh
+        # error after a successful permanent delete (never retry the delete).
+        problems = []
+        monkeypatch.setattr(tk.messagebox, "showerror", lambda *a, **kw: problems.append(a))
+        panel.choose_page(panel.pages[1])
+        prior = _bytes(root_dir)
+        with monkeypatch.context() as patch:
+            def fail_delete(*args, **kwargs):
+                raise PermissionError("测试文件被占用")
+            patch.setattr("guipilot.recorder.history_edit.remove_history_page", fail_delete)
+            answers.append(True)
+            panel.confirm_delete()
+            wait()
+            assert _bytes(root_dir) == prior and panel.doc and not progress.winfo_manager()
+            assert "测试文件被占用" in problems[-1][1]
+        with monkeypatch.context() as patch:
+            def fail_reload(*args, **kwargs):
+                raise RuntimeError("测试重新载入失败")
+            patch.setattr(review_loading, "load_canonical_review", fail_reload)
+            answers.append(True)
+            panel.confirm_delete()
+            wait()
+            assert not progress.winfo_manager() and not panel.doc
+            assert "已永久删除" in problems[-1][1] and "测试重新载入失败" in problems[-1][1]
+            assert len(load_window_review(root_dir, 750).rows) == 1
+            assert len(results) == 1
 
         # A failure or a superseded load must not leave the spinner over the
         # next session. The transition to the new directory is explicit.

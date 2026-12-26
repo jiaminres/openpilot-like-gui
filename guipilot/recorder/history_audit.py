@@ -13,7 +13,7 @@ def planned_history(plan):
     for sample in plan:
         key = sample.turn.history_key
         compact = bool(previous and previous[0] == key and previous[1] != sample.continuous_segment_id)
-        yield (sample.turn.window_id, sample.continuous_prefix_token_count,
+        yield (sample.turn.window_id, sample.continuous_prefix_token_count + getattr(sample, "summary_reserve", 0),
                sample.history_frame_count if compact else None)
         previous = key, sample.continuous_segment_id
 

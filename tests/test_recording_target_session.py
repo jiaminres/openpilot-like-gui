@@ -197,6 +197,9 @@ def test_pause_fences_input_and_pixels_and_closes_without_a_stop_command(
     assert result["ok"] and watch.started and watch.closed and poller.closed
     assert result["recording_metrics"]["target_closed"]
     assert result["recording_metrics"]["focus_pauses"] == 1
+    log = (root / "recording.log").read_text(encoding="utf-8")
+    assert f"({reason})" in log and "暂停恢复就绪" in log
+    assert result["recording_metrics"]["capture_warmup_count"] == 2
     assert poller.resets[:2] == [("pause", .700), ("resume", 1.500)]
     assert len(samplers) == 1 and samplers[0].closed and samplers[0].pauses[:2] == [True, False]
     assert samplers[0].timeline.live_frame_bytes == 0
@@ -231,6 +234,36 @@ def test_pause_fences_input_and_pixels_and_closes_without_a_stop_command(
     assert before.task_id == after.task_id == task["task_id"]
     assert (task["start_step"], task["end_step"]) == (0, len(steps))
     assert not (tmp_path / "test-control.json.focus.json").exists()
+
+
+def test_cold_resume_uses_held_state_and_keeps_the_first_observable_release(tmp_path, monkeypatch):
+    root = tmp_path / "hold"
+    watch = _Watch()
+    _fake_desktop(monkeypatch, watch)
+    poller = _Input(watch, switch_during_pop=False)
+
+    class SlowResume(_Sampler):
+        def set_paused(self, paused):
+            if paused:
+                super().set_paused(True)
+            else:
+                # C down at 2000 ms is invisible. C up at 2075 ms is observable.
+                self.publish(2060, 8, ("KEY_C",))
+                self.publish(2251, _OTHER_APP_PIXEL)
+
+    monkeypatch.setattr(recorder, "create_recording_source", lambda **_: FakeFrameSource(width=16, height=8))
+    monkeypatch.setattr(recorder, "_default_input_poller", lambda **_: poller)
+    monkeypatch.setattr(recorder, "ContinuousFrameSampler", SlowResume)
+    metrics = recorder.run_recording_session(_bound_args(root))["recording_metrics"]
+    events = tuple(iter_recording_input_events(root))
+    assert metrics["capture_warmup_events_discarded"] == 1
+    assert [e["timestamp_us"] for e in events] == [500000, 699000, 1275000]
+    assert events[-1]["event_type"] == "key_release"
+    first, second = build_window_samples(load_recording_session(root), root)
+    assert second.continued_history and not second.history_break and not second.skip_reason
+    assert second.initial_state["keys_down"] == ["KEY_C"]
+    assert second.target_changes[0].kind == "key_up" and second.target_changes[0].value == "C"
+    assert first.executed_history_ids
 
 
 def test_target_closed_before_first_activation_does_not_open_output(tmp_path, monkeypatch):

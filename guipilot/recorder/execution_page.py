@@ -93,7 +93,6 @@ class ExecutionPageMixin:
         self.execution_rescue = tk.StringVar(value=next(iter(RESCUE_LABELS)))
         self.execution_advisor = tk.StringVar(value=DEFAULT_MODEL)
         self.execution_rescue_budget = tk.StringVar(value="3")
-        self.execution_profile = tk.BooleanVar(value=True)
         self.execution_backend = tk.StringVar(value=next(iter(ENGINE_LABELS)))
         self.execution_duration = tk.StringVar(value=next(iter(DURATIONS)))
         self.execution_metrics = {name: tk.StringVar(value="—") for name in
@@ -103,7 +102,6 @@ class ExecutionPageMixin:
         self.execution_context = tk.StringVar(value="")
         self.execution_clock = ""
         self._execution_t0 = None
-        self.execution_profile_info = tk.StringVar(value="启动本地模型后分析预填充，不启动挖矿。")
         self.execution_end_message = ""
         self.execution_model_label = tk.StringVar(value=next(iter(MODEL_LABELS)))
         self.execution_source_label = tk.StringVar(value=next(iter(SOURCE_LABELS)))
@@ -314,10 +312,6 @@ class ExecutionPageMixin:
         self.execution_rescue_note = caption(inner, "卡住时释放按键，停下等你处理。")
         section(inner, "推理引擎")
         caption(inner, variable=self.execution_engine, color="#076972")
-        tk.Checkbutton(inner, text="分析 Pearl FP8 适配机会", variable=self.execution_profile,
-                       font=(FONT, 10), foreground=TEXT, background=SURFACE, activebackground=SURFACE,
-                       anchor="w").pack(fill="x", pady=(2, 4))
-        caption(inner, variable=self.execution_profile_info)
         section(inner, "观察与输出", color="#5846B6", tint="#E9E5FC")
         pair((("观察上限", self.execution_steps), ("单轮动作上限", self.execution_action_steps)))
         pair((("时长上限 · 秒", self.execution_wall_seconds), ("旧版间隔 · ms", self.execution_interval_ms)))
@@ -733,7 +727,7 @@ class ExecutionPageMixin:
             capture_width=int(self.execution_viewport["width"].get()), capture_height=int(self.execution_viewport["height"].get()),
             target_hwnd=int(hwnd, 0) if hwnd else None, eval_report=path_value(report) if report else None,
             allow_real_input=self.execution_allow_real.get(), arming_phrase=self.execution_arming_phrase.get().strip(),
-            mission=True, profile_pearl=self.execution_profile.get(),
+            mission=True,
             packed_preview=(MODEL_LABELS[self.execution_model_label.get()] == "gui-vla"
                             and ENGINE_LABELS[self.execution_backend.get()] == "packed"),
             rescue=(RescueSettings() if RESCUE_LABELS[self.execution_rescue.get()] == "off" else
@@ -885,7 +879,6 @@ class ExecutionPageMixin:
         for variable in self.execution_metrics.values():
             variable.set("—")
         self.execution_engine.set("正在准备…")
-        self.execution_profile_info.set("仅分析预填充，不启动挖矿。" if self.execution_profile.get() else "分析已关闭")
         self.execution_log.configure(state="normal")
         self.execution_log.delete("1.0", "end")
         self.execution_log.configure(state="disabled")
@@ -915,7 +908,6 @@ class ExecutionPageMixin:
             self._demo_active = engine == "scripted"
             if engine == "scripted":
                 self.execution_engine.set("CPU 演示 · 不加载模型")
-                self.execution_profile_info.set("演示脚本无真实矩阵，不统计。")
             else:
                 self.execution_engine.set(("本机 W4A8 · " if engine == "w4a8" else "本机 PyTorch · ")
                                           + (f"{window} ms 动作窗口" if window else "逐帧推理"))
@@ -957,10 +949,6 @@ class ExecutionPageMixin:
             if self._demo_active:
                 self.execution_demo_card.configure(text=event["action"])
             write("已执行" if self.execution_mode == "native" else "已预演", event["action"], "step")
-        elif kind == "backend":
-            self.execution_profile_info.set(
-                f"仅分析 · {event['eligible']} / {event['prefill']} 次预填充满足初筛\n"
-                f"最近 {event['last_m']} 词元 · 候选投影 {event['layers']} 个")
         elif kind in ("stalled", "blocked", "retry"):
             self.execution_status.set("等待处理" if kind != "retry" else "正在重新观察")
             write("重试" if kind == "retry" else "受阻", event["reason"], "warning")

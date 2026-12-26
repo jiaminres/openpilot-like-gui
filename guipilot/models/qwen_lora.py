@@ -139,6 +139,7 @@ class LoRALinear(nn.Module):
 
     def forward(self, input_tensor: torch.Tensor) -> torch.Tensor:
         # base_output: [..., in_features] -> [..., out_features]，走冻结 base 权重。
+        # FrozenCompute.attach 在训练初始化时设置 frozen_compute。冻结 W 不等于截断输入梯度。
         compute = getattr(self, "frozen_compute", None)
         if compute is not None:
             base_output = compute.project(self, input_tensor)
@@ -157,6 +158,13 @@ class LoRALinear(nn.Module):
 
         # lora_output: [..., rank] -> [..., out_features]。
         lora_output = F.linear(lora_hidden, self.lora_b)
+
+        # 两条分支都从 input_tensor 出发。缩放为 1 时，加法将同一份上游梯度
+        # 传给两条分支；PyTorch 在 input_tensor 处把两条分支的输入梯度相加。
+        if compute is not None and self.scaling == 1.0 and lora_output.dtype == base_output.dtype:
+            # 默认训练 alpha == rank。第二次 linear 反向只用其输入和权重，
+            # 可复用刚生成的 delta；不要改写冻结投影的自定义 autograd 输出。
+            return lora_output.add_(base_output)
 
         # LoRA delta 转回 base 输出 dtype 后再加回，保证外部模块看到的 dtype 不变。
         return base_output + lora_output.to(dtype=base_output.dtype) * self.scaling

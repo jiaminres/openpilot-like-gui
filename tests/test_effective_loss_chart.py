@@ -90,29 +90,41 @@ def test_filter_is_read_only_and_preserves_full_history_phase_epochs():
     assert json.dumps(rows) == before
 
 
-def test_recent_means_last_160_effective_rows_not_last_160_raw_steps(tmp_path):
+def test_recent_means_last_500_effective_rows_not_last_500_raw_steps(tmp_path):
     path = tmp_path / "metrics.jsonl"
     rows = []
-    for index in range(300):
+    for index in range(640):
         rows.extend((item(index*3+1), item(index*3+2, 0., count=0), item(index*3+3, 0., count=0)))
     path.write_text("".join(json.dumps(dict(step=step, loss=loss, metrics={**metrics, "step_seconds": 2.})) + "\n"
         for step, loss, metrics in rows), encoding="utf-8")
     before = path.read_bytes()
     app = TrainingPageMixin()
     app.training_metrics_path, app.training_output_dir = Value(str(path)), Value(str(tmp_path))
-    app.training_loss_canvas, app.training_loss_range = Canvas(), Value("最近 160 个有效步")
+    app.training_loss_canvas, app.training_loss_range = Canvas(), Value("最近 500 个有效步")
     app.training_loss_row_vars = tuple(tuple(Value() for _ in range(7)) for _ in range(6))
     app.render_training_loss_canvas()
-    assert "步数 421" in labels(app) and "最新 898" in labels(app)
-    assert len(colored(app, "#2378D4")) == 159
-    assert app.training_loss_row_vars[-1][0].get() == "900"
+    assert "步数 421" in labels(app) and "最新 1918" in labels(app)
+    assert len(colored(app, "#2378D4")) == 499
+    assert app.training_loss_row_vars[-1][0].get() == "1920"
     assert app.training_loss_row_vars[-1][3].get() == "—"
     assert app.training_loss_row_vars[-1][5].get() == "2.00 s"
     app.training_loss_range.set("全部")
     app.render_training_loss_canvas()
-    assert "步数 1" in labels(app) and "最新 898" in labels(app)
+    assert "步数 1" in labels(app) and "最新 1918" in labels(app)
     assert app._training_loss_ema_reader.history[1][2]["supervised_token_count"] == 0
     assert path.read_bytes() == before
+
+    # Appending slides the recent range by one effective step, not by the
+    # skipped row. A subsequent switch to the full view must see the same tail.
+    with path.open("a", encoding="utf-8") as stream:
+        for step, loss, metrics in (item(1921, count=0), item(1922, loss=3.)):
+            stream.write(json.dumps(dict(step=step, loss=loss, metrics=metrics)) + "\n")
+    app.training_loss_range.set("最近 500 个有效步")
+    app.render_training_loss_canvas()
+    assert "步数 424" in labels(app) and "最新 1922" in labels(app)
+    app.training_loss_range.set("全部")
+    app.render_training_loss_canvas()
+    assert "步数 1" in labels(app) and "最新 1922" in labels(app)
 
 
 def test_same_global_step_from_different_runs_has_correct_ema_row_ownership(tmp_path):

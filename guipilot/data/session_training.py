@@ -44,10 +44,7 @@ from guipilot.data.text_pair import (
     IGNORE_INDEX,
     build_continuous_prefix_replay_batch,
 )
-from guipilot.inference.prompt import (
-    GUI_TASK_BEGIN,
-    GUI_TASK_END,
-)
+from guipilot.data.intent_memory import IntentMemory, IntentRequest, SUMMARY_LIMIT, memory_ids
 from guipilot.inference import conversation as shared_conversation
 from guipilot.models.gui_tokens import (
     GuiTokenSchema,
@@ -61,7 +58,7 @@ from guipilot.models.gui_tokens import (
     SEQUENCE_MARKER_NAMES,
     ABS_X_START, ABS_X_END, ABS_Y_START, ABS_Y_END, DX_START, DX_END, DY_START, DY_END,
 )
-from guipilot.sample_contract import current_sample_contract
+from guipilot.sample_contract import current_sample_contract, uses_legacy_window_wrappers
 from guipilot.window_policy import validate_prediction_window
 from guipilot.task_hierarchy import session_task_roles
 from guipilot.model_training_mode import ACTION_ONLY, JOINT, history_images_enabled, normalize_training_mode
@@ -87,7 +84,10 @@ def _action_protocol_payload(value: ActionProtocol | Mapping[str, Any] | None) -
         return None
     return (value if isinstance(value, ActionProtocol) else ActionProtocol.from_dict(value)).to_dict()
 
-# 历史上下文超长时，默认最多保留 max_context_tokens 的 30% 给近端历史。
+# 只在训练前缀溢出、重新选取当前子任务时使用，不是逐样本的滑动上限。
+TRAINING_SUBTASK_RETAIN_TOKENS = 6_400
+TRAINING_SUBTASK_OLDER_FRAMES = 3_600
+# 仅旧版历史截断按比例保留。
 DEFAULT_HISTORY_CONTEXT_RATIO = 0.30
 
 HISTORY_PREFIX_BUDGET = "history_prefix"
@@ -215,6 +215,8 @@ class SessionTrainingTurn:
     window_chain: int = 0
     archived_at_stop: bool = False
     linked_history_index: int | None = None
+    # Physical recorder segment, distinct from the user-facing parent task.
+    subtask_id: str | None = None
 
     @property
     def history_key(self) -> tuple[int, int]:
@@ -234,7 +236,7 @@ class SessionTrainingSample:
     # turn 保存该样本对应的原始 transition 元数据。
     turn: SessionTrainingTurn
 
-    # base_context_ids 是 system 及折入的已完成任务；当前 user task 位于 history_state。
+    # Original system message; a compacted segment also includes its user task and memory here.
     base_context_ids: tuple[int, ...]
 
     # history_state 是不可变历史链尾节点；相邻样本共享旧节点，只为新增历史分配一个节点。
@@ -285,6 +287,10 @@ class SessionTrainingSample:
     # Constructed spans, never a global mask over native subword IDs. An intent
     # may mention the same coordinate tag without supervising that prose.
     coordinate_target_positions: tuple[int, ...] = field(default=(), repr=False, compare=False)
+    intent_request: IntentRequest | None = field(default=None, repr=False, compare=False)
+    summary_reserve: int = 0
+    current_intent_ids: tuple[int, ...] = ()
+    partial_subtask: bool = False
 
     @property
     def context_ids(self) -> tuple[int, ...]:
@@ -477,7 +483,7 @@ class SessionTrainingBuildConfig:
     max_history_prefix_tokens: int = 32_768
     context_budget_kind: str = HISTORY_PREFIX_BUDGET
 
-    # history_context_ratio 是截断时留给近端历史的上下文比例。
+    # 仅非窗口和旧版兼容路径按固定比例截断；新版窗口不读取该比例。
     history_context_ratio: float = DEFAULT_HISTORY_CONTEXT_RATIO
 
     # include_history_visual_memory 控制历史 observation 是否带 openpilot_like 视觉 memory。
@@ -591,11 +597,15 @@ class LazySessionTrainingInputPlan(Sequence[SessionTrainingSample]):
     A new mode/budget creates a new plan over the SAME decisions.
     """
 
-    def __init__(self, decisions: Sequence[SessionTrainingSample], config: SessionTrainingBuildConfig):
+    def __init__(self, decisions: Sequence[SessionTrainingSample], config: SessionTrainingBuildConfig,
+                 *, tokenizer=None, for_inference: bool = False):
         config.validate()
         self.decisions = tuple(decisions)
         self.config = config
         self.training_mode = config.training_mode
+        self.for_inference = for_inference
+        self.memory = (IntentMemory(tokenizer) if tokenizer is not None and config.prediction_window_ms
+                       and config.context_budget_kind == HISTORY_PREFIX_BUDGET else None)
         self.clear_cached_input_plan()
 
     def __len__(self) -> int:
@@ -617,6 +627,12 @@ class LazySessionTrainingInputPlan(Sequence[SessionTrainingSample]):
         self._session = None
         self._segment = -1
         self._tasks: dict[str, HistoryContextEntry] = {}
+        self._request = None
+        self._parent_id = None
+        self._task_ids = ()
+        self._pinned_intent = None
+        self._partial = False
+        self._reserve = 0
 
     def __getitem__(self, index):
         if isinstance(index, slice):
@@ -630,7 +646,89 @@ class LazySessionTrainingInputPlan(Sequence[SessionTrainingSample]):
             raise IndexError(index)
         while len(self._cache) <= index:
             self._append_next()
-        return self._cache[index]
+        sample = self._cache[index]
+        if sample.intent_request is not None:
+            ids = self.memory.messages.get(sample.intent_request.key)
+            if ids is not None:
+                # Before generation the pinned intent is already real text,
+                # not part of the empty summary reservation. Insert the
+                # summary between the parent and that intent exactly once.
+                split = len(sample.base_context_ids) - len(sample.current_intent_ids)
+                return replace(sample, base_context_ids=sample.base_context_ids[:split]+ids+sample.current_intent_ids,
+                               continuous_prefix_token_count=sample.continuous_prefix_token_count+len(ids),
+                               summary_reserve=0, current_intent_ids=())
+        return sample
+
+    def _compact_subtasks(self, sample, budget):
+        """Summarize past intentions; retain whole recent turns of the active subtask."""
+        tokenizer = self.memory.tokenizer
+        turn = sample.turn
+        entries = history_context_entries(self._state)
+        task = self._tasks[turn.task_text]
+        if self._parent_id != turn.task_id:
+            self._request = None
+        self._parent_id = turn.task_id
+        self._task_ids = task.ids
+        same_parent = [e for e in entries if e.entry_kind == HistoryContextEntryKind.TURN
+                       and e.parent_id == turn.task_id]
+        current = [e for e in same_parent if e.subtask_id == turn.subtask_id]
+        old = tuple(e.intent for e in same_parent if e.subtask_id != turn.subtask_id and e.intent)
+        # A pinned intention belongs to an oversized subtask. Once that subtask
+        # ends it must also appear exactly once in the next rolling summary.
+        if self._pinned_intent and (self._pinned_intent.subtask_id != turn.subtask_id
+                                    or self._pinned_intent.parent_id != turn.task_id):
+            if self._pinned_intent.parent_id == turn.task_id:
+                old = (self._pinned_intent.intent,) + old
+            self._pinned_intent = None
+        capacity = budget - len(sample.base_context_ids) - len(task.ids)
+        if capacity < 0:
+            raise RuntimeError("系统提示词与父任务超过历史前缀上限")
+        overhead = len(memory_ids(tokenizer, ""))
+        if old:
+            # A small test or custom prefix must leave room for the active
+            # subtask, too. Normal 32K runs reserve the full generation budget.
+            limit = min(SUMMARY_LIMIT, (capacity-overhead)//4)
+            if limit < 1:
+                raise RuntimeError("历史预算不足以容纳父任务和子任务摘要")
+            self._request = IntentRequest.create(turn.task_id, turn.task_text, old, self._request,
+                                                 (turn.history_key, turn.sequence_index), limit)
+        self._reserve = overhead+self._request.limit if self._request else 0
+        available = capacity-self._reserve
+        retain = available if self.for_inference else min(available, TRAINING_SUBTASK_RETAIN_TOKENS)
+        total = sum(len(e.ids) for e in current)
+        self._partial = bool(self._pinned_intent) or total > retain or any(e.frame_only for e in current)
+        if self._partial:
+            intent = next((e.intent for e in current if e.intent), None)
+            if intent:
+                self._pinned_intent = HistoryContextEntry(
+                    ids=memory_ids(tokenizer, intent, current=True), subtask_id=turn.subtask_id,
+                    parent_id=turn.task_id, intent=intent)
+            pinned_size = len(self._pinned_intent.ids) if self._pinned_intent else 0
+            available -= pinned_size
+            if available < 0:
+                raise RuntimeError("历史预算不足以容纳父任务、摘要与当前子任务意图")
+            # Inference still reserves growth room. In training the two
+            # retention limits free space themselves; don't sacrifice a
+            # recent whole turn to reserve another 2K on a small prefix.
+            if self.for_inference and available > 4096:
+                last_size = len(current[-1].ids) if current else 0
+                available -= min(2048, max(0, available-last_size))
+            remaining = min(retain, available)
+            newest = []
+            for entry in reversed(current):
+                if entry.frame_only or entry.intent or len(entry.ids) > remaining:
+                    break
+                newest.append(entry)
+                remaining -= len(entry.ids)
+            older = []
+            if not self.for_inference and history_images_enabled(self.training_mode):
+                # No overlap: only frames preceding the intact suffix. An
+                # earlier strip is rebuilt from metadata, not wrapped again.
+                cut = len(current) - len(newest)
+                free = available - sum(len(entry.ids) for entry in newest)
+                older = _frame_only_strip(tokenizer, current[:cut], free)
+            current = older + list(reversed(newest))
+        return history_context_state_from_entries(current)
 
     def _entry_for_mode(self, entry: HistoryContextEntry) -> HistoryContextEntry:
         if entry.frame_pair is None or history_images_enabled(self.training_mode):
@@ -669,6 +767,9 @@ class LazySessionTrainingInputPlan(Sequence[SessionTrainingSample]):
             self._session = sample.turn.history_key
             self._state, self._raw_tail = None, None
             self._tasks = {}
+            self._request, self._parent_id = None, None
+            self._task_ids, self._pinned_intent = (), None
+            self._partial, self._reserve = False, 0
             self._segment += 1
         raw = sample.uncropped_history_state
         delta = []
@@ -681,21 +782,42 @@ class LazySessionTrainingInputPlan(Sequence[SessionTrainingSample]):
         for original in reversed(delta):
             entry = self._entry_for_mode(original)
             if entry.entry_kind == HistoryContextEntryKind.TASK and entry.task_text is not None:
+                if self._task_ids:
+                    # A compacted parent is in the immutable base, not in
+                    # _state. Never attach its memory to a new user request.
+                    self._request, self._parent_id = None, None
+                    self._task_ids, self._pinned_intent = (), None
+                    self._partial, self._reserve = False, 0
+                    self._state = None
+                    self._segment += 1
                 self._tasks[entry.task_text] = entry
             self._state = append_history_context_state(self._state, entry)
         self._raw_tail = raw
         legacy = self.config.context_budget_kind == LEGACY_TOTAL_CONTEXT_BUDGET
         budget = max(1,self.config.max_context_tokens-len(sample.target_ids)) if legacy else self.config.max_history_prefix_tokens
         private = sample.current_suffix_ids if legacy else ()
-        prefix = len(sample.base_context_ids)+(0 if self._state is None else self._state.token_count)
-        if prefix+len(private) > budget:
+        prefix = self._prefix_size(sample)
+        if prefix+self._reserve+len(private) > budget:
             self._segment += 1
-            self._state = self._compact(sample,budget,private)
-            prefix = len(sample.base_context_ids)+(0 if self._state is None else self._state.token_count)
-        if prefix+len(private) > budget:
+            if not legacy and self.memory is not None:
+                self._state = self._compact_subtasks(sample, budget)
+            else:
+                self._state = self._compact(sample,budget,private)
+            prefix = self._prefix_size(sample)
+        if prefix+self._reserve+len(private) > budget:
             raise RuntimeError('fixed system/current task exceed the history-prefix budget')
+        pinned = self._pinned_intent.ids if self._pinned_intent else ()
+        base = sample.base_context_ids + self._task_ids
         self._cache.append(replace(sample,history_state=self._state,continuous_prefix_token_count=prefix,
+            base_context_ids=base+pinned, intent_request=self._request,
+            current_intent_ids=pinned if self._request else (), partial_subtask=self._partial,
+            summary_reserve=self._reserve,
             continuous_segment_id=self._segment,training_mode=self.training_mode))
+
+    def _prefix_size(self, sample):
+        return (len(sample.base_context_ids) + len(self._task_ids)
+                + (len(self._pinned_intent.ids) if self._pinned_intent else 0)
+                + (0 if self._state is None else self._state.token_count))
 
 
 @dataclass(slots=True)
@@ -870,7 +992,7 @@ class SessionTrainingBatchCycler:
                 prefix_minima.append(index)
                 full_length = (session_sample_context_token_count(self.samples[index])
                                + len(self.samples[index].target_ids))
-                maximum_logical = max(maximum_logical, full_length)
+                maximum_logical = max(maximum_logical, full_length+self.samples[index].summary_reserve)
                 maximum_suffix = max(
                     maximum_suffix, full_length
                     - int(self.samples[prefix_minima[0]].continuous_prefix_token_count),
@@ -1043,6 +1165,12 @@ class SessionTrainingBatchCycler:
                        sample_contract=self.sample_contract)
         if self.action_representation!=GUI_TOKENS_V1:
             payload["action_representation"]=self.action_representation
+        if isinstance(self.samples, LazySessionTrainingInputPlan) and self.samples.memory is not None:
+            payload.pop("history_context_ratio")
+            payload["intent_summary_limit"] = SUMMARY_LIMIT
+            if not self.samples.for_inference:
+                payload["training_subtask_retain_tokens"] = TRAINING_SUBTASK_RETAIN_TOKENS
+                payload["training_subtask_older_frames"] = TRAINING_SUBTASK_OLDER_FRAMES
         return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
     @property
@@ -1309,7 +1437,10 @@ class SessionTrainingBatchCycler:
                 action_protocol=action_protocol,action_representation=previous_config.action_representation,
                 prediction_window_ms=samples[0].turn.prediction_window_ms)
             action_protocol=plan_config.action_protocol
-            samples = LazySessionTrainingInputPlan(decisions,plan_config)
+            memory = getattr(samples, "memory", None)
+            samples = LazySessionTrainingInputPlan(decisions, plan_config,
+                tokenizer=memory.tokenizer if memory is not None else None,
+                for_inference=getattr(samples, "for_inference", False))
 
         # 返回标准化后的 cycler，内部 samples 固定为 tuple。
         return cls(
@@ -1346,6 +1477,8 @@ class SessionTrainingBatchCycler:
             train_start_tokens=self.train_start_tokens,loss_weighting=self.loss_weighting,supervision_scope=self.supervision_scope,
             token_loss_policy=self.token_loss_policy,action_protocol=self.action_protocol)
         result.seek_sample_cursor(self.sample_cursor)
+        if self.samples.memory is not None and result.samples.memory is not None:
+            result.samples.memory.restore(self.samples.memory.checkpoint())
         if (result.sample_fingerprint != self.sample_fingerprint
                 or result.ordered_data_fingerprint != self.ordered_data_fingerprint):
             raise RuntimeError('input replanning changed stable decision identity')
@@ -2142,6 +2275,10 @@ def _session_training_fingerprints(
 
         # 样本自身 token 和连续分段边界决定 batch/KV 坐标，也必须严格一致。
         update_token_ids(sample.base_context_ids)
+        if sample.intent_request:
+            update_text(sample.intent_request.key)
+            update_int(sample.summary_reserve)
+            update_token_ids(sample.current_intent_ids)
         update_token_ids(sample.current_suffix_ids)
         update_token_ids(sample.target_ids)
 
@@ -2234,10 +2371,10 @@ def load_qwen_tokenizer_for_gui(model_path: str | Path, *,
 class HistoryContextEntryKind(str, Enum):
     """流式历史上下文条目的语义类型。"""
 
-    # TURN 是真实 observation/action 历史；压缩时优先保留近端关键 turn，但所有条目都受严格比例限制。
+    # TURN 是完整观察与已执行动作，原生窗口按真实子任务边界压缩。
     TURN = "turn"
 
-    # TASK 是 user task 边界；压缩时可把已完成 task 折叠进 system 摘要，当前 task 仍作为 user message 保留。
+    # TASK 保留 user 角色；意图摘要不改变原始 system 和当前父任务。
     TASK = "task"
 
 
@@ -2264,6 +2401,34 @@ class HistoryContextEntry:
     # Relative token offsets owned by this real image slot, not a reserved-ID
     # scan. Native text may contain the very same reserved ID in ordinary prose.
     visual_memory_positions: tuple[int, ...] = ()
+    parent_id: str | None = None
+    subtask_id: str | None = None
+    intent: str | None = None
+    frame_only: bool = False
+
+
+def _frame_only_strip(tokenizer, older: Sequence[HistoryContextEntry],
+                      available: int) -> list[HistoryContextEntry]:
+    """One ordinary tool observation, one explicitly owned embedding per old frame."""
+    if available <= 0 or not older:
+        return []
+    # Preserve the original observation grammar. Split at the one slot
+    # structurally, never by scanning the rendered history for a token ID.
+    prefix, pad, suffix = shared_conversation.history_observation_parts(
+        tokenizer, action_representation=NATIVE_TEXT_V1)
+    slots = min(TRAINING_SUBTASK_OLDER_FRAMES, available - len(prefix) - len(suffix))
+    if slots <= 0:
+        return []
+    frames = [entry for entry in older if entry.frame_pair is not None][-slots:]
+    result = []
+    for i, entry in enumerate(frames):
+        if entry.frame_index is None:
+            raise ValueError("compact history frame is missing its index")
+        left = prefix if i == 0 else ()
+        right = suffix if i + 1 == len(frames) else ()
+        result.append(replace(entry, ids=left + (pad,) + right,
+                              visual_memory_positions=(len(left),), intent=None, frame_only=True))
+    return result
 
 
 def _window_intention_ids(tokenizer, turn) -> tuple[int, ...]:
@@ -2278,6 +2443,7 @@ def history_entry_from_completed_turn(
         *,
         include_visual_memory: bool,
         action_representation: str = GUI_TOKENS_V1,
+        legacy_gui_wrappers: bool = False,
 ) -> HistoryContextEntry:
     """Archive a closed turn; an explicit stop never borrows the following run's image."""
     if not turn.result_frame_path and not getattr(turn, "archived_at_stop", False):
@@ -2286,15 +2452,10 @@ def history_entry_from_completed_turn(
         # Only the first path supplies pixels. A missing stop picture stays
         # local to the old run, with no new image or cross-run dependency.
         pair = (turn.current_frame_path, turn.result_frame_path)
-        content=history_observation_content_ids(tokenizer,action_representation=action_representation)
-        observation = tool_response_message_ids(tokenizer,content)
-        if action_representation==NATIVE_TEXT_V1:
-            position=(len(message_start_ids(tokenizer,"user"))
-                +len(shared_conversation.encode_raw_text(tokenizer,"<tool_response>\n"))
-                +len(shared_conversation.encode_raw_text(tokenizer,"<|gui_visual_memory_begin|>")))
-        else:
-            position=observation.index(GUI_FRAME_MEMORY_PAD_ID)
-        memory_positions=(position,)
+        left, pad, right = shared_conversation.history_observation_parts(
+            tokenizer, action_representation=action_representation, legacy_gui_wrappers=legacy_gui_wrappers)
+        observation = left + (pad,) + right
+        memory_positions = (len(left),)
         index = turn.sequence_index if turn.prediction_window_ms else turn.source_step
     else:
         pair, index = None, None
@@ -2311,6 +2472,8 @@ def history_entry_from_completed_turn(
         ids=observation + message_start_ids(tokenizer, "assistant") + response,
         frame_pair=pair, frame_index=index, force_keep=False,
         entry_kind=HistoryContextEntryKind.TURN, task_text=turn.task_text,
+        parent_id=getattr(turn, "task_id", None), subtask_id=getattr(turn, "subtask_id", None),
+        intent=turn.assistant_intent_text,
         visual_memory_positions=memory_positions,
     )
 
@@ -2703,8 +2866,15 @@ def build_session_training_samples(
         tokenizer: PreTrainedTokenizerBase,
         config: SessionTrainingBuildConfig = SessionTrainingBuildConfig(),
         limit: int | None = None,
+        saved_window_version: int | None = None,
+        for_inference: bool = False,
 ) -> Sequence[SessionTrainingSample]:
     config.validate()
+    # A resumed training run replans the prefix from its stable sample cursor.
+    # Only replaying an existing checkpoint should reproduce its old input IDs.
+    if saved_window_version is not None and (not for_inference or not config.prediction_window_ms):
+        raise ValueError("saved window format is only for prediction-window inference")
+    legacy_gui_wrappers = uses_legacy_window_wrappers(saved_window_version)
     if config.action_protocol is not None:
         validate_action_protocol_for_schema(config.action_protocol, GuiTokenSchema())
     if limit is not None and limit <= 0:
@@ -2764,10 +2934,11 @@ def build_session_training_samples(
                 raise ValueError("completed transition result would leak a future picture")
             history = append_history_context_state(
                 history, history_entry_from_completed_turn(
-                    tokenizer, previous, include_visual_memory=True,action_representation=config.action_representation))
+                    tokenizer, previous, include_visual_memory=True, action_representation=config.action_representation,
+                    legacy_gui_wrappers=legacy_gui_wrappers))
         if active_task != (turn.task_id, turn.task_text):
             history = append_history_context_state(history, task_history_entry(tokenizer, turn.task_text,
-                action_representation=config.action_representation))
+                action_representation=config.action_representation, legacy_gui_wrappers=legacy_gui_wrappers))
             active_task = (turn.task_id, turn.task_text)
         if emits:
             observation = current_observation_content_ids(turn.current_image_token_count)
@@ -2798,7 +2969,9 @@ def build_session_training_samples(
         if all(turn.training_mode.source == "context_only" for turn in turns):
             raise ValueError("所有可用操作组都已静默，没有监督样本。请恢复部分操作组的监督，或接续录制正常操作。")
         raise ValueError("selected sessions contain no effective decision samples")
-    return LazySessionTrainingInputPlan(tuple(samples),config)
+    # Only explicit offline inspection of a saved v4 model uses the old cut.
+    return LazySessionTrainingInputPlan(tuple(samples), config,
+        tokenizer=None if saved_window_version == 4 else tokenizer, for_inference=for_inference)
 
 
 def build_session_training_batch(
@@ -2858,6 +3031,8 @@ def build_session_training_batch(
     # 逐样本打包 input_ids 和 labels。
     for sample in samples:
         # full_context_len 只通过组件长度求和，不展开完整 context_ids。
+        if sample.summary_reserve:
+            raise RuntimeError("历史意图摘要尚未生成，不能把规划占位长度送入模型")
         full_context_len = session_sample_context_token_count(sample)
 
         # 完整样本长度用于校验 max_context_tokens，即使当前实际只构造 delta/suffix。
@@ -3031,6 +3206,8 @@ def build_session_training_batch(
 
 
 def _session_history_prefix_ids(sample: SessionTrainingSample, start: int) -> tuple[int, ...]:
+    if sample.summary_reserve:
+        raise RuntimeError("历史意图摘要尚未生成，不能重放未完成的历史")
     end=int(sample.continuous_prefix_token_count)
     if not 0<=start<=end:
         raise ValueError("history replay offset exceeds the safe prefix")
@@ -3413,7 +3590,7 @@ def resolve_task_text(session: Mapping[str, Any], step_index: int) -> str:
 
     # 没有 task segment 时返回空任务文本。
     if segment is None:
-        # 空任务仍会被 GUI_TASK token 包裹，保持结构稳定。
+        # 原生格式只保留 user 消息边界，不补写任务内容。
         return ""
 
     # user_instruction 是当前模型需要执行的用户任务。
@@ -3652,6 +3829,7 @@ def load_window_turns(session_dirs: tuple[Path, ...], window_ms: int, *,
                 target_step=None, timestamp_ms=row.observation_us//1000,
                 sequence_position_ms=base_ms+(row.observation_us-origin)//1000, dt_ms=row.duration_ms,
                 task_text=row.task_text, task_id=row.parent_task_id or row.task_id,
+                subtask_id=row.task_id if row.parent_task_id is not None else None,
                 assistant_intent_text=row.subtask_intent,
                 current_input_state=row.initial_state, target_input_state=row.final_state,
                 action_space=row.action_space, action_token_ids=tuple(row.target_ids[:-1]),
@@ -3990,13 +4168,14 @@ def message_ids(tokenizer: PreTrainedTokenizerBase, role: str, content_ids: Sequ
 
 
 def task_history_entry(tokenizer: PreTrainedTokenizerBase, task_text: str, *,
-        action_representation: str = GUI_TOKENS_V1) -> HistoryContextEntry:
-    # user task 是关键历史边界，压缩前作为流式条目存在，压缩后可折叠进 system 摘要。
+        action_representation: str = GUI_TOKENS_V1, legacy_gui_wrappers: bool = False) -> HistoryContextEntry:
+    # 原生摘要模式也保留当前 user 指令原文。
     return HistoryContextEntry(
         ids=message_ids(
             tokenizer,
             "user",
-            task_content_ids(tokenizer, task_text,action_representation=action_representation),
+            task_content_ids(tokenizer, task_text, action_representation=action_representation,
+                             legacy_gui_wrappers=legacy_gui_wrappers),
         ),
         force_keep=True,
         entry_kind=HistoryContextEntryKind.TASK,
@@ -4011,11 +4190,10 @@ def tool_response_message_ids(tokenizer: PreTrainedTokenizerBase, content_ids: S
 
 
 def task_content_ids(tokenizer: PreTrainedTokenizerBase, task_text: str, *,
-        action_representation: str = GUI_TOKENS_V1) -> tuple[int, ...]:
-    # task 内容只用 GUI_TASK 包裹；Qwen message 本身已经提供外层上下文边界。
-    if normalize_action_representation(action_representation)==NATIVE_TEXT_V1:
-        return encode_raw_text(tokenizer,"<|gui_task_begin|>")+encode_text(tokenizer,task_text)+encode_raw_text(tokenizer,"<|gui_task_end|>")
-    return (GUI_TASK_BEGIN,) + encode_text(tokenizer, task_text) + (GUI_TASK_END,)
+        action_representation: str = GUI_TOKENS_V1, legacy_gui_wrappers: bool = False) -> tuple[int, ...]:
+    left, right = shared_conversation.task_delimiters(
+        tokenizer, action_representation=action_representation, legacy_gui_wrappers=legacy_gui_wrappers)
+    return left + encode_text(tokenizer, task_text) + right
 
 
 def current_observation_content_ids(image_token_count: int) -> tuple[int, ...]:

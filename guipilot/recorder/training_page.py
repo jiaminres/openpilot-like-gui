@@ -32,7 +32,10 @@ from .training_controls import (
     LOSS_RAW, TrainingSegments, draw_empty_loss, draw_loss_series, draw_resource_tiles, draw_training_progress,
     clear_loss_hover, refresh_loss_hover, show_loss_at_cursor, show_resource_reading, ui_px,
 )
-from .loss_chart import chart_loss_is_valid, effective_loss_rows
+from .loss_chart import (
+    RECENT_LOSS_LABEL, RECENT_LOSS_STEPS, LossChartView, LossInspection,
+    chart_loss_is_valid, effective_loss_rows,
+)
 from .training_table import EFFECTIVE, ALL, TABLE_SCOPE_LABELS, model_compute_kind, training_table_rows
 from .continue_training_ui import capture_training_form, restore_training_form
 from .processes import terminate_process_tree
@@ -56,7 +59,6 @@ from .training_ui import (
     LOSS_WEIGHTING_LABELS,
     training_loss_weighting_prefill,
     training_loss_weighting_label_for_value,
-    uses_top1_loss,
     compute_status,
     training_subprocess_log_path,
     inspect_session_training_sequence,
@@ -119,6 +121,41 @@ def _chart_samples(values: Sequence, limit: int, value, group=None) -> list:
                 indices.update((i-1, i))
             previous = current
     return [values[i] for i in sorted(indices)]
+
+
+def _chart_view(owner, raw_rows, reader, trend, full):
+    """Cache both ranges for the current append-only reader snapshot, independent of geometry."""
+    if reader is not None:
+        cache = getattr(owner, "_loss_views", None)
+        if cache is not None and cache[0] is raw_rows and cache[1] == len(raw_rows):
+            return cache[2][full]
+    entries = effective_loss_rows(raw_rows)
+    positions = getattr(reader, "history_point_positions", None)
+    green = []
+    if positions is not None and len(positions) == len(trend):
+        by_raw = {entry.raw_position: entry for entry in entries}
+        for raw_position, point in zip(positions, trend):
+            entry = by_raw.get(raw_position)
+            if entry is not None and math.isfinite(point[1]):
+                green.append((entry.position, point[1], point[2], entry.segment))
+    else:
+        # Legacy providers lack file positions. Match duplicate steps in run order.
+        queues = {}
+        for entry in entries:
+            queues.setdefault(entry.step, deque()).append(entry)
+        for point in trend:
+            queue = queues.get(point[0])
+            if queue:
+                entry = queue.popleft()
+                if math.isfinite(point[1]):
+                    green.append((entry.position, point[1], point[2], entry.segment))
+    green = tuple(green)
+    if reader is None:
+        owner._loss_views = None
+        return LossChartView.select(entries, green, full=full)
+    views = {mode: LossChartView.select(entries, green, full=mode) for mode in (True, False)}
+    owner._loss_views = (raw_rows, len(raw_rows), views)
+    return views[full]
 
 
 @dataclass(frozen=True, slots=True)
@@ -382,7 +419,6 @@ class TrainingPageMixin:
         self.training_timeline_canvas.pack(fill="both", expand=True)
         self.training_timeline_title = tk.Label(self.training_timeline_canvas, text="训练进度", fg=VIOLET_DEEP,
             bg=SURFACE, font=(FONT, -px(14), "bold"), bd=0, padx=0, pady=0, highlightthickness=0)
-        self.training_timeline_canvas.bind("<Configure>", self.render_training_timeline_canvas)
 
         loss_shell, loss_panel = self._rounded_container(center, fill=SURFACE, bg=CANVAS,
                                                          radius=14, border=BORDER, pad=8)
@@ -393,7 +429,7 @@ class TrainingPageMixin:
         set_panel_heading(loss_toolbar, "损失曲线", "chart", size=12).pack(side="left")
         self.training_loss_range = tk.StringVar(master=center, value="全部")
         self.training_chart_range_control = TrainingSegments(
-            loss_toolbar, self.training_loss_range, (("全部", "全部"), ("最近 160 个有效步", "近 160 步")),
+            loss_toolbar, self.training_loss_range, (("全部", "全部"), (RECENT_LOSS_LABEL, f"近 {RECENT_LOSS_STEPS} 步")),
             command=self.render_training_loss_canvas, width=px(170))
         self.training_loss_canvas = tk.Canvas(loss_panel, background=SURFACE, bd=0, highlightthickness=0,
                                              height=172)
@@ -546,8 +582,14 @@ class TrainingPageMixin:
         self._sync_training_center_geometry = sync_center_geometry
         self._show_training_table = show_table
         self.training_center_canvas.bind("<Configure>", sync_center_geometry)
-        self.training_loss_canvas.bind("<Configure>", self.render_training_loss_canvas)
-        self.training_memory_canvas.bind("<Configure>", self.render_training_memory_canvas)
+        # Resize storms must not enqueue one full paint per intermediate size.
+        # Keep layout immediate; flush the latest dimensions together when idle.
+        def schedule_resize(_event):
+            if not self._closing and self.training_page_render_after_id is None:
+                self.training_page_render_after_id = self.root.after_idle(self._render_training_page)
+
+        for canvas in (self.training_loss_canvas, self.training_timeline_canvas, self.training_memory_canvas):
+            canvas.bind("<Configure>", schedule_resize)
         self.training_memory_canvas.bind("<Motion>", show_resource_reading)
         self.training_memory_canvas.bind("<Leave>", lambda _e: self.training_memory_canvas.delete("hover"))
         self.training_loss_table.bind("<Configure>", lambda _event: self.root.after_idle(size_training_cards))
@@ -1146,7 +1188,8 @@ class TrainingPageMixin:
             return
         state = getattr(selected, "training_state", {})
         try:
-            validate_sample_contract(state.get("sample_contract"))
+            if validate_sample_contract(state.get("sample_contract")).get("version") == 4:
+                raise ValueError("旧窗口模型没有子任务摘要状态")
         except ValueError:
             self.training_status_text.set(
                 "旧采样协议不能直接继续；请用开始训练衔接新阶段，选择独立输出目录。模型和优化器可保留，样本从头开始。")
@@ -2285,12 +2328,14 @@ class TrainingPageMixin:
         if reader is not None and getattr(self, "_training_loss_drawn", None) == key:
             return
         self._training_loss_drawn = key if reader is not None else None
-        entries = effective_loss_rows(raw_rows)
-        selected = entries if full_view else entries[-160:]
+        chart = _chart_view(self, raw_rows, reader if retained else None, trend, full_view)
+        selected, green, ema = chart.rows, chart.trend, chart.ema
         canvas.delete("all")
         interactive = isinstance(canvas, tk.Canvas)
         if interactive:
             canvas._inspect_points = None
+            canvas._hover_items = None
+            canvas._hover_index = None
             canvas._loss_series = None
             canvas.configure(cursor="crosshair" if selected else "")
         if not selected:
@@ -2300,38 +2345,14 @@ class TrainingPageMixin:
         if interactive:
             top = min(ui_px(canvas, 44), height-55)
             left, right = ui_px(canvas, 50), width-13
-        for index in range(5):
-            y = top + index*(bottom-top)/4
-            canvas.create_line(left, y, right, y, fill=BORDER if index == 4 else "#EBEFF5")
+        else:
+            for index in range(5):
+                y = top + index*(bottom-top)/4
+                canvas.create_line(left, y, right, y, fill=BORDER if index == 4 else "#EBEFF5")
 
         first, last = selected[0].position, selected[-1].position
         def x_for(position):
             return left+(right-left)*(position-first)/max(1, last-first)
-        by_raw = {entry.raw_position: entry for entry in selected}
-        green = []
-        positions = getattr(reader, "history_point_positions", None) if retained else None
-        if positions is not None and len(positions) == len(trend):
-            for raw_position, point in zip(positions, trend):
-                entry = by_raw.get(raw_position)
-                if entry is not None and math.isfinite(point[1]):
-                    green.append((entry.position, point[1], point[2], entry.segment))
-        else:
-            # Custom/legacy providers have no file-row positions. Match points
-            # in record order, never using one global-step dictionary across runs.
-            queues = {}
-            for entry in entries:
-                queues.setdefault(entry.step, deque()).append(entry)
-            for point in trend:
-                queue = queues.get(point[0])
-                if queue:
-                    entry = queue.popleft()
-                    if first <= entry.position <= last and math.isfinite(point[1]):
-                        green.append((entry.position, point[1], point[2], entry.segment))
-
-        if interactive:
-            # Pointer inspection uses every effective step, even when thousands
-            # of values have to fit on just a few hundred display pixels.
-            ema = {point[0]: point[1] for point in green}
         limit = max(160, width)
         visible = _chart_samples(selected, limit, lambda entry: entry.loss, lambda entry: entry.segment)
         green = _chart_samples(green, limit, lambda point: point[1], lambda point: point[3])
@@ -2350,9 +2371,7 @@ class TrainingPageMixin:
             draw_loss_series(canvas, region,
                 [(x_for(row.position), y_for(row.loss), row.segment) for row in visible],
                 [(x_for(p[0]), y_for(p[1]), p[3]) for p in green])
-            canvas._inspect_points = (region, tuple((
-                x_for(row.position), y_for(row.loss), training_display_step(row.step, row.metrics),
-                row.loss, ema.get(row.position), row.metrics.get("step_seconds")) for row in selected))
+            canvas._inspect_points = (region, LossInspection(chart, region, minimum, maximum))
         else:
             # Lightweight non-image canvases use vector primitives instead.
             for a, b in zip(visible, visible[1:]):
@@ -2376,11 +2395,7 @@ class TrainingPageMixin:
                     x, y = x_for(point[0]), y_for(point[1])
                     canvas.create_oval(x-3, y-3, x+3, y+3, fill="#2F9461", outline="#2F9461")
 
-        modes = {entry.metrics.get("loss_weighting") for entry in selected}
-        loss_label = ("加权目标" if modes == {"inverse_frequency"} else "普通CE" if modes == {"uniform"}
-            else "损失" if modes == {None} else "训练损失（分段）")
-        if any(uses_top1_loss(entry.metrics) for entry in selected):
-            loss_label = "CE+惩罚" if all(uses_top1_loss(entry.metrics) for entry in selected) else "训练损失（分段）"
+        loss_label = chart.label
         # Leave room for the longest legend caption at the current Windows font size.
         if interactive:
             loss_label = f"{loss_label}   {selected[-1].loss:.4f}"
@@ -2399,14 +2414,9 @@ class TrainingPageMixin:
             if interactive and canvas.bbox(legend)[2] + ui_px(canvas, 200) < right:
                 canvas.create_text(right, 16, text=f"半衰期 {LOSS_TREND_HALF_LIFE_TOKENS:,} 词元", anchor="e",
                                    fill=MUTED, font=(FONT, -ui_px(canvas, 12)))
-        previous_marker = None
         marker_index = 0
         marker_right = 0
-        for entry in selected:
-            signature = (entry.metrics.get("configured_micro_batch_size"), entry.metrics.get("gradient_accumulation_steps"), entry.segment)
-            if signature == previous_marker:
-                continue
-            previous_marker = signature
+        for entry in chart.markers:
             labels = training_phase_markers(((entry.step, entry.loss, entry.metrics),))
             if not labels or (interactive and entry.position == first):
                 continue

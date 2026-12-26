@@ -146,6 +146,29 @@ def test_quantization_preserves_order_and_half_open_boundary():
             encode_window_actions(invalid, window_ms=500)
 
 
+@pytest.mark.parametrize("tick,expected", [(0, [0, 1]), (85, [85, 86]), (319, [318, 319])])
+@pytest.mark.parametrize("args", [dict(exact_offsets=True), dict(exact_end=True), {}])
+def test_coincident_mouse_tap_keeps_both_edges_inside_its_own_interval(tick, expected, args):
+    raw = [WindowEvent(tick, kind, "right") for kind in ("button_down", "button_up")]
+    encoded = encode_window_actions(raw, window_ms=320, **args)
+    edges = [e for group in encoded.groups for e in group.events]
+    assert [e.offset_ms for e in raw] == [tick, tick]
+    assert [e.offset_ms for e in edges] == expected
+    assert [e.kind for e in edges] == ["button_down", "button_up"]
+    assert encoded.duration_ms == 320 and encoded.groups[-1].state == WindowState()
+
+
+def test_mouse_tap_respects_keys_and_fails_if_there_is_no_free_tick():
+    keys = [WindowEvent(81, "key_down", "A"), WindowEvent(86, "key_up", "A")]
+    tap = [WindowEvent(85, "button_down", "left"), WindowEvent(85, "button_up", "left")]
+    target = encode_window_actions([keys[0], *tap, keys[1]], window_ms=320, exact_offsets=True)
+    assert [e.offset_ms for g in target.groups for e in g.events] == [81, 84, 85, 86]
+    with pytest.raises(ValueError, match="too many"):
+        encode_window_actions([WindowEvent(0, e.kind, e.value) for e in tap], window_ms=1, exact_offsets=True)
+    with pytest.raises(ValueError, match="毫秒"):
+        encode_window_actions([WindowEvent(1, e.kind, e.value) for e in keys], window_ms=320, exact_offsets=True)
+
+
 @pytest.mark.parametrize("ms", [*range(1, 8), *range(1000, 10001, 1000)])
 def test_short_and_long_durations_fit_one_pair_without_future_target(ms):
     target = encode_window_actions([WindowEvent(0, "key_down", "A")], window_ms=ms)

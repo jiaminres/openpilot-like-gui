@@ -1,4 +1,4 @@
-"""Shared inference-only FP8 MMA kernels, signed INT4 K-packed groups of 128."""
+"""Shared inference-only FP8 / unit-scale MXFP8 MMA, INT4 K-packed groups of 128."""
 from __future__ import annotations
 
 import torch
@@ -90,7 +90,7 @@ def _test_prmt_kernel(X, Y):
 @triton.jit
 def _w4a8(Q, PACKED_BYTES, XS, WS, OUT, M, N: tl.constexpr, K: tl.constexpr,
           BM: tl.constexpr, BN: tl.constexpr, SPLIT: tl.constexpr, SINGLE: tl.constexpr,
-          FAST_UNPACK: tl.constexpr = False):
+          FAST_UNPACK: tl.constexpr = False, UNIT_MX: tl.constexpr = False):
     pid, split = tl.program_id(0), tl.program_id(1)
     if SINGLE:
         mb, nb = 0, pid
@@ -105,6 +105,11 @@ def _w4a8(Q, PACKED_BYTES, XS, WS, OUT, M, N: tl.constexpr, K: tl.constexpr,
     offs_k = tl.arange(0, 128)
     offs_b = tl.arange(0, 64)
     acc = tl.full((BM, BN), 0., tl.float32)
+    if UNIT_MX:
+        # Four K=32 MMA groups per W4 group. UE8M0 127 means 1, not
+        # another approximation of the original BF16 group scale.
+        sa = tl.full((BM, 4), 127, tl.uint8)
+        sb = tl.full((BN, 4), 127, tl.uint8)
     for g in range(split, K // 128, SPLIT):
         if SINGLE:
             q = tl.load(Q + g * 128 + offs_k)
@@ -122,7 +127,10 @@ def _w4a8(Q, PACKED_BYTES, XS, WS, OUT, M, N: tl.constexpr, K: tl.constexpr,
             codes = tl.interleave(data & 15, data >> 4)
             b = (codes.to(tl.float16) - 8.).to(tl.float8e4nv)
         ws = tl.load(WS + col * (K // 128) + g, mask=col < N, other=0.).to(tl.float32)
-        block = tl.dot(a, tl.trans(b), out_dtype=tl.float32)
+        if UNIT_MX:
+            block = tl.dot_scaled(a, sa, "e4m3", tl.trans(b), sb, "e4m3", out_dtype=tl.float32)
+        else:
+            block = tl.dot(a, tl.trans(b), out_dtype=tl.float32)
         acc += block * ws[None, :]
     if SINGLE:
         acc *= tl.load(XS)
@@ -132,7 +140,7 @@ def _w4a8(Q, PACKED_BYTES, XS, WS, OUT, M, N: tl.constexpr, K: tl.constexpr,
              mask=(row[:, None] < M) & (col[None, :] < N))
 
 
-def _launch(x, packed, scales, *, fast_unpack=False, debug=None, projection_widths=()):
+def _launch(x, packed, scales, *, fast_unpack=False, unit_mx=False, debug=None, projection_widths=()):
     n = packed.shape[0]
     k = x.shape[-1]
     x = x.contiguous()
@@ -153,19 +161,19 @@ def _launch(x, packed, scales, *, fast_unpack=False, debug=None, projection_widt
     ):
         for p, s, y in zip(packed.split(projection_widths), scales.split(projection_widths),
                            out.split(projection_widths, dim=-1), strict=True):
-            _project(qx, xs, p, s, y, m, k, fast_unpack, debug)
+            _project(qx, xs, p, s, y, m, k, fast_unpack, unit_mx, debug)
     else:
-        _project(qx, xs, packed, scales, out, m, k, fast_unpack, debug)
+        _project(qx, xs, packed, scales, out, m, k, fast_unpack, unit_mx, debug)
     return out
 
 
-def _project(qx, xs, packed, scales, out, m, k, fast_unpack, debug):
+def _project(qx, xs, packed, scales, out, m, k, fast_unpack, unit_mx, debug):
     n = packed.shape[0]
     bm, bn, split, warps, stages = _plan(m, n, k)
     # Even 48-output linear-attention projections are supported.
     partial = out if split == 1 else out.new_empty((split, n), dtype=torch.float32)
     kernel = _w4a8[(triton.cdiv(m, bm)*triton.cdiv(n, bn), split)](
-        qx, packed.view(torch.uint8), xs, scales, partial, m, n, k, bm, bn, split, m == 1, fast_unpack,
+        qx, packed.view(torch.uint8), xs, scales, partial, m, n, k, bm, bn, split, m == 1, fast_unpack, unit_mx,
         num_warps=warps, num_stages=stages)
     if split > 1:
         block = min(128, n & -n)
@@ -175,7 +183,7 @@ def _project(qx, xs, packed, scales, out, m, k, fast_unpack, debug):
 
 
 def w4a8_linear(x: torch.Tensor, packed: torch.Tensor, scales: torch.Tensor,
-               *, fast_unpack: bool = False, projection_widths: tuple[int,...] = (),
+               *, fast_unpack: bool = False, unit_mx: bool = False, projection_widths: tuple[int,...] = (),
                _debug: dict | None = None) -> torch.Tensor:
     """x[...,K] BF16, packed[N,K/8] INT32, scales[N,K/128] -> [...,N] BF16."""
     if not x.is_cuda or packed.device != x.device or scales.device != x.device:
@@ -195,5 +203,5 @@ def w4a8_linear(x: torch.Tensor, packed: torch.Tensor, scales: torch.Tensor,
         raise ValueError("Make packed weights/scales contiguous once at model initialization")
     if max(x.numel(), (x.numel() // k)*n, n*(k//2)) >= 2**31:
         raise ValueError("Chunk prefill for 32-bit indexing")
-    return _launch(x, packed, scales, fast_unpack=fast_unpack,
+    return _launch(x, packed, scales, fast_unpack=fast_unpack, unit_mx=unit_mx,
                    projection_widths=projection_widths, debug=_debug)

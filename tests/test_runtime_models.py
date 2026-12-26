@@ -24,6 +24,14 @@ def test_build_runtime_model_rejects_checkpoint_for_scripted(tmp_path):
     build_runtime_model("scripted", steps=1, checkpoint_path=tmp_path / "checkpoint.pt")
 
 
+def test_raw_inference_does_not_expand_adapters_with_new_training_defaults(monkeypatch, tmp_path):
+  def check_recipe(model, *, recipe, **kwargs):
+    assert recipe.attention_rank == recipe.dense_mlp_rank == 32
+
+  monkeypatch.setattr("guipilot.models.qwen_lora.configure_gui_training_modules", check_recipe)
+  runtime_models._configure_runtime_training_modules(object(), tmp_path)
+
+
 def test_runtime_restores_saved_lora_recipe_before_loading_weights(monkeypatch, tmp_path):
   (tmp_path / "guipilot_production_manifest.json").write_text(
     json.dumps(

@@ -330,6 +330,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # training-output-dir 是指标和检查点输出目录。
     parser.add_argument("--training-output-dir", type=Path, default=None)
     parser.add_argument("--training-model-path", type=Path, default=None)
+    parser.add_argument("--training-frozen-compute", choices=("bf16", "mxfp8"), default="bf16",
+                        help="Prefill frozen projection precision without starting training")
     parser.add_argument("--training-training-mode", choices=("action_only", "history_only", "joint"), default=None,
                         help="Prefill training stage; omitted inherits a checkpoint, otherwise action-only")
     parser.add_argument("--training-inherit-optimizer", action=argparse.BooleanOptionalAction, default=None,

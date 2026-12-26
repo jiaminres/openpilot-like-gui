@@ -180,10 +180,11 @@ def test_partial_new_budget_cannot_be_silently_decoded_as_old_total(tmp_path, mo
             tokenizer=env.tokenizer, build_config=env.build)
 
 
-def test_cli_alias_is_only_new_command_history_budget_and_rejects_conflicts(monkeypatch):
+def test_cli_alias_is_only_new_command_history_budget_and_rejects_conflicts(monkeypatch, tmp_path):
     warnings = []
     monkeypatch.setattr(cli.LOG, "warning", lambda *args: warnings.append(args))
     parser = cli.build_arg_parser()
+    parser.set_defaults(output_dir=tmp_path / "out")
     cfg = cli.config_from_args(parser.parse_args(["--dry-run", "--max-context-tokens", "8192"]))
     assert cfg.context_budget_kind == HISTORY_PREFIX and cfg.max_history_prefix_tokens == 8192 and warnings
     assert cli.config_from_args(parser.parse_args(["--dry-run"])).max_history_prefix_tokens == 32768

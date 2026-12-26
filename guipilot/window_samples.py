@@ -331,7 +331,9 @@ def _edge_rows(steps, events, event_times, policies, times, stop, width, lead):
         previous = state
     cuts = sorted(cut for cut in cuts if cut <= stop)
     anchor = None
-    first = True
+    # The same flag controls both the merge horizon and the observation.
+    # Use the physical task ID, before child tasks are mapped to their parent.
+    task_first = True
     for s, event_index, group in candidates:
         cut_index = bisect_right(cuts, s)
         left = cuts[cut_index - 1] if cut_index else None
@@ -341,22 +343,20 @@ def _edge_rows(steps, events, event_times, policies, times, stop, width, lead):
         eligible = s > times[0] and (left is None or s - lead >= left)
         if anchor is not None:
             old_start, old_index, old_left, old_right, old_eligible, old_group = anchor
-            # This is a soft split, not a cut: the following observation
-            # can see both the old history and its still-queued 320 ms.
+            # A supervision change splits targets but does not start a task.
             if s == old_start:
                 if group[-1] and not old_group[-1]:
                     anchor = (*anchor[:-1], group)
                 continue
-            horizon = width + lead if first else width
+            horizon = width + lead if task_first else width
             if group == old_group and s < old_right and s < old_start + horizon and (old_eligible or not eligible):
                 continue
-            yield old_start, min(s, old_right), old_index, old_left, old_group[-1]
-            if old_eligible:
-                first = False
+            yield old_start, min(s, old_right), old_index, old_left, old_group[-1], task_first
+            task_first = group[0] != old_group[0] or (task_first and not old_eligible)
         anchor = s, event_index, left, right, eligible, group
     if anchor is not None:
         s, event_index, left, right, _, group = anchor
-        yield s, right, event_index, left, group[-1]
+        yield s, right, event_index, left, group[-1], task_first
 
 
 def _windows(session, steps, events, segment_index, stop_us, window_ms, lead_ms):
@@ -382,19 +382,18 @@ def _windows(session, steps, events, segment_index, stop_us, window_ms, lead_ms)
     if any(a > b for a, b in zip(sample_times, sample_times[1:])):
         raise ValueError("预测截图时间倒序")
     previous = None
-    first = True
-    for start, end, index, cut, silent in _edge_rows(steps, events, event_times, policies, times, stop_us, width, lead):
+    groups = _edge_rows(steps, events, event_times, policies, times, stop_us, width, lead)
+    for start, end, index, cut, silent, task_first in groups:
         event_id = events[index]["event_index"]
         key = f"edge-w{window_ms}-l{lead_ms}-s{segment_index}-e{event_id}-t{start}"
-        # The first edge in each recording span has no old action queue.
-        # Its only valid observation is a real picture strictly before it.
+        # A task starts with an empty queue, not an empty history. Archive
+        # the previous task through this edge; only the new task owns it.
         pre_edge = bisect_left(times, start) - 1
         annotator = max(0, pre_edge)
         policy = policies[annotator]
-        cold = first and pre_edge >= 0
-        t = start if cold else max(start - lead, min(start, task_start[policy.task_id]))
+        t = start if task_first else max(start - lead, task_start[policy.task_id])
         if previous is not None and previous.keep_in_context:
-            # A mode or task transition can split a cold start before its
+            # A supervision change can split a first group before its
             # queue fills. Never rewind into the preceding observation.
             t = max(t, previous.observation_us)
         i = bisect_right(times, min(start - 1, t)) - 1
@@ -403,7 +402,7 @@ def _windows(session, steps, events, segment_index, stop_us, window_ms, lead_ms)
             picture = steps[i]["frame"]
             captured = recording_observation_timestamp_us(steps[i])
             j = bisect_right(sample_times, t) - 1
-            if not cold and j >= 0:
+            if not task_first and j >= 0:
                 prediction = predictions[j]
                 if prediction["capture_ended_us"] > prediction["sample_us"]:
                     raise ValueError(f"{key} 预测截图来自未来")
@@ -471,8 +470,6 @@ def _windows(session, steps, events, segment_index, stop_us, window_ms, lead_ms)
             history_break=boundary, loss_enabled=not reason and not context_only,
             context_only=context_only, skip_reason=reason, history_reason=history_reason,
             merged_pointer_points=merged_known + merged_new)
-        if cold:
-            first = False
         previous = row
         yield row
 
@@ -483,9 +480,9 @@ def build_window_samples(session: Row, root: str | Path, *, window_ms: int = DEF
                          apply_annotations: bool = True, progress=None) -> tuple[WindowSample, ...]:
     """Project edge-driven groups, including explicitly disabled review rows.
 
-    A real input edge at s starts a group. The queued strip is [t,s).
-    Keep every change from s until the first eligible edge at or beyond
-    s+W (or a hard boundary), with no fabricated observation or padded tail.
+    Span and task starts have an empty queue and merge W+lead of new
+    actions from the first edge. Later groups prefill [t,s) and merge W.
+    Never fabricate observations or pad the final hold.
     """
     validate_prediction_window(window_ms)
     if type(lead_ms) is not int or lead_ms < 0:

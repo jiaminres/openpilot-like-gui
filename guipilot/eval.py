@@ -148,9 +148,12 @@ def evaluate_gui_session_samples(
 
   controller = None
   results = []
-  for sample in samples:
+  for index, sample in enumerate(samples):
     if not sample.turn.loss_enabled:
       continue
+    if getattr(sample, "summary_reserve", 0):
+      from guipilot.training.intent_summary import resolve_evaluation_sample
+      sample = resolve_evaluation_sample(samples, index, model, device)
     batch = build_session_training_batch(
       (sample,), max_context_tokens=max_context_tokens, context_budget_kind="history_prefix",
       shared_prefix_token_count=0, shared_prefix_history_count=0,

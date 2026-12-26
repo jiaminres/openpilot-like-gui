@@ -1,4 +1,4 @@
-"""A scope-dependent prompt may change only after proving the exact old input plan."""
+"""Resume revalidates the old plan; the recorded system message does not depend on loss scope."""
 from dataclasses import replace
 import hashlib
 import json
@@ -117,7 +117,7 @@ def advanced(env, prepared, *, step=10):
     return save(env.config.output_dir,step,state,completed=1)
 
 
-def test_scope_prompt_change_preserves_cursor_global_adam_and_real_distinct_fingerprints(tmp_path):
+def test_scope_change_preserves_cursor_adam_and_recorded_prompt_but_replans_inputs(tmp_path):
     env = setup(tmp_path)
     before = env.source.manifest_path.read_bytes()
     result = prepare(env)
@@ -128,7 +128,13 @@ def test_scope_prompt_change_preserves_cursor_global_adam_and_real_distinct_fing
     assert env.source.training_state['optimizer_step']==3
     assert env.config.inherit_optimizer is True and env.config.target_epochs==2
     assert env.old.sample_fingerprint==env.new.sample_fingerprint
-    assert env.old.ordered_data_fingerprint!=env.new.ordered_data_fingerprint
+    # The saved codec changes, not the recording's system message or ordered decision stream.
+    from guipilot.inference.conversation import system_message_ids
+    assert env.old.action_protocol != env.new.action_protocol
+    assert env.old.ordered_data_fingerprint == env.new.ordered_data_fingerprint
+    for old, new in zip(env.old.samples, env.new.samples, strict=True):
+        assert old.turn.system_prompt == new.turn.system_prompt
+        assert old.base_context_ids == new.base_context_ids == system_message_ids(env.tokenizer, old.turn.system_prompt)
     assert env.old.input_plan_fingerprint!=env.new.input_plan_fingerprint
     assert env.old.token_loss_policy.checksum!=env.new.token_loss_policy.checksum
     receipt, = result.plan_receipts
@@ -223,7 +229,7 @@ def test_old_sibling_and_later_batch_replan_follow_exact_receipt_chain(tmp_path)
     validate_training_output_run(env.config.output_dir,resume=newest)
 
 
-def test_real_checkpoint_writer_saves_and_restores_a_prompt_switch_inside_an_existing_data_phase(tmp_path, monkeypatch):
+def test_real_checkpoint_writer_saves_and_restores_a_scope_switch_inside_an_existing_data_phase(tmp_path, monkeypatch):
     env = setup(tmp_path, staged=True)
     prepared = prepare(env)
     phase_id = env.source.training_state['data_phase_id']
@@ -253,7 +259,9 @@ def test_real_checkpoint_writer_saves_and_restores_a_prompt_switch_inside_an_exi
     assert latest.verified and env.source.manifest_path.read_bytes() == original_bytes
     state = latest.training_state
     assert state['data_phase_receipts'] == list(phase_receipts)
-    assert state['ordered_data_fingerprint'] != phase_receipts[0]['target']['ordered_data_fingerprint']
+    assert state['ordered_data_fingerprint'] == phase_receipts[0]['target']['ordered_data_fingerprint']
+    assert state['input_plan_fingerprint'] != phase_receipts[0]['target']['input_plan_fingerprint']
+    assert state['supervision_scope'] == MOUSE_COORDINATES_ONLY
     assert state['optimizer_step'] == 4 and state['sample_cursor'] == progress.sample_cursor
     assert same_checkpoint_trajectory(latest, env.source)
     validate_training_output_run(env.config.output_dir, resume=latest)

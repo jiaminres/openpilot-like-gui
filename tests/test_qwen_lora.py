@@ -13,6 +13,25 @@ from guipilot.models.qwen_lora import (
 from guipilot.training.layers import set_trainability_for_lora_resident_training
 
 
+def test_unit_scale_training_merge_keeps_base_and_all_gradients_exact():
+  torch.manual_seed(41)
+  layer = LoRALinear(nn.Linear(8, 16, dtype=torch.bfloat16), rank=4)
+  nn.init.normal_(layer.lora_b)
+  x = torch.randn(2, 5, 8, dtype=torch.bfloat16).transpose(0, 1).requires_grad_()
+  inputs = (x, layer.lora_a, layer.lora_b)
+  reference = layer(x)
+  dy = torch.randn_like(reference)
+  expected = torch.autograd.grad(reference, inputs, dy)
+  base = nn.functional.linear(x, layer.weight, layer.bias)
+  snapshot = base.detach().clone()
+  layer.frozen_compute = SimpleNamespace(project=lambda module, value: base)
+  actual = layer(x)
+  assert torch.equal(actual, reference)
+  assert torch.equal(base, snapshot)
+  for grad, want in zip(torch.autograd.grad(actual, inputs, dy), expected, strict=True):
+    assert torch.equal(grad, want)
+
+
 class _FakeFullAttention(nn.Module):
   def __init__(self) -> None:
     super().__init__()

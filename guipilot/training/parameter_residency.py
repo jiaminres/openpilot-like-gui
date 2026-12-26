@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
+from contextlib import contextmanager
 import logging
 import os
 
@@ -197,6 +198,7 @@ class ParameterBucketResidentManager:
 
         # _post_materialized_buckets 防止同一次驻留期间重复执行参数后处理。
         self._post_materialized_buckets: set[int] = set()
+        self._temporary_full_residency = False
 
         # _closed 保证 Manager close 幂等，并阻止关闭后创建新执行域。
         self._closed = False
@@ -222,6 +224,29 @@ class ParameterBucketResidentManager:
     def has_submitted_bucket_transfer(self, bucket_index: int) -> bool:
         # Pending 和 Ready 传输都已经占用固定 Slot，不能再次提交同一 Bucket。
         return int(bucket_index) in self._submitted_transfers_by_bucket
+
+    @contextmanager
+    def temporary_full_backbone(self):
+        """Between windows only: materialize frozen decoder weights once, outside the R slots."""
+        if (torch.is_grad_enabled() or self._closed or self._temporary_full_residency
+                or self._active_forward_execution is not None or self._executions
+                or self._submitted_transfers_by_bucket or self._backward_uses_by_module_id
+                or self.post_materialize is not None):
+            raise RuntimeError("full decoder residency requires an idle no-grad manager without QAT")
+        store = self.backbone_store
+        names = store.names
+        if not all(self.model.get_parameter(name).is_meta for name in names):
+            raise RuntimeError("temporary decoder loading would replace an existing device parameter")
+        try:
+            # No dtype override: packed INT32 words, INT64 geometry and BF16
+            # scales must stay bit-identical to the rolling training path.
+            store.load_to_model(self.model, names, device=self.device, non_blocking=False)
+            self._temporary_full_residency = True
+            yield
+        finally:
+            self._temporary_full_residency = False
+            # Also release partially installed buckets on allocation failure.
+            store.evict_from_model(self.model, names)
 
     def parameter_execution(
             self,
@@ -427,6 +452,10 @@ class ParameterBucketResidentManager:
 
             # 回调只依赖闭包中的 Module ID/Bucket，不需要实际输入对象。
             del module, inputs
+            if self._temporary_full_residency:
+                if torch.is_grad_enabled():
+                    raise RuntimeError("temporary full decoder is inference-only")
+                return
 
             # execution 是当前唯一处于 Forward 阶段的参数执行域。
             execution = self.current_execution()
@@ -502,7 +531,7 @@ class ParameterBucketResidentManager:
             raise RuntimeError("resident parameter manager is closed")
 
         # 同一个模型同一时刻只能有一个 Forward 参数执行域。
-        if self._active_forward_execution is not None:
+        if self._temporary_full_residency or self._active_forward_execution is not None:
             # 重叠执行会让永久 Hook 无法判断应登记到哪个计算图。
             raise RuntimeError("resident parameter executions cannot overlap on the same model")
 

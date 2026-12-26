@@ -24,6 +24,7 @@ from guipilot.training.gradient_probes import cuda_device_allocator_stats
 from guipilot.training.gradient_memory import cuda_gradient_memory_summary
 from guipilot.training.qwen_streaming_cache import StreamingStepContext
 from guipilot.training.sample_progress import SampleProgress
+from guipilot.training.intent_summary import prepare_intent_memory
 from guipilot.training.token_loss_policy import NATIVE_LOSS_FORMULA
 
 
@@ -388,6 +389,7 @@ def run_qwen_streaming_training_loop(
             prefix = train_batch = prepared_delta = delta = prepared_prefix = None
             try:
                 first = index == window_end
+                memory_metrics = {}
                 if first:
                     if getattr(runtime, "resident_gradient_arena", None) is not None:
                         with profiler.stage("resident_parameter_grad_arena.wait_for_window"):
@@ -416,6 +418,8 @@ def run_qwen_streaming_training_loop(
                         raise RuntimeError("accumulation weight mass must be finite and nonnegative")
                     if window_size <= 0:
                         raise RuntimeError("streaming planner returned an empty active window")
+                    if window_tokens:
+                        memory_metrics = prepare_intent_memory(runtime, text_pair_cycler)
                     window_start, window_end = index, index+window_size
                     consumed_tokens = 0
                     window_loss_sum = 0.0
@@ -662,6 +666,7 @@ def run_qwen_streaming_training_loop(
                     effective_loss_windows_completed += 1
                 payload = {
                     "batch_source": "training_cycler",
+                    **memory_metrics,
                     "train_start_tokens": bool(text_pair_cycler.train_start_tokens),
                     "supervision_scope": getattr(text_pair_cycler, "supervision_scope", None),
                     "loss_weighting": loss_weighting,
@@ -729,9 +734,7 @@ def run_qwen_streaming_training_loop(
                     **batch_metrics, **cache_metrics,
                 }
                 if payload["output_head_kind"] == "native_frozen":
-                    # loss_token_sum remains plain CE for the display-only EMA.
                     payload["loss_formula"] = NATIVE_LOSS_FORMULA
-                    payload["wrong_top1_penalty"] = float(step.loss) - float(raw_loss)
                 optimizer_step = getattr(runtime.resident_optimizer, "checkpoint_step", None)
                 if optimizer_step is not None:
                     payload["optimizer_step"] = int(optimizer_step)

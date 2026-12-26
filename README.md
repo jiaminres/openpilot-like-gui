@@ -2,9 +2,9 @@
 
 [简体中文](#简体中文) · [English](#english) · [安装与预演 / Quick start](#quick-start) · [文档 / Guides](#guides)
 
-**用自己的桌面操作训练 Windows 智能体，单卡完成录制、标注、训练和推理预演。**
+**用自己的桌面操作训练 Windows 智能体。单卡即可录制、标注、训练和预演；另计划在官方安装包中提供 PRL 协同推理。**
 
-**Train a Windows desktop agent from your own demonstrations, from recording and annotation to single-GPU training and inference previews.**
+**Record demonstrations, annotate them and train a Windows desktop agent on one GPU. Optional PRL mining during inference is planned for the official installer.**
 
 ## 简体中文
 
@@ -15,13 +15,25 @@
 - **推理**：下方离线测速使用 QDA-Qwen3.8-27B-W4A8，文本权重以 4 位存放，采用 MXFP8 注意力和 FP8 KV 缓存。工作台的[本地预演](docs/execution-missions.md#本地推理与-w4a8-预演)与离线测速的配置不完全相同。
 - **训练**：面向 RTX 5090 等 SM120 显卡和支持的稠密基座，固定使用 MXFP8 加速冻结投影与文本全注意力，历史 K/V 用 FP8 加 FP32 行系数保存。视觉注意力核心与 LoRA 保持 BF16。
 
+### Pearl（PRL）协同推理与 2% 开发者费率
+
+**当前开源版不包含 PRL 协同推理的实现或专用算子。** 从本仓库构建的程序不会挖矿，也不收取这项费用。我们计划仅通过官方 Windows 安装包提供可选的 PRL 模块，由用户主动开启。
+
+协同推理的目标是让同一次 GPU 计算既用于预测桌面动作，也参与 Pearl V4 工作量证明。处理新截图时，原型复用视觉塔和文本主干中符合条件的 FP8 矩阵乘法，不另开独立矿工。训练和逐词解码不参与挖矿。
+
+**开发者费率计划为实际协同挖矿时间的 2%。** 每累计挖矿 100 分钟，其中 98 分钟为用户指定的钱包挖矿，2 分钟为开发者钱包挖矿。不会从钱包余额或已获得的奖励中扣款。未开启该功能时不收费。
+
 ### 5090 能多快看图、出动作？
 
 **按离线实测速度估算，RTX 5090 每秒能处理约 2 帧画面，并生成约 4 次完整按键所需的短码。** 一次按键包括按下和松开。下表从处理内存中的截图开始计时，列出各词元到达时间的中位数。
 
 | 推理路径 | 首词元 | 第 2 个词元 | 第 9 个词元 |
 |---|---:|---:|---:|
-| MXFP8 推理 | 220.75 ms | 242.04 ms | 385.91 ms |
+| MXFP8 基线（不挖矿） | 220.75 ms | 242.04 ms | 385.91 ms |
+| PRL 原型：仅文本主干 | 271.65 ms | 292.95 ms | 436.92 ms |
+| PRL 原型：视觉塔和文本主干 | 274.23 ms | 295.47 ms | 440.39 ms |
+
+PRL 两组使用本地合成任务，未连接矿池或提交证明。数据只反映推理耗时，不代表主网收益或安装包的正式性能。
 
 例如，半秒内按下 A、松开 A、按下 B、松开 B，每次变化后保持 125 ms：
 
@@ -36,9 +48,10 @@
 <details>
 <summary>测试条件与限制</summary>
 
-- 单张 RTX 5090，功耗上限 600 W。复用同一张截图和 32,759 个历史词元，新增 734 个位置，其中 720 个是视觉词元。表格为 20 次基线测量的中位数。
-- 计时涵盖图像预处理、上传、视觉编码、文本推理和词元回读，不含模型加载、首次编译、历史构建、实时抓屏、游戏渲染竞争和输入调度。9 个词元是定长测速，不是自由生成长度。
-- 按中位数计算，第 2 个词元在 320 ms 提前量内到达，第 9 个词元晚于这一时刻。两轮计算能在一秒内完成不等于动作无缝衔接。参见[独立推理对照工具](tools/diagnostics/qwen38_mx_ab.py)。
+- 单张 RTX 5090，功耗上限 600 W，独立矿工关闭。复用同一张截图和 32,759 个历史词元，新增 734 个位置，其中 720 个是视觉词元。三组交替各测 20 次，表中列出中位数。
+- 计时涵盖图像预处理、上传、视觉编码、文本推理和词元回读，不含模型加载、首次编译、历史构建、实时抓屏、游戏渲染竞争、输入调度和证明提交。9 个词元是定长测速，不是自由生成长度。
+- 视觉和文本联合组的首词元延迟比基线增加 24.2%。20 次均在 320 ms 内得到第 2 个词元，但没有一次在此时间内得到第 9 个。另做 20 轮连续回放，每轮生成 9 个词元，实测 **2.26 轮/秒**。每秒能完成两轮计算不等于动作能无缝衔接。
+- 仓库中的[独立推理对照工具](tools/diagnostics/qwen38_mx_ab.py)仅用于普通推理，不包含 PRL 测试路径。
 
 </details>
 
@@ -89,13 +102,25 @@ I develop and train this project on **one RTX 5090 with 32 GB of VRAM and 160 GB
 - **Inference:** The offline benchmark uses QDA-Qwen3.8-27B-W4A8 with 4-bit text weights, MXFP8 attention and an FP8 KV cache. The desktop preview uses a different runtime configuration.
 - **Training:** Supported dense models on SM120 GPUs such as the RTX 5090 use MXFP8 for frozen projections and text full attention. History K/V uses FP8 with FP32 row factors. Vision attention and LoRA stay in BF16.
 
+### Pearl (PRL) mining during inference and the 2% developer fee
+
+**The current open-source version does not include the PRL integration or its specialized kernels.** Builds from this repository do not mine or charge this fee. We plan to offer the optional PRL module exclusively through the official Windows installer. Users will need to opt in.
+
+The goal is to use the same GPU work to predict desktop actions and contribute to Pearl V4 proof of work. When processing a new screenshot, the prototype reuses eligible FP8 matrix multiplications in the vision encoder and language backbone. It does not run a separate miner. Training and token-by-token decoding do not mine.
+
+**The planned developer fee is 2% of active PRL mining time.** For example, out of 100 minutes of mining, 98 minutes would mine for the user's chosen wallet and 2 minutes for the developer's wallet. No funds are deducted from a wallet balance or previously earned rewards. There is no fee when the feature is off.
+
 ### RTX 5090 latency and action budget
 
 **On an RTX 5090, our offline measurements leave enough time to process about two screenshots and generate the codes for four complete keystrokes per second.** Each keystroke is a press and a release. Times below are cumulative medians from an in-memory screenshot to the indicated output token.
 
 | Inference path | First token | Token 2 | Token 9 |
 |---|---:|---:|---:|
-| MXFP8 baseline | 220.75 ms | 242.04 ms | 385.91 ms |
+| MXFP8 baseline (no mining) | 220.75 ms | 242.04 ms | 385.91 ms |
+| PRL prototype: language only | 271.65 ms | 292.95 ms | 436.92 ms |
+| PRL prototype: vision and language | 274.23 ms | 295.47 ms | 440.39 ms |
+
+Both PRL configurations used synthetic local jobs without connecting to a pool or submitting proofs. These results measure inference latency, not mainnet earnings or the performance of a released build.
 
 For example, press A, release A, press B, then release B. Each change advances the clock by 125 ms:
 
@@ -110,9 +135,10 @@ This measures generation capacity, not successful live gameplay. The executor st
 <details>
 <summary>Benchmark conditions and limitations</summary>
 
-- One RTX 5090, 600 W power limit. We reused the same image and 32,759 cached history tokens, adding 734 positions including 720 visual tokens. The table reports medians over 20 baseline trials.
-- Timing includes preprocessing, upload, vision encoding, language inference and token readback. It excludes model loading, compilation, history construction, live capture, game rendering and input dispatch. Nine tokens was a fixed timing cutoff.
-- The median for token 2 was within the 320 ms lookahead; the median for token 9 was not. Two rounds per second does not guarantee gapless execution. See the [standalone inference comparison](tools/diagnostics/qwen38_mx_ab.py).
+- One RTX 5090, 600 W power limit, separate miner stopped. We reused the same image and 32,759 cached history tokens, adding 734 positions including 720 visual tokens. We interleaved 20 trials per path and report medians.
+- Timing includes preprocessing, upload, vision encoding, language inference and token readback. It excludes model loading, compilation, history construction, live capture, game rendering, input dispatch and proof submission. Nine tokens was a fixed timing cutoff.
+- With both vision and language participating, first-token latency rose 24.2% over baseline. Token 2 arrived within 320 ms in all 20 trials; token 9 never did. In 20 additional consecutive nine-token replays, this path sustained **2.26 rounds/s**. Two rounds per second does not guarantee gapless execution.
+- The [standalone inference benchmark](tools/diagnostics/qwen38_mx_ab.py) in this repository does not include the PRL integration.
 
 </details>
 

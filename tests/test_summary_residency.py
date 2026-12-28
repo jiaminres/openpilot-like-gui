@@ -1,6 +1,7 @@
 """Small CPU replica: switch from a single training slot to full frozen text and back."""
 import copy
 from contextlib import contextmanager
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -132,13 +133,15 @@ def test_partial_load_failure_and_decoder_exception_restore_meta(pair, monkeypat
         torch.testing.assert_close(target(torch.ones(1,4)), ref(torch.ones(1,4)))
 
 
-def test_multiple_missing_summaries_share_one_materialization(tmp_path, monkeypatch):
+def test_missing_summaries_rebuild_directly_from_one_source_prompt(tmp_path, monkeypatch, caplog):
     from tests.test_intent_memory import planned
     plan = planned(tmp_path, [("a","入场",420),("b","目标",160),("b",None,160),
                               ("b",None,160),("b",None,290),("c","后续",50)])
     runtime = SimpleNamespace(resolved_device=torch.device("cpu"), schedule=SimpleNamespace(max_resident_layers=1))
     cycler = SimpleNamespace(samples=plan, sample_cursor=5)
     events = []
+    caplog.set_level("INFO", logger=intent_summary.LOG.name)
+    monkeypatch.setattr(intent_summary.LOG, "propagate", True)
 
     @contextmanager
     def mounted():
@@ -149,15 +152,27 @@ def test_multiple_missing_summaries_share_one_materialization(tmp_path, monkeypa
     def generate(*args, resident):
         assert resident and not torch.is_grad_enabled()
         events.append("decode")
-        return "历史"
+        prompt = plan.memory.tokenizer.decode(args[2])
+        payload, _ = json.JSONDecoder().raw_decode(prompt[prompt.index("{"):])
+        assert payload["最近归档的子任务意图（按时间顺序，最后一条最新）"] == ["入场", "目标"]
+        assert payload["当前子任务意图（已知，单独保留原文）"] == ""
+        assert "后续" not in str(payload)
+        return "  返回城镇。\r\n检查<装备>。  "
 
     monkeypatch.setattr(intent_summary, "_load_text_once", lambda stack,*a: (stack.enter_context(mounted()), True)[1])
     monkeypatch.setattr(intent_summary, "generate_summary", generate)
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda *a: 0)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
-    assert intent_summary.prepare_intent_memory(runtime, cycler)["intent_summary_generated"] == 2
+    metrics = intent_summary.prepare_intent_memory(runtime, cycler)
+    assert metrics["intent_summary_generated"] == 1 and "返回城镇" not in str(metrics)
+    assert plan.memory.records[plan[5].intent_request.key] == "返回城镇。\r\n检查＜装备＞。"
     assert intent_summary.prepare_intent_memory(runtime, cycler)["intent_summary_generated"] == 0
-    assert events == ["load","decode","decode","release"]
+    plan.memory.restore(plan.memory.checkpoint())
+    assert intent_summary.prepare_intent_memory(runtime, cycler)["intent_summary_generated"] == 0
+    assert [line for line in caplog.messages if "历史摘要正文" in line] == [
+        "历史摘要正文 | 样本 5 | 返回城镇。 检查＜装备＞。"]
+    assert "中间摘要" not in caplog.text
+    assert events == ["load","decode","release"]
 
 
 @pytest.mark.parametrize("second_fails", [False, True])
@@ -180,7 +195,7 @@ def test_decode_oom_releases_full_weights_before_single_streaming_retry(tmp_path
     def generate(runtime, tokenizer, prompt, limit, *, resident=False):
         events.append("full" if resident else "stream")
         prompts.append(prompt)
-        if len(prompts) == 2 or (not resident and second_fails):
+        if resident or second_fails:
             raise torch.cuda.OutOfMemoryError("probe")
         return "历史"
 
@@ -191,10 +206,11 @@ def test_decode_oom_releases_full_weights_before_single_streaming_retry(tmp_path
     if second_fails:
         with pytest.raises(torch.cuda.OutOfMemoryError, match="probe"):
             intent_summary.prepare_intent_memory(runtime, cycler)
-        assert len(plan.memory.records) == 1
+        assert not plan.memory.records
     else:
         metrics = intent_summary.prepare_intent_memory(runtime, cycler)
-        assert metrics["intent_summary_generated"] == 2 and not metrics["intent_summary_resident"]
-        assert len(plan.memory.records) == 2
-    assert events == ["load", "full", "full", "release", "clear", "stream"]
-    assert len(prompts) == 3 and prompts[0] != prompts[1] == prompts[2]
+        assert metrics["intent_summary_generated"] == 1 and not metrics["intent_summary_resident"]
+        assert len(plan.memory.records) == 1
+        assert plan.memory.generated_count == 1
+    assert events == ["load", "full", "release", "clear", "stream"]
+    assert len(prompts) == 2 and prompts[0] == prompts[1]

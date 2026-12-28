@@ -56,44 +56,20 @@ def _task_material(root):
     return load_window_review(root, 500)
 
 
-@pytest.mark.parametrize("version", [4, 5, 6])
-def test_window_history_serialization_keeps_targets_order_and_visual_slots(tmp_path, monkeypatch, version):
+def test_window_training_uses_native_messages_and_exact_visual_slots(tmp_path, monkeypatch):
     _task_material(tmp_path)
     current = _build(tmp_path, 500, monkeypatch)
     t = DeterministicTextTokenizer()
-    replay = training.build_session_training_samples(
-        [tmp_path], tokenizer=t, config=current.config, for_inference=True, saved_window_version=version)
-    assert len(current) == len(replay) > 1
-    assert current[0].ordered_data_fingerprint == replay[0].ordered_data_fingerprint
-    assert training.session_training_sample_fingerprint(current, max_context_tokens=32768) == (
-        training.session_training_sample_fingerprint(replay, max_context_tokens=32768))
-    for train, saved in zip(current, replay, strict=True):
-        assert train.current_suffix_ids == saved.current_suffix_ids
-        assert train.target_ids == saved.target_ids
-        assert train.turn.executed_history_ids == saved.turn.executed_history_ids
-        assert train.history_frame_count == saved.history_frame_count
-        for row in (train, saved):
-            slots = training.session_sample_history_memory_positions(row)
-            assert len(slots) == row.history_frame_count
-            assert all(row.context_ids[p] == training.NATIVE_HISTORY_ANCHOR_ID for p in slots)
-        if version == 6:
-            assert train.context_ids == saved.context_ids
-
-    def text(s):
-        return tuple(t.encode(s))
-    task = text(current[0].turn.task_text)
-    pad = (training.NATIVE_HISTORY_ANCHOR_ID,)
-    for plan, wrapped in ((current, False), (replay, version < 6)):
-        user, turn = training.history_context_entries(plan[1].history_state)
-        expected_task = text("<|gui_task_begin|>") + task + text("<|gui_task_end|>") if wrapped else task
-        expected_slot = (text("<|gui_visual_memory_begin|>") + pad + text("<|gui_visual_memory_end|>")
-                         if wrapped else pad)
-        assert user.ids == training.message_ids(t, "user", expected_task)
-        assert turn.ids == (training.tool_response_message_ids(t, expected_slot)
-                            + training.message_ids(t, "assistant", plan[0].turn.executed_history_ids))
-    with pytest.raises(ValueError, match="only for prediction-window inference"):
-        training.build_session_training_samples([tmp_path], tokenizer=t, config=current.config,
-                                                saved_window_version=version)
+    assert len(current) > 1
+    for row in current:
+        slots = training.session_sample_history_memory_positions(row)
+        assert len(slots) == row.history_frame_count
+        assert all(row.context_ids[p] == training.NATIVE_HISTORY_ANCHOR_ID for p in slots)
+    task = tuple(t.encode(current[0].turn.task_text))
+    user, turn = training.history_context_entries(current[1].history_state)
+    assert user.ids == training.message_ids(t, "user", task)
+    assert turn.ids == (training.tool_response_message_ids(t, (training.NATIVE_HISTORY_ANCHOR_ID,))
+                        + training.message_ids(t, "assistant", current[0].turn.executed_history_ids))
 
 
 @pytest.mark.parametrize("ms", [500, 750, 1000])
@@ -127,7 +103,7 @@ def test_user_goal_once_and_child_intention_only_at_first_supervised_response(tm
             training.tool_response_message_ids(tokenizer, training.current_observation_content_ids(
                 sample.turn.current_image_token_count))
             + training.message_start_ids(tokenizer, "assistant") + row.prefix_ids)
-        tag = tuple(tokenizer.encode(f"<intention>{intent}</intention>")) if intent else ()
+        tag = tuple(tokenizer.encode(intent+"\n")) if intent else ()
         assert sample.target_ids == tag + row.target_ids
         assert sample.turn.action_token_ids == row.target_ids[:-1]
         assert sample.coordinate_target_positions == tuple(
@@ -142,9 +118,114 @@ def test_user_goal_once_and_child_intention_only_at_first_supervised_response(tm
             assert not any(tag == entry.ids[k:k+len(tag)] for entry in history for k in range(len(entry.ids)))
             after = training.history_context_entries(plan[i+1].history_state)
             assert any(tag == after[-1].ids[k:k+len(tag)] for k in range(len(after[-1].ids)))
-            assert row.response_text == f"<intention>{intent}</intention>" + row.target_text
+            assert row.response_text == intent + "\n" + row.target_text
         seen.add(segment)
     assert child_count == 2 and seen == set(range(5))
+
+
+def test_worked_example_is_learned_once_never_replayed_or_used_as_coordinates(tmp_path, monkeypatch):
+    from guipilot.recorder.window_review import save_task_plan
+
+    doc = _task_material(tmp_path)
+    parent, child, *_ = doc.session["task_segments"]
+    text = "<think>示例：\n ML3 ml7，横坐标 32×16=512。</think> 选择入口"
+    doc = save_task_plan(doc, {
+        parent["task_id"]: (parent["user_instruction"], True),
+        child["task_id"]: (text, False),
+    })
+    rows = [r for r in doc.effective if r.loss_enabled]
+    i = next(i for i, r in enumerate(rows) if r.task_id == child["task_id"])
+    plan = _build(tmp_path, 500, monkeypatch)
+    tok = DeterministicTextTokenizer()
+    projected = text.replace("</think>", "\n本组完整操作：" + rows[i].target_text + "</think>")
+    prefix = tuple(tok.encode(projected + "\n"))
+    assert rows[i].response_text == projected + "\n" + rows[i].target_text
+    assert plan[i].target_ids == prefix + rows[i].target_ids
+    assert training.session_training_target_labels(plan[i]) == plan[i].target_ids
+    coord = training.session_training_target_labels(plan[i], supervision_scope=MOUSE_COORDINATES_ONLY)
+    assert coord[:len(prefix)] == (-100,)*len(prefix)
+    assert [v for v in coord if v != -100] == [
+        v for v, keep in zip(rows[i].target_ids, rows[i].coordinate_mask) if keep]
+    assert plan[i+1].target_ids == rows[i+1].target_ids
+    entry = training.history_context_entries(plan[i+1].history_state)[-1]
+    assert entry.intent == "选择入口"
+    assert entry.ids == (training.tool_response_message_ids(tok, (training.NATIVE_HISTORY_ANCHOR_ID,))
+                         + training.message_ids(tok, "assistant", tuple(tok.encode("选择入口\n"))
+                                                + rows[i].executed_history_ids))
+    # A saved example is not a second hand-maintained trajectory. After a
+    # change of window, both copies must match the newly projected label.
+    from guipilot.recorder.window_review import load_window_review, save_supervision_ranges
+    saved = save_task_plan(doc, {child["task_id"]: (projected, False)})
+    for ms in (500, 750, 1000):
+        wide = load_window_review(tmp_path, ms)
+        child_row = next(r for r in wide.effective if r.task_id == child["task_id"] and r.subtask_intent)
+        assert child_row.response_text.split("本组完整操作：")[1].split("</think>")[0] == child_row.target_text
+        assert child_row.response_text.endswith("\n" + child_row.target_text)
+        assert child_row.response_text.count("本组完整操作：") == 1
+    silent = save_supervision_ranges(saved, [(rows[i].image_timestamp_us, rows[i].image_timestamp_us+1)], "exclude")
+    redirected = [r for r in silent.effective if r.task_id == child["task_id"]]
+    # Both groups use the sole picture of this segment in this fixture.
+    assert all(r.context_only and not r.subtask_intent for r in redirected)
+    assert not any("本组完整操作：" in r.response_text for r in silent.effective)
+    original = (tmp_path/"session.json").read_bytes()
+    for invalid, is_parent in [(text, True), ("<think>不完整", False), ("<think>无正文</think>", False),
+                               ("<think>示例 <tool_call></think> 进图", False)]:
+        with pytest.raises(ValueError):
+            save_task_plan(silent, {child["task_id"]: (invalid, is_parent)})
+        assert original == (tmp_path/"session.json").read_bytes()
+
+
+def test_parent_switch_after_compaction_reuses_batch_prefix_and_only_labels_new_actions(tmp_path, monkeypatch):
+    from guipilot.data.intent_memory import memory_ids
+    from guipilot.recorder.window_review import save_task_plan
+
+    doc = _task_material(tmp_path)
+    first, child_a, child_b, second, *_ = doc.session["task_segments"]
+    edits = {s["task_id"]: (s["user_instruction"], True) for s in (first, second)}
+    for child in (child_a, child_b):
+        edits[child["task_id"]] = ("<think>示例 ML3 ml7</think> " + child["user_instruction"], False)
+    save_task_plan(doc, edits)
+    raw = _build(tmp_path, 500, monkeypatch)
+    # Force one compression before the new command and one just after.
+    cycler = training.SessionTrainingBatchCycler.from_samples(
+        raw, max_history_prefix_tokens=360, micro_batch_size=8, training_mode=JOINT)
+    plan = cycler.samples
+    start = next(i for i, s in enumerate(plan) if s.turn.task_id == second["task_id"])
+    cycler.seek_sample_cursor(start - 1)
+    assert cycler.next_batch_indices()[1] == (start - 1, start)
+    req = plan[start - 1].intent_request
+    assert req.intents == (child_a["user_instruction"],)
+    assert plan[start].intent_request is req
+    assert plan.memory.resolve(req, 0, lambda *_: "此前计划进入副本") == 1
+    # 完整首组保留原本的看图 → 意图 → 动作结构，不另插一条意图消息。
+    tok = DeterministicTextTokenizer()
+    previous = plan[start - 1]
+    intent = tuple(tok.encode(child_b["user_instruction"]+"\n"))
+    assert previous.base_context_ids == (
+        raw.decisions[0].base_context_ids
+        + training.task_history_entry(tok, first["user_instruction"], action_representation=NATIVE_TEXT_V1).ids
+        + memory_ids(tok, "此前计划进入副本"))
+    assert previous.history_state.entry.ids == (
+        training.tool_response_message_ids(tok, (training.NATIVE_HISTORY_ANCHOR_ID,))
+        + training.message_ids(tok, "assistant", intent + raw[start - 2].turn.executed_history_ids))
+    switched = plan[start]
+    assert switched.history_frame_count == 2 and not switched.turn.assistant_prefix_ids
+    assert training.history_context_entries(switched.history_state)[-1].task_text == second["user_instruction"]
+    prefix, suffix = cycler.prepare_streaming_window_start()
+    assert prefix.labels.eq(-100).all()
+    for i, index in enumerate((start - 1, start)):
+        assert tuple(suffix.labels[i][suffix.labels[i] != -100].tolist()) == raw[index].target_ids
+    assert cycler.sample_cursor == start + 1
+    follow = plan[start + 1].intent_request
+    assert follow.previous is req
+    assert follow.past_tasks == ((first["user_instruction"], (child_b["user_instruction"],)),)
+    assert follow.parent == second["user_instruction"]
+    assert plan.memory.resolve(follow, 0, lambda *_: "曾计划进副本，随后计划与 NPC 交谈") == 1
+    assert plan[start + 1].base_context_ids == (
+        raw.decisions[start].base_context_ids
+        + training.task_history_entry(tok, second["user_instruction"], action_representation=NATIVE_TEXT_V1).ids
+        + memory_ids(tok, "曾计划进副本，随后计划与 NPC 交谈"))
+    assert [s.target_ids for s in plan] == [s.target_ids for s in raw]
 
 
 def test_parent_editor_reprojects_after_silencing_and_never_mutates_raw_data(tmp_path):
@@ -204,7 +285,7 @@ def test_capture_range_reprojects_child_intention_in_real_training_plan(tmp_path
         rows = [r for r in review.effective if r.task_id == child["task_id"]]
         assert rows[0].context_only and not rows[0].history_break and not rows[0].subtask_intent
         assert rows[1].loss_enabled and rows[1].subtask_intent == "进入副本"
-        assert rows[1].response_text.startswith("<intention>进入副本</intention>")
+        assert rows[1].response_text.startswith("进入副本\n")
         assert all(not r.subtask_intent for r in rows[2:])
         starts.append(rows[1].image_timestamp_us)
         plan = _build(tmp_path, ms, monkeypatch)
@@ -215,6 +296,12 @@ def test_capture_range_reprojects_child_intention_in_real_training_plan(tmp_path
     assert len(set(starts)) == 3
     resumed = save_supervision_ranges(doc, [(1_000_000, 1_600_000)], "include")
     assert resumed.row(1).subtask_intent == "进入副本" and not resumed.row(2).subtask_intent
+    annotated = save_task_plan(resumed, {child["task_id"]: ("<think>看入口</think> 进入副本", False)})
+    assert "本组完整操作：" + annotated.row(1).target_text + "</think>" in annotated.row(1).response_text
+    redirected = save_supervision_ranges(annotated, [(1_000_000, 1_600_000)], "exclude")
+    assert not redirected.row(1).subtask_intent
+    assert redirected.row(1).target_text != redirected.row(2).target_text
+    assert "本组完整操作：" + redirected.row(2).target_text + "</think>" in redirected.row(2).response_text
 
 
 def test_task_plan_dialog_and_training_batch_roundtrip(tmp_path, monkeypatch):
@@ -254,7 +341,7 @@ def test_task_plan_dialog_and_training_batch_roundtrip(tmp_path, monkeypatch):
         assert set(edits) == {seg["task_id"] for seg in segments[:3]}
         saved = save_task_plan(doc, edits)
         assert saved.row(index).subtask_intent == next_intent
-        assert saved.row(index).response_text.startswith(f"<intention>{next_intent}</intention>")
+        assert saved.row(index).response_text.startswith(next_intent+"\n")
     finally:
         root.destroy()
     plan = _build(tmp_path, 500, monkeypatch)

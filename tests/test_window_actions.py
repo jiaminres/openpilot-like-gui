@@ -83,6 +83,37 @@ def test_stream_atomic_commit_and_early_end():
         parser.feed(WINDOW_END_ID)
 
 
+def test_execution_skips_redundant_edges_without_losing_other_actions_or_time():
+    ids = _ids(" ml三", " HR0", " VS0", " ml1", " A0", " A2", " A3", " a1", " a0", " B1")
+    with pytest.raises(ValueError, match="invalid edge"):
+        decode_window_actions(ids)
+    decoder = WindowActionDecoder(skip_redundant_edges=True)
+    groups = tuple(g for token in ids if (g := decoder.feed(token)) is not None)
+    assert decoder.finish() == groups and decoder.skipped_edges == 5
+    assert [g.offset_ms for g in groups] == [0, 3000, 3025, 3075, 3150, 3175]
+    assert groups[0].events == () and groups[0].state == WindowState()
+    assert groups[1].events == (WindowEvent(3000, "absolute", (512, 512)),)
+    assert groups[2].events == (WindowEvent(3025, "key_down", "A"),)
+    assert groups[3].events == () and groups[3].state.keys_down == ("A",)
+    assert groups[4].events == (WindowEvent(3150, "key_up", "A"),)
+    assert groups[5].events == (WindowEvent(3175, "key_down", "B"),)
+
+
+def test_execution_uses_queued_state_and_still_rejects_damaged_pairs():
+    decoder = WindowActionDecoder(initial_state=WindowState((), ("left",)), skip_redundant_edges=True)
+    for token in _ids(" ML2", " ml1", " ml1"):
+        decoder.feed(token)
+    held, release, idle = decoder.finish()
+    assert held.events == () and held.state.mouse_buttons_down == ("left",)
+    assert release.events == (WindowEvent(50, "button_up", "left"),)
+    assert idle.events == () and idle.state == WindowState()
+    for ids in (_ids(" A0", " a1"), _ids(" HR0", " ml1"), (15278, WINDOW_END_ID)):
+        decoder = WindowActionDecoder(skip_redundant_edges=True)
+        with pytest.raises(ValueError):
+            for token in ids:
+                decoder.feed(token)
+
+
 @pytest.mark.parametrize("ids", [
     (1,), (True,), (357,), (357, WINDOW_END_ID), (357, 18), (22041, 15), (357, 999999),
     _ids(" Ctrl0"), _ids(" A0", " Hold1"), _ids(" A0", " a1"), _ids(" A1", " A1"), _ids(" a3"),

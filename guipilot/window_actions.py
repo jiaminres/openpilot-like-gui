@@ -11,6 +11,10 @@ from functools import lru_cache
 from itertools import groupby
 from typing import Iterator
 
+from guipilot.subtask_text import (
+    ACTION_LINE, THINK_CLOSE, THINK_CLOSE_ID, THINK_OPEN, THINK_OPEN_ID, split_subtask, subtask_prefix,
+)
+
 WINDOW_END_ID = 248046
 _WINDOW_END = "<|im_end|>"
 MIN_DURATION_MS = 1
@@ -133,6 +137,11 @@ for _table in (*_GRID, _WHEEL):
 _HEADS = set(_EDGE_HEADS) | set(_AXIS_HEADS) | set(_WHEEL_HEADS) | {_HOLD}
 
 
+def is_action_head(token: int) -> bool:
+    """Only the first generated ID can select the native action grammar."""
+    return token in _HEADS
+
+
 def iter_action_pairs() -> Iterator[tuple[str, tuple[int, int]]]:
     """All native pairs. Group and state constraints apply separately."""
     for head in sorted(_HEADS):
@@ -175,7 +184,7 @@ def recording_action_reference() -> str:
                      for axis, table in zip(_AXES, _GRID, strict=True))
     times = "、".join(f"{code}={ms}" for ms, (code, _) in sorted(_DT.items()) if ms)
     return (
-        "每个短码为两个词元：带一个前导空格的动作名，再接参数。只输出短码和可选意图，不输出解释或分隔符。\n"
+        "每个短码为两个词元：带一个前导空格的动作名，再接参数。动作行只写短码，不写解释或分隔符。\n"
         f"按下用原拼写，松开用全小写。字母键 A–Z；主键盘 0–9 依次 {names(26,36)}；"
         f"F1–F12 依次 {names(36,48)}；小键盘 0–9 依次 {names(67,77)}。\n"
         f"其他键：{names(48,67)}。Back 为退格，Prior/Next 为上页/下页，Caps 为大写锁定。\n"
@@ -196,8 +205,8 @@ def window_system_prompt() -> str:
     return (
         "根据任务、历史、当前画面、按住状态和排队动作，预测排队结束后的下一组操作。"
         "首组无排队动作，直接输出。移动和拖动都属于操作，保持时长可跨合并间隔。"
-        "通常直接输出新动作；开始子任务时可在预填动作之后、新动作之前写一次<intention>当前目标与依据</intention>，"
-        "紧接动作流，最后只写一个回复结束符。以操作起点状态为准，未提及的键保持不变。\n"
+        "通常直接输出新动作；子任务首组可在预填之后给出可选的原生 think 推导块和一行意图正文，"
+        "换行后直接写动作流，最后只写一个回复结束符。推导末行列出本组完整新增短码，只作说明，不执行。未提及的键保持不变。\n"
         "每单元两个词元：带一个前导空格的动作名，再接参数。按下用首字母大写，松开用全小写；"
         "只写变化，不重复按住。字母键 A 至 Z，数字键 Zero One Two Three Four Five Six Seven Eight Nine，"
         "F1至F12依次 FA FB FC FD FE FF FG FH FI FX FK FL，小键盘0至9依次 NA NB NC ND NE NF NG NH NI NJ。"
@@ -373,12 +382,15 @@ class WindowActionDecoder:
     part of a group before feed() returns it. Discard this instance on error.
     """
 
-    def __init__(self, *, window_ms: int | None = None, initial_state=None):
+    def __init__(self, *, window_ms: int | None = None, initial_state=None, skip_redundant_edges=False):
         # Compatibility hint only. Grouping belongs to the sampler. A real
         # drag can continue past that threshold, and EOS never supplies time.
         if window_ms is not None:
             _window_length(window_ms)
         self.state = WindowState.from_input(initial_state)
+        # 仅在线解码容忍已满足的键鼠状态。录制、标注和训练仍严格检查每个边缘。
+        self.skip_redundant_edges = skip_redundant_edges
+        self.skipped_edges = 0
         self.elapsed_ms = 0
         self.ended = False
         self._failed = False
@@ -450,9 +462,19 @@ class WindowActionDecoder:
         else:
             kind, name = _EDGE_HEADS[head]
             held = self.state.keys_down if kind.startswith("key") else self.state.mouse_buttons_down
-            if name in self._edges or (name in held) == kind.endswith("_down"):
+            pending = self._edges.get(name)
+            if pending is not None and pending.kind != kind:
+                # 同一时刻既按又松没有确定的时长，不能猜测为一次点击。
+                raise ValueError(f"conflicting simultaneous edges: {name}")
+            redundant = pending is not None or (name in held) == kind.endswith("_down")
+            if redundant and not self.skip_redundant_edges:
                 raise ValueError(f"duplicate or invalid edge: {kind} {name}")
-            self._edges[name] = WindowEvent(self.elapsed_ms, kind, name)
+            if redundant:
+                # 只忽略这条边缘，不丢掉同组定位、其他按键或末尾时长。
+                # 例如左键已松开时 ml三 等价于 Hold三，不能抢跑下一条。
+                self.skipped_edges += 1
+            else:
+                self._edges[name] = WindowEvent(self.elapsed_ms, kind, name)
             if not duration:
                 return None
         return self._commit(duration)
@@ -486,45 +508,74 @@ class WindowActionDecoder:
 
 
 class WindowReplyDecoder:
-    """A response may start with one native-text intention; only pairs reach the action codec."""
+    """Only a direct action or the action line after an intent may drive input.
 
-    def __init__(self, tokenizer, *, initial_state=None):
+    Action IDs also occur inside normal prose and worked examples. Never
+    search a string for a plausible pair or dispatch a prefix of a note.
+    """
+
+    def __init__(self, tokenizer, *, initial_state=None, skip_redundant_edges=False,
+                 allow_thinking=True):
         self.tokenizer = tokenizer
-        self.actions = WindowActionDecoder(initial_state=initial_state)
-        self.intention_ids: list[int] = []
+        self.actions = WindowActionDecoder(initial_state=initial_state, skip_redundant_edges=skip_redundant_edges)
+        self.intention_ids: tuple[int, ...] = ()
         self.intention_text: str | None = None
-        self._in_actions = False
+        self._text_ids: list[int] = []
+        self.in_actions = False
+        self.allow_thinking = allow_thinking
+        self._inside_note = False
+
+    def _begin_actions(self):
+        if not self._text_ids:
+            self.in_actions = True
+            return
+        text = self.tokenizer.decode(self._text_ids, skip_special_tokens=False)
+        if not text.endswith(ACTION_LINE):
+            return
+        if text.startswith(THINK_OPEN) and THINK_CLOSE not in text:
+            return  # A line of short codes inside a worked example is still text.
+        if not self.allow_thinking and THINK_OPEN in text:
+            raise ValueError("当前已关闭推导")
+        # Require a single nonempty public line; a chat/tool transcript or
+        # quoted multiline example cannot become a sequence of inputs.
+        body = text.removesuffix(ACTION_LINE)
+        if not body or body != body.rstrip() or (body.lstrip().startswith("<") and not body.startswith(THINK_OPEN)):
+            return
+        _, intent = split_subtask(body)
+        if not intent or len(intent.splitlines()) != 1 or len(intent) > 8192:
+            return
+        # Questions and example introductions are prose. Do not execute
+        # a line of example codes while a chat response is streaming.
+        if intent.endswith(("：", ":", "?", "？")) or "```" in intent:
+            return
+        self.intention_text = intent
+        self.intention_ids = tuple(self.tokenizer.encode(subtask_prefix(intent), add_special_tokens=False))
+        self.in_actions = True
 
     def feed(self, token_id: int) -> WindowGroup | None:
         token = _integer(token_id, "token_id")
-        if self._in_actions or (not self.intention_ids and token in _HEADS):
-            self._in_actions = True
+        if not self.in_actions and token == THINK_OPEN_ID:
+            if not self.allow_thinking or self._text_ids:
+                raise ValueError("推导只能在允许时出现一次，且必须位于回复开头")
+            self._inside_note = True
+        elif not self.in_actions and token == THINK_CLOSE_ID:
+            if not self._inside_note:
+                raise ValueError("推导结束标签缺少对应起点")
+            self._inside_note = False
+        # The demonstration may contain hundreds of real action IDs. Do
+        # not re-decode the growing prefix for each one inside native tags.
+        if not self.in_actions and not self._inside_note and token in _HEADS:
+            self._begin_actions()
+        if self.in_actions:
             return self.actions.feed(token)
         if token == WINDOW_END_ID:
-            raise ValueError("missing actions or incomplete intention")
-        self.intention_ids.append(token)
-        # Qwen can split a tag or a Chinese character over several BPE pieces.
-        # Decode the whole prefix only in the uncommon intention path.
-        text = self.tokenizer.decode(self.intention_ids, skip_special_tokens=False)
-        opening, closing = "<intention>", "</intention>"
-        if opening.startswith(text):
-            return None
-        if not text.startswith(opening):
-            raise ValueError("expected an action head or an intention")
-        body = text[len(opening):]
-        if opening in body or "<|" in body:
-            raise ValueError("nested tags or control tokens in intention")
-        if closing in body:
-            value, _, extra = body.partition(closing)
-            if extra or not value.strip() or "\ufffd" in value:
-                raise ValueError("malformed intention")
-            self.intention_text = value.strip()
-            self._in_actions = True
+            raise ValueError("missing actions or incomplete subtask text")
+        self._text_ids.append(token)
         return None
 
     def finish(self) -> tuple[WindowGroup, ...]:
-        if self.intention_ids and self.intention_text is None:
-            raise ValueError("unterminated intention")
+        if not self.in_actions:
+            raise ValueError("missing action line")
         return self.actions.finish()
 
 

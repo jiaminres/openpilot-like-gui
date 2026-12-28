@@ -13,7 +13,6 @@ import torch
 from guipilot.action_representation import NATIVE_HISTORY_PAD_ID, NATIVE_TEXT_V1
 from guipilot.actions import GuiActionDecodeConfig, GuiActionLogitsRequest, GuiActionTokenController
 from guipilot.executor.plan import ActionPlanCancelled
-from guipilot.inference import inspect_cli
 from guipilot.inference.native_action import (
     NativeActionGenerationError, analyze_native_generated_tokens,
     generate_native_action_from_prompt, generate_native_unconstrained, native_program_prefix,
@@ -101,7 +100,7 @@ def prompt():
 
 
 def test_full_native_multistep_intention_is_not_a_gui_single_token_sequence():
-    text = "<intention>按住A，再点击</intention>\n" + ACTION + POINTER + "<|im_end|>"
+    text = "按住A，再点击\n" + ACTION + POINTER + "<|im_end|>"
     provider = Provider(text)
     result = generate_native_unconstrained(provider, NativeTokenizer())
     assert result["strict_parse_ok"] and result["natural_message_end"]
@@ -121,14 +120,13 @@ def test_full_native_multistep_intention_is_not_a_gui_single_token_sequence():
     assert not hasattr(decoded, "token_offsets")
 
 
-def test_guided_intention_prefix_and_handshake_are_multi_bpe_and_auditable():
-    text = "<intention>打开菜单</intention>\n" + ACTION + "<|im_end|>"
+def test_intention_is_generated_without_a_forced_wrapper():
+    text = "<think>示例 A5</think> 打开菜单\n" + ACTION + "<|im_end|>"
     result = generate_native_unconstrained(Provider(text), NativeTokenizer(), output_mode="intention")
     assert result["strict_parse_ok"] and result["assembled_text"] == text
-    assert len(result["forced_insertions"]) == 2
-    assert all(len(row["token_ids"]) > 1 for row in result["forced_insertions"])
-    assert result["forced_token_count"] + len(result["raw_token_ids"]) == len(result["assembled_token_ids"])
-    assert result["raw_token_ids"] != result["assembled_token_ids"]
+    assert result["intention_text"] == "打开菜单"
+    assert not result["forced_insertions"] and not result["forced_token_count"]
+    assert result["raw_token_ids"] == result["assembled_token_ids"]
     assert len(native_program_prefix(NativeTokenizer(), "action")) > 1
 
 
@@ -138,9 +136,9 @@ def test_guided_empty_intention_matches_training_fragment_encoding():
     training = encode_assistant_target(tokenizer, action_token_ids=(GUI_TOKEN_ID_BY_TEXT[BEGIN],),
                                       intention_text="", include_message_end=False)
     assert prefix == training.token_ids
-    text = "<intention></intention>\n" + ACTION + "<|im_end|>"
+    text = ACTION + "<|im_end|>"
     result = generate_native_unconstrained(Provider(text), tokenizer, output_mode="empty-intention")
-    assert result["strict_parse_ok"] and result["intention_text"] == ""
+    assert result["strict_parse_ok"] and result["intention_text"] is None
 
 
 @pytest.mark.parametrize("text", ["I cannot do this.<|im_end|>", BEGIN + END + "<|im_end|>",
@@ -251,36 +249,6 @@ def test_native_online_runtime_preserves_history_bpe_and_source_frame_slot(monke
         GuiAgentRuntime(model=Model(), executor=executor, config=replace(config, action_representation="gui_tokens_v1"))
 
 
-def test_inspector_native_sample_uses_mask_and_returns_unrepaired_raw_bpe(monkeypatch):
-    batch = SimpleNamespace(input_ids=torch.tensor([[4, NATIVE_HISTORY_PAD_ID, 8, 99]]), context_lengths=(3,),
-        history_memory_mask=torch.tensor([[False, True, False, False]]), frame_indices=torch.tensor([[2]]),
-        history_clips=torch.zeros((1, 1, 6, 4, 4), dtype=torch.uint8), mm_token_type_ids=torch.zeros((1, 4), dtype=torch.int32),
-        pixel_values=torch.ones((1, 3)), image_grid_thw=torch.tensor([[1, 2, 4]]), pixel_values_videos=None, video_grid_thw=None)
-    monkeypatch.setattr(inspect_cli, "build_session_training_batch", lambda *_a, **_kw: batch)
-    tokens = NativeTokenizer().encode(ACTION + "<|im_end|>")
-    class Model:
-        supports_cpu_history_clips = True
-        def __init__(self):
-            self.calls = []
-        def __call__(self, **kwargs):
-            token = tokens[len(self.calls)]
-            self.calls.append(kwargs)
-            logits = torch.full((1, 1, SCHEMA.base_token_id), -10.)
-            logits[0, 0, token] = 10.
-            return SimpleNamespace(logits=logits, past_key_values=SimpleNamespace())
-    model = Model()
-    sample = SimpleNamespace(action_representation=NATIVE_TEXT_V1, continuous_segment_id="segment",
-        current_image_path="source.png", turn=SimpleNamespace(assistant_intent_text=None, source_step=2,
-            target_step=3, session_id="s", action_token_ids=(), loss_enabled=True))
-    result = inspect_cli.inspect_session_sample(model, sample, NativeTokenizer(), device="cpu",
-        max_history_prefix_tokens=32768, max_new_tokens=1024)
-    assert result["strict_parse_ok"] and result["raw_token_ids"] == tokens
-    assert result["history_frame_count"] == 1 and result["current_target_supplied_to_model"] is False
-    assert model.calls[0]["input_ids"].tolist() == [[4, NATIVE_HISTORY_PAD_ID, 8]]
-    assert model.calls[0]["history_memory_mask"].tolist() == [[False, True, False]]
-    assert json.loads(json.dumps(result))["action_representation"] == NATIVE_TEXT_V1
-
-
 def test_analysis_does_not_call_plain_text_or_incomplete_tags_a_valid_action():
     for value in ("hello", BEGIN[:-2], ACTION + "<|im_start|>"):
         result = analyze_native_generated_tokens(NativeTokenizer().encode(value), NativeTokenizer())
@@ -337,24 +305,6 @@ def test_native_cli_loads_semantic_schema_and_never_extends_tokenizer(tmp_path, 
     load_runtime_tokenizer("gui-vla", tmp_path, token_schema=schema)
 
 
-def test_native_offline_evaluation_compares_parsed_semantics_not_model_bpe(monkeypatch):
-    from guipilot.eval import evaluate_gui_session_samples
-    from guipilot.data import session_training
-    from guipilot.native_gui_codec import parse_native_action_text
-    ids = parse_native_action_text(ACTION).semantic_action_token_ids
-    batch = SimpleNamespace(input_ids=torch.tensor([[9, 99]]), context_lengths=(1,), frame_indices=None,
-        history_memory_mask=torch.zeros((1, 2), dtype=torch.bool), history_clips=None, mm_token_type_ids=None,
-        pixel_values=None, image_grid_thw=None, pixel_values_videos=None, video_grid_thw=None)
-    monkeypatch.setattr(session_training, "build_session_training_batch", lambda *_a, **_kw: batch)
-    sample = SimpleNamespace(action_representation=NATIVE_TEXT_V1, continuous_segment_id="segment",
-        base_context_ids=(9,), history_token_count=0, turn=SimpleNamespace(loss_enabled=True,
-            source_step=0, action_token_ids=ids))
-    result = evaluate_gui_session_samples(provider_model(Provider(ACTION + "<|im_end|>")), (sample,),
-        tokenizer=NativeTokenizer(), intention_mode="optional")
-    assert result.sample_count == result.token_exact_count == result.control_exact_count == 1
-    assert result.results[0].predicted_offsets == tuple(value - GUI_BASE_TOKEN_ID for value in ids)
-
-
 def test_invalid_generated_model_row_is_preserved_even_when_tokenizer_cannot_decode():
     def provider(_request):
         logits = torch.zeros(SCHEMA.base_token_id + 1)
@@ -380,40 +330,7 @@ def test_unmapped_original_padding_row_cannot_disappear_into_apparently_valid_te
 
 
 def test_native_execution_config_does_not_apply_legacy_start_token_gate(tmp_path):
-    from guipilot.recorder.execution_ui import ExecutionLaunchConfig
-    (tmp_path / "config.json").write_text(json.dumps(native_metadata()))
-    (tmp_path / "guipilot_production_manifest.json").write_text(json.dumps({"training_state": {
-        "action_representation": NATIVE_TEXT_V1, "train_start_tokens": False}}))
-    ExecutionLaunchConfig(model_path=tmp_path, model="gui-vla", task="test", system_prompt="system",
-                          intention_mode="optional").validate()
-
-
-@pytest.mark.parametrize("change", ["representation", "schema", "namespace", None])
-def test_native_execution_ui_requires_matching_native_semantics_report(tmp_path, monkeypatch, change):
-    from guipilot.recorder import execution_ui
-    from guipilot.sample_contract import current_sample_contract
-    (tmp_path / "config.json").write_text(json.dumps(native_metadata()))
-    payload = dict(input_protocol="qwen_session", sample_contract=current_sample_contract(),
-        decode_config={"max_steps": 64, "stop_at_message_end": True}, intention_mode="optional",
-        max_history_prefix_tokens=32768, action_representation=NATIVE_TEXT_V1,
-        semantic_action_schema=SCHEMA.to_dict(), token_exact_namespace="semantic_action_tokens_not_model_bpe",
-        action_protocol=None)
-    if change == "representation":
-        payload.pop("action_representation")
-    elif change == "schema":
-        payload["semantic_action_schema"] = {}
-    elif change == "namespace":
-        payload["token_exact_namespace"] = "native_bpe"
-    path = tmp_path / "eval.json"
-    path.write_text(json.dumps(payload))
-    calls = []
-    monkeypatch.setattr(execution_ui, "load_saved_action_protocol", lambda _path: None)
-    monkeypatch.setattr(execution_ui, "validate_eval_report_file", lambda *_a, **_kw:
-        calls.append(True) or SimpleNamespace(passed=True))
-    if change:
-        with pytest.raises(ValueError, match="动作文本表示|动作语义映射"):
-            execution_ui.validate_production_eval_report(path, tmp_path)
-        assert not calls
-    else:
-        execution_ui.validate_production_eval_report(path, tmp_path)
-        assert calls == [True]
+    from tests.test_execution_client import armed_config
+    config = armed_config(tmp_path, metadata=native_metadata()["guipilot_training"],
+                          training_state={"action_representation": NATIVE_TEXT_V1, "train_start_tokens": False})
+    config.validate()

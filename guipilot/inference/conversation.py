@@ -8,9 +8,6 @@ from guipilot.action_representation import (
     GUI_TOKENS_V1, NATIVE_HISTORY_PAD_ID, NATIVE_TEXT_V1, normalize_action_representation,
 )
 
-from guipilot.action_protocol import (has_full_mouse_coordinate_protocol,
-    validate_coordinate_system_prompt_budget)
-
 from guipilot.models.gui_tokens import (
     QWEN_TOOL_RESPONSE_BEGIN_TEXT,
     QWEN_TOOL_RESPONSE_END_TEXT,
@@ -47,12 +44,10 @@ def message_ids(tokenizer, role: str, content_ids: Sequence[int], *, schema: Gui
 
 def system_message_ids(tokenizer, system_prompt: str, *, schema: GuiTokenSchema | None = None,
                        protocol=None) -> tuple[int, ...]:
-    # The system text is complete at recording time. A saved action codec
-    # cannot change the content in training, evaluation or live prefill.
+    # The complete message is supplied by the caller. The legacy protocol
+    # keyword is ignored; it must not rewrite or gate the visible prompt.
     if not isinstance(system_prompt, str) or not system_prompt.strip():
         raise ValueError("system_prompt cannot be empty")
-    if has_full_mouse_coordinate_protocol(protocol):
-        validate_coordinate_system_prompt_budget(tokenizer, system_prompt, protocol)
     return message_ids(tokenizer, "system", encode_raw_text(tokenizer, system_prompt), schema=schema)
 
 
@@ -154,16 +149,9 @@ def assistant_payload_ids(
         return encode_assistant_target(tokenizer, action_token_ids=action_token_ids,
             intention_text=intention_text,include_message_end=include_message_end,schema=resolved).token_ids
     action_ids = resolved.remap_gui_ids(action_token_ids)
-    if intention_text is None:
-        payload = action_ids
-    else:
-        payload = (
-            (resolved.token_ids["<intention>"],)
-            + encode_raw_text(tokenizer, str(intention_text))
-            + (resolved.token_ids["</intention>"],)
-            + encode_raw_text(tokenizer, "\n")
-            + action_ids
-        )
+    payload = action_ids
+    if intention_text:
+        payload = encode_raw_text(tokenizer, intention_text) + encode_raw_text(tokenizer, "\n") + action_ids
     return payload + (message_end_ids(tokenizer, schema=resolved) if include_message_end else ())
 
 

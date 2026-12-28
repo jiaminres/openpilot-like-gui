@@ -31,6 +31,7 @@ from guipilot.capture import (
 from guipilot.capture.preprocess import qwen_smart_resize, rgb_to_yuv420_6ch
 from guipilot.capture.session_recording import validate_task_coverage
 from guipilot.data.recording_segments import is_terminal, recording_spans
+from guipilot.recording_segments import action_stop_exclusive_us
 from guipilot.data.recording_session import (
     input_event_sequence_action_token_ids,
     input_state_target_action_token_ids,
@@ -44,23 +45,22 @@ from guipilot.data.text_pair import (
     IGNORE_INDEX,
     build_continuous_prefix_replay_batch,
 )
-from guipilot.data.intent_memory import IntentMemory, IntentRequest, SUMMARY_LIMIT, memory_ids
+from guipilot.data.intent_memory import IntentMemory, IntentRequest, SUMMARY_LIMIT, memory_ids, summary_reservation
 from guipilot.inference import conversation as shared_conversation
 from guipilot.models.gui_tokens import (
     GuiTokenSchema,
     GUI_ACTION_STEP_BEGIN,
     GUI_FRAME_MEMORY_PAD_ID,
-    INTENTION_BEGIN_TOKEN_ID,
-    INTENTION_END_TOKEN_ID,
     QWEN_NATIVE_IMAGE_TOKEN_ID,
     QWEN_IM_END_TOKEN_ID,
     QWEN_IM_START_TOKEN_ID,
     SEQUENCE_MARKER_NAMES,
     ABS_X_START, ABS_X_END, ABS_Y_START, ABS_Y_END, DX_START, DX_END, DY_START, DY_END,
 )
-from guipilot.sample_contract import current_sample_contract, uses_legacy_window_wrappers
+from guipilot.sample_contract import current_sample_contract
 from guipilot.window_policy import validate_prediction_window
 from guipilot.task_hierarchy import session_task_roles
+from guipilot.subtask_text import subtask_prefix, visible_intent
 from guipilot.model_training_mode import ACTION_ONLY, JOINT, history_images_enabled, normalize_training_mode
 from guipilot.action_protocol import (ActionProtocol,build_action_protocol,
     has_full_mouse_coordinate_protocol,validate_action_protocol_for_schema,validate_coordinate_system_prompt_budget)
@@ -167,7 +167,7 @@ class SessionTrainingTurn:
     dt_ms: int
     # task_text 是当前 user task 文本，来自 task_segments。
     task_text: str
-    # assistant_intent_text 为 None 表示没有意图标注；空字符串表示人工显式输出空 intention。
+    # 可含手写推导。没有标注或显式留空都直接学习动作，不写占位标签。
     assistant_intent_text: str | None
     # current_input_state 是 source_step 的完整键鼠状态，历史 turn 聚合时作为累计 transition 起点。
     current_input_state: Mapping[str, Any]
@@ -245,7 +245,7 @@ class SessionTrainingSample:
     # current_suffix_ids 是当前 tool observation 和 assistant role start。
     current_suffix_ids: tuple[int, ...]
 
-    # target_ids 是当前 assistant 监督输出，包含意图标签、action token 和 im_end。
+    # target_ids 是当前 assistant 监督输出：可选推导、意图正文、动作和 im_end。
     target_ids: tuple[int, ...]
 
     # This sample's entire reusable logical history, including system/tasks.
@@ -315,34 +315,16 @@ class SessionTrainingSample:
 def _ignored_start_token_positions(
         target_ids: Sequence[int], *, separator_token_ids: tuple[int, ...] = (),
 ) -> tuple[int, ...]:
-    """Locate fixed structure starts, not arbitrary occurrences inside intent text.
-
-    An empty intention's closing tag is fixed too. A nonempty intention's
-    closing tag must remain supervised so the model learns when to end text.
-    Body-internal newlines remain trained. Only the exact tokenizer-produced
-    separator after intention and suffix after final EOS are program supplied.
-    """
+    """Mask the legacy GUI step entry and exact program separators, not plain text."""
     ignored: list[int] = []
-    action_start = 0
-    intent_separator_start: int | None = None
-    if target_ids and int(target_ids[0]) == INTENTION_BEGIN_TOKEN_ID:
-        ignored.append(0)
-        action_start = len(target_ids)
-        for index in range(1, len(target_ids)):
-            if int(target_ids[index]) == INTENTION_END_TOKEN_ID:
-                if index == 1:
-                    ignored.append(index)
-                action_start = index + 1
-                intent_separator_start = action_start
-                break
-    for index in range(action_start, len(target_ids)):
+    for index in range(len(target_ids)):
         if int(target_ids[index]) == GUI_ACTION_STEP_BEGIN:
             # Later step starts decide whether a trajectory continues. They
             # remain supervised along with EOS; only the response start is fixed.
             ignored.append(index)
-            if (intent_separator_start is not None and separator_token_ids
-                    and tuple(target_ids[intent_separator_start:index]) == separator_token_ids):
-                ignored.extend(range(intent_separator_start, index))
+            start = index - len(separator_token_ids)
+            if separator_token_ids and start >= 0 and tuple(target_ids[start:index]) == separator_token_ids:
+                ignored.extend(range(start, index))
             break
     if separator_token_ids:
         last_eos = next((i for i in range(len(target_ids)-1, -1, -1)
@@ -598,12 +580,11 @@ class LazySessionTrainingInputPlan(Sequence[SessionTrainingSample]):
     """
 
     def __init__(self, decisions: Sequence[SessionTrainingSample], config: SessionTrainingBuildConfig,
-                 *, tokenizer=None, for_inference: bool = False):
+                 *, tokenizer=None):
         config.validate()
         self.decisions = tuple(decisions)
         self.config = config
         self.training_mode = config.training_mode
-        self.for_inference = for_inference
         self.memory = (IntentMemory(tokenizer) if tokenizer is not None and config.prediction_window_ms
                        and config.context_budget_kind == HISTORY_PREFIX_BUDGET else None)
         self.clear_cached_input_plan()
@@ -628,8 +609,7 @@ class LazySessionTrainingInputPlan(Sequence[SessionTrainingSample]):
         self._segment = -1
         self._tasks: dict[str, HistoryContextEntry] = {}
         self._request = None
-        self._parent_id = None
-        self._task_ids = ()
+        self._base_task: HistoryContextEntry | None = None
         self._pinned_intent = None
         self._partial = False
         self._reserve = 0
@@ -659,45 +639,67 @@ class LazySessionTrainingInputPlan(Sequence[SessionTrainingSample]):
                                summary_reserve=0, current_intent_ids=())
         return sample
 
+    def _split_task_history(self, turn):
+        # 上次压缩把一条 user 消息和可能被单独保留的意图移到了固定前缀。
+        # 此后的 TASK 都是按时间追加的真实用户消息；即使文字相同也不能合并。
+        task = self._base_task
+        pinned = self._pinned_intent
+        past_tasks = []
+        turns = []
+        for entry in history_context_entries(self._state):
+            if entry.entry_kind == HistoryContextEntryKind.TURN:
+                turns.append(entry)
+                continue
+            if task is not None:
+                intents = tuple(e.intent for e in turns if e.intent)
+                if pinned is not None:
+                    intents = (pinned.intent,) + intents
+                    pinned = None
+                if task.task_text or intents:
+                    past_tasks.append((task.task_text or "", intents))
+            task, turns = entry, []
+        if task is None or task.task_text != turn.task_text:
+            raise ValueError("压缩历史缺少当前用户指令")
+
+        # 只从已归档的操作取意图。当前监督目标尚未执行，不能提供给摘要模型。
+        current = [e for e in turns if e.subtask_id == turn.subtask_id]
+        old = tuple(e.intent for e in turns if e.subtask_id != turn.subtask_id and e.intent)
+        if pinned is not None and pinned.subtask_id != turn.subtask_id:
+            old = (pinned.intent,) + old
+            pinned = None
+        self._base_task, self._pinned_intent = task, pinned
+        return tuple(past_tasks), old, current
+
     def _compact_subtasks(self, sample, budget):
-        """Summarize past intentions; retain whole recent turns of the active subtask."""
+        """Summarize prior instructions and intents; keep the active task verbatim."""
         tokenizer = self.memory.tokenizer
         turn = sample.turn
-        entries = history_context_entries(self._state)
-        task = self._tasks[turn.task_text]
-        if self._parent_id != turn.task_id:
-            self._request = None
-        self._parent_id = turn.task_id
-        self._task_ids = task.ids
-        same_parent = [e for e in entries if e.entry_kind == HistoryContextEntryKind.TURN
-                       and e.parent_id == turn.task_id]
-        current = [e for e in same_parent if e.subtask_id == turn.subtask_id]
-        old = tuple(e.intent for e in same_parent if e.subtask_id != turn.subtask_id and e.intent)
-        # A pinned intention belongs to an oversized subtask. Once that subtask
-        # ends it must also appear exactly once in the next rolling summary.
-        if self._pinned_intent and (self._pinned_intent.subtask_id != turn.subtask_id
-                                    or self._pinned_intent.parent_id != turn.task_id):
-            if self._pinned_intent.parent_id == turn.task_id:
-                old = (self._pinned_intent.intent,) + old
-            self._pinned_intent = None
-        capacity = budget - len(sample.base_context_ids) - len(task.ids)
+        past_tasks, old, current = self._split_task_history(turn)
+        capacity = budget - len(sample.base_context_ids) - len(self._base_task.ids)
         if capacity < 0:
             raise RuntimeError("系统提示词与父任务超过历史前缀上限")
         overhead = len(memory_ids(tokenizer, ""))
-        if old:
+        if past_tasks or old:
             # A small test or custom prefix must leave room for the active
             # subtask, too. Normal 32K runs reserve the full generation budget.
-            limit = min(SUMMARY_LIMIT, (capacity-overhead)//4)
+            limit = summary_reservation(capacity-overhead)
             if limit < 1:
-                raise RuntimeError("历史预算不足以容纳父任务和子任务摘要")
+                raise RuntimeError("历史预算不足以容纳当前指令和任务摘要")
+            # Never read turn.assistant_intent_text here: at a segment's
+            # first supervised observation it is the answer, not history.
+            active_intent = next((e.intent for e in current if e.intent), None)
+            if not active_intent and self._pinned_intent:
+                active_intent = self._pinned_intent.intent
             self._request = IntentRequest.create(turn.task_id, turn.task_text, old, self._request,
-                                                 (turn.history_key, turn.sequence_index), limit)
+                                                 (turn.history_key, turn.sequence_index), limit,
+                                                 past_tasks=past_tasks, active_intent=active_intent or "")
         self._reserve = overhead+self._request.limit if self._request else 0
         available = capacity-self._reserve
-        retain = available if self.for_inference else min(available, TRAINING_SUBTASK_RETAIN_TOKENS)
+        retain = min(available, TRAINING_SUBTASK_RETAIN_TOKENS)
         total = sum(len(e.ids) for e in current)
         self._partial = bool(self._pinned_intent) or total > retain or any(e.frame_only for e in current)
         if self._partial:
+            # 首组完整保留时意图仍在截图之后。只有丢弃含意图的组时才单独保留。
             intent = next((e.intent for e in current if e.intent), None)
             if intent:
                 self._pinned_intent = HistoryContextEntry(
@@ -707,12 +709,6 @@ class LazySessionTrainingInputPlan(Sequence[SessionTrainingSample]):
             available -= pinned_size
             if available < 0:
                 raise RuntimeError("历史预算不足以容纳父任务、摘要与当前子任务意图")
-            # Inference still reserves growth room. In training the two
-            # retention limits free space themselves; don't sacrifice a
-            # recent whole turn to reserve another 2K on a small prefix.
-            if self.for_inference and available > 4096:
-                last_size = len(current[-1].ids) if current else 0
-                available -= min(2048, max(0, available-last_size))
             remaining = min(retain, available)
             newest = []
             for entry in reversed(current):
@@ -721,7 +717,7 @@ class LazySessionTrainingInputPlan(Sequence[SessionTrainingSample]):
                 newest.append(entry)
                 remaining -= len(entry.ids)
             older = []
-            if not self.for_inference and history_images_enabled(self.training_mode):
+            if history_images_enabled(self.training_mode):
                 # No overlap: only frames preceding the intact suffix. An
                 # earlier strip is rebuilt from metadata, not wrapped again.
                 cut = len(current) - len(newest)
@@ -767,8 +763,7 @@ class LazySessionTrainingInputPlan(Sequence[SessionTrainingSample]):
             self._session = sample.turn.history_key
             self._state, self._raw_tail = None, None
             self._tasks = {}
-            self._request, self._parent_id = None, None
-            self._task_ids, self._pinned_intent = (), None
+            self._request, self._base_task, self._pinned_intent = None, None, None
             self._partial, self._reserve = False, 0
             self._segment += 1
         raw = sample.uncropped_history_state
@@ -781,15 +776,9 @@ class LazySessionTrainingInputPlan(Sequence[SessionTrainingSample]):
             raise ValueError('uncropped history is not a persistent append-only decision stream')
         for original in reversed(delta):
             entry = self._entry_for_mode(original)
-            if entry.entry_kind == HistoryContextEntryKind.TASK and entry.task_text is not None:
-                if self._task_ids:
-                    # A compacted parent is in the immutable base, not in
-                    # _state. Never attach its memory to a new user request.
-                    self._request, self._parent_id = None, None
-                    self._task_ids, self._pinned_intent = (), None
-                    self._partial, self._reserve = False, 0
-                    self._state = None
-                    self._segment += 1
+            # 换父任务只追加 user 消息。上一个压缩前缀及其摘要保持不变，
+            # 直到真正溢出或显式重置历史。旧版连续裁剪另需按文本查找指令。
+            if self.memory is None and entry.entry_kind == HistoryContextEntryKind.TASK and entry.task_text is not None:
                 self._tasks[entry.task_text] = entry
             self._state = append_history_context_state(self._state, entry)
         self._raw_tail = raw
@@ -807,7 +796,7 @@ class LazySessionTrainingInputPlan(Sequence[SessionTrainingSample]):
         if prefix+self._reserve+len(private) > budget:
             raise RuntimeError('fixed system/current task exceed the history-prefix budget')
         pinned = self._pinned_intent.ids if self._pinned_intent else ()
-        base = sample.base_context_ids + self._task_ids
+        base = sample.base_context_ids + (self._base_task.ids if self._base_task else ())
         self._cache.append(replace(sample,history_state=self._state,continuous_prefix_token_count=prefix,
             base_context_ids=base+pinned, intent_request=self._request,
             current_intent_ids=pinned if self._request else (), partial_subtask=self._partial,
@@ -815,7 +804,7 @@ class LazySessionTrainingInputPlan(Sequence[SessionTrainingSample]):
             continuous_segment_id=self._segment,training_mode=self.training_mode))
 
     def _prefix_size(self, sample):
-        return (len(sample.base_context_ids) + len(self._task_ids)
+        return (len(sample.base_context_ids) + (len(self._base_task.ids) if self._base_task else 0)
                 + (len(self._pinned_intent.ids) if self._pinned_intent else 0)
                 + (0 if self._state is None else self._state.token_count))
 
@@ -1168,9 +1157,8 @@ class SessionTrainingBatchCycler:
         if isinstance(self.samples, LazySessionTrainingInputPlan) and self.samples.memory is not None:
             payload.pop("history_context_ratio")
             payload["intent_summary_limit"] = SUMMARY_LIMIT
-            if not self.samples.for_inference:
-                payload["training_subtask_retain_tokens"] = TRAINING_SUBTASK_RETAIN_TOKENS
-                payload["training_subtask_older_frames"] = TRAINING_SUBTASK_OLDER_FRAMES
+            payload["training_subtask_retain_tokens"] = TRAINING_SUBTASK_RETAIN_TOKENS
+            payload["training_subtask_older_frames"] = TRAINING_SUBTASK_OLDER_FRAMES
         return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
     @property
@@ -1439,8 +1427,7 @@ class SessionTrainingBatchCycler:
             action_protocol=plan_config.action_protocol
             memory = getattr(samples, "memory", None)
             samples = LazySessionTrainingInputPlan(decisions, plan_config,
-                tokenizer=memory.tokenizer if memory is not None else None,
-                for_inference=getattr(samples, "for_inference", False))
+                tokenizer=memory.tokenizer if memory is not None else None)
 
         # 返回标准化后的 cycler，内部 samples 固定为 tuple。
         return cls(
@@ -2348,7 +2335,7 @@ def load_qwen_tokenizer_for_gui(model_path: str | Path, *,
     # local_files_only=True 保证训练只读取本地模型目录，不在运行时联网。
     tokenizer = AutoTokenizer.from_pretrained(str(model_path), local_files_only=True)
 
-    # 向 tokenizer 注册 GUI/action/intention 等新增特殊 token。
+    # 兼容扩表模型的 GUI 动作编号。意图使用原生词表。
     if normalize_action_representation(action_representation)==GUI_TOKENS_V1:
         extend_tokenizer_for_gui(tokenizer)
     else:
@@ -2431,10 +2418,10 @@ def _frame_only_strip(tokenizer, older: Sequence[HistoryContextEntry],
     return result
 
 
-def _window_intention_ids(tokenizer, turn) -> tuple[int, ...]:
-    """Ordinary Qwen text, not part of the pair codec or the known action prefix."""
-    text = getattr(turn, "assistant_intent_text", None)
-    return encode_raw_text(tokenizer, f"<intention>{text}</intention>") if text else ()
+def _window_intention_ids(tokenizer, turn, *, history=False) -> tuple[int, ...]:
+    """Only the first supervised target contains the optional worked example."""
+    text = subtask_prefix(getattr(turn, "assistant_intent_text", None), history=history)
+    return encode_raw_text(tokenizer, text) if text else ()
 
 
 def history_entry_from_completed_turn(
@@ -2464,16 +2451,17 @@ def history_entry_from_completed_turn(
     if (turn.prediction_window_ms and not turn.executed_history_ids
             and getattr(turn, "result_observation_us", None) != getattr(turn, "source_observation_us", -1)):
         raise ValueError("missing executed actions at the next observation boundary")
-    response = (_window_intention_ids(tokenizer, turn) + turn.executed_history_ids + message_end_ids(tokenizer)
+    intent = visible_intent(turn.assistant_intent_text)
+    response = (_window_intention_ids(tokenizer, turn, history=True) + turn.executed_history_ids + message_end_ids(tokenizer)
                 if turn.prediction_window_ms else
-                assistant_target_ids(tokenizer, turn.assistant_intent_text, turn.action_token_ids,
+                assistant_target_ids(tokenizer, intent, turn.action_token_ids,
                                      action_representation=action_representation))
     return HistoryContextEntry(
         ids=observation + message_start_ids(tokenizer, "assistant") + response,
         frame_pair=pair, frame_index=index, force_keep=False,
         entry_kind=HistoryContextEntryKind.TURN, task_text=turn.task_text,
         parent_id=getattr(turn, "task_id", None), subtask_id=getattr(turn, "subtask_id", None),
-        intent=turn.assistant_intent_text,
+        intent=intent or None,
         visual_memory_positions=memory_positions,
     )
 
@@ -2866,15 +2854,8 @@ def build_session_training_samples(
         tokenizer: PreTrainedTokenizerBase,
         config: SessionTrainingBuildConfig = SessionTrainingBuildConfig(),
         limit: int | None = None,
-        saved_window_version: int | None = None,
-        for_inference: bool = False,
 ) -> Sequence[SessionTrainingSample]:
     config.validate()
-    # A resumed training run replans the prefix from its stable sample cursor.
-    # Only replaying an existing checkpoint should reproduce its old input IDs.
-    if saved_window_version is not None and (not for_inference or not config.prediction_window_ms):
-        raise ValueError("saved window format is only for prediction-window inference")
-    legacy_gui_wrappers = uses_legacy_window_wrappers(saved_window_version)
     if config.action_protocol is not None:
         validate_action_protocol_for_schema(config.action_protocol, GuiTokenSchema())
     if limit is not None and limit <= 0:
@@ -2934,11 +2915,10 @@ def build_session_training_samples(
                 raise ValueError("completed transition result would leak a future picture")
             history = append_history_context_state(
                 history, history_entry_from_completed_turn(
-                    tokenizer, previous, include_visual_memory=True, action_representation=config.action_representation,
-                    legacy_gui_wrappers=legacy_gui_wrappers))
+                    tokenizer, previous, include_visual_memory=True, action_representation=config.action_representation))
         if active_task != (turn.task_id, turn.task_text):
             history = append_history_context_state(history, task_history_entry(tokenizer, turn.task_text,
-                action_representation=config.action_representation, legacy_gui_wrappers=legacy_gui_wrappers))
+                action_representation=config.action_representation))
             active_task = (turn.task_id, turn.task_text)
         if emits:
             observation = current_observation_content_ids(turn.current_image_token_count)
@@ -2969,9 +2949,7 @@ def build_session_training_samples(
         if all(turn.training_mode.source == "context_only" for turn in turns):
             raise ValueError("所有可用操作组都已静默，没有监督样本。请恢复部分操作组的监督，或接续录制正常操作。")
         raise ValueError("selected sessions contain no effective decision samples")
-    # Only explicit offline inspection of a saved v4 model uses the old cut.
-    return LazySessionTrainingInputPlan(tuple(samples), config,
-        tokenizer=None if saved_window_version == 4 else tokenizer, for_inference=for_inference)
+    return LazySessionTrainingInputPlan(tuple(samples), config, tokenizer=tokenizer)
 
 
 def build_session_training_batch(
@@ -3625,10 +3603,10 @@ def resolve_assistant_intent_text(session: Mapping[str, Any], step_index: int) -
 
     # 存在覆盖时，根据 mode 决定显式置空或使用覆盖文本。
     if override is not None:
-        # mode=empty 表示人工明确要求输出空 <intention></intention>。
+        # mode=empty 表示人工明确不提供意图正文。
         return "" if override.get("mode") == "empty" else str(override.get("text", "")).strip()
 
-    # 没有单帧覆盖时返回 None，target 不写 intention 标签。
+    # 没有单帧覆盖时返回 None，target 仅含动作。
     return None
 
 
@@ -3642,7 +3620,8 @@ def _turns_in_recording_span(
     """Only this segment's pictures, action state and events are visible here."""
     if not steps:
         return []
-    stop_us = recorded_stop_us if recorded_stop_us is not None else times[-1]
+    stop_us = (times[-1] if recorded_stop_us is None else
+               action_stop_exclusive_us(recorded_stop_us, event_times[-1] if event_times else None))
     local_turns: list[SessionTrainingTurn] = []
     candidates: dict[int, dict[str, Any]] = {}
 
@@ -3897,6 +3876,7 @@ def load_turns(
         spans = recording_spans(session, steps, event_times)
         history_index = 0
         for segment_index, span in enumerate(spans):
+            # 空段不补成动作，也不因有输入而重置；显式重置即使没有决策也须保留。
             if span.history_break:
                 history_index = segment_index
             pictures = slice(span.start_step, span.end_step)
@@ -3914,8 +3894,6 @@ def load_turns(
                     batch = [replace(t, linked_history_index=history_index) for t in batch]
                 else:
                     history_index = segment_index
-            if not batch and span.start_event < span.end_event:
-                history_index = segment_index
             local_turns.extend(batch)
             for turn in batch:
                 used_events.update(turn.raw_input_event_indices)

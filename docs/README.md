@@ -22,7 +22,7 @@
 | [录制与标注](recording.md) | 如何启动工作台、选择桌面区域、录制、续录和检查 Session |
 | [训练与恢复](training.md) | 当前样本合同、共享操作协议、损失配置、资源预算、严格恢复与新阶段衔接 |
 | [动作时序与合并](prediction-windows.md) · [短码速查](window_action_pairs.md) | 如何表示键鼠状态、拖拽轨迹和排队动作 |
-| [执行页与长任务](execution-missions.md) | 如何预演、停止任务和检查真实执行条件 |
+| [执行页与多轮会话](execution-missions.md) | 常驻模型、桌面取框、发送与暂停、文字历史和规则授权 |
 | [DNF 子任务意图工作要求](recorder/dnf-intention-guidelines.md) | F7 切段、技能和键位核实、NPC 对话、异常恢复与验收示例 |
 
 ## 架构与协议记录

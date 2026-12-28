@@ -323,7 +323,7 @@ def test_nonfinite_gallery_interval_resets_to_default(value):
 
 @pytest.mark.parametrize("value", ("inf", "nan", "1e309", "-inf"))
 def test_nonfinite_playback_speed_uses_safe_real_time(value):
-    controller = SimpleNamespace(speed=Value(value),fast_forward_active=False)
+    controller = SimpleNamespace(speed=Value(value))
     assert ReviewPlayerMixin._speed_factor(controller) == 1.
 
 

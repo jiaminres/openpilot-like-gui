@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import copy
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 import math
 import threading
 import time
@@ -30,6 +32,87 @@ from .review_steps import (
     review_visual_state,
     review_step_is_read_only,
 )
+
+
+@dataclass(frozen=True, slots=True)
+class _PlaybackClock:
+    wall: float
+    media_ms: float
+    speed: float
+
+    def at(self, now: float) -> float:
+        return self.media_ms + (now - self.wall) * 1000 * self.speed
+
+
+def _decode_picture(path, size: tuple[int, int]) -> Image.Image:
+    # No Tk objects on a worker. Closing the file before delivery also lets
+    # review switch recordings or replace a history page without a file lock.
+    with Image.open(path) as source:
+        source.thumbnail(size, Image.Resampling.BILINEAR)
+        return source.convert("RGB")
+
+
+class _PlaybackFrames:
+    """Bounded read-ahead. Only the Tk thread touches this index or selects frames."""
+
+    def __init__(self):
+        self.pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="review-playback")
+        self.jobs: dict[int, Future] = {}
+        self.size = None
+        self.steps = None
+
+    @staticmethod
+    def _discard(job):
+        if not job.cancelled() and job.exception() is None:
+            job.result().close()
+
+    def _drop(self, index):
+        job = self.jobs.pop(index)
+        if not job.cancel():
+            job.add_done_callback(self._discard)
+
+    def close(self):
+        for index in list(self.jobs):
+            self._drop(index)
+        self.pool.shutdown(wait=False, cancel_futures=True)
+        self.steps = None
+
+    def plan(self, state, current, clock, now, size):
+        # On a dense trail, look ahead in
+        # display-time units instead of submitting hundreds of skipped PNGs.
+        visible = review_frame_indices(state)
+        first = bisect_right(visible, current)
+        def timestamp(i):
+            return state.steps[i]["timestamp_ms"]
+
+        # When the UI stalls, jump straight to the current media time instead
+        # of processing every old read-ahead batch before catching up.
+        pos = max(first, bisect_right(visible, clock.at(now), lo=first, key=timestamp) - 1)
+        wanted = []
+        while pos < len(visible) and len(wanted) < 5:
+            index = visible[pos]
+            wanted.append(index)
+            pos = bisect_left(visible, timestamp(index) + clock.speed * 15, lo=pos+1, key=timestamp)
+        if pos == len(visible) and wanted and len(wanted) < 5 and wanted[-1] != visible[-1]:
+            wanted.append(visible[-1])
+        for index in list(self.jobs):
+            if index not in wanted or self.size != size or self.steps is not state.steps:
+                self._drop(index)
+        self.size = size
+        self.steps = state.steps
+        for index in wanted:
+            if index not in self.jobs:
+                path = state.session_dir / state.steps[index]["frame"]["path"]
+                self.jobs[index] = self.pool.submit(_decode_picture, path, size)
+
+    def ready(self, due):
+        return max((i for i, job in self.jobs.items() if i <= due and job.done()), default=None)
+
+    def take(self, index, size):
+        job = self.jobs.get(index)
+        if job is None or size != self.size or not job.done():
+            return None
+        return self.jobs.pop(index).result()
 
 
 def _nav_size(canvas) -> int:
@@ -160,7 +243,7 @@ class ReviewPlayerMixin:
         self.render_player()
 
     def render_player(self: GuiRecorderDesktopApp) -> None:
-        """绘制当前录制帧、目标光标、速度提示和静态导航控件。"""
+        """绘制当前录制帧、目标光标和静态导航控件。"""
 
         # ------------------------------- 重置播放器画布 -------------------------------
 
@@ -313,17 +396,15 @@ class ReviewPlayerMixin:
         else:
             self.player_cursor_marker = self._draw_player_cursor_marker(canvas, marker_state, image_bounds)
 
-        # 临时倍率提示绘制在画面中央。
-        self._draw_speed_overlay(canvas, cx, cy)
-
         # 暂停时只显示一对翻图按钮。
         if not self.playing:
             self._draw_player_nav_controls(canvas, width, cy)
 
         # ------------------------------- 预载相邻帧 -------------------------------
 
-        # 当前帧完成后延迟预载邻帧，避免阻塞本轮可见绘制。
-        self._schedule_player_preload()
+        # 逐帧检查可以预载邻帧；连续播放时禁用主线程的四次额外解码。
+        if not self.playing:
+            self._schedule_player_preload()
 
     def _player_photo_for_step(
         self: GuiRecorderDesktopApp,
@@ -367,15 +448,14 @@ class ReviewPlayerMixin:
 
         # ------------------------------- 解码并缩放源帧 -------------------------------
 
-        # 源 PNG 和 convert 后 RGB 对象都显式关闭；PhotoImage 已复制显示所需像素。
-        with Image.open(path) as source_image:
-            # 转为 RGB，消除源图模式差异。
-            image = source_image.convert("RGB")
+        frames = getattr(self, "_playback_frames", None)
+        image = None
+        if frames is not None and frames.steps is self.review_state.steps:
+            image = frames.take(self.selected_step, (max_w, max_h))
+        if image is None:
+            image = _decode_picture(path, (max_w, max_h))
 
         try:
-            # thumbnail 保持宽高比并限制在播放器可见区域内。
-            image.thumbnail((max_w, max_h), Image.Resampling.BILINEAR)
-
             # PhotoImage 必须由 Tk 主线程创建。
             photo = ImageTk.PhotoImage(image)
 
@@ -483,6 +563,10 @@ class ReviewPlayerMixin:
         self: GuiRecorderDesktopApp, *, source: str
     ) -> None:
         # ------------------------------- 停止后续图片分配 -------------------------------
+        if getattr(self, "_playback_frames", None) is not None:
+            self.playing = False
+            self._cancel_playback_tick()
+            self._render_playback_controls()
         # 已登记的 idle 预载必须取消，否则当前回调返回后仍会继续创建高分辨率 PhotoImage。
         if self.player_preload_after_id is not None:
             try:
@@ -599,73 +683,6 @@ class ReviewPlayerMixin:
             # tags 允许背景在每帧重绘时单独管理。
             tags="player_bg",
         )
-
-    def _draw_speed_overlay(
-        self: GuiRecorderDesktopApp,
-        canvas: tk.Canvas,
-        cx: int,
-        cy: int,
-    ) -> None:
-        """在有效显示期限内绘制当前合成播放倍率。"""
-
-        # ------------------------------- 校验 Overlay 生命周期 -------------------------------
-
-        # overlay 为空或显示期限已过时不创建新的 Canvas 文本项。
-        if not self.speed_overlay_text:
-            return
-
-        if time.perf_counter() > self.speed_overlay_until:
-            # 过期时同步清空文本，后续重绘直接跳过。
-            self.speed_overlay_text = ""
-            return
-
-        # ------------------------------- 绘制倍率文本 -------------------------------
-
-        canvas.create_text(
-            # x=cx 是播放器水平中心。
-            cx,
-            # y=cy 是播放器垂直中心。
-            cy,
-            # text 是当前合成播放倍率。
-            text=self.speed_overlay_text,
-            # fill 使用不抢占画面内容的弱化色。
-            fill="#94A3B8",
-            # font 使用较大粗体保证短暂提示可见。
-            font=("Microsoft YaHei UI", 20, "bold"),
-        )
-
-    def _show_speed_overlay(self: GuiRecorderDesktopApp) -> None:
-        """显示 750ms 的当前合成播放倍率提示。"""
-
-        # ------------------------------- 发布最新提示状态 -------------------------------
-
-        # 当前合成倍率短暂显示在播放器中央，重复切换只保留最新计时器。
-        self.speed_overlay_text = self._format_speed_label(self._speed_factor())
-
-        # perf_counter 提供不受系统时钟调整影响的单调截止时间。
-        self.speed_overlay_until = time.perf_counter() + 0.75
-
-        # 立即重绘让用户看到倍率变化。
-        self.render_player()
-
-        # ------------------------------- 取消旧结束回调 -------------------------------
-
-        # 重复切换速度时取消旧 overlay 回调，避免多次无意义重绘。
-        if self.speed_overlay_after_id is not None:
-            try:
-                self.root.after_cancel(self.speed_overlay_after_id)
-            except Exception:
-                # 旧回调已执行时可以直接登记新回调。
-                pass
-
-        # ------------------------------- 登记结束回调 -------------------------------
-
-        self.speed_overlay_after_id = self.root.after(760, self._finish_speed_overlay)
-
-    def _finish_speed_overlay(self: GuiRecorderDesktopApp) -> None:
-        # overlay 定时结束后清空 ID 并按当前播放状态重绘。
-        self.speed_overlay_after_id = None
-        self.render_player()
 
     def _draw_player_nav_controls(self, canvas, width: int, cy: int) -> None:
         """One antialiased control per side; image objects are kept per Tk interpreter."""
@@ -1187,8 +1204,12 @@ class ReviewPlayerMixin:
         # ------------------------------- 防止重复启动 -------------------------------
 
         # 已处于播放状态时不创建第二条 after 链。
-        if self.playing:
+        if self.playing or not self.review_state or not self.review_state.steps:
             return
+        if self.player_preload_after_id is not None:
+            self.root.after_cancel(self.player_preload_after_id)
+            self.player_preload_after_id = None
+        self.player_preload_queue.clear()
         panel = getattr(self, "window_review", None)
         if panel is not None:
             panel.reset_view()
@@ -1199,12 +1220,15 @@ class ReviewPlayerMixin:
 
         # playing=True 让后续渲染切换为播放控件。
         self.playing = True
+        self._playback_clock = None
 
         # 播放按钮切换为暂停图标。
         self._render_playback_controls()
 
         # 当前画面立即去除静态导航控件。
         self.render_player()
+        if self.player_render_size is not None:
+            self._playback_frames = _PlaybackFrames()
 
         # ------------------------------- 启动定时回调 -------------------------------
 
@@ -1228,170 +1252,85 @@ class ReviewPlayerMixin:
         # 重新绘制当前静态帧和两侧导航命中区。
         self.render_player()
 
-    def fast_forward_playback(self: GuiRecorderDesktopApp) -> None:
-        """切换临时 2 倍快进，不改写用户选择的基础倍率。"""
-
-        # ------------------------------- 切换快进状态 -------------------------------
-
-        # 快进是在当前下拉倍率上再乘 2，不改写用户选择的基础倍率。
-        self.fast_forward_active = not self.fast_forward_active
-
-        # 播放控制按钮同步显示激活状态。
-        self._render_playback_controls()
-
-        # ------------------------------- 更新倍率提示 -------------------------------
-
-        if self.fast_forward_active:
-            # 开启时短暂显示合成倍率。
-            self._show_speed_overlay()
-        else:
-            # 关闭时立即移除旧 overlay。
-            self.speed_overlay_text = ""
-            self.render_player()
-
     def on_speed_selected(self: GuiRecorderDesktopApp) -> None:
-        # 用户显式选择基础倍率时退出临时快进状态。
-        self.fast_forward_active = False
-        self._render_playback_controls()
+        if self.playing and self.review_state and self.review_state.steps:
+            now = time.perf_counter()
+            clock = self._playback_clock
+            media = float(self.review_state.steps[self.selected_step]["timestamp_ms"])
+            if clock is not None:
+                media = clock.at(now)
+            self._playback_clock = _PlaybackClock(now, media, self._speed_factor())
+            self._schedule_playback_tick()
 
     def toggle_play(self: GuiRecorderDesktopApp) -> None:
-        """在播放和暂停之间切换，并维护唯一 Tick 链。"""
-
-        # ------------------------------- 切换播放状态 -------------------------------
-
-        # 播放按钮在同一入口切换状态、图标和唯一 tick 链。
-        self.playing = not self.playing
-
-        # 控制按钮和播放器导航图标同步更新。
-        self._render_playback_controls()
-        self.render_player()
-
-        # ------------------------------- 更新 Tick 生命周期 -------------------------------
-
         if self.playing:
-            # 播放状态登记下一帧回调。
-            self._schedule_playback_tick()
+            self.pause_playback()
         else:
-            # 暂停状态取消任何已登记回调。
-            self._cancel_playback_tick()
+            self.start_playback()
 
     def _cancel_playback_tick(self: GuiRecorderDesktopApp) -> None:
-        """取消唯一待执行播放回调。"""
-
-        # ------------------------------- 校验待取消句柄 -------------------------------
-
-        # 取消已登记 after，避免 pause 后立即 play 形成两条并行播放链。
-        if self.playback_after_id is None:
-            return
-
-        # ------------------------------- 取消 Tk After -------------------------------
-
-        try:
-            self.root.after_cancel(self.playback_after_id)
-        except Exception:
-            # 回调已触发或根窗口销毁时仍需清空 Python 句柄。
-            pass
-
-        # 句柄统一归零，后续 schedule 可以安全登记新链。
-        self.playback_after_id = None
+        if not self.playing:
+            self._playback_clock = None
+            frames = getattr(self, "_playback_frames", None)
+            if frames is not None:
+                frames.close()
+                self._playback_frames = None
+        if self.playback_after_id is not None:
+            try:
+                self.root.after_cancel(self.playback_after_id)
+            except tk.TclError:
+                pass
+            self.playback_after_id = None
 
     def _schedule_playback_tick(self: GuiRecorderDesktopApp) -> None:
-        """按真实录制间隔和当前倍率登记下一次播放 Tick。"""
-
-        # ------------------------------- 保证唯一 Tick -------------------------------
-
-        # 任意时刻只保留一个播放回调。
         self._cancel_playback_tick()
-
-        # ------------------------------- 校验播放状态 -------------------------------
-
-        if not self.playing or self.review_state is None or not self.review_state.steps:
+        state = self.review_state
+        if not self.playing or not state or not state.steps:
             return
-
-        # 时间轴末尾自动停止，不登记无意义回调。
-        target = review_adjacent_step(self.review_state, self.selected_step, 1)
+        target = review_adjacent_step(state, self.selected_step, 1)
         if target is None:
-            self.playing = False
-            self._render_playback_controls()
-            self.render_player()
+            self.pause_playback()
             return
-
-        # ------------------------------- 计算下一帧延迟 -------------------------------
-
-        # 跨过中间观察时，使用两个可见锚点的记录时间差，而非某一原始相邻dt。
-        next_step = self.review_state.steps[target]
-        current_step = self.review_state.steps[self.selected_step]
-
-        # 最小 20ms 防止异常短间隔让 Tk 事件循环被播放回调占满。
-        delay_ms = max(
-            20,
-            int(max(0, next_step["timestamp_ms"] - current_step["timestamp_ms"]) / self._speed_factor()),
-        )
-
-        # ------------------------------- 登记下一次 Tick -------------------------------
-
-        self.playback_after_id = self.root.after(delay_ms, self._play_tick)
+        now = time.perf_counter()
+        clock = getattr(self, "_playback_clock", None)
+        if clock is None:
+            clock = self._playback_clock = _PlaybackClock(
+                now, state.steps[self.selected_step]["timestamp_ms"], self._speed_factor())
+        frames = getattr(self, "_playback_frames", None)
+        if frames is not None:
+            frames.plan(state, self.selected_step, clock, now, self.player_render_size)
+        # 按录制时钟计算绝对截止时刻；刚才解码、绘图消耗的时间已经算在里面。
+        gap = state.steps[target]["timestamp_ms"] - clock.at(now)
+        self.playback_after_id = self.root.after(max(1, math.ceil(gap / clock.speed)), self._play_tick)
 
     def _play_tick(self: GuiRecorderDesktopApp) -> None:
-        """消费一个播放 Tick、推进一帧并安排后续 Tick。"""
-
-        # ------------------------------- 消费当前 Tick -------------------------------
-
-        # 当前 after 已触发，清空 ID 后再决定是否登记下一次。
         self.playback_after_id = None
-
-        # ------------------------------- 校验播放状态 -------------------------------
-
-        if not self.playing or self.review_state is None:
+        state = self.review_state
+        if not self.playing or not state or not state.steps:
             return
-
-        # 到达末尾时停止并恢复暂停态导航控件。
-        target = review_adjacent_step(self.review_state, self.selected_step, 1)
-        if target is None:
-            self.playing = False
-            self._render_playback_controls()
-            self.render_player()
+        clock = self._playback_clock
+        visible = review_frame_indices(state)
+        next_pos = bisect_right(visible, self.selected_step)
+        if next_pos >= len(visible):
+            self.pause_playback()
             return
-
-        # ------------------------------- 推进一帧 -------------------------------
-
-        # 只推进一帧；下一次延迟由推进后新的 current -> next transition 计算。
-        self.select_step(
-            target,
-            redraw_gallery=False,
-            clear_gallery_selection=True,
-        )
-
-        # ------------------------------- 安排后续 Tick -------------------------------
-
+        # 已过期的密集轨迹无需排队逐张显示。只让已就绪且到期的图片进入 Tk。
+        due = bisect_right(visible, clock.at(time.perf_counter()), lo=next_pos,
+                           key=lambda i: state.steps[i]["timestamp_ms"]) - 1
+        target = visible[max(next_pos, due)]
+        frames = getattr(self, "_playback_frames", None)
+        if frames is not None:
+            ready = frames.ready(target)
+            if ready is None:
+                self.playback_after_id = self.root.after(3, self._play_tick)
+                return
+            target = ready
+        self.select_step(target, redraw_gallery=False, clear_gallery_selection=True)
         self._schedule_playback_tick()
 
     def _speed_factor(self: GuiRecorderDesktopApp) -> float:
-        """返回基础播放倍率与临时快进倍率的乘积。"""
-
-        # ------------------------------- 解析基础倍率 -------------------------------
-
-        # 下拉文本去掉 x 后解析为基础倍率，非法值回退实时 1x。
-        value = self.speed.get().removesuffix("x")
-
-        # 用户可编辑下拉框，因此解析需要容错。
         try:
-            base = float(value)
-            if not math.isfinite(base):
-                raise ValueError("playback speed must be finite")
-            base = max(0.1, base)
+            speed = float(self.speed.get().removesuffix("x"))
         except (TypeError, ValueError, OverflowError):
-            base = 1.0
-
-        # ------------------------------- 叠加临时快进 -------------------------------
-
-        # 按住快进时额外乘 2，松开后自动恢复基础倍率。
-        factor = 2.0 if self.fast_forward_active else 1.0
-        result = base * factor
-        return result if math.isfinite(result) else factor
-
-    def _format_speed_label(self: GuiRecorderDesktopApp, value: float) -> str:
-        # 整数倍率不显示无意义小数，非整数保留一位。
-        if abs(value - round(value)) < 1e-6:
-            return f"{int(round(value))}x"
-        return f"{value:.1f}x"
+            return 1.0
+        return max(0.1, speed) if math.isfinite(speed) else 1.0

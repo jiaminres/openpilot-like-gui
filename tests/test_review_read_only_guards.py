@@ -1,10 +1,12 @@
 from copy import deepcopy
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
 
 from guipilot.capture import recording_output_lock
 from guipilot.recorder.review_annotation import ReviewAnnotationMixin
+from guipilot.recorder.review_steps import review_source_is_locked
 
 
 class Value:
@@ -64,6 +66,16 @@ def test_source_becoming_training_locked_after_load_is_detected_without_touching
         assert app.review_state.session == original
         assert (path.stat().st_size, path.stat().st_mtime_ns) == (info.st_size, info.st_mtime_ns)
         assert {p.name for p in tmp_path.iterdir()} == {'recording.lock'}
+
+
+def test_simultaneous_window_rebuilds_never_lock_each_other_out(tmp_path):
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        with recording_output_lock(tmp_path, kind="training-test"):
+            assert all(pool.map(review_source_is_locked, [tmp_path] * 60))
+        lock = tmp_path / "recording.lock"
+        before = lock.read_bytes(), lock.stat().st_mtime_ns
+        assert not any(pool.map(review_source_is_locked, [tmp_path] * 250))
+        assert (lock.read_bytes(), lock.stat().st_mtime_ns) == before
 
 
 def test_canonical_projection_text_is_used_for_display_and_task_text_edit(tmp_path):

@@ -91,6 +91,39 @@ def test_explicit_links_carry_history_only_and_review_marks_true_starts(tmp_path
     assert [s.history_frame_count for s in legacy_plan] == [0, 1, 2, 3, 0, 1, 2, 3]
 
 
+def test_input_only_linked_span_is_skipped_in_review_and_both_training_paths(tmp_path, monkeypatch):
+    from guipilot.recorder.window_review import load_window_review
+    from tests.test_window_training_integration import _build
+
+    frame = np.zeros((8, 16, 3), np.uint8)
+    with RecordingSessionWriter(tmp_path, system_prompt="demo", capture_width=16, capture_height=8,
+                                overwrite=True) as writer:
+        writer.start_task("继续操作")
+        writer.write_step(frame, timestamp_ms=5, input_snapshot=GuiInputSnapshot(.005, 0, 0))
+        writer.write_input_event(timestamp_ms=10, timestamp_us=10000, event_type="key_press",
+                                 input_snapshot=GuiInputSnapshot(.010, 0, 0, keys_down=("KEY_A",)))
+        writer.finish_recording_segment(end_us=50000, link_next=True)
+        writer.write_input_event(timestamp_ms=90, timestamp_us=90000, event_type="key_release",
+                                 input_snapshot=GuiInputSnapshot(.090, 0, 0))
+        writer.finish_recording_segment(end_us=90000, link_next=True)
+        writer.write_step(frame, timestamp_ms=110, input_snapshot=GuiInputSnapshot(.110, 0, 0))
+        writer.write_input_event(timestamp_ms=120, timestamp_us=120000, event_type="key_press",
+                                 input_snapshot=GuiInputSnapshot(.120, 0, 0, keys_down=("KEY_G",)))
+        writer.finish_recording_segment(end_us=200000)
+        writer.finish_task(status="achieved")
+
+    review = load_window_review(tmp_path, 500)
+    assert review.history_starts == (0,) and review.history_links == (1,)
+    first, resumed = _build(tmp_path, 500, monkeypatch)
+    assert resumed.continuous_segment_id == first.continuous_segment_id
+    assert resumed.history_frame_count == 1 and first.turn.archived_at_stop
+    raw, bounds = load_turns((tmp_path,))
+    assert bounds[0].omitted_event_count == 1
+    assert [t.recording_segment_index for t in raw] == [0, 2]
+    assert raw[0].archived_at_stop and raw[0].history_key == raw[1].history_key
+    assert raw[0].decision_end_us == 50000 and not raw[1].current_input_state["keys_down"]
+
+
 def test_silent_run_can_feed_later_supervision_without_carrying_held_keys(tmp_path, monkeypatch):
     from tests.test_recording_window_observations import _record as simulate
     from tests.test_window_training_integration import _build

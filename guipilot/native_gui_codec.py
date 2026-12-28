@@ -15,6 +15,7 @@ from typing import Any, Sequence
 import weakref
 
 from guipilot.action_representation import NATIVE_HISTORY_PAD_ID
+from guipilot.subtask_text import split_think
 
 
 NATIVE_HISTORY_ANCHOR_ID = NATIVE_HISTORY_PAD_ID
@@ -149,10 +150,8 @@ def encode_assistant_target(tokenizer, *, action_token_ids: Sequence[int],
         if fixed:
             ignored.extend(range(start, len(ids)))
 
-    if intention_text is not None:
-        append("<intention>", "intention_begin", fixed=True)
+    if intention_text:
         append(str(intention_text), "intention_body")
-        append("</intention>", "intention_end", fixed=not bool(intention_text))
         append("\n", "program_separator", fixed=True)
     actions = encode_semantic_gui_ids(tokenizer, action_token_ids, schema=resolved)
     offset = len(ids)
@@ -187,15 +186,15 @@ def parse_native_action_text(text: str, *, schema=None) -> NativeActionTextParse
     if "<|im_end|>" in value or "<|im_start|>" in value:
         raise ValueError("native action text contains an unexpected message boundary")
     intention = None
-    if value.startswith("<intention>"):
-        end = value.find("</intention>", len("<intention>"))
-        if end < 0:
-            raise ValueError("unterminated intention text")
-        intention = value[len("<intention>"):end]
-        if ("<intention>" in intention or "</intention>" in intention
-                or re.search(r"<\|(?:im_start|im_end|vision_start|vision_end|image_pad|vision_pad|video_pad)\|>", intention)):
+    begin = "<|gui_action_step_begin|>"
+    if not value.startswith(begin):
+        prefix, separator, suffix = value.rpartition("\n"+begin)
+        if not separator or not prefix.strip():
+            raise ValueError("expected an action line after the public intent")
+        _, intention = split_think(prefix)
+        if (begin in prefix or re.search(r"</?intention\b|<\|(?:im_|vision_|image_|video_)|<tool_", prefix)):
             raise ValueError("intention text contains a nested or native control boundary")
-        value = value[end + len("</intention>"):].lstrip()
+        value = begin + suffix
     actions: list[int] = []
     cursor = 0
     registry=resolved.token_ids

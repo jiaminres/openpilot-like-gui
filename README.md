@@ -1,18 +1,18 @@
 # openpilot-like-gui
 
-[简体中文](#简体中文) · [English](#english) · [安装与预演 / Quick start](#quick-start) · [文档 / Guides](#guides)
+[简体中文](#简体中文) · [English](#english) · [快速开始 / Quick start](#quick-start) · [文档 / Guides](#guides)
 
-**用自己的桌面操作训练 Windows 智能体。单卡即可录制、标注、训练和预演；另计划在官方安装包中提供 PRL 协同推理。**
+**用自己的桌面操作训练 Windows 智能体。单卡即可录制、标注、训练和执行；另计划在官方安装包中提供 PRL 协同推理。**
 
 **Record demonstrations, annotate them and train a Windows desktop agent on one GPU. Optional PRL mining during inference is planned for the official installer.**
 
 ## 简体中文
 
-我的开发和训练环境是 **1 张 RTX 5090（32 GB 显存）+ 160 GB DDR5 内存**，不是最低配置。工作台包括录制、标注、训练和执行四页，支持 Qwen3.8-27B（稠密）和 Qwen3.6-35B-A3B（MoE）。没有模型也可以先[录一段操作或运行合成预演](#quick-start)。
+我的开发和训练环境是 **1 张 RTX 5090（32 GB 显存）+ 160 GB DDR5 内存**，不是最低配置。工作台包括录制、标注、训练和执行四页，支持 Qwen3.8-27B（稠密）和 Qwen3.6-35B-A3B（MoE）。没有模型也可以先[录制和标注一段操作](#quick-start)。
 
 ### 单卡 FP8 推理与训练
 
-- **推理**：下方离线测速使用 QDA-Qwen3.8-27B-W4A8，文本权重以 4 位存放，采用 MXFP8 注意力和 FP8 KV 缓存。工作台的[本地预演](docs/execution-missions.md#本地推理与-w4a8-预演)与离线测速的配置不完全相同。
+- **推理**：下方离线测速使用 QDA-Qwen3.8-27B-W4A8，文本权重以 4 位存放，采用 MXFP8 注意力和 FP8 KV 缓存。[执行页](docs/execution-missions.md)使用本地训练产物，离线测速不等于实际操作延迟。
 - **训练**：面向 RTX 5090 等 SM120 显卡和支持的稠密基座，固定使用 MXFP8 加速冻结投影与文本全注意力，历史 K/V 用 FP8 加 FP32 行系数保存。视觉注意力核心与 LoRA 保持 BF16。
 
 ### Pearl（PRL）协同推理与 2% 开发者费率
@@ -43,7 +43,7 @@ PRL 两组使用本地合成任务，未连接矿池或提交证明。数据只�
 
 `|` 标出词元边界，`·` 表示前导空格，两者都不是额外词元。每次变化用 2 个词元，4 次变化加 1 个结束符，共 **9 个词元**。每秒两轮就是 8 次变化，即 4 次完整按键。坐标、拖拽和更复杂的组合会占用更多词元。
 
-这里测的是生成速度，未在游戏中实际发送按键。执行器目前要等完整回复通过校验，后续将改为[每个动作完整后立即校验入队、到点执行](docs/execution-missions.md#后续开发要求按动作流式执行)。
+这里测的是生成速度，未在游戏中实际发送按键。工作台执行页已支持[每个动作组完整后立即校验入队、到点执行](docs/execution-missions.md#按动作流式执行)，不等整条回复结束。该能力不代表实际游戏帧率或通关效果。
 
 <details>
 <summary>测试条件与限制</summary>
@@ -60,7 +60,7 @@ PRL 两组使用本地合成任务，未连接矿池或提交证明。数据只�
 1. **录制与标注**：默认以 120 FPS 为目标采集画面到有界缓冲，按事件保留关键截图和拖拽轨迹。按 F8 打开任务圆盘，Esc 退出。标注页可以复查操作、补充任务、排除错误片段。录制帧率不等于模型看图频率。
 2. **构建样本**：按真实键鼠变化分组。一次观察可以对应多个动作；连续按住方向键 5 秒，也不会每隔半秒生成一份重复样本。
 3. **训练**：当前画面走 Qwen 原生视觉塔，历史截图由独立编码器逐张压缩，再由桥接器送入主干。原生输入和输出词表冻结，训练主干与视觉塔的 LoRA、历史编码器和桥接器。可监督全部新动作或仅监督坐标，参与损失的词元等权。
-4. **执行**：默认仅预演，不发送真实输入。控制真实窗口需要兼容的训练产物、匹配的评估报告、指定目标窗口和明确确认。真实执行时可用 F10 急停。
+4. **执行**：等训练退出后，选最近检查点并加载模型。选择目标窗口，按需取框，核对场景提示词，发送指令即开始操作。**F10** 暂停；发送新消息才会继续。会话只保存文字和规则，不保存截图或动作流。[执行页说明](docs/execution-missions.md)
 
 ### 单卡怎样兼顾动作预测和长历史学习？
 
@@ -89,17 +89,17 @@ PRL 两组使用本地合成任务，未连接矿池或提交证明。数据只�
 
 ### 用自己的数据做一个工具
 
-如果你有相近的硬件，可以先挑一个自己熟悉、能判断成败的小任务。例如，在允许自动化的游戏里测试背包拖拽，或在自营店铺后台核对商品规格、生成待审核草稿。先录一段成功示范，再留一段不参加训练的会话做评估。让 **Codex、Claude Code** 等编程智能体帮你读懂数据格式、写回放测试，再按自己的工作流改造执行器。
+如果你有相近的硬件，可以先挑一个自己熟悉、能判断成败的小任务。例如，在允许自动化的游戏里测试背包拖拽，或在自营店铺后台核对商品规格、生成待审核草稿。先录制成功示范，训练后在可恢复的场景中监督模型实际操作。让 **Codex、Claude Code** 等编程智能体帮你读懂数据格式，再按自己的工作流改造执行器。
 
 请只在获得授权且平台允许的场景使用，分享前检查截图和键鼠记录中的隐私信息。
 
 ## English
 
-I develop and train this project on **one RTX 5090 with 32 GB of VRAM and 160 GB of DDR5 system memory**. That's my test machine, not a minimum requirement. The Windows workbench combines recording, annotation, training and execution. It supports Qwen3.8-27B (dense) and Qwen3.6-35B-A3B (MoE). You can [record a session or try the synthetic demo](#quick-start) without model weights.
+I develop and train this project on **one RTX 5090 with 32 GB of VRAM and 160 GB of DDR5 system memory**. That's my test machine, not a minimum requirement. The Windows workbench combines recording, annotation, training and execution. It supports Qwen3.8-27B (dense) and Qwen3.6-35B-A3B (MoE). You can [record and annotate a session](#quick-start) without model weights.
 
 ### Single-GPU FP8 inference and training
 
-- **Inference:** The offline benchmark uses QDA-Qwen3.8-27B-W4A8 with 4-bit text weights, MXFP8 attention and an FP8 KV cache. The desktop preview uses a different runtime configuration.
+- **Inference:** The offline benchmark uses QDA-Qwen3.8-27B-W4A8 with 4-bit text weights, MXFP8 attention and an FP8 KV cache. The [Execution tab](docs/execution-missions.md) runs your trained checkpoint. Benchmark latency is not end-to-end action latency.
 - **Training:** Supported dense models on SM120 GPUs such as the RTX 5090 use MXFP8 for frozen projections and text full attention. History K/V uses FP8 with FP32 row factors. Vision attention and LoRA stay in BF16.
 
 ### Pearl (PRL) mining during inference and the 2% developer fee
@@ -130,7 +130,7 @@ For example, press A, release A, press B, then release B. Each change advances t
 
 The bars mark token boundaries and the dots show leading spaces. Four state changes at two tokens each, plus one end token, cost **nine tokens per observation**. Two such observations cover four press–release pairs. Pointer coordinates and drag paths cost more tokens.
 
-This measures generation capacity, not successful live gameplay. The executor still validates a complete reply before accepting it. The next step is to validate and queue each complete action as it arrives and dispatch it when due.
+This measures generation capacity, not successful live gameplay. The desktop chat worker validates and queues each complete action group as it arrives, without waiting for the entire reply.
 
 <details>
 <summary>Benchmark conditions and limitations</summary>
@@ -147,7 +147,7 @@ This measures generation capacity, not successful live gameplay. The executor st
 1. **Record and annotate.** A bounded screen buffer targets 120 FPS. The recorder saves decision frames and preserves drag paths without a screenshot for every movement. Press F8 to label a task and Esc to return. Review actions, edit labels and exclude mistakes.
 2. **Build samples.** Group actual input changes. One observation can teach several actions, and a five-second hold does not create a duplicate sample every half second.
 3. **Train.** Qwen processes the current screenshot. A separate encoder compresses past frames individually and a bridge maps them into the backbone. Train text and vision LoRA adapters, the history encoder and the bridge, leaving both vocabulary matrices frozen. Supervise all new actions or just coordinates with equal weight per supervised token.
-4. **Run.** Dry run is the default. Real input requires a compatible checkpoint, a matching evaluation report, a target window and explicit confirmation. F10 is the emergency stop during live execution.
+4. **Run.** Once training exits, load a complete checkpoint, select the target window and adjust the capture area if needed. Review the prompt and send a message to start live control. Press **F10** to pause; send a new instruction to resume. Local chats persist text and rules, not screenshots or action streams.
 
 ### How one GPU learns both actions and long-range dependencies
 
@@ -176,7 +176,7 @@ An [MXFP8 capacity test](docs/mxfp8-training.md#离线训练容量验证) comple
 
 ### Build something you would use
 
-With similar hardware, start with a small task you can score: an inventory drag in a game that allows automation, a product-variant check in your own store, or drafting a listing for review. Record successes and failures. Hold out a session for evaluation. Ask **Codex, Claude Code** or another coding agent to trace the data format, write a replay test and adapt the workflow to your application.
+With similar hardware, start with a small task you can score: an inventory drag in a game that allows automation, a product-variant check in your own store, or drafting a listing for review. Record successful examples, then supervise the trained model in a reversible setting. Ask **Codex, Claude Code** or another coding agent to trace the data format and adapt the workflow to your application.
 
 Only automate authorized workflows permitted by the platform, and review screenshots and input logs before sharing them.
 
@@ -184,9 +184,9 @@ Only automate authorized workflows permitted by the platform, and review screens
 
 ### 1. 安装工作台 / Install the workbench
 
-在 Windows PowerShell 中运行。使用 Python 3.12 和项目虚拟环境。录制和合成预演不需要模型。
+在 Windows PowerShell 中运行。使用 Python 3.12 和项目虚拟环境。录制和标注不需要模型。
 
-Run in Windows PowerShell with Python 3.12. Recording and the synthetic demo need no model weights.
+Run in Windows PowerShell with Python 3.12. Recording and annotation need no model weights.
 
 ```powershell
 git clone https://github.com/jiaminres/openpilot-like-gui.git
@@ -197,15 +197,15 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e . --no-deps
 ```
 
-### 2. 先预演，再录制 / Preview, then record
+### 2. 录制与标注 / Record and annotate
 
 ```powershell
-.\.venv\Scripts\guipilot-recorder.exe --start-tab execution
+.\.venv\Scripts\guipilot-recorder.exe --start-tab record
 ```
 
-在「执行」页选择「演示脚本 + 合成测试画面 + 仅预演」，点击「开始预演」。要录制自己的任务，切到「录制」，选择新目录、填写系统提示词、取框并开始录制。结束后到「标注」页检查时间轴。
+在「录制」页选择新目录、填写系统提示词、框选目标区域，点击「开始录制」。结束后到「标注」页检查时间轴、任务段和监督范围。
 
-On the Execution tab (执行), choose the demo script, synthetic screen and dry run, then click Start Preview (开始预演). To capture your own task, switch to Record (录制), choose a new directory, enter a system prompt and select the screen region. Review the timeline under Annotate (标注).
+In Record (录制), choose a new folder, enter a system prompt, select the capture region and start recording. Then open Annotate (标注) to review the timeline, task boundaries and supervised ranges.
 
 ### 3. 准备训练 / Prepare for training
 
@@ -238,7 +238,7 @@ List supported architectures, then replace the example path with your local Hugg
 - **保存 / Checkpoints**：完整检查点包含模型分片、优化器状态、样本进度和数据指纹。只有通过校验的检查点用于恢复。 Checkpoints include model shards, optimizer state, the sample cursor and dataset fingerprints. Only verified checkpoints are eligible for resume.
 - **算子 / Kernels**：需要源码编译时，先运行 `git submodule update --init --recursive third_party/causal-conv1d third_party/flash-attention`。 Initialize the two submodules before building. See [causal-conv1d](tools/windows/build_causal_conv1d.ps1) and [FlashAttention](tools/windows/build_flash_attention.ps1) for optional Windows builds. The latter produces a wheel; install it separately.
 - **测试 / Tests**：在虚拟环境中安装 Ruff 后，从仓库根目录运行 `.\tools\verify_renewal_cpu.ps1`。 Install Ruff in the virtual environment first, then run the CPU suite from the repository root. It does not replace GPU checks or live-window evaluation.
-- **命令行 / CLI**：在 `.venv\Scripts\` 下对 `guipilot-train`、`guipilot-run-agent` 等命令使用 `--help`。 All [console entry points](pyproject.toml) support `--help`. The [offline evaluator](guipilot/eval_cli.py) is available as `python -m guipilot.eval_cli` in the virtual environment.
+- **命令行 / CLI**：在 `.venv\Scripts\` 下对 `guipilot-train`、`guipilot-run-agent` 等命令使用 `--help`。 All [console entry points](pyproject.toml) support `--help`.
 
 </details>
 
@@ -251,7 +251,7 @@ List supported architectures, then replace the example path with your local Hugg
 | 采集与标注 / Capture and review | [录制与标注](docs/recording.md) · [DNF 标注示例](docs/recorder/dnf-intention-guidelines.md) · [Workbench](guipilot/recorder/) |
 | 动作协议 / Action format | [时序](docs/prediction-windows.md) · [短码速查](docs/window_action_pairs.md) · [Codec](guipilot/window_actions.py) |
 | 训练与恢复 / Training and resume | [训练手册](docs/training.md) · [MXFP8](docs/mxfp8-training.md) · [Trainer](guipilot/training/) |
-| 推理与执行 / Inference and execution | [长任务与预演](docs/execution-missions.md) · [Runtime](guipilot/mission/) · [MXFP8 benchmark](tools/diagnostics/qwen38_mx_ab.py) |
+| 推理与执行 / Inference and execution | [窗口执行与急停](docs/execution-missions.md) · [Runtime](guipilot/mission/) · [MXFP8 benchmark](tools/diagnostics/qwen38_mx_ab.py) |
 | 设计和实验 / Design and experiments | [文档导航](docs/README.md) · [Attention](docs/training/mxfp8-attention.md) · [Checkpoint replay](guipilot/training/qwen_streaming_cache.py) |
 
 模型、个人录制素材和训练检查点不随仓库分发。 Model weights, private recordings and training checkpoints are not included.

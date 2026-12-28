@@ -3,48 +3,78 @@ from __future__ import annotations
 
 from contextlib import ExitStack, nullcontext
 import logging
-from time import monotonic, perf_counter
+from time import perf_counter
 
 import torch
 
 from guipilot.models.gui_tokens import QWEN_IM_END_TOKEN_ID
-from guipilot.data.intent_memory import SUMMARY_CHARACTER_LIMIT
+from guipilot.data.intent_memory import SUMMARY_THINK_LIMIT, SummaryTooLong
+from guipilot.subtask_text import THINK_OPEN_ID, THINK_CLOSE_ID
 
 
 LOG = logging.getLogger("guipilot.training")
 
 
+def _thinking_slots(prompt):
+    # Qwen 的 <think> 和 </think> 是原生词元，但并不一定列在 all_special_ids 中。
+    # 前缀已经提供 <think> 和换行；另为结束标记、分隔空行各留一个位置。
+    return SUMMARY_THINK_LIMIT + 2 if THINK_OPEN_ID in prompt[-2:] else 0
+
+
 @torch.no_grad()
-def _decode(tokenizer, device, limit, next_logits):
+def _decode(tokenizer, device, limit, next_logits, *, thinking_slots=0):
     generated = []
+    # 一次摘要内词表不变。len(tokenizer) 包含新增词元，不能用基础
+    # vocab_size 替代，也不必在每个解码步重新查询完整词表。
+    vocab_size = len(tokenizer)
     eos = {QWEN_IM_END_TOKEN_ID}
     if isinstance(getattr(tokenizer, "eos_token_id", None), int):
         eos.add(tokenizer.eos_token_id)
-    special = {i for i in tokenizer.all_special_ids if 0 <= i < len(tokenizer)} - eos
+    special = {i for i in tokenizer.all_special_ids if 0 <= i < vocab_size} - eos
+    special.update(i for i in (THINK_OPEN_ID, THINK_CLOSE_ID) if i < vocab_size)
     blocked = torch.tensor(sorted(special), device=device, dtype=torch.long)
     started = perf_counter()
-    for _ in range(limit):
-        logits = next_logits(generated)[:len(tokenizer)].to(dtype=torch.float32, copy=True)
+
+    def select(mask):
+        logits = next_logits(generated)[:vocab_size].to(dtype=torch.float32, copy=True)
         if not torch.isfinite(logits).all().item():
             raise RuntimeError("历史摘要 logits 出现非有限数")
-        logits.index_fill_(0, blocked, -torch.inf)
-        token = int(logits.argmax().item())
+        logits.index_fill_(0, mask, -torch.inf)
+        return int(logits.argmax().item())
+
+    if thinking_slots:
+        # 两阶段共用同一份临时 KV。只允许在第一阶段结束思考；推导不解码为
+        # 字符串，不打印、不存盘，也不挤占正文 3,000 词元的重写阈值。
+        thinking_mask = torch.tensor(sorted(special - {THINK_CLOSE_ID}), device=device, dtype=torch.long)
+        for _ in range(thinking_slots - 2):
+            token = select(thinking_mask)
+            if token in eos or token == THINK_CLOSE_ID:
+                break
+            generated.append(token)
+        else:
+            next_logits(generated)  # The final allowed token has not yet entered the cache.
+            LOG.warning("历史摘要思考达到预算，结束思考并生成正文")
+        LOG.info("历史摘要思考 | %d 词元 | %.2f 秒", len(generated), perf_counter()-started)
+        generated.append(THINK_CLOSE_ID)
+        next_logits(generated)  # 将结束标记送入 KV，随后预填 Qwen 原生的空行。
+        separator, = tokenizer.encode("\n\n", add_special_tokens=False)
+        generated.append(separator)
+    body_start = len(generated)
+    for _ in range(limit):
+        token = select(blocked)
         if token in eos:
             break
         generated.append(token)
-        if len(generated) % 32 == 0:
-            # A long answer can hit the character limit well before the
-            # token limit. Do not spend another thousand streamed forwards.
-            partial = tokenizer.decode(generated, skip_special_tokens=False,
-                                       clean_up_tokenization_spaces=False).strip()
-            if len(generated) % 128 == 0:
-                LOG.info("历史摘要解码 | %d 词元 | %d 字 | %.2f 秒",
-                         len(generated), len(partial), perf_counter()-started)
-            if len(partial) >= SUMMARY_CHARACTER_LIMIT:
-                break
-    LOG.debug("历史摘要解码结束 | %d 词元 | %.2f 秒", len(generated), perf_counter()-started)
-    return tokenizer.decode(generated, skip_special_tokens=False,
-                            clean_up_tokenization_spaces=False).strip()[:SUMMARY_CHARACTER_LIMIT].rstrip()
+        count = len(generated) - body_start
+        if count % 128 == 0:
+            LOG.info("历史摘要正文解码 | %d 词元 | %.2f 秒", count, perf_counter()-started)
+    else:
+        # EOS in the last available slot means 2,999 body tokens, which
+        # is valid. 3,000 body tokens are not a completed summary.
+        raise SummaryTooLong
+    LOG.debug("历史摘要解码结束 | 正文 %d 词元 | %.2f 秒", len(generated)-body_start, perf_counter()-started)
+    return tokenizer.decode(generated[body_start:], skip_special_tokens=False,
+                            clean_up_tokenization_spaces=False).strip()
 
 
 @torch.no_grad()
@@ -57,7 +87,9 @@ def generate_summary(runtime, tokenizer, prompt, limit, *, resident=False):
     device = runtime.resolved_device
     states = [(mod, mod.training) for mod in qwen.modules()]
     limit_position = getattr(text.config, "max_position_embeddings", None)
-    if limit_position and len(prompt)+limit > limit_position:
+    thinking_slots = _thinking_slots(prompt)
+    capacity = limit + thinking_slots
+    if limit_position and len(prompt)+capacity > limit_position:
         raise ValueError("历史意图摘要提示超过文本主干的最大长度")
     try:
         qwen.eval()
@@ -73,9 +105,10 @@ def generate_summary(runtime, tokenizer, prompt, limit, *, resident=False):
             stream.wait_stream(torch.cuda.current_stream(device))
             try:
                 with torch.cuda.stream(stream), summary_decode_scope(text, runtime.streaming_cache.frozen_compute, device):
-                    replay = SummaryReplay(qwen, output.past_key_values, len(prompt), limit, device)
+                    replay = SummaryReplay(qwen, output.past_key_values, len(prompt), capacity, device)
                     LOG.info("摘要解码 | W4A8 · MXFP8 投影 + CUDA Graph | 复用当前 LoRA")
-                    return _decode(tokenizer, device, limit, lambda tokens: replay(tokens[-1]) if tokens else first)
+                    return _decode(tokenizer, device, limit, lambda tokens: replay(tokens[-1]) if tokens else first,
+                                   thinking_slots=thinking_slots)
             finally:
                 stream.synchronize()
         cache = None
@@ -90,33 +123,12 @@ def generate_summary(runtime, tokenizer, prompt, limit, *, resident=False):
                 raise RuntimeError("历史摘要需要增量 KV 缓存")
             return qwen.lm_head(output.last_hidden_state[:, -1:, :])[0, 0]
 
-        return _decode(tokenizer, device, limit, next_logits)
+        return _decode(tokenizer, device, limit, next_logits, thinking_slots=thinking_slots)
     finally:
         for mod, training in states:
             mod.training = training
         if not resident:
             manager.reset_execution_state()
-
-
-def resolve_evaluation_sample(plan, index, model, device, *, cancelled=None, deadline=None):
-    sample = plan[index]
-    if not getattr(sample, "summary_reserve", 0):
-        return sample
-    from guipilot.actions.decoder import GuiActionLogitsRequest
-    from guipilot.inference.qwen_action import QwenActionLogitsProvider
-
-    def generate(prompt, limit):
-        provider = QwenActionLogitsProvider(model, prompt, torch.device(device), use_incremental_cache=True)
-
-        def next_logits(generated):
-            if (cancelled and cancelled()) or (deadline is not None and monotonic() >= deadline):
-                raise InterruptedError("历史摘要生成被取消或超时")
-            return provider(GuiActionLogitsRequest("intent_summary", tuple(generated), ()))
-
-        return _decode(plan.memory.tokenizer, device, limit, next_logits)
-
-    plan.memory.resolve(sample.intent_request, 0, generate)
-    return plan[index]
 
 
 def _load_text_once(stack, runtime, prompt_length, limit):
@@ -164,7 +176,7 @@ def prepare_intent_memory(runtime, cycler):
         nonlocal resident, loaded_bytes
         if resident is None:
             before = torch.cuda.memory_allocated(device) if device.type == "cuda" else 0
-            resident = _load_text_once(stack, runtime, len(ids), limit)
+            resident = _load_text_once(stack, runtime, len(ids), limit + _thinking_slots(ids))
             if resident:
                 loaded_bytes = torch.cuda.memory_allocated(runtime.resolved_device) - before
         LOG.info("正在压缩历史意图 | 样本 %d | 文本输入 %d 词元", index, len(ids))
@@ -192,7 +204,7 @@ def prepare_intent_memory(runtime, cycler):
 
     try:
         with ExitStack() as stack:
-            count = memory.resolve(sample.intent_request, epoch, summarize)
+            count = memory.resolve(sample.intent_request, epoch, summarize, logger=LOG)
     finally:
         if resident:
             torch.cuda.empty_cache()
@@ -203,6 +215,10 @@ def prepare_intent_memory(runtime, cycler):
     if count:
         LOG.info("历史意图摘要 | 样本 %d | 新生成 %d 条 | 记忆 %d 词元 | 用时 %.2f 秒",
                  index, count, tokens, elapsed)
+        # resolve 可能补算多级摘要。只打印本次真正写入前缀的最终文本，
+        # 并将换行收在同一条日志中，不改变模型输入或 JSONL 指标。
+        summary = memory.records[request.key]
+        LOG.info("历史摘要正文 | 样本 %d | %s", index, " ".join(summary.splitlines()))
     if sample.partial_subtask and (index == 0 or plan[index-1].continuous_segment_id != sample.continuous_segment_id):
         from guipilot.data.session_training import history_context_entries
         entries = history_context_entries(sample.history_state)

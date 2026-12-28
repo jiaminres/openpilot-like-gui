@@ -1,5 +1,6 @@
 from contextlib import nullcontext
 from dataclasses import replace
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -8,7 +9,7 @@ import torch
 from guipilot.action_representation import NATIVE_TEXT_V1
 from guipilot.data import session_training as data
 from guipilot.data.intent_memory import (
-    IntentMemory, SUMMARY_CHARACTER_LIMIT, SUMMARY_LIMIT, SUMMARY_PROMPT, memory_ids,
+    IntentMemory, IntentRequest, SUMMARY_TARGET, SUMMARY_LIMIT, SUMMARY_PROMPT, SummaryTooLong, memory_ids,
 )
 from guipilot.training.intent_summary import generate_summary, prepare_intent_memory
 from guipilot.sample_contract import current_sample_contract, validate_sample_contract
@@ -29,23 +30,27 @@ class Tokens:
         return "".join(chr(i) for i in ids if 0 <= i < len(self))
 
 
-def planned(tmp_path, sequence, budget=600, *, frames=False):
+def planned(tmp_path, sequence, budget=600, *, frames=False, parents=None):
     tok = Tokens()
     config = data.SessionTrainingBuildConfig(max_history_prefix_tokens=budget,
         training_mode="joint", prediction_window_ms=500, action_representation=NATIVE_TEXT_V1)
     rows = []
     system = (10, 11)
-    task = data.task_history_entry(tok, "主线任务", action_representation=NATIVE_TEXT_V1)
-    history = data.append_history_context_state(None, task)
+    parents = {0: ("parent", "主线任务"), **(parents or {})}
+    history = None
     for i, (child, intent, size) in enumerate(sequence):
+        if i in parents:
+            parent_id, text = parents[i]
+            task = data.task_history_entry(tok, text, action_representation=NATIVE_TEXT_V1)
+            history = data.append_history_context_state(history, task)
         row = make_sample(tmp_path, index=i, segment_id=0)
-        turn = replace(row.turn, task_id="parent", task_text="主线任务", subtask_id=child,
+        turn = replace(row.turn, task_id=parent_id, task_text=text, subtask_id=child,
                        window_id=str(i), prediction_window_ms=500, assistant_intent_text=intent)
         rows.append(replace(row, turn=turn, base_context_ids=system, history_state=history,
                             uncropped_history_state=history, has_uncropped_history_metadata=True,
                             action_representation=NATIVE_TEXT_V1))
         entry = data.HistoryContextEntry(ids=(500+i,)*size, intent=intent,
-                                         task_text=turn.task_text, parent_id="parent", subtask_id=child)
+                                         task_text=turn.task_text, parent_id=parent_id, subtask_id=child)
         if frames:
             entry = replace(entry, frame_pair=(f"{i}.png", None), frame_index=i,
                             ids=(data.NATIVE_HISTORY_ANCHOR_ID,) + entry.ids[1:], visual_memory_positions=(0,))
@@ -70,7 +75,8 @@ def test_summary_is_causal_text_only_shared_and_unsupervised(tmp_path, monkeypat
     def summary(prompt, limit):
         text = Tokens().decode(prompt)
         assert "主线任务" in text and "先去城镇" in text
-        assert "检查背包" not in text and "后续不可见" not in text
+        assert request.active_intent == "检查背包"
+        assert text.count("检查背包") == 1 and "后续不可见" not in text
         assert 500 not in prompt and 501 not in prompt
         calls.append(prompt)
         return "曾计划前往城镇。"
@@ -114,32 +120,31 @@ def test_oversize_preserves_intent_and_does_not_resummarize_active_subtask(tmp_p
     def decode(ids, limit):
         calls.append(Tokens().decode(ids))
         return "上次摘要"
-    assert plan.memory.resolve(plan[5].intent_request, 0, decode) == 2
+    assert plan.memory.resolve(plan[4].intent_request, 0, decode) == 1
     after = plan[4]
     assert len(after.context_ids) == after.continuous_prefix_token_count + len(after.current_suffix_ids)
     assert after.base_context_ids == (before.base_context_ids[:-len(before.current_intent_ids)]
                                       + memory_ids(Tokens(), "上次摘要") + before.current_intent_ids)
+    assert plan.memory.resolve(plan[5].intent_request, 0, decode) == 1
     assert "上次摘要" in calls[-1] and "尚未发生" not in calls[-1]
+    assert "入场" not in calls[-1] and "当前目标" in calls[-1]
+    assert plan[4].summary_reserve  # Older samples cannot see a future summary.
     assert all(len(s.context_ids) - len(s.current_suffix_ids) <= 600 for s in plan)
 
 
-def test_training_cap_is_only_applied_at_prefix_overflow_and_not_during_inference(tmp_path):
+def test_training_cap_is_only_applied_at_prefix_overflow(tmp_path):
     seq = [("a", "进城", 18_000), ("b", "检查背包", 3_000)] + [("b", None, 1_000)] * 40
     train = planned(tmp_path, seq, budget=32_768)
-    inference = data.LazySessionTrainingInputPlan(
-        train.decisions, train.config, tokenizer=Tokens(), for_inference=True)
     assert train[13].history_token_count > 30_000 and not train[13].intent_request
     sample = train[14]
     assert sample.partial_subtask and sample.intent_request.intents == ("进城",)
-    assert sample.intent_request.limit == 2_000 == SUMMARY_LIMIT
-    assert sample.summary_reserve == len(memory_ids(Tokens(), "")) + 2_000
+    assert sample.intent_request.limit == 3_000 == SUMMARY_LIMIT
+    assert sample.summary_reserve == len(memory_ids(Tokens(), "")) + 3_000
     assert sample.current_intent_ids == memory_ids(Tokens(), "检查背包", current=True)
     assert sample.history_token_count == 6_000
     assert [e.ids[0] for e in data.history_context_entries(sample.history_state)] == list(range(508,514))
     assert train[16].history_token_count == 8_000
     assert train[16].continuous_segment_id == sample.continuous_segment_id
-    assert not inference[14].partial_subtask and inference[14].history_token_count == 15_000
-    assert inference[14].target_ids == train[14].target_ids
     assert train[-1].intent_request is sample.intent_request
     assert train[-1].continuous_segment_id > sample.continuous_segment_id
     assert all(s.continuous_prefix_token_count+s.summary_reserve <= 32_768 for s in train)
@@ -210,13 +215,15 @@ def test_frame_strip_retains_latest_3600_with_exact_budget_and_singleton():
     assert one.ids[one.visual_memory_positions[0]] == data.NATIVE_HISTORY_ANCHOR_ID
 
 
-def test_summary_accepts_long_chinese_text_and_bounds_it_before_checkpointing(tmp_path):
+@pytest.mark.parametrize("size", [1_500, 1_501, 2_999])
+def test_full_summary_above_target_survives_checkpoint(tmp_path, size):
     plan = planned(tmp_path, [("a","进入副本",32_000),("b","交任务",1_000),("b",None,100)], budget=32_768)
     request = plan[2].intent_request
-    assert "1000字" in SUMMARY_PROMPT and SUMMARY_CHARACTER_LIMIT == 1_000
-    assert request.limit == 2_000
-    body = "甲乙丙丁。" * 200
-    assert plan.memory.resolve(request, 0, lambda *_: body+"多余文字") == 1
+    assert "1500 token" in SUMMARY_PROMPT and SUMMARY_TARGET == 1_500
+    assert "重写" in SUMMARY_PROMPT and "禁止照抄" in SUMMARY_PROMPT
+    assert request.limit == 3_000
+    body = "甲" * (size - 1) + "。"
+    assert plan.memory.resolve(request, 0, lambda *_: body) == 1
     assert plan.memory.records[request.key] == body
     assert plan.memory.messages[request.key] == memory_ids(Tokens(), body)
     state = plan.memory.checkpoint()
@@ -260,21 +267,103 @@ def test_summary_not_reused_across_a_history_reset(tmp_path):
     assert new[3].context_ids == new[0].context_ids
 
 
-def test_new_parent_cannot_inherit_another_parents_summary(tmp_path):
-    plan = planned(tmp_path,[("a","去城镇",420),("b","进副本",200),("b",None,30),("c","修理",10)])
-    before, row = plan.decisions[:-1], plan.decisions[-1]
-    boundary = data.task_history_entry(Tokens(), "新任务", action_representation=NATIVE_TEXT_V1)
-    state = data.append_history_context_state(row.uncropped_history_state, boundary)
-    row = replace(row, turn=replace(row.turn,task_id="second",task_text="新任务"),uncropped_history_state=state)
-    new = data.LazySessionTrainingInputPlan((*before,row),plan.config,tokenizer=Tokens())
-    assert new[2].intent_request and new[2].continuous_segment_id != new[3].continuous_segment_id
-    assert new[3].intent_request is None
-    assert new[3].context_ids == (10,11) + boundary.ids + row.current_suffix_ids
+def test_new_user_message_preserves_compacted_prefix_and_recent_actions(tmp_path):
+    plan = planned(tmp_path, [("a","去城镇",420), ("b","进副本",200), ("b",None,30),
+                             ("c","修理",10)], frames=True, parents={3: ("second","新任务")})
+    req = plan[2].intent_request
+    assert req and req is plan[3].intent_request
+    assert plan.memory.resolve(req, 0, lambda *_: "此前计划去城镇") == 1
+    before, after = plan[2], plan[3]
+    assert before.continuous_segment_id == after.continuous_segment_id
+    assert before.base_context_ids == after.base_context_ids
+    assert data._session_history_prefix_ids(after, 0)[:before.continuous_prefix_token_count] == (
+        data._session_history_prefix_ids(before, 0))
+    entries = data.history_context_entries(after.history_state)
+    assert [e.frame_index for e in entries] == [1, 2, None]
+    assert entries[-1].ids == data.task_history_entry(
+        Tokens(), "新任务", action_representation=NATIVE_TEXT_V1).ids
+    assert "修理" not in Tokens().decode(after.context_ids)
+    assert plan.memory.resolve(req, 0, lambda *_: pytest.fail("新指令不应触发压缩")) == 0
+
+
+def test_two_user_goals_and_four_subtasks_are_summarized_in_order(tmp_path):
+    plan = planned(tmp_path, [("a","进入副本",160), ("b","回城交任务",160),
+                             ("c","打开背包",160), ("d","检查装备",160), ("d",None,10)],
+                   parents={2: ("second","整理背包")}, frames=True)
+    assert plan[3].intent_request is None
+    req = plan[4].intent_request
+    assert req.parent == "整理背包"
+    assert req.past_tasks == (("主线任务", ("进入副本", "回城交任务")),)
+    assert req.intents == ("打开背包",)
+    body = Tokens().decode(req.prompt(Tokens()))
+    assert req.active_intent == "检查装备"
+    payload, _ = json.JSONDecoder().raw_decode(body[body.index("{"):])
+    assert payload["当前子任务意图（已知，单独保留原文）"] == "检查装备"
+    assert payload["先前任务"] == [{"用户指令": "主线任务", "子任务意图": ["进入副本", "回城交任务"]}]
+    assert payload["当前用户指令"] == "整理背包"
+    assert payload["当前指令下较早的子任务意图"] == []
+    assert payload["最近归档的子任务意图（按时间顺序，最后一条最新）"] == ["打开背包"]
+    summary = "曾计划刷图并回城，随后改为整理背包。"
+    assert plan.memory.resolve(req, 0, lambda *_: summary) == 1
+    sample = plan[4]
+    assert sample.base_context_ids == ((10,11) + data.task_history_entry(
+        Tokens(), "整理背包", action_representation=NATIVE_TEXT_V1).ids + memory_ids(Tokens(), summary))
+    assert sample.history_state.entry.intent == "检查装备"
+    assert [e.frame_index for e in data.history_context_entries(sample.history_state)] == [3]
+    assert sample.target_ids == plan.decisions[4].target_ids
+
+
+def test_boundary_overflow_summarizes_earlier_instructions_even_without_intents(tmp_path):
+    plan = planned(tmp_path, [("a", None, 250), ("a", "先打开物品栏", 250),
+                             ("b", None, 65), ("c", "不能偷看", 10)],
+                   parents={1: ("second", "主线任务"), 3: ("third", "继续之前的任务")})
+    assert plan[2].intent_request is None
+    req = plan[3].intent_request
+    assert req.past_tasks == (("主线任务", ()), ("主线任务", ("先打开物品栏",)))
+    assert req.parent == "继续之前的任务" and req.intents == ()
+    assert "不能偷看" not in Tokens().decode(req.prompt(Tokens()))
+    assert not plan[3].history_state
+
+
+def test_prior_goal_pinned_intent_rolls_forward_once_and_survives_resume(tmp_path):
+    seq = [("a","进城",18_000), ("b","准备进图",15_000), ("b",None,200),
+           ("c","检查装备",17_000), ("d","修理装备",15_000), ("d",None,100),
+           ("d",None,31_000), ("e","未看到的答案",100)]
+    plan = planned(tmp_path, seq, budget=32_768, frames=True, parents={3: ("second","先整理背包")})
+    first = plan[2].intent_request
+    assert plan[2].partial_subtask and first is plan[3].intent_request
+    assert plan[2].continuous_segment_id == plan[3].continuous_segment_id
+    second = plan[5].intent_request
+    assert second.previous is first
+    assert second.past_tasks == (("主线任务", ("准备进图",)),)
+    assert second.intents == ("检查装备",)
+    third = plan[7].intent_request
+    assert third.previous is second and not third.past_tasks and third.intents == ("修理装备",)
+    prompts = []
+    def summarize(ids, limit):
+        prompts.append(Tokens().decode(ids))
+        return f"记忆{len(prompts)}"
+    assert plan.memory.resolve(first, 0, summarize) == 1
+    assert plan.memory.resolve(second, 0, summarize) == 1
+    assert "记忆1" in prompts[1] and "进城" not in prompts[1]
+    assert prompts[1].count("准备进图") == 1 and prompts[1].count("修理装备") == 1
+    fresh = data.LazySessionTrainingInputPlan(plan.decisions, plan.config, tokenizer=Tokens())
+    fresh.memory.restore(plan.memory.checkpoint())
+    assert fresh.memory.resolve(fresh[7].intent_request, 0, summarize) == 1
+    assert "记忆2" in prompts[2] and "准备进图" not in prompts[2]
+    assert prompts[2].count("修理装备") == 1 and "未看到的答案" not in prompts[2]
+    assert all(s.continuous_prefix_token_count + s.summary_reserve <= 32_768 for s in fresh)
 
 
 def test_window_contract_preserves_read_only_legacy_descriptor_without_silent_upgrade():
+    from guipilot.sample_contract import validate_resume_contract
     current = current_sample_contract("joint",500)
-    assert current["version"] == 6
+    assert current["version"] == 7
+    assert validate_resume_contract(current) == current
+    for version in (5, 6):
+        with pytest.raises(ValueError, match="新素材阶段"):
+            validate_resume_contract(dict(current, version=version))
+    assert validate_sample_contract(dict(current, version=6)) != current
     wrapped = dict(current, version=5)
     assert validate_sample_contract(wrapped) == wrapped != current
     legacy = dict(current,version=4,compact_policy="recent_contiguous")
@@ -283,25 +372,62 @@ def test_window_contract_preserves_read_only_legacy_descriptor_without_silent_up
         validate_sample_contract(dict(current,compact_policy="recent_contiguous"))
 
 
-def test_offline_summary_matches_training_input(tmp_path):
-    from guipilot.training.intent_summary import resolve_evaluation_sample
-    plan = planned(tmp_path,[("a","去城镇",420),("b","进入副本",200),("b",None,30)])
-    calls = []
+def test_original_evidence_keeps_equal_parent_switches_and_each_delta_exactly_once():
+    first = IntentRequest.create("a", "相同", ["进入甲"], None, 1, SUMMARY_LIMIT)
+    second = IntentRequest.create("b", "相同", ["进入乙"], first, 2, SUMMARY_LIMIT,
+                                  past_tasks=[("相同", ("离开甲",))])
+    third = IntentRequest.create("c", "新任务", ["进入丙"], second, 3, SUMMARY_LIMIT,
+                                 past_tasks=[("相同", ("离开乙",)), ("中途任务", ())])
+    past, active = third.source_tasks()
+    assert past == [("相同", ("进入甲", "离开甲")), ("相同", ("进入乙", "离开乙")), ("中途任务", ())]
+    assert active == ("进入丙",)
+    assert first.source_tasks() == ([], ("进入甲",))
 
-    def model(input_ids, attention_mask, logits_to_keep, past_key_values=None, use_cache=False, **kwargs):
-        assert not torch.is_grad_enabled() and logits_to_keep == 1 and use_cache
-        assert not kwargs.get("history_clips") and not kwargs.get("pixel_values")
-        assert (past_key_values is None) == (not calls)
-        calls.append(input_ids.shape[1])
-        logits = torch.zeros((1,1,65536))
-        logits[0,0,ord("记") if len(calls) == 1 else 1] = 10.
-        return SimpleNamespace(logits=logits,past_key_values=SimpleNamespace())
 
-    result = resolve_evaluation_sample(plan,2,model,"cpu")
-    assert len(calls) == 2 and calls[1] == 1
-    assert not result.summary_reserve and "记" in Tokens().decode(result.context_ids)
-    assert resolve_evaluation_sample(plan,2,model,"cpu").context_ids == result.context_ids
-    assert len(calls) == 2
+def test_obsolete_freeform_memory_is_never_reused_even_with_a_matching_key():
+    mem = IntentMemory(Tokens())
+    first = IntentRequest.create("a", "任务", ["进城"], None, 1, SUMMARY_LIMIT)
+    mem.restore(dict(epoch=0, summary_policy="rewrite_v1", records={first.key: "错误的旧地点"}), request=first)
+    assert not mem.records and not mem.messages
+
+
+def test_summary_prompt_dates_the_previous_draft_and_prioritizes_active_observations():
+    class WithChatTemplate(Tokens):
+        chat_template = "qwen"
+
+        def apply_chat_template(self, messages, **options):
+            assert options == dict(add_generation_prompt=True, enable_thinking=True,
+                                   reasoning_effort="low", tokenize=True, return_dict=False)
+            assert [m["role"] for m in messages] == ["system", "user"]
+            assert messages[0]["content"] == SUMMARY_PROMPT
+            assert "上轮摘要" in SUMMARY_PROMPT and "过时" in SUMMARY_PROMPT
+            self.payload = json.loads(messages[1]["content"])
+            return [248068, 198]
+
+    tok = WithChatTemplate()
+    earlier = IntentRequest.create("p", "按主线升级", ["白色大地"], None, 1, SUMMARY_LIMIT)
+    req = IntentRequest.create("p", "按主线升级", ["贝里科蒂斯", "堕落之光"], earlier, 2,
+                               SUMMARY_LIMIT, active_intent="结算页列出了圣者之眼")
+    assert req.prompt(tok, "旧地点：白色大地") == (248068, 198)
+    assert tok.payload["上轮摘要（可能已过时，仅供核对背景）"] == "旧地点：白色大地"
+    assert tok.payload["最近归档的子任务意图（按时间顺序，最后一条最新）"] == ["贝里科蒂斯", "堕落之光"]
+    assert tok.payload["当前子任务意图（已知，单独保留原文）"] == req.active_intent
+    assert tok.payload["当前用户指令"] == req.parent
+    assert "<think>" not in req.source_content(tok, "<think>")  # text cannot change the role template
+    assert req.prompt(Tokens())[-8:] == tuple(map(ord, "<think>\n"))
+
+
+def test_rebuild_keeps_latest_evidence_when_old_summary_or_history_does_not_fit(monkeypatch):
+    import guipilot.data.intent_memory as memory
+    tok = Tokens()
+    older = IntentRequest.create("p", "主线", ["较早" * 200], None, 1, SUMMARY_LIMIT)
+    req = IntentRequest.create("p", "主线", ["结算页面已经出现"], older, 2, SUMMARY_LIMIT,
+                               active_intent="检查下一项")
+    monkeypatch.setattr(memory, "SOURCE_BUDGET", 250)
+    source = req.source_content(tok, "过时" * 200)
+    assert len(tok.encode(source)) <= 250
+    assert "过时过时" not in source and "较早较早" not in source
+    assert "结算页面已经出现" in source and "检查下一项" in source
 
 
 def test_decode_uses_live_parameters_and_restores_modes_even_on_failure():
@@ -343,7 +469,87 @@ def test_decode_uses_live_parameters_and_restores_modes_even_on_failure():
     assert text.training and not head.training and reset == [1,1]
 
 
-def test_summary_decoder_does_not_stream_past_the_character_budget():
+def test_summary_reads_full_vocab_once_and_ignores_extra_output_rows():
+    from guipilot.training.intent_summary import _decode
+
+    class CountingTokens:
+        vocab_size = 3  # Base vocab excludes the added token at index 3.
+        eos_token_id = 1
+        all_special_ids = [0, 1, 5]
+        reads = 0
+
+        def __len__(self):
+            self.reads += 1
+            return 4
+
+        def decode(self, ids, **kwargs):
+            assert ids == [3, 2, 3]
+            return "完成。"
+
+    tokenizer = CountingTokens()
+    scores = torch.tensor([50., 0., 0., 0., 100., 99.])
+
+    def logits(ids):
+        # Row 0 is blocked; rows 4 and 5 are padding, not valid tokens.
+        row = scores.clone()
+        row[(3, 2, 3, 1)[len(ids)]] = 10.
+        return row
+
+    assert _decode(tokenizer, "cpu", 8, logits) == "完成。"
+    assert tokenizer.reads == 1
+
+
+@pytest.mark.parametrize("end", ["close", "eos", "cap"])
+def test_summary_private_tokens_do_not_use_body_budget_or_reach_decoder(monkeypatch, end, caplog):
+    from guipilot.training import intent_summary as summary
+    monkeypatch.setattr(summary, "THINK_OPEN_ID", 8)
+    monkeypatch.setattr(summary, "THINK_CLOSE_ID", 9)
+    monkeypatch.setattr(summary, "SUMMARY_THINK_LIMIT", 2)
+    caplog.set_level("INFO", logger=summary.LOG.name)
+    monkeypatch.setattr(summary.LOG, "propagate", True)
+
+    class SmallTokens(Tokens):
+        all_special_ids = [0, 1, 8, 9]
+        def __len__(self):
+            return 11
+
+        def encode(self, text, **kwargs):
+            assert text == "\n\n"
+            return [6]
+
+        def decode(self, ids, **kwargs):
+            # Only body tokens are ever converted to text.
+            assert ids == [4, 5]
+            return "可见正文"
+
+    calls = []
+    # Logits after the last allowed thought must be consumed exactly once.
+    steps = [2, {"eos": 1, "close": 9, "cap": 3}[end]]
+    if end == "cap":
+        steps.append(7)
+    steps.extend([7, 4, 5, 1])
+    def logits(ids):
+        assert len(ids) == len(calls)
+        calls.append(tuple(ids))
+        scores = torch.zeros(11)
+        scores[8] = 400  # A second opening tag is never allowed.
+        if 6 in ids:
+            scores[9] = 300  # Nor a closing tag within the body.
+        scores[steps[len(calls)-1]] = 10
+        return scores
+
+    slots = summary._thinking_slots((7, 8, 10))
+    assert slots == 4
+    assert summary._decode(SmallTokens(), "cpu", 3, logits, thinking_slots=slots) == "可见正文"
+    assert calls[-1] == ((2, 3) if end == "cap" else (2,)) + (9, 6, 4, 5)
+    assert "历史摘要思考" in caplog.text
+    assert ("达到预算" in caplog.text) == (end == "cap")
+    calls.clear()
+    with pytest.raises(SummaryTooLong):
+        summary._decode(SmallTokens(), "cpu", 2, logits, thinking_slots=slots)
+
+
+def test_summary_decoder_obeys_token_not_character_budget():
     from guipilot.training.intent_summary import _decode
 
     class LongToken(Tokens):
@@ -353,10 +559,45 @@ def test_summary_decoder_does_not_stream_past_the_character_budget():
     calls = []
     def logits(ids):
         calls.append(len(ids))
-        return torch.tensor([2., 0., 1.])
+        return torch.tensor([2., float(len(ids) == 80) * 3, 1.])
 
-    assert _decode(LongToken(), "cpu", 2000, logits) == "游戏" * 500
-    assert len(calls) == 32
+    assert _decode(LongToken(), "cpu", SUMMARY_LIMIT, logits) == "游戏" * 1600
+    assert len(calls) == 81
+
+
+def test_2999_and_eos_is_complete_but_3000_raw_tokens_are_not():
+    from guipilot.training.intent_summary import _decode
+    logits, end = torch.tensor([2., 0., 1.]), torch.tensor([2., 3., 1.])
+    assert _decode(Tokens(), "cpu", 3000, lambda ids: end if len(ids) == 2999 else logits) == chr(2)*2999
+    with pytest.raises(SummaryTooLong):
+        _decode(Tokens(), "cpu", 3000, lambda ids: logits)
+
+
+def test_retry_uses_fresh_prompt_and_only_commits_the_finished_summary(caplog):
+    mem = IntentMemory(Tokens())
+    first = IntentRequest.create("a", "升级", ["角色2"], None, 1, 3000)
+    second = IntentRequest.create("a", "升级", ["换为角色5"], first, 2, 3000)
+    mem.resolve(first, 0, lambda *_: "旧进度")
+    prompts = []
+
+    def generate(ids, limit):
+        assert limit == 3000
+        assert second.key not in mem.records and second.key not in mem.messages
+        text = Tokens().decode(ids)
+        assert "旧进度" in text and "换为角色5" in text and "错误草稿" not in text
+        prompts.append(text)
+        if len(prompts) == 1:
+            raise SummaryTooLong
+        if len(prompts) < 5:
+            return "错误草稿" * 750
+        return "角色5已登录。"
+
+    assert mem.resolve(second, 0, generate) == 1
+    assert len(set(prompts)) == 5
+    assert "内容过长" not in prompts[0] and all("内容过长" in p for p in prompts[1:])
+    assert mem.records == {second.key: "角色5已登录。"}
+    assert set(mem.messages) == {second.key}
+    assert caplog.text.count("整稿作废") == 4
 
 
 def test_summary_memory_rejects_nontext_and_does_not_cache_failure(tmp_path):
@@ -367,3 +608,90 @@ def test_summary_memory_rejects_nontext_and_does_not_cache_failure(tmp_path):
             plan.memory.resolve(request,0,lambda *_:result)
         assert not plan.memory.records and not plan.memory.messages
     assert plan.memory.resolve(request,0,lambda *_:"进城意图") == 1
+
+
+def test_resume_skips_obsolete_character_drafts_then_reuses_new_checkpoint():
+    tok = Tokens()
+    first = IntentRequest.create("a", "主线", ["旧角色"], None, 1, SUMMARY_LIMIT)
+    second = IntentRequest.create("a", "主线", ["更换角色"], first, 2, SUMMARY_LIMIT)
+    mem = IntentMemory(tok)
+    mem.restore({"epoch": 0, "records": {first.key: "旧版被截断的半句"}})
+    assert not mem.records and not mem.messages
+    assert mem.resolve(first, 0, lambda *_: "第一稿完整。") == 1
+    saved = mem.checkpoint()
+    mem = IntentMemory(tok)
+    mem.restore(saved)
+    calls = []
+
+    def complete(ids, limit):
+        calls.append(tok.decode(ids))
+        return "换到新角色。"
+
+    assert mem.resolve(second, 0, complete) == 1
+    assert len(calls) == 1 and "第一稿完整。" in calls[0] and "旧版被截断" not in calls[0]
+    payload, _ = json.JSONDecoder().raw_decode(calls[0][calls[0].index("{"):])
+    assert payload["最近归档的子任务意图（按时间顺序，最后一条最新）"] == ["更换角色"]
+    assert payload["上轮摘要（可能已过时，仅供核对背景）"] == "第一稿完整。"
+    assert mem.resolve(second, 0, complete) == 0
+    assert len(calls) == 1
+    mem.restore({**saved, "records": {first.key: "甲" * 3000}})
+    assert not mem.records and not mem.messages
+    assert mem.resolve(first, 0, lambda *_:"重建进展。") == 1
+    assert mem.records == {first.key: "重建进展。"}
+
+
+def test_latest_summary_only_roundtrip_and_resume_across_multiple_compressions():
+    tok = Tokens()
+    mem = IntentMemory(tok)
+    first = IntentRequest.create("a", "任务", ["整理背包"], None, 1, SUMMARY_LIMIT)
+    second = IntentRequest.create("a", "任务", ["离开城镇"], first, 2, SUMMARY_LIMIT)
+    third = IntentRequest.create("a", "任务", ["进入副本"], second, 3, SUMMARY_LIMIT)
+    drafts = iter(["早期摘要", "近期摘要"])
+    assert mem.resolve(first, 0, lambda *_: next(drafts)) == 1
+    assert mem.resolve(second, 0, lambda *_: next(drafts)) == 1
+    state = json.loads(json.dumps(mem.checkpoint(), sort_keys=True))
+    assert state["records"] == {second.key: "近期摘要"}
+    assert list(mem.messages) == [second.key]
+    assert mem.generated_count == 2
+    mem = IntentMemory(tok)
+    mem.restore(state, request=second)
+    assert not mem.resolve(second, 0, lambda *_: pytest.fail("must not regenerate ancestors"))
+    assert mem.messages[second.key] == memory_ids(tok, "近期摘要")
+    # Older multi-record snapshots can be ordered arbitrarily.
+    state["records"][first.key] = "早期摘要"
+    mem.restore(state, request=third)
+    assert mem.records == {second.key: "近期摘要"}
+
+    def next_summary(ids, limit):
+        prompt = tok.decode(ids)
+        assert "近期摘要" in prompt and "早期摘要" not in prompt and "进入副本" in prompt
+        assert "整理背包" not in prompt and "离开城镇" not in prompt
+        return "最新进展"
+
+    assert mem.resolve(third, 0, next_summary) == 1
+    assert mem.checkpoint()["records"] == {third.key: "最新进展"}
+    assert mem.resolve(None, 0, lambda *_: pytest.fail("reset must not generate")) == 0
+    assert mem.checkpoint()["records"] == {} and not mem.messages
+
+
+@pytest.mark.parametrize("bad", ["", " ", "未结束\x00", "错\ufffd", "<think>内容</think> 旧摘要",
+                                 "<|im_end|>", "甲" * 3000, 123, None], ids=(
+    "empty", "blank", "null", "invalid_unicode", "tag", "eos", "long", "number", "missing"))
+def test_nonconforming_saved_summary_is_discarded_and_rebuilt(bad):
+    mem = IntentMemory(Tokens())
+    req = IntentRequest.create("a", "任务", ["进城"], None, 1, SUMMARY_LIMIT)
+    state = dict(mem.checkpoint(), epoch=0, records={req.key: bad})
+    mem.restore(state, request=req)
+    assert not mem.records and not mem.messages
+    assert mem.resolve(req, 0, lambda *_: "重新生成。") == 1
+    assert mem.checkpoint()["records"] == {req.key: "重新生成。"}
+
+
+def test_no_foreign_summary_reused_for_epoch_history_or_smaller_budget():
+    mem = IntentMemory(Tokens())
+    req = IntentRequest.create("a", "任务", ["进城"], None, 1, 10)
+    foreign = IntentRequest.create("b", "任务", ["进城"], None, 2, 10)
+    for epoch, key, text in [(1, req.key, "错轮次"), (0, foreign.key, "错历史"), (0, req.key, "甲"*11)]:
+        mem.restore(dict(mem.checkpoint(), epoch=epoch, records={key: text}), request=req)
+        assert mem.resolve(req, 0, lambda *_: "新进展。") == 1
+        assert mem.records == {req.key: "新进展。"}

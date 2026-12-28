@@ -156,7 +156,7 @@ def test_unpaired_events_and_annotations_do_not_count_as_checked_decisions(pair)
     initial = state.steps[0]["input_observation"]["capture_ended_us"]
     terminal = state.session["session"]["recorder"]["recording_segments"][0]["end_us"]
     down, up = state.input_events
-    events = (dict(down, timestamp_us=initial), down, up, dict(up, timestamp_us=terminal))
+    events = (dict(down, timestamp_us=initial), down, up, dict(up, timestamp_us=terminal+1))
     first, second = projection.decisions
     semantic = replace(second, decision_start_us=second.decision_start_us+1)
     metadata = state.session["session"]

@@ -37,7 +37,7 @@ from .desktop_geometry import (
 )
 from .capture_access import check_capture_access
 from .desktop_selector import DesktopRegionSelector
-from .desktop_widgets import AutoHideScrollbar, RoundedDropdown
+from .desktop_widgets import AutoHideScrollbar, RoundedDropdown, prompt_template_dropdown
 from .aurora import set_panel_heading
 from .theme import ACCENT, BORDER, CANVAS, FIELD_EDGE, FONT, INK, MUTED, SUBTLE, SURFACE, TEXT, TINT, glyph
 from .live_annotation import LiveRecordingOverlay
@@ -49,6 +49,7 @@ from .processes import terminate_process_tree, write_recorder_control_command
 from .recording_config import (
     DEFAULT_CAPTURE_MAX_BUFFER_MIB,
     DEFAULT_CONTINUOUS_CAPTURE_FPS,
+    DEFAULT_MOUSE_MOVE_INTERVAL_MS,
     RECORDER_OUTPUT_MODE_CONTINUE,
     RECORDER_OUTPUT_MODE_OVERWRITE,
     build_launch_config_from_values,
@@ -283,25 +284,9 @@ class RecordingPageMixin:
 
         prompt_header = tk.Frame(rail_content, background=SURFACE)
         prompt_header.pack(fill="x", pady=(7, 3) if compact else (12, 6))
-        # A command, not a persistent mode: editing or switching sessions must
-        # never reapply a preset or suggest that an edited prompt is still linked.
-        template_label = "模板" if compact else "套用模板"
-        self.record_template_label = template_label
-        prompt_choice = tk.StringVar(master=prompt_header, value=template_label)
-
-        def select_template():
-            name = prompt_choice.get()
-            prompt_choice.set(template_label)
-            self._apply_prompt_template(name)
-
-        self.record_prompt_templates = RoundedDropdown(
-            prompt_header, prompt_choice, choices=tuple(RECORDING_PROMPT_TEMPLATES),
-            command=select_template,
-        )
-        self.record_prompt_templates.configure(
-            width=int(self.root.tk.call("font", "measure", (FONT, 10), template_label)) + 44,
-            height=max(30, int(self.root.tk.call("font", "metrics", (FONT, 10), "-linespace")) + 7),
-        )
+        self.record_template_label = "模板" if compact else "套用模板"
+        self.record_prompt_templates = prompt_template_dropdown(
+            prompt_header, self.record_template_label, self._apply_prompt_template)
         self.record_prompt_templates.pack(side="right")
         tk.Label(prompt_header, text="系统提示词", font=(FONT, 10), background=SURFACE,
                  foreground=TEXT, padx=0, pady=0).pack(side="left")
@@ -381,16 +366,24 @@ class RecordingPageMixin:
             ("缓冲 · MiB", self.recording_capture_max_buffer_mib),
         )):
             self._record_small_entry(row, label, variable, column, vertical_padding=(0, 0))
-        window_row = tk.Frame(rail_content, background=SURFACE)
-        window_row.pack(fill="x", pady=(7 if compact else 12, 1))
-        tk.Label(window_row, text="密集操作合并 · ms", font=(FONT, 10),
-                 foreground=TEXT, background=SURFACE, padx=0, pady=0).pack(side="left")
+        timing = tk.Frame(rail_content, background=SURFACE)
+        timing.pack(fill="x", pady=(7 if compact else 10, 1))
+        timing.grid_columnconfigure((0, 1), uniform="timing", weight=1)
+        for column, text in enumerate(("密集操作合并 · ms", "鼠标移动间隔 · ms")):
+            tk.Label(timing, text=text, font=(FONT, -14 if wide else 10),
+                     foreground=TEXT, background=SURFACE, padx=0, pady=0).grid(
+                         row=0, column=column, sticky="w", padx=(14 if column else 0, 0), pady=(0, 5))
         self.recording_window_dropdown = RoundedDropdown(
-            window_row, self.recording_prediction_window_ms,
+            timing, self.recording_prediction_window_ms,
             choices=tuple(str(ms) for ms in PREDICTION_WINDOWS_MS),
         )
-        self.recording_window_dropdown.configure(width=103 if wide else 110)
-        self.recording_window_dropdown.pack(side="right")
+        self.recording_window_dropdown.grid(row=1, column=0, sticky="ew")
+        self.recording_move_entry = self._record_entry(timing, self.recording_mouse_move_interval_ms)
+        self.recording_move_entry.configure(width=90)
+        self.recording_move_entry.grid(row=1, column=1, sticky="ew", padx=(14, 0))
+        tk.Label(timing, text="移动和拖动采样，0 不限；点击即时记录",
+                 font=(FONT, -12), foreground=MUTED, background=SURFACE, padx=0, pady=0).grid(
+                     row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
 
         def bind_form_wheel(widget):
             if widget is not prompt:
@@ -570,6 +563,7 @@ class RecordingPageMixin:
         prompt = ""
         fps = DEFAULT_CONTINUOUS_CAPTURE_FPS
         window_ms = DEFAULT_PREDICTION_WINDOW_MS
+        move_ms = DEFAULT_MOUSE_MOVE_INTERVAL_MS
         buffer_mib = DEFAULT_CAPTURE_MAX_BUFFER_MIB
         notice = ""
         if directory is not None and self.output_mode.get() == RECORDER_OUTPUT_MODE_CONTINUE:
@@ -581,6 +575,7 @@ class RecordingPageMixin:
                     self._record_session_id = session["session_id"]
                     fps = settings.pop("continuous_capture_fps")
                     window_ms = settings.pop("prediction_window_ms")
+                    move_ms = settings.pop("mouse_move_interval_ms")
                     buffer_mib = settings.pop("capture_max_buffer_mib")
                     self._record_capture_options = settings
                     notice = "已恢复续录配置，可直接调整"
@@ -606,6 +601,8 @@ class RecordingPageMixin:
                 fps = initial.recording_continuous_capture_fps
             if "recording_prediction_window_ms" in overrides:
                 window_ms = initial.recording_prediction_window_ms
+            if "recording_mouse_move_interval_ms" in overrides:
+                move_ms = initial.recording_mouse_move_interval_ms
             if "recording_capture_max_buffer_mib" in overrides:
                 buffer_mib = initial.recording_capture_max_buffer_mib
             if getattr(initial, "recording_region", None) is not None:
@@ -624,6 +621,7 @@ class RecordingPageMixin:
         self.system_prompt.set(prompt)
         self.recording_continuous_capture_fps.set(str(fps))
         self.recording_prediction_window_ms.set(str(window_ms))
+        self.recording_mouse_move_interval_ms.set(str(move_ms))
         self.recording_capture_max_buffer_mib.set(str(buffer_mib))
         if self.desktop_viewport_rect is None and self.record_canvas.winfo_width() >= 160:
             self.desktop_viewport_rect = self._default_desktop_viewport_rectangle()
@@ -871,8 +869,8 @@ class RecordingPageMixin:
 
         execution = getattr(self, "execution_process", None)
         if execution is not None and execution.poll() is None:
-            self.status.set("执行任务运行中，停止执行后才能开始录制")
-            messagebox.showerror("执行任务运行中", "请先停止执行任务，避免同时录入模型的键鼠操作。")
+            self.status.set("执行模型尚未卸载，请先在执行页卸载模型再录制")
+            messagebox.showerror("执行模型尚未卸载", "请先在执行页卸载模型，避免同时录入模型的键鼠操作。")
             return
 
         # Freeze-source ownership is also enforced by the backend OS lock.
@@ -1429,6 +1427,7 @@ class RecordingPageMixin:
             "output_mode": normalize_recorder_output_mode(self.output_mode.get()),
             "continuous_capture_fps": self.recording_continuous_capture_fps.get(),
             "prediction_window_ms": self.recording_prediction_window_ms.get(),
+            "mouse_move_interval_ms": self.recording_mouse_move_interval_ms.get(),
             "capture_max_buffer_mib": (
                 self.recording_capture_max_buffer_mib.get()
             ),

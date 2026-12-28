@@ -52,6 +52,7 @@ from .processes import terminate_process_tree, write_recorder_control_command
 from .recording_config import (
     DEFAULT_CAPTURE_MAX_BUFFER_MIB,
     DEFAULT_CONTINUOUS_CAPTURE_FPS,
+    DEFAULT_MOUSE_MOVE_INTERVAL_MS,
     RecorderLaunchConfig,
     RecordingPrefill,
     build_launch_config_from_values,
@@ -289,6 +290,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         choices=PREDICTION_WINDOWS_MS,
         default=DEFAULT_PREDICTION_WINDOW_MS,
+    )
+    parser.add_argument(
+        "--recording-mouse-move-interval-ms", action=RecordingPrefill,
+        type=int, default=DEFAULT_MOUSE_MOVE_INTERVAL_MS,
+        help="预填鼠标移动和拖动的采样间隔（毫秒），0 表示原始频率",
     )
     parser.add_argument(
         "--recording-continuous-capture-fps",

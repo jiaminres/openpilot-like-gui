@@ -8,6 +8,7 @@ from tkinter import font, messagebox, ttk
 from PIL import ImageTk
 
 from guipilot.task_hierarchy import task_history_starts, task_parent_indices, task_roles
+from guipilot.subtask_text import split_subtask
 from .aurora import silk
 from .desktop_geometry import desktop_monitor_rectangles
 from .desktop_widgets import RoundedButton, RoundedDropdown
@@ -336,7 +337,13 @@ class TaskPlanDialog:
                  "无监督组" if key in self.first else "无有效操作")
         empty = "请填写长指令" if i == parent else ("未填写意图" if parent is not None else "未命名段")
         metric = self._bold_font if tag == "parent" else self._text_font
-        caption = fit(text or empty, metric, max(24, self.tree.column("text", "width")-8))
+        try:
+            note, visible = split_subtask(text)
+        except ValueError:
+            note, visible = "", text  # The draft may be halfway through a tag.
+        caption = fit(visible or empty, metric, max(24, self.tree.column("text", "width")-8))
+        if note and group is not None:
+            label = f"   ↳ 推导＋意图 · 第 {i+1} 段"
         tags = [tag] if tag else []
         if i % 2 and tag not in ("parent", "missing"):
             tags.append("even")
@@ -404,21 +411,26 @@ class TaskPlanDialog:
                 span = f"属于第 {parent+1} 段的长任务"
                 goal = self.tasks[parent].get("user_instruction", "").strip()
                 help_text = "用户指令：" + (goal or "尚未填写，请先补全长任务。")
+                label = "子任务意图 · 可写 <think>推导</think> 正文"
                 title = f"输出示意  ·  仅第 {group+1} 组附加意图" if group is not None else "本段不生成意图"
                 if group is None:
                     role = "无监督组"
                     color, bg = MUTED, SUBTLE
                     body = "本段没有可监督的操作组，意图不会移到下一段。"
                 elif text:
-                    # Shorten only the draft body. Never make a valid example
-                    # look like the model produced an unclosed tag.
-                    snippet = fit(text, self._preview_font, available-34)
-                    body = f"<intention>{snippet}</intention>  +  动作"
+                    try:
+                        note, visible = split_subtask(text)
+                        body = fit(visible, self._preview_font, available-34, 2) + "\n＋ 本组录制动作"
+                        if note:
+                            title = f"第 {group+1} 组 · 推导末尾自动拼接本组短码"
+                    except ValueError as exc:
+                        body = str(exc)
+                        color, bg = _WARNING, _PEACH
                     intention = True
                 else:
                     role = "assistant  ·  仅动作"
                     title = f"输出示意  ·  第 {group+1} 组"
-                    body = "只生成动作。填写意图后，仅在本段首个监督组输出一次。"
+                    body = "留空只生成动作。可写正文或 <think>推导</think> 正文；推导末行和执行短码自动生成。"
         if group is None and (parent is None or marked):
             body = "本段无监督组。" + body
         self.role.configure(text=role, bg=bg, fg=color)

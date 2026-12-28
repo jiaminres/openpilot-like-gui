@@ -89,3 +89,28 @@ def test_stdout_reader_keeps_one_hundred_lines_without_changing_raw_log_writes()
     body = inspect.getsource(TrainingPageMixin._run_training_subprocess)
     assert "deque(maxlen=100)" in body
     assert "log_file.write(line)" in body
+
+
+def test_history_summary_displays_in_full_without_reporting_failure_or_checkpoint():
+    from types import SimpleNamespace
+    import tkinter as tk
+    from guipilot.recorder.training_ui import training_status_from_output_lines
+
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("Tk display unavailable")
+    root.withdraw()
+    try:
+        box = tk.Text(root, wrap="word")
+        owner = SimpleNamespace(training_output_box=box, _closing=True,
+                                _training_status_from_output_lines=training_status_from_output_lines)
+        body = "先前任务失败，" + "继续任务。" * 180 + "[qwen_production_fixed_step_artifact=finished]"
+        line = "12:05:09 | 信息 | 历史摘要正文 | 样本 320 | " + body
+        TrainingPageMixin._update_training_status_output(owner, (line, "12:06:00 | 错误 | 保存失败"))
+        assert box.get("1.0", "1.end") == line
+        assert "summary" in box.tag_names("1.0") and "failure" not in box.tag_names("1.0")
+        assert "failure" in box.tag_names("2.0")
+        assert not hasattr(owner, "training_latest_full_save_text")
+    finally:
+        root.destroy()

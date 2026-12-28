@@ -29,8 +29,6 @@ from guipilot.inference.prompt import GUI_FRAME_MEMORY_PAD, GUI_TASK_BEGIN, GUI_
 from guipilot.models.gui_tokens import (
   GUI_ACTION_STEP_BEGIN,
   GUI_ACTION_STEP_END,
-  INTENTION_BEGIN_TOKEN_ID,
-  INTENTION_END_TOKEN_ID,
   QWEN_TOOL_RESPONSE_BEGIN_TEXT,
   QWEN_TOOL_RESPONSE_END_TEXT,
 )
@@ -316,13 +314,11 @@ def test_session_training_wraps_intent_text_before_action_tokens(tmp_path):
   )[0]
   target = sample.target_ids
 
-  intention_begin = target.index(INTENTION_BEGIN_TOKEN_ID)
-  intention_end = target.index(INTENTION_END_TOKEN_ID)
   action_begin = target.index(GUI_ACTION_STEP_BEGIN)
   action_end = target.index(GUI_ACTION_STEP_END)
 
-  assert intention_begin == 0
-  assert intention_begin < intention_end < action_begin < action_end
+  assert target[:action_begin] == _fake_raw_token_ids("move right\n")
+  assert action_begin < action_end
   assert target[action_begin - 1] != GUI_ACTION_STEP_BEGIN
   assert target[action_end + 1] == QWEN_IM_END_TOKEN_ID
 
@@ -336,12 +332,10 @@ def test_session_training_omits_intention_tags_when_intent_is_unset(tmp_path):
     config=SessionTrainingBuildConfig(training_mode="joint", max_context_tokens=1024),
   )[0]
 
-  assert INTENTION_BEGIN_TOKEN_ID not in sample.target_ids
-  assert INTENTION_END_TOKEN_ID not in sample.target_ids
   assert sample.target_ids[0] == GUI_ACTION_STEP_BEGIN
 
 
-def test_session_training_wraps_empty_intent_when_explicitly_cleared(tmp_path):
+def test_session_training_starts_at_action_when_explicitly_cleared(tmp_path):
   session_dir = _write_session(tmp_path / "session", steps=3)
   payload = load_recording_session(session_dir)
   payload["frame_intent_overrides"] = {"0": {}}
@@ -354,9 +348,7 @@ def test_session_training_wraps_empty_intent_when_explicitly_cleared(tmp_path):
   )[0]
   target = sample.target_ids
 
-  assert target[0] == INTENTION_BEGIN_TOKEN_ID
-  assert target[1] == INTENTION_END_TOKEN_ID
-  assert target.index(GUI_ACTION_STEP_BEGIN) > 1
+  assert target[0] == GUI_ACTION_STEP_BEGIN
 
 
 def test_session_training_history_is_interleaved_before_current_observation(tmp_path):

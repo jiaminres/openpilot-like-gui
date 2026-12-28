@@ -23,7 +23,7 @@ from guipilot.action_representation import (
     normalize_action_representation, saved_action_representation,
 )
 from guipilot.config_defaults import TRAINING_DEFAULTS, runtime_cache_environment
-from guipilot.sample_contract import current_sample_contract, validate_sample_contract
+from guipilot.sample_contract import current_sample_contract, validate_resume_contract, validate_sample_contract
 from guipilot.window_policy import DEFAULT_PREDICTION_WINDOW_MS, PREDICTION_WINDOWS_MS
 from guipilot.supervision_scope import (
     MOUSE_COORDINATES_ONLY, SUPERVISION_SCOPES, resolve_supervision_scope,
@@ -40,6 +40,8 @@ from guipilot.data import (
     build_session_training_cycler,
     load_qwen_tokenizer_for_gui,
 )
+from guipilot.data.session_training import TRAINING_SUBTASK_OLDER_FRAMES, TRAINING_SUBTASK_RETAIN_TOKENS
+from guipilot.data.intent_memory import SUMMARY_LIMIT, SUMMARY_TARGET
 from guipilot.models.gui_tokens import FINAL_VOCAB_SIZE
 from guipilot.models.qwen_lora import DEFAULT_QWEN36_QKV_LORA_RANK
 from guipilot.models.qwen_weight_mapping import DEFAULT_QWEN_WEIGHT_NAME_MAPPING
@@ -190,7 +192,9 @@ def _log_training_start_config(config: TrainingRuntimeConfig) -> None:
         ("会话目录", [str(path) for path in config.session_dirs]),
         ("样本方案", f"双词元动作流 / {config.prediction_window_ms} ms"
          if config.prediction_window_ms else "关键决策帧 / 操作后保持"),
-        *((("历史压缩", "父任务与意图摘要；当前子任务最近 6400 词元完整组，更早只留最多 3600 帧"),)
+        *((("历史压缩", f"开启思考重写摘要，正文目标 ≤{SUMMARY_TARGET} 词元，达到 {SUMMARY_LIMIT} 词元重新生成；"
+                       f"当前子任务最近 {TRAINING_SUBTASK_RETAIN_TOKENS} 词元完整组，"
+                       f"更早只留最多 {TRAINING_SUBTASK_OLDER_FRAMES} 帧"),)
           if config.prediction_window_ms else ()),
         *(() if config.prediction_window_ms else (("训练起始标签", config.train_start_tokens),)),
         ("监督范围", config.resolved_supervision_scope),
@@ -1191,7 +1195,12 @@ def run_qwen_production_session_train_locked(config: TrainingRuntimeConfig) -> i
     if intent_memory is not None and resume_artifact is not None and not config.start_new_data_phase:
         saved_memory = resume_artifact.training_state.get("intent_memory")
         if saved_memory is not None:
-            intent_memory.restore(saved_memory)
+            resume_epoch, resume_index = divmod(cycler.sample_cursor, len(cycler.samples))
+            request = cycler.samples[resume_index].intent_request
+            if request is not None and isinstance(saved_memory, dict) and saved_memory.get("epoch") == resume_epoch:
+                intent_memory.restore(saved_memory, request=request, logger=LOG)
+            elif request is not None:
+                LOG.info("当前轮次没有匹配的历史摘要，将按需重新生成")
 
     def on_fixed_step_complete(
             epoch: int,
@@ -1887,9 +1896,7 @@ def validate_current_training_sample_contract(artifact: ProductionCheckpointMeta
     """Old weights remain valid sources, but old action timing is not a live plan."""
     checkpoint_action_protocol(artifact.training_state)
     try:
-        saved = validate_sample_contract(artifact.training_state.get("sample_contract"))
-        if saved.get("version") == 4:
-            raise ValueError("旧窗口模型没有子任务摘要状态")
+        validate_resume_contract(artifact.training_state.get("sample_contract"))
     except (TypeError, ValueError) as exc:
         raise RuntimeError(
             "checkpoint sample/action contract is legacy or incompatible; "

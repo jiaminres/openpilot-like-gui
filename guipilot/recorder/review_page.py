@@ -65,7 +65,10 @@ class ReviewPageMixin:
         for widget in getattr(self, "review_edit_widgets", ()):
             target = getattr(widget, "entry", widget)
             enabled = range_ready if widget in ranges else not reason
-            target.configure(state="normal" if enabled else "disabled")
+            desired = "normal" if enabled else "disabled"
+            # Reconfiguring a custom button repaints its entire canvas.
+            if not hasattr(target, "cget") or str(target.cget("state")) != desired:
+                target.configure(state=desired)
         if hasattr(self, "review_range_hint"):
             hint = "拖选下方缩略图，按截图时间设置"
             if selection and timeline:
@@ -655,7 +658,7 @@ class ReviewPageMixin:
         # 控制条位于播放器画布下方。
         controls.pack(side="bottom", fill="x", pady=(4, 1))
 
-        # control_left 保存播放和快进图标。
+        # control_left 只保留播放与暂停。
         control_left = ttk.Frame(controls, style="Panel.TFrame")
 
         # 左侧命令靠左排列。
@@ -671,27 +674,11 @@ class ReviewPageMixin:
         self.play_pause_button = self._icon_button(
             # 图标按钮位于左侧命令容器。
             control_left,
-            # play_pause 图标由绘制器根据 playing 状态渲染。
-            "play_pause",
             # toggle_play 在播放和暂停之间切换。
             self.toggle_play,
         )
 
-        # 播放按钮与快进按钮保留 6 像素间隔。
-        self.play_pause_button.pack(side="left", padx=(0, 6))
-
-        # fast_forward_button 临时提高当前基础播放倍率。
-        self.fast_forward_button = self._icon_button(
-            # 图标按钮仍位于左侧命令容器。
-            control_left,
-            # fast_forward 使用双箭头图标。
-            "fast_forward",
-            # 点击切换临时快进状态。
-            self.fast_forward_playback,
-        )
-
-        # 快进按钮右侧留出与状态信息的视觉间隔。
-        self.fast_forward_button.pack(side="left", padx=(0, 8))
+        self.play_pause_button.pack(side="left")
 
         # time_label 显示当前 Step 时间和会话总时长。
         self.time_label = ttk.Label(
@@ -730,9 +717,9 @@ class ReviewPageMixin:
             control_right,
             # 控件与 speed StringVar 双向绑定。
             self.speed,
-            # 录制回放只提供四档稳定倍率。
-            choices=("0.5x", "1.0x", "2.0x", "4.0x"),
-            # 选择后立即刷新播放调度和倍率提示。
+            # 普通回放和本组回放共用这一处速度。
+            choices=("0.5x", "1.0x", "2.0x", "4.0x", "8.0x"),
+            # 选择后立即更新正在播放的时钟。
             command=self.on_speed_selected,
         )
 
@@ -908,10 +895,12 @@ class ReviewPageMixin:
 
         # ------------------------------- 右侧检查器纵向滚动 -------------------------------
 
-        # 右栏只读，显示选中操作组、键鼠和实际监督状态。
+        # 键鼠图按可用宽度缩放高度，任务文字也会自动换行。滚动条显隐不能
+        # 改变画布宽度，否则临界高度下会在“溢出”和“刚好放下”之间循环。
+        scroll_slot = tk.Frame(right, background=SURFACE)
+        scroll_slot.pack(side="right", fill="y")
         right_scrollbar = AutoHideScrollbar(
-            # 滚动条与 Canvas 共享检查器父容器。
-            right,
+            scroll_slot,
             # 检查器只进行纵向滚动。
             orient="vertical",
             # 拖动滚动条直接更新 Canvas yview。
@@ -932,12 +921,9 @@ class ReviewPageMixin:
         # Canvas 占据滚动条之外的全部检查器空间。
         right_scroll.pack(side="left", fill="both", expand=True, padx=(0, 6))
 
-        # 滚动条固定在右侧，内容未溢出时自动隐藏。
-        right_scrollbar.pack(
-            side="right",
-            fill="y",
-            before=right_scroll,
-        )
+        scroll_slot.configure(width=right_scrollbar.winfo_reqwidth())
+        scroll_slot.pack_propagate(False)
+        right_scrollbar.pack(fill="both", expand=True)
 
         # right_inner 是放入 Canvas Window Item 的真实检查器容器。
         right_inner = tk.Frame(right_scroll, background=SURFACE)
@@ -952,9 +938,6 @@ class ReviewPageMixin:
             try:
                 # bbox("all") 返回检查器全部 Canvas Item 的边界。
                 right_scroll.configure(scrollregion=right_scroll.bbox("all"))
-
-                # 自定义滚动条同步当前纵向视口比例。
-                right_scrollbar.set(*right_scroll.yview())
             except tk.TclError:
                 # 窗口销毁期间可能仍有一个已排队的 Configure 回调。
                 return
@@ -962,11 +945,8 @@ class ReviewPageMixin:
         def resize_right_inner(event: tk.Event) -> None:
             # ------------------------------- 同步检查器内容宽度 -------------------------------
 
-            # 检查器内容宽度随右栏变化，不引入横向滚动。
+            # 内容重新排版后由 right_inner 的 Configure 统一更新滚动范围。
             right_scroll.itemconfigure(right_window, width=max(1, event.width))
-
-            # 宽度变化可能改变内容高度，因此重新计算滚动范围。
-            update_right_scrollregion()
 
         def on_right_mousewheel(event: tk.Event) -> str:
             # ------------------------------- 转换检查器滚轮位移 -------------------------------

@@ -13,40 +13,35 @@ def test_execution_art_cannot_interrupt_launch_or_cleanup(monkeypatch, tmp_path)
     page.execution_status_shell = Mock()
     page.execution_mode_badge = Mock()
     page.execution_status = Mock()
-    page.execution_active_summary = Mock()
-    page.execution_start_button = Mock()
-    page.execution_stop_button = Mock()
-    page.execution_eval_button = Mock()
+    page.execution_engine = Mock()
+    page.main_chat = Mock()
+    page.execution_context = Mock()
     page.execution_close_after_exit = False
-    page.execution_mode_label = Mock(get=lambda: next(iter(execution_page.MODE_LABELS)))
     page._status_draw_pending = False
     page._draw_execution_status = Mock(side_effect=MemoryError("art unavailable"))
-    page._queue_execution_output = Mock()
-    page._flush_execution_output = Mock()
+    page._return_to_setup = Mock()
+    page._sync_execution_controls = Mock()
     queue = []
     page.execution_status_shell.after_idle.side_effect = queue.append
-    # Mirrors the two variable traces without creating a Tk window.
-    page.execution_status.set.side_effect = lambda _s: page._paint_execution_mode()
-    page.execution_active_summary.set.side_effect = lambda _s: page._queue_execution_status_draw()
     child = Mock()
     worker = Mock()
-    monkeypatch.setattr(execution_page, "gui_work_dir", lambda: tmp_path)
     monkeypatch.setattr(execution_page, "runtime_cache_environment", lambda _: {})
     monkeypatch.setattr(execution_page, "subprocess", SimpleNamespace(
         Popen=Mock(return_value=child), PIPE=-1, STDOUT=-2))
     monkeypatch.setattr(execution_page, "threading", SimpleNamespace(Thread=Mock(return_value=worker)))
-    page._launch_execution_job(["test"], "one", None, kind="execution", mode="dry-run", summary="preview")
-    worker.start.assert_called_once()
-    assert page.execution_poll_after_id is not None
-    page.execution_stop_button.configure.assert_called_with(state="normal")
+    page._launch_execution_job(tmp_path)
+    assert worker.start.call_count == 2
+    assert page.execution_process is child
+    page._queue_execution_status_draw()
+    page._queue_execution_status_draw()
     assert len(queue) == 1
     with pytest.raises(MemoryError, match="art unavailable"):
         queue.pop()()
     child.poll.return_value = 0
-    page._finish_execution_job(child, "one", 0, None)
+    page._finish_execution_job(child, page.execution_generation, 0, None)
     assert page.execution_process is None
-    assert page.execution_poll_after_id is None
-    page.execution_stop_button.configure.assert_called_with(state="disabled")
+    assert not page.worker_ready
+    page.main_chat.hide_keys.assert_called_once()
 
 
 @pytest.mark.parametrize("paused", [True, False])

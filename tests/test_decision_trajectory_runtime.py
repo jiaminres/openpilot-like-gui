@@ -3,7 +3,6 @@ import pytest
 
 from guipilot.actions.decoder import GuiActionDecodeConfig, decode_gui_action_from_provider
 from guipilot.models.gui_tokens import GUI_TOKEN_ID_BY_TEXT, QWEN_IM_END_TOKEN_ID
-from guipilot.inference.inspect_cli import generate_unconstrained
 
 T = GUI_TOKEN_ID_BY_TEXT
 B, E = T['<|gui_action_step_begin|>'], T['<|gui_action_step_end|>']
@@ -41,62 +40,17 @@ def test_variable_plan_refuses_to_silently_truncate_trajectory():
             config=GuiActionDecodeConfig(max_steps=1, stop_at_message_end=True))
 
 
-def test_program_prefix_is_audited_not_reported_as_model_generated():
-    from tests.test_offline_generation_inspect import Tokenizer, EOS
-    import torch
-    outputs = iter((DT, E, EOS))
-    prefixes = []
-
-    def provider(request):
-        prefixes.append(request.prefix_token_ids)
-        assert not request.allowed_token_ids
-        logits = torch.full((max(T.values())+1,), -1000.)
-        logits[next(outputs)] = 10
-        return logits
-
-    result = generate_unconstrained(provider, Tokenizer(), eos_token_ids=(EOS,),
-                                   program_prefix_token_ids=(B,))
-    assert result['strict_parse_ok']
-    assert result['raw_token_ids'] == [DT, E, EOS]
-    assert result['assembled_token_ids'] == [B, DT, E, EOS]
-    assert result['forced_token_count'] == 1
-    assert prefixes == [(B,), (B, DT), (B, DT, E)]
-
-
-def test_intention_program_supplies_fixed_action_start_but_not_text_or_end():
-    from tests.test_offline_generation_inspect import Tokenizer, EOS
-    import torch
-    ib, ie = T['<intention>'], T['</intention>']
-    outputs = iter((42, ie, DT, E, EOS))
-    prefixes = []
-
-    def provider(request):
-        prefixes.append(request.prefix_token_ids)
-        logits = torch.full((max(T.values())+1,), -1000.)
-        logits[next(outputs)] = 10
-        return logits
-
-    result = generate_unconstrained(provider, Tokenizer(), eos_token_ids=(EOS,),
-        program_prefix_token_ids=(ib,), force_action_after_intention=True,
-        intention_separator_token_ids=(10,))
-    assert result['strict_parse_ok'] and result['intention_text'] == '打开菜单'
-    assert result['raw_token_ids'] == [42, ie, DT, E, EOS]
-    assert result['assembled_token_ids'] == [ib, 42, ie, 10, B, DT, E, EOS]
-    assert result['forced_token_count'] == 3
-    assert prefixes[2] == (ib, 42, ie, 10, B)
-
-
 def test_completed_pair_is_archived_only_after_next_real_observation_and_survives_compact():
     import numpy as np
     from tests.test_executor_plan import FakeClock
     from guipilot.executor.plan import ControlPlanScheduler
     from guipilot.executor.keyboard_mouse import DryRunKeyboardMouseExecutor
     from guipilot.inference.runtime import GuiAgentRuntime, GuiAgentRuntimeConfig
-    from guipilot.inference.runtime_models import ScriptedRuntimeModel
-    from guipilot.inference.cli import _ScriptedTokenizer
+    from tests.mission_stub import ScriptedRuntimeModel
+    from tests.mission_stub import StubTokenizer
     from guipilot.inference.conversation import system_message_ids, task_message_ids, history_turn_ids
     from guipilot.capture.preprocess import rgb_frames_to_yuv420_history_clips
-    tokenizer = _ScriptedTokenizer()
+    tokenizer = StubTokenizer()
     system, task = 'system ' + 'x'*300, 'task'
     fixed = len(system_message_ids(tokenizer, system)) + len(task_message_ids(tokenizer, task))
     per_turn = len(history_turn_ids(tokenizer, assistant_token_ids=(B, T['<|gui_dt_050ms|>'], E)))
@@ -104,7 +58,7 @@ def test_completed_pair_is_archived_only_after_next_real_observation_and_survive
     assert int(cap*0.3) >= per_turn
     clock = FakeClock()
     runtime = GuiAgentRuntime(
-        model=ScriptedRuntimeModel([], adaptive_plan_steps=1), executor=DryRunKeyboardMouseExecutor(),
+        model=ScriptedRuntimeModel(adaptive_plan_steps=1), executor=DryRunKeyboardMouseExecutor(),
         scheduler=ControlPlanScheduler(monotonic=clock.monotonic, sleep=clock.sleep),
         config=GuiAgentRuntimeConfig.from_text(tokenizer=tokenizer, system_prompt=system, task_text=task,
             max_history_prefix_tokens=cap, decode_config=GuiActionDecodeConfig(max_steps=8, stop_at_message_end=True)))
@@ -121,14 +75,14 @@ def test_completed_pair_is_archived_only_after_next_real_observation_and_survive
     np.testing.assert_array_equal(clips[0,0].numpy(), rgb_frames_to_yuv420_history_clips((second,))[0])
 
 
-def test_old_timing_artifact_is_rejected_before_device_or_weight_loading(tmp_path, monkeypatch):
+def test_incomplete_artifact_is_rejected_before_device_or_weight_loading(tmp_path, monkeypatch):
     import json
     from guipilot.inference import runtime_models
     (tmp_path/'guipilot_production_manifest.json').write_text(json.dumps({'training_state': {}}))
     def forbidden(*args, **kwargs):
-        raise AssertionError('must reject old timing before any device or weights')
+        raise AssertionError('must reject incomplete manifests before any device or weights')
     monkeypatch.setattr(runtime_models, '_resolve_device', forbidden)
-    with pytest.raises(ValueError, match='sample_contract'):
+    with pytest.raises(ValueError, match='manifest format'):
         runtime_models.GuiVLARuntimeModel(model_path=tmp_path)
 
 
@@ -138,14 +92,14 @@ def test_multiple_actions_keep_one_pending_source_index_and_one_source_picture()
     from guipilot.executor.plan import ControlPlanScheduler
     from guipilot.executor.keyboard_mouse import DryRunKeyboardMouseExecutor
     from guipilot.inference.runtime import GuiAgentRuntime, GuiAgentRuntimeConfig
-    from guipilot.inference.runtime_models import ScriptedRuntimeModel
-    from guipilot.inference.cli import _ScriptedTokenizer
+    from tests.mission_stub import ScriptedRuntimeModel
+    from tests.mission_stub import StubTokenizer
     from guipilot.capture.preprocess import rgb_to_yuv420_6ch
     clock = FakeClock()
-    runtime = GuiAgentRuntime(model=ScriptedRuntimeModel([], adaptive_plan_steps=3),
+    runtime = GuiAgentRuntime(model=ScriptedRuntimeModel(adaptive_plan_steps=3),
         executor=DryRunKeyboardMouseExecutor(),
         scheduler=ControlPlanScheduler(monotonic=clock.monotonic, sleep=clock.sleep),
-        config=GuiAgentRuntimeConfig.from_text(tokenizer=_ScriptedTokenizer(), system_prompt='system', task_text='task',
+        config=GuiAgentRuntimeConfig.from_text(tokenizer=StubTokenizer(), system_prompt='system', task_text='task',
             decode_config=GuiActionDecodeConfig(max_steps=4, stop_at_message_end=True)))
     source = np.full((8,16,3),30,dtype=np.uint8)
     first = runtime.step(source)
@@ -167,8 +121,8 @@ def test_stop_or_focus_failure_during_decode_prevents_next_model_call_and_releas
     from guipilot.actions.control import GuiControl
     from guipilot.executor.keyboard_mouse import DryRunKeyboardMouseExecutor
     from guipilot.inference.runtime import GuiAgentRuntime, GuiAgentRuntimeConfig
-    from guipilot.inference.runtime_models import ScriptedRuntimeModel
-    from guipilot.inference.cli import _ScriptedTokenizer
+    from tests.mission_stub import ScriptedRuntimeModel
+    from tests.mission_stub import StubTokenizer
     cancel = threading.Event()
     failed = [False]
     closed = []
@@ -192,13 +146,13 @@ def test_stop_or_focus_failure_during_decode_prevents_next_model_call_and_releas
                 cancel.set()
             return result
 
-    model = Model([], adaptive_plan_steps=1)
+    model = Model()
     executor = Executor()
     executor.execute(GuiControl(keys_down=['gui_key_000']))
     clock = FakeClock()
     runtime = GuiAgentRuntime(model=model, executor=executor,
         scheduler=ControlPlanScheduler(monotonic=clock.monotonic, sleep=clock.sleep),
-        config=GuiAgentRuntimeConfig.from_text(tokenizer=_ScriptedTokenizer(), system_prompt='system', task_text='task',
+        config=GuiAgentRuntimeConfig.from_text(tokenizer=StubTokenizer(), system_prompt='system', task_text='task',
             decode_config=GuiActionDecodeConfig(max_steps=64, stop_at_message_end=True)))
     with pytest.raises(RuntimeError, match='focus lost|cancelled'):
         runtime.step(np.zeros((8,16,3),dtype=np.uint8), cancel_event=cancel)
@@ -209,13 +163,14 @@ def test_stop_or_focus_failure_during_decode_prevents_next_model_call_and_releas
 
 
 def test_cli_rejects_masked_auto_route_before_loading_any_weights(tmp_path, monkeypatch):
-    import json
     from guipilot.inference import cli
-    (tmp_path/'guipilot_production_manifest.json').write_text(json.dumps(
-        {'training_state': {'train_start_tokens': False}}))
+    from tests.test_execution_client import armed_config
+    armed_config(tmp_path, training_state={"train_start_tokens": False})
     def forbidden(*args, **kwargs):
         raise AssertionError('bad route must be rejected before model loading')
     monkeypatch.setattr(cli, 'build_runtime_model', forbidden)
-    with pytest.raises(ValueError, match='did not train start tokens'):
-        cli.main(['--model', 'gui-vla', '--model-path', str(tmp_path), '--source', 'synthetic',
+    with pytest.raises(ValueError, match="未训练起始标签"):
+        cli.main(['--model', 'gui-vla', '--model-path', str(tmp_path), '--executor', 'native',
+                  '--target-hwnd', '1', '--left', '0', '--top', '0', '--capture-width', '16', '--capture-height', '8',
+                  '--allow-real-input', '--real-input-arming-phrase', cli.REAL_INPUT_ARMING_PHRASE,
                   '--task', 'test', '--device', 'cpu', '--intention-mode', 'optional'])

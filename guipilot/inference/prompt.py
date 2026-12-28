@@ -176,16 +176,13 @@ def build_qwen_gui_conversation_prompt(
   include_history_visual_memory: bool = True,
   action_representation: str = GUI_TOKENS_V1,
 ) -> GuiPrompt:
-  """Build the same role/tool-response conversation shape used by production training."""
+  """Use the supplied system message verbatim; legacy action_protocol is ignored."""
 
   tokens: list[int] = []
   schema = token_schema or GuiTokenSchema()
   representation = normalize_action_representation(action_representation)
-  if action_protocol is not None:
-    from guipilot.action_protocol import validate_action_protocol_for_schema
-    validate_action_protocol_for_schema(action_protocol, schema)
   common = {"action_representation": representation} if representation == NATIVE_TEXT_V1 else {}
-  tokens.extend(system_message_ids(tokenizer, system_prompt, schema=schema, protocol=action_protocol))
+  tokens.extend(system_message_ids(tokenizer, system_prompt, schema=schema))
 
   left, task, right = task_message_parts(tokenizer, task_text, schema=schema, **common)
   tokens.extend(left)

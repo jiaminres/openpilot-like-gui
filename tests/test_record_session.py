@@ -666,8 +666,10 @@ def test_drag_path_stays_in_events_but_wheel_is_a_potential_group_start(tmp_path
                          mouse_buttons_down=("MOUSE_LEFT",), wheel_delta_y=1, capture_reason="wheel"),
         GuiInputSnapshot(timestamp_s=.015, cursor_x=50, cursor_y=45, capture_reason="mouse_release"),
     ]
+    args = _args(output_dir, overwrite=True)
+    args.mouse_move_interval_ms = 0  # Explicit full-rate capture for this FIFO test.
     payload = run_test_recording_session(
-        _args(output_dir, overwrite=True), frame_source=FakeFrameSource(width=16, height=8),
+        args, frame_source=FakeFrameSource(width=16, height=8),
         input_poller=SequenceInputPoller(snapshots))
     events = tuple(iter_recording_input_events(output_dir))
     observations = tuple(iter_recording_steps(output_dir))

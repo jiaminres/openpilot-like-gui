@@ -6,15 +6,15 @@ from unittest.mock import Mock
 
 import pytest
 
-from guipilot.deployment import EVAL_REPORT_SCHEMA
 from guipilot.sample_contract import current_sample_contract
 from guipilot.inference import cli
 from guipilot.inference import runtime_models
+from guipilot.models.gui_tokens import GuiTokenSchema
 from guipilot.models.openpilot_like_vision import OpenpilotLikeVisionConfig
 from guipilot.recorder.execution_page import ExecutionPageMixin
 from guipilot.recorder.execution_ui import (
     ARMING_PHRASE, ExecutionLaunchConfig, execution_command, path_value,
-    validate_production_eval_report, write_execution_stop,
+    write_execution_stop,
 )
 
 
@@ -22,45 +22,53 @@ def config(tmp_path, **kwargs):
     return ExecutionLaunchConfig(model_path=tmp_path, task="test", system_prompt="system", **kwargs)
 
 
-def evaluation(path, model_path, protocol="qwen_session"):
-    payload = {"schema": EVAL_REPORT_SCHEMA, "version": 1, "ok": True,
-               "intention_mode": "optional", "max_history_prefix_tokens": 32768,
-               "sample_contract": current_sample_contract(),
-               "decode_config": {"max_steps": 64, "stop_at_message_end": True},
-               "input_protocol": protocol, "model": "gui-vla", "checkpoint": str(model_path),
-               "sample_count": 8, "token_exact_accuracy": 1.0, "control_exact_accuracy": 1.0}
-    path.write_text(json.dumps(payload), encoding="utf-8")
-    return path
+def armed_config(tmp_path, *, training_state=None, metadata=None, **kwargs):
+    """Self-consistent files for command validation. No real input backend is created."""
+    training = metadata if metadata is not None else {"token_schema": GuiTokenSchema().to_dict()}
+    state = {"sample_contract": current_sample_contract(), **(training_state or {})}
+    (tmp_path / "config.json").write_text(json.dumps({"guipilot_training": training}), encoding="utf-8")
+    (tmp_path / "guipilot_production_manifest.json").write_text(
+        json.dumps({"training_state": state, "full_weight_coverage": True}), encoding="utf-8")
+    return config(tmp_path, executor="native", target_hwnd=123,
+                  allow_real_input=True, arming_phrase=ARMING_PHRASE, **kwargs)
 
 
-def test_execution_defaults_are_entirely_safe_synthetic_preview(tmp_path):
+def test_execution_defaults_cannot_launch(tmp_path):
     value = config(tmp_path)
-    command = execution_command(value, control_file=tmp_path/"stop.json", generation="abc", python_executable="exact-python.exe")
-    assert value.model == "scripted" and value.source == "synthetic" and value.executor == "dry-run"
-    assert command[0] == "exact-python.exe"
-    assert command[command.index("--device")+1] == "cpu"
-    assert "--allow-real-input" not in command
+    assert not value.allow_real_input and value.executor is None
+    with pytest.raises(ValueError, match="真实执行"):
+        execution_command(value, control_file=tmp_path/"stop.json", generation="abc")
 
 
-def test_native_configuration_requires_full_explicit_arming(tmp_path):
-    with pytest.raises(ValueError, match="逐字填写"):
-        config(tmp_path, executor="native").validate()
+def test_worker_warmup_and_execution_timing_share_the_existing_status_line():
+    context = []
+    ui = SimpleNamespace(execution_generation="current", execution_process=object(), execution_stop_requested=False,
+                         execution_engine=Mock(), execution_status=Mock(), _loading_path=Path("step1"),
+                         _sync_execution_controls=Mock(), worker_ready=False,
+                         execution_context=SimpleNamespace(set=context.append, get=lambda: context[-1]))
+    ExecutionPageMixin._worker_event(ui, "current", dict(event="warming"))
+    assert not ui.worker_ready and "预热" in ui.execution_engine.set.call_args.args[0]
+    ExecutionPageMixin._worker_event(ui, "current", dict(event="loaded", prefill_graph=True))
+    assert ui.worker_ready and "图加速" in ui.execution_engine.set.call_args.args[0]
+    ExecutionPageMixin._worker_event(ui, "current", dict(event="context", history_tokens=2048, pending_ms=320))
+    ExecutionPageMixin._worker_event(ui, "current", dict(event="metrics", first_ms=123.1, ready_ms=172.8))
+    assert "首词 123 ms" in context[-1] and "首组入队 173 ms" in context[-1]
+    ExecutionPageMixin._worker_event(ui, "current", dict(event="metrics", first_ms=110.4, ready_ms=None))
+    assert context[-1].count("首词") == 1 and "首组" not in context[-1]
+    assert "2,048" in context[-1] and "320" in context[-1]
 
 
-def test_scripted_model_cannot_be_armed_even_with_phrase(tmp_path):
-    with pytest.raises(ValueError, match="演示脚本不能武装"):
-        config(tmp_path, executor="native", allow_real_input=True, arming_phrase=ARMING_PHRASE).validate()
+def test_standalone_cli_still_requires_full_explicit_arming(tmp_path):
+    from dataclasses import replace
+    with pytest.raises(ValueError, match="命令行真实执行"):
+        replace(armed_config(tmp_path), allow_real_input=False, arming_phrase="").validate()
 
 
-def test_native_report_must_use_same_model_and_production_input_protocol(tmp_path):
-    report = evaluation(tmp_path/"report.json", tmp_path, protocol="legacy")
-    with pytest.raises(ValueError, match="旧简化"):
-        validate_production_eval_report(report, tmp_path)
-    evaluation(report, tmp_path/"other")
-    with pytest.raises(ValueError, match="门禁未通过"):
-        validate_production_eval_report(report, tmp_path)
-    evaluation(report, tmp_path)
-    validate_production_eval_report(report, tmp_path)
+@pytest.mark.parametrize("obsolete", [{"model": "scripted"}, {"source": "synthetic"}, {"executor": "dry-run"}])
+def test_old_modes_cannot_send_input_even_with_phrase(tmp_path, obsolete):
+    from dataclasses import replace
+    with pytest.raises(ValueError, match="真实执行"):
+        replace(armed_config(tmp_path), **obsolete).validate()
 
 
 def test_command_restores_artifact_visual_dimensions_and_safety_flags(tmp_path):
@@ -68,13 +76,12 @@ def test_command_restores_artifact_visual_dimensions_and_safety_flags(tmp_path):
         "vision": {"image_width": 448, "image_height": 256}}}}), encoding="utf-8")
     (tmp_path / "guipilot_production_manifest.json").write_text(json.dumps({
         "training_state": {"sample_contract": current_sample_contract()}}), encoding="utf-8")
-    report = evaluation(tmp_path/"report.json", tmp_path)
-    value = config(tmp_path, model="gui-vla", source="screen", executor="native", eval_report=report,
+    value = config(tmp_path, model="gui-vla", source="screen", executor="native",
                    target_hwnd=123, allow_real_input=True, arming_phrase=ARMING_PHRASE)
     command = execution_command(value, control_file=tmp_path/"stop.json", generation="abc")
     assert command[command.index("--width")+1] == "896"
     assert command[command.index("--height")+1] == "512"
-    assert "--require-production-eval-protocol" in command
+    assert all("eval" not in arg and "accuracy" not in arg for arg in command if arg.startswith("--"))
     assert "--allow-real-input" in command
     assert command[command.index("--startup-delay-seconds")+1] == "5"
 
@@ -114,17 +121,27 @@ def test_stop_monitor_has_bounded_wall_deadline():
         monitor.close()
 
 
-def test_cli_cooperative_stop_finishes_synthetic_job_without_input(tmp_path, capsys):
-    path = tmp_path/"stop.json"
-    write_execution_stop(path, "stop-now")
-    result = cli.main(["--source", "synthetic", "--model", "scripted", "--task", "test", "--json",
-                       "--steps", "100", "--width", "16", "--height", "8", "--interval-ms", "100",
-                       "--control-file", str(path), "--control-generation", "stop-now"])
-    payload = json.loads(capsys.readouterr().out)
-    assert result == 0 and payload["cancelled"]
-    assert len(payload["steps"]) < 100
-    assert payload["stop_reason"] == "user_stop"
-    assert not payload["shutdown_events"]
+@pytest.mark.parametrize("flags", [
+    [], ["--executor", "dry-run"], ["--executor", "native", "--model", "scripted"],
+    ["--executor", "native", "--source", "synthetic"],
+    ["--executor", "native", "--preview-image", "test.png"],
+    ["--executor", "native", "--w4a8-preview"],
+    ["--executor", "native", "--eval-report", "old.json"],
+    ["--executor", "native", "--min-control-exact-accuracy", "1"],
+    ["--executor", "native", "--min-token-exact-accuracy", "1"],
+    ["--executor", "native", "--min-eval-samples", "8"],
+    ["--executor", "native", "--require-production-eval-protocol"],
+])
+def test_retired_options_or_missing_executor_never_fall_back_to_input(monkeypatch, flags):
+    blocked = Mock(side_effect=AssertionError("must reject before checking the desktop or loading weights"))
+    for name in ("configure_windows_dpi_awareness", "build_runtime_model",
+                 "build_frame_source", "build_keyboard_mouse_executor"):
+        monkeypatch.setattr(cli, name, blocked)
+    with pytest.raises(SystemExit) as stopped:
+        cli.main(["--mission", "--task", "test", "--target-hwnd", "1", "--allow-real-input",
+                  "--real-input-arming-phrase", ARMING_PHRASE, *flags])
+    assert stopped.value.code == 2
+    blocked.assert_not_called()
 
 
 def test_invalid_native_arming_never_attempts_model_loading(monkeypatch):
@@ -136,14 +153,14 @@ def test_invalid_native_arming_never_attempts_model_loading(monkeypatch):
     loader.assert_not_called()
 
 
-def test_failed_dpi_preflight_never_reads_window_or_loads_model(monkeypatch):
+def test_failed_dpi_preflight_never_reads_window_or_loads_model(tmp_path, monkeypatch):
+    armed_config(tmp_path)
     loader, binder = Mock(), Mock()
-    monkeypatch.setattr(cli, "_validate_eval_gate", lambda _args: None)
     monkeypatch.setattr(cli, "configure_windows_dpi_awareness", lambda: False)
     monkeypatch.setattr(cli, "build_runtime_model", loader)
     monkeypatch.setattr(cli.WindowGuard, "bind", binder)
     with pytest.raises(RuntimeError, match="DPI"):
-        cli.main(["--executor", "native", "--task", "test", "--target-hwnd", "1",
+        cli.main(["--executor", "native", "--model-path", str(tmp_path), "--task", "test", "--target-hwnd", "1",
                   "--allow-real-input", "--real-input-arming-phrase", ARMING_PHRASE,
                   "--left", "0", "--top", "0", "--capture-width", "10", "--capture-height", "10"])
     loader.assert_not_called()
@@ -155,30 +172,30 @@ def test_runtime_handle_dimensions_come_from_restored_model(monkeypatch):
         return SimpleNamespace(device="cpu", model=SimpleNamespace(config=SimpleNamespace(
             vision=OpenpilotLikeVisionConfig(image_width=448, image_height=256))))
     monkeypatch.setattr(runtime_models, "GuiVLARuntimeModel", fake)
-    handle = runtime_models.build_runtime_model("gui-vla", steps=1, device="cpu")
+    handle = runtime_models.build_runtime_model("gui-vla", device="cpu")
     assert (handle.expected_rgb_width, handle.expected_rgb_height) == (896, 512)
 
 
-def test_native_client_stop_is_cooperative_not_process_kill(tmp_path, monkeypatch):
-    process = SimpleNamespace(poll=lambda: None)
+def test_native_client_pause_is_cooperative_and_keeps_worker():
+    process = Mock()
+    process.poll.return_value = None
     status = Mock()
-    value = SimpleNamespace(execution_process=process, execution_stop_requested=False,
-        execution_control_file=tmp_path/"stop.json", execution_generation="one", execution_mode="native",
-        execution_stop_button=Mock(), execution_status=status)
-    kill = Mock(side_effect=AssertionError("native must not be hard-killed"))
-    monkeypatch.setattr("guipilot.recorder.execution_page.terminate_process_tree", kill)
+    value = SimpleNamespace(execution_process=process, execution_stop_requested=False, turn_active=True,
+                            _command=Mock(), _pausing=False, execution_status=status, _sync_execution_controls=Mock())
     ExecutionPageMixin.stop_execution(value)
-    assert value.execution_stop_requested
-    assert json.loads((tmp_path/"stop.json").read_text())["generation"] == "one"
-    kill.assert_not_called()
+    assert value._pausing and not value.execution_stop_requested
+    value._command.assert_called_once_with({"command": "pause"})
+    value._sync_execution_controls.assert_called_once_with()
+    process.kill.assert_not_called()
+    process.terminate.assert_not_called()
 
 
 def test_client_close_waits_for_execution_shutdown():
     value = SimpleNamespace(execution_process=SimpleNamespace(poll=lambda: None),
-                            stop_execution=Mock(), status=Mock())
+                            _shutdown_worker=Mock(), status=Mock())
     assert not ExecutionPageMixin._execution_close_gate(value)
     assert value.execution_close_after_exit
-    value.stop_execution.assert_called_once()
+    value._shutdown_worker.assert_called_once()
     value.execution_process = SimpleNamespace(poll=lambda: 0)
     assert ExecutionPageMixin._execution_close_gate(value)
 
@@ -193,12 +210,13 @@ def test_stale_execution_completion_cannot_clear_new_process():
 def test_execution_output_is_bounded_and_callbacks_coalesced():
     from collections import deque
     callbacks = []
-    value = SimpleNamespace(execution_output_lock=threading.Lock(), execution_pending_lines=deque(maxlen=1000),
-                            execution_output_callback_pending=False, _post_ui_callback=callbacks.append,
-                            _flush_execution_output=lambda: None)
+    value = SimpleNamespace(_event_lock=threading.Lock(), _events=deque(), _flush_posted=False,
+                            _post_ui_callback=callbacks.append, _drain_worker_events=lambda: None)
+    ExecutionPageMixin._queue_worker_event(value, "one", dict(event="message", text="question"))
     for i in range(3000):
-        ExecutionPageMixin._queue_execution_output(value, "one", str(i))
-    assert len(value.execution_pending_lines) == 1000
+        ExecutionPageMixin._queue_worker_event(value, "one", dict(event="keys", keys=[str(i)]))
+    assert len(value._events) == 256
+    assert value._events[0][1]["event"] == "message" and value._events[-1][1]["keys"] == ["2999"]
     assert len(callbacks) == 1
 
 
@@ -214,34 +232,19 @@ def test_execution_exit_poll_is_generation_scoped_and_recovers_missing_reader():
     finish.assert_not_called()
 
 
-def test_native_cli_cannot_bypass_production_protocol_gate(tmp_path, monkeypatch):
-    report = evaluation(tmp_path/"report.json", tmp_path, protocol="legacy")
-    loader = Mock(side_effect=AssertionError("must not load model"))
-    monkeypatch.setattr(cli, "build_runtime_model", loader)
-    with pytest.raises(RuntimeError, match="qwen_session"):
-        cli.main(["--executor", "native", "--task", "test", "--target-hwnd", "1",
-                  "--allow-real-input", "--real-input-arming-phrase", ARMING_PHRASE,
-                  "--left", "0", "--top", "0", "--capture-width", "10", "--capture-height", "10",
-                  "--eval-report", str(report), "--model-path", str(tmp_path)])
-    loader.assert_not_called()
-
-
-def test_evaluation_and_execution_action_lengths_must_match(tmp_path):
-    report = evaluation(tmp_path/"report.json", tmp_path)
-    with pytest.raises(ValueError, match="最大动作段数不一致"):
-        validate_production_eval_report(report, tmp_path, action_steps=2)
-
-
 def test_all_execution_buttons_bind_to_the_real_keyword_only_signature():
     import ast
     import inspect
     import textwrap
     from guipilot.recorder.desktop_widgets import DesktopUiMixin
     signature = inspect.signature(DesktopUiMixin.record_button)
-    tree = ast.parse(textwrap.dedent(inspect.getsource(ExecutionPageMixin._build_execution_tab)))
+    from guipilot.recorder.execution_chat import ChatPane
+    tree = ast.parse(textwrap.dedent(inspect.getsource(ExecutionPageMixin._build_execution_tab))
+                     + "\n" + textwrap.dedent(inspect.getsource(ChatPane.__init__)))
     calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
              and isinstance(node.func, ast.Attribute) and node.func.attr == "record_button"]
-    assert len(calls) >= 9
+    commands = {call.args[2].attr for call in calls if isinstance(call.args[2], ast.Attribute)}
+    assert {"toggle_model", "refresh_execution_windows", "select_execution_region"} <= commands
     for call in calls:
         keyword_names = {keyword.arg for keyword in call.keywords}
         assert "primary" in keyword_names
@@ -263,18 +266,25 @@ def test_execution_page_real_widget_constructor_is_safe_and_complete():
         args = build_arg_parser().parse_args(["--start-tab", "execution"])
         application = GuiRecorderDesktopApp(root, args)
         application.switch_page("execution")
-        # A withdrawn toplevel has no mapped WM size. Give the real page an
-        # explicit viewport without mapping or focusing a desktop window.
+        # Tk only lays out canvas-embedded children on a mapped toplevel.
+        root.attributes("-alpha", 0.0)
+        root.overrideredirect(True)
+        root.geometry("1180x760+0+0")
+        root.deiconify()
+        root.update()
         application.content_root.pack_forget()
         application.content_root.place(x=0, y=0, width=1180, height=680)
         root.update_idletasks()
         assert "execution" in application.page_frames
         assert application.execution_process is None
-        assert application.execution_start_button._text == "开始预演"
-        assert str(application.execution_arm_entry.entry.cget("state")) == "disabled"
-        assert not application.execution_allow_real.get()
-        assert application.execution_model_label.get().startswith("演示脚本")
-        assert application.execution_source_label.get().startswith("合成测试画面")
+        assert application.execution_action_button._text == "发送"
+        assert not hasattr(application, "execution_stop_button")
+        assert application.execution_action_button.cget("state") == "disabled"
+        assert not hasattr(application,"execution_arm_entry")
+        assert not hasattr(application,"execution_arm_check")
+        assert not application.execution_task.get() and not application.execution_target_hwnd.get()
+        assert not application.execution_composer.bind("<Control-Return>")
+        assert not hasattr(application, "execution_image")
         assert application.execution_status_shell.winfo_height() > 100
         application.content_root.place_configure(width=1420, height=800)
         root.update_idletasks()
@@ -284,23 +294,3 @@ def test_execution_page_real_widget_constructor_is_safe_and_complete():
             application.on_close()
         else:
             root.destroy()
-
-
-def test_scripted_preview_action_steps_is_a_cap_and_each_response_can_stop_after_one_action(capsys):
-    from guipilot.actions.parser import parse_gui_action_tokens
-    from guipilot.models.gui_tokens import GUI_BASE_TOKEN_ID, QWEN_IM_END_TOKEN_ID
-
-    assert cli.main(["--model", "scripted", "--source", "synthetic", "--task", "test", "--json",
-                     "--width", "16", "--height", "8", "--steps", "2", "--action-steps", "3"]) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert len(payload["steps"]) == 2
-    assert payload["model_call_count"] == 8
-    assert payload["model"] == "scripted" and payload["source"] == "synthetic"
-    assert payload["executor"] == "dry-run" and not payload["shutdown_events"]
-    eos_offset = QWEN_IM_END_TOKEN_ID - GUI_BASE_TOKEN_ID
-    for step in payload["steps"]:
-        assert step["token_offsets"] == [4, 4373, 5, eos_offset]
-        plan = parse_gui_action_tokens(tuple(GUI_BASE_TOKEN_ID + offset
-                                            for offset in step["token_offsets"][:-1]), strict=True)
-        assert len(plan.steps) == 1
-        assert not step["events"]  # This scripted wait sends no keyboard/mouse operation.

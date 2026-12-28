@@ -535,6 +535,19 @@ def save_production_checkpoint_manifest(
 
 
 def load_production_checkpoint_manifest(path: str | Path) -> ProductionCheckpointMetadata:
+    """Training/resume reader: progress and frozen input identity must still match."""
+    return _checkpoint_metadata(path, for_training=True)
+
+
+def load_inference_checkpoint(path: str | Path) -> ProductionCheckpointMetadata:
+    """Read the model and its weight index without restoring training-only protocol receipts."""
+    result = _checkpoint_metadata(path, for_training=False)
+    if not is_production_checkpoint_metadata_verified(result):
+        raise ValueError("推理检查点不完整或权重分片校验失败")
+    return result
+
+
+def _checkpoint_metadata(path: str | Path, *, for_training: bool) -> ProductionCheckpointMetadata:
     # resolved 必须是 artifact 目录；生产入口不再接受 manifest 文件路径。
     resolved = Path(path)
 
@@ -546,12 +559,13 @@ def load_production_checkpoint_manifest(path: str | Path) -> ProductionCheckpoin
     manifest_path = resolved / "guipilot_production_manifest.json"
 
     # payload 是校验后的 manifest JSON。
-    payload = _load_manifest_payload(manifest_path)
+    payload = _load_manifest_payload(manifest_path, for_training=for_training)
 
     # artifact_dir 是 manifest 所在目录。
     artifact_dir = manifest_path.parent
-    _validate_loss_objective_model_config(artifact_dir, payload["training_state"])
-    _validate_action_protocol_model_config(artifact_dir, payload["training_state"])
+    if for_training:
+        _validate_loss_objective_model_config(artifact_dir, payload["training_state"])
+        _validate_action_protocol_model_config(artifact_dir, payload["training_state"])
     _validate_training_mode_model_config(artifact_dir, payload["training_state"])
     _validate_native_vocabulary_model_config(artifact_dir,payload['training_state'],payload)
 
@@ -608,6 +622,20 @@ def is_production_checkpoint_metadata_verified(
 
     # manifest 首次写入 verified=False 时，直接校验刚写完的 HF index/shard 集合。
     return _verify_weight_file_set(metadata.artifact_dir, metadata.weight_files)
+
+
+def find_latest_inference_checkpoint(output_dir: str | Path) -> ProductionCheckpointMetadata | None:
+    """Inference does not resume a training cursor. Global steps span data phases."""
+    candidates = []
+    for manifest in Path(output_dir).glob("*/guipilot_production_manifest.json"):
+        if manifest.parent.name.startswith("."):
+            continue
+        try:
+            model = load_inference_checkpoint(manifest.parent)
+        except (OSError, ValueError, TypeError, KeyError, SafetensorError):
+            continue
+        candidates.append(model)
+    return max(candidates, key=lambda m: (m.global_step, m.created_unix, str(m.artifact_dir)), default=None)
 
 
 def find_latest_verified_production_checkpoint(
@@ -1094,7 +1122,7 @@ def _validate_artifact_type(value: str) -> None:
         raise ValueError(f"unsupported production artifact_type: {value}")
 
 
-def _load_manifest_payload(manifest_path: Path) -> dict[str, Any]:
+def _load_manifest_payload(manifest_path: Path, *, for_training: bool = True) -> dict[str, Any]:
     # 读取 manifest JSON。
     payload = json.loads(manifest_path.read_text(encoding="utf-8"))
     # manifest 顶层必须是对象。
@@ -1141,14 +1169,14 @@ def _load_manifest_payload(manifest_path: Path) -> dict[str, Any]:
         # 非 list 无法稳定解析相对路径。
         raise ValueError(f"{manifest_path}: weight_files must be a list")
 
-    # training_state 必须是对象，并包含当前 schema 的明确 resume 位置。
-    _validate_training_state(
-        payload.get("training_state"),
-        context=f"{manifest_path}: training_state",
-    )
-    if is_sample_cursor_state(payload["training_state"]):
-        sample_progress_from_state(payload["training_state"],
-            completed_epochs=payload["completed_epochs"], global_step=payload["global_step"])
+    # 只有续训会消费游标、损失配置和动作协议。推理仍检查模型结构和权重。
+    if not isinstance(payload.get("training_state"), dict):
+        raise ValueError(f"{manifest_path}: training_state must be an object")
+    if for_training:
+        _validate_training_state(payload["training_state"], context=f"{manifest_path}: training_state")
+        if is_sample_cursor_state(payload["training_state"]):
+            sample_progress_from_state(payload["training_state"],
+                completed_epochs=payload["completed_epochs"], global_step=payload["global_step"])
 
     # tokenizer metadata 必须保持对象结构，避免加载后 dict(...) 产生歧义。
     if not isinstance(payload.get("tokenizer"), dict):

@@ -1023,11 +1023,28 @@ class RoundedDropdown(tk.Canvas):
                          capstyle="round", joinstyle="round", fill=MUTED)
 
 
+def prompt_template_dropdown(parent: tk.Misc, label: str, apply: Callable[[str], None]) -> RoundedDropdown:
+    """录制和执行共用模板字典；两个编辑器各自保留独立的草稿。"""
+    from .prompt_templates import RECORDING_PROMPT_TEMPLATES
+
+    choice = tk.StringVar(master=parent, value=label)
+
+    def select():
+        name = choice.get()
+        # 这是一次填入操作，不是持续绑定；即使用户取消覆盖也恢复按钮标题。
+        choice.set(label)
+        apply(name)
+
+    picker = RoundedDropdown(parent, choice, choices=tuple(RECORDING_PROMPT_TEMPLATES), command=select)
+    picker.configure(
+        width=int(parent.tk.call("font", "measure", (FONT, 10), label)) + 44,
+        height=max(30, int(parent.tk.call("font", "metrics", (FONT, 10), "-linespace")) + 7),
+    )
+    return picker
+
+
 class IconButtonCanvas(tk.Canvas):
     """保存播放器图标状态和 Tk 图片引用的固定尺寸 Canvas。"""
-
-    # _gui_icon_kind 取 play_pause 或 fast_forward，决定绘制的熟悉图标。
-    _gui_icon_kind: str
 
     # _gui_icon_hover 记录指针是否位于按钮内。
     _gui_icon_hover: bool
@@ -1209,7 +1226,6 @@ class DesktopUiMixin:
     def _icon_button(
         self: GuiRecorderDesktopApp,
         parent: tk.Misc,
-        kind: str,
         command: Callable[[], Any],
     ) -> IconButtonCanvas:
         # ------------------------------- 创建固定尺寸图标按钮 -------------------------------
@@ -1224,7 +1240,7 @@ class DesktopUiMixin:
             height=32,
             # background 与播放器白色工具栏背景一致。
             background="#FFFFFF",
-            # 播放/快进图标是实际命令按钮，必须支持 Tab、回车和空格操作。
+            # 播放/暂停图标是实际命令按钮，必须支持 Tab、回车和空格操作。
             takefocus=1,
             # highlightthickness 是键盘焦点框宽度。
             highlightthickness=2,
@@ -1237,9 +1253,6 @@ class DesktopUiMixin:
             # cursor 表明该图标可以点击执行命令。
             cursor="hand2",
         )
-
-        # kind 决定绘制播放/暂停或快进图标。
-        canvas._gui_icon_kind = kind
 
         # 构造时指针尚未进入按钮。
         canvas._gui_icon_hover = False
@@ -1322,9 +1335,6 @@ class DesktopUiMixin:
         # hover 是当前指针状态。
         hover = bool(canvas._gui_icon_hover)
 
-        # kind 决定本轮绘制的图标类型。
-        kind = str(canvas._gui_icon_kind)
-
         # 先按四倍尺寸绘制，再缩小获得稳定抗锯齿边缘。
         scale = 4
 
@@ -1337,13 +1347,8 @@ class DesktopUiMixin:
             # Pillow Draw 在离屏图像上绘制圆角背景和矢量符号。
             draw = ImageDraw.Draw(image)
 
-            # active 只用于快进按钮；普通 hover 使用更弱的中性背景。
-            active = kind == "fast_forward" and self.fast_forward_active
-
-            # 悬停或快进激活时绘制轻量圆角底色。
-            if hover or active:
-                # 激活态使用浅蓝，普通悬停使用更中性的浅灰蓝。
-                bg = "#EAF3FF" if active else "#F2F7FD"
+            if hover:
+                bg = "#F2F7FD"
 
                 # 背景四周保留 2 像素视觉边距。
                 draw.rounded_rectangle(
@@ -1352,17 +1357,14 @@ class DesktopUiMixin:
                     fill=bg,
                 )
 
-            # ------------------------------- 绘制播放或快进符号 -------------------------------
-
-            # 激活态图标使用品牌蓝，其余状态使用中性蓝灰。
-            icon = "#2F80ED" if active else "#5B6B82"
+            icon = "#5B6B82"
 
             # cx/cy 是四倍离屏图像中的控件中心。
             cx = width * scale // 2
             cy = height * scale // 2
 
             # 正在播放时用两条竖条表示暂停。
-            if kind == "play_pause" and self.playing:
+            if self.playing:
                 # bar_w/bar_h/gap/radius 定义暂停符号的稳定几何尺寸。
                 bar_w = 4 * scale
                 bar_h = 15 * scale
@@ -1384,33 +1386,11 @@ class DesktopUiMixin:
                 )
 
             # 暂停状态用向右三角形表示播放。
-            elif kind == "play_pause":
+            else:
                 draw.polygon(
                     [
                         (cx - 5 * scale, cy - 9 * scale),
                         (cx - 5 * scale, cy + 9 * scale),
-                        (cx + 10 * scale, cy),
-                    ],
-                    fill=icon,
-                )
-
-            # 快进按钮由两个相邻向右三角形组成。
-            elif kind == "fast_forward":
-                # 绘制左侧快进三角形。
-                draw.polygon(
-                    [
-                        (cx - 12 * scale, cy - 8 * scale),
-                        (cx - 12 * scale, cy + 8 * scale),
-                        (cx - 1 * scale, cy),
-                    ],
-                    fill=icon,
-                )
-
-                # 绘制右侧快进三角形。
-                draw.polygon(
-                    [
-                        (cx - 1 * scale, cy - 8 * scale),
-                        (cx - 1 * scale, cy + 8 * scale),
                         (cx + 10 * scale, cy),
                     ],
                     fill=icon,
@@ -1442,13 +1422,9 @@ class DesktopUiMixin:
     def _render_playback_controls(self: GuiRecorderDesktopApp) -> None:
         # ------------------------------- 重绘播放器图标 -------------------------------
 
-        # 控件尚未构造时安全跳过；构造后只重绘两个固定图标。
+        # 控件尚未构造时安全跳过；构造后只重绘播放图标。
         if hasattr(self, "play_pause_button"):
             self._draw_icon_button(self.play_pause_button)
-
-        # 快进状态变化时同步刷新快进按钮。
-        if hasattr(self, "fast_forward_button"):
-            self._draw_icon_button(self.fast_forward_button)
 
     def _rounded_container(
         self: GuiRecorderDesktopApp,
@@ -1568,7 +1544,7 @@ class DesktopUiMixin:
         x: int,
         y: int,
         attr_name: str,
-    ) -> None:
+    ) -> int:
         # ------------------------------- 绘制抗锯齿时间轴手柄 -------------------------------
 
         # size 是最终显示的固定像素边长。
@@ -1621,4 +1597,4 @@ class DesktopUiMixin:
             setattr(self, attr_name, photo)
 
         # create_image 只创建轻量 Canvas item，photo 像素 storage 始终复用。
-        canvas.create_image(x, y, image=photo)
+        return canvas.create_image(x, y, image=photo)

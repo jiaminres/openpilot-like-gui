@@ -6,6 +6,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from guipilot.subtask_text import split_subtask
+
 
 @dataclass(frozen=True, slots=True)
 class TaskRole:
@@ -79,8 +81,12 @@ def task_roles(segments: Sequence[Mapping[str, Any]], *,
         text = segment.get("user_instruction", "").strip()
         if i == parent_index and not text:
             raise ValueError(f"第 {i+1} 段请先填写长任务指令")
-        if parent_index is not None and any(tag in text for tag in ("<|", "<intention>", "</intention>")):
-            raise ValueError(f"第 {i+1} 段请只填写任务正文，不要包含消息或意图标签")
+        try:
+            note, _ = split_subtask(text)
+            if note and (parent_index is None or parent_index == i):
+                raise ValueError("只有子任务意图能加推导标签，用户指令不能带推导")
+        except ValueError as exc:
+            raise ValueError(f"第 {i+1} 段：{exc}") from exc
         parent = segments[parent_index] if parent_index is not None else None
         roles[task_id] = TaskRole(task_id, text, parent["task_id"] if parent else None,
                                   parent["user_instruction"].strip() if parent else text)

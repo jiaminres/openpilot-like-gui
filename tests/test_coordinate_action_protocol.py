@@ -1,4 +1,4 @@
-"""The full table is scope-bound and frozen; old protocol bytes stay exact."""
+"""The coordinate table is scope-bound; ordinary scopes share the plain-intent protocol."""
 import hashlib
 import json
 from pathlib import Path
@@ -17,9 +17,10 @@ from tests.test_decision_sample_contract import timeline,row
 BASE = Path.home() / ".cache" / "huggingface" / "manual_models" / "Qwen3.8-27B-ModelScope"
 
 
-def test_ordinary_scopes_never_bind_full_DNF_coordinate_prompt_and_keep_old_checksum():
+def test_ordinary_scopes_share_the_plain_intent_checksum_without_the_full_coordinate_prompt():
     legacy=build_action_protocol()
-    assert legacy.checksum=='fd0b96e690549a88a87602b9c286343a5a2761021737ec8a36bdc2880403a7c1'
+    assert legacy.checksum=='2d3c048fc0ea516385ebbc8eb5a6ea66289771f0fc538f767ee56c971d459b37'
+    assert "简短意图正文" in legacy.text and "<intention>" not in legacy.text
     for scope in (None,INCLUDE_START_TOKENS,EXCLUDE_START_TOKENS):
         assert build_action_protocol(supervision_scope=scope).to_dict()==legacy.to_dict()
         assert not has_full_mouse_coordinate_protocol(build_action_protocol(supervision_scope=scope))

@@ -20,7 +20,7 @@ from guipilot.capture.input_state import GuiInputSnapshot
 from guipilot.capture.history_transaction import JOURNAL
 from guipilot.config_defaults import DEFAULT_CONTINUOUS_CAPTURE_FPS
 from guipilot.task_hierarchy import session_task_roles
-from guipilot.window_policy import PREDICTION_LEAD_MS, validate_prediction_window
+from guipilot.window_policy import PREDICTION_LEAD_MS, validate_mouse_move_interval, validate_prediction_window
 
 # 单一录制结构：独立观察帧与事件流，不再按历史版本分支。
 RECORDING_SESSION_SCHEMA = "guipilot.recording_session"
@@ -336,6 +336,8 @@ class RecordingSessionWriter:
 
         # capture_region 是后续每个 input snapshot 转换鼠标坐标时使用的唯一物理矩形。
         self.capture_region = requested_capture_region
+        # A real input edge may be queued before the first step is committed.
+        self._input_frame_size: tuple[int, int] | None = None
 
         # coordinate_space 固定归一化坐标的名称、参考宽高、原点和单位。
         self.coordinate_space = requested_coordinate_space
@@ -656,6 +658,11 @@ class RecordingSessionWriter:
         return self._last_event_timestamp_ms
 
     @property
+    def current_segment_last_event_us(self) -> int | None:
+        """After flush, only count events written in the open recording span."""
+        return self._last_event_timestamp_us if self.event_count > self._segment_start_event else None
+
+    @property
     def last_recording_end_us(self) -> int | None:
         segments = self._session_payload["session"]["recorder"].get("recording_segments", ())
         return segments[-1]["end_us"] if segments else None
@@ -667,8 +674,10 @@ class RecordingSessionWriter:
             raise ValueError("recording segment end_us must be a non-negative integer")
         if (self._segment_start_step, self._segment_start_event) == (self.step_count, self.event_count):
             return
-        if (self.event_count > self._segment_start_event
-                and self._last_event_timestamp_us is not None and end_us < self._last_event_timestamp_us):
+        # Keep the physical clock unchanged. A committed event on this exact
+        # tick belongs to this span; the reader supplies its exclusive bound.
+        last_event_us = self.current_segment_last_event_us
+        if last_event_us is not None and end_us < last_event_us:
             raise ValueError("recording segment ends before its last input event")
         recorder = self._session_payload["session"]["recorder"]
         segments = recorder.setdefault("recording_segments", [])
@@ -851,6 +860,12 @@ class RecordingSessionWriter:
         # 调用方只需要已经提交到 JSONL 的结构化 Step；图片路径可由 output_dir 与 step.frame.path 直接定位。
         return step
 
+    def bind_input_frame_size(self, width: int, height: int) -> None:
+        """Use the ready capture's geometry for full-screen events, even before step 0."""
+        if width <= 0 or height <= 0:
+            raise ValueError("input frame dimensions must be positive")
+        self._input_frame_size = (width, height)
+
     def write_input_event(
             self,
             *,
@@ -930,6 +945,8 @@ class RecordingSessionWriter:
                 or capture_payload.get("height")
                 or 1
             )
+            if self._input_frame_size is not None:
+                frame_width, frame_height = self._input_frame_size
             state = input_state_from_snapshot(
                 input_snapshot,
                 frame_width=frame_width,
@@ -2650,6 +2667,7 @@ def normalize_continuous_capture_config(
     allowed = {
         "frames_per_second",
         "prediction_window_ms",
+        "mouse_move_interval_ms",
         "main_frame_window_ms",
         "long_interval_threshold_ms",
         "late_observation_margin_ms",
@@ -2685,6 +2703,9 @@ def normalize_continuous_capture_config(
         raise ValueError("continuous_capture observation_timing is unsupported")
     return {
         "frames_per_second": float(config.frames_per_second),
+        # Absent on recordings made before movement sampling; never relabel their original events.
+        **({"mouse_move_interval_ms": validate_mouse_move_interval(value["mouse_move_interval_ms"])}
+           if "mouse_move_interval_ms" in value else {}),
         **({"prediction_window_ms": validate_prediction_window(value["prediction_window_ms"])}
            if "prediction_window_ms" in value else {}),
         "observation_timing": observation_timing,

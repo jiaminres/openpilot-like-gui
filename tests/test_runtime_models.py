@@ -5,23 +5,15 @@ from guipilot.inference import build_runtime_model
 from guipilot.inference import runtime_models
 
 
-def test_build_runtime_model_scripted_records_calls():
-  handle = build_runtime_model("scripted", steps=1)
-
-  assert handle.name == "scripted"
-  assert handle.device == "cpu"
-  assert handle.model.call_count == 0
-  assert handle.expected_rgb_width is None
-
-
-def test_build_runtime_model_rejects_unknown_name():
+@pytest.mark.parametrize("name", ["scripted", "missing"])
+def test_build_runtime_model_rejects_nonproduction_names(name):
   with pytest.raises(ValueError, match="Unsupported runtime model"):
-    build_runtime_model("missing", steps=1)
+    build_runtime_model(name)
 
 
-def test_build_runtime_model_rejects_checkpoint_for_scripted(tmp_path):
+def test_build_runtime_model_rejects_separate_checkpoint(tmp_path):
   with pytest.raises(ValueError, match="checkpoint_path is not supported by production runtime models"):
-    build_runtime_model("scripted", steps=1, checkpoint_path=tmp_path / "checkpoint.pt")
+    build_runtime_model("gui-vla", checkpoint_path=tmp_path / "checkpoint.pt")
 
 
 def test_raw_inference_does_not_expand_adapters_with_new_training_defaults(monkeypatch, tmp_path):

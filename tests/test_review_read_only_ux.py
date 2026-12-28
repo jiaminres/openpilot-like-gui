@@ -6,9 +6,12 @@ from unittest.mock import Mock
 
 import pytest
 
+from guipilot.recorder.review_annotation import ReviewAnnotationMixin
 from guipilot.recorder.review_gallery import ReviewGalleryMixin
 from guipilot.recorder.review_page import ReviewPageMixin
 from guipilot.recorder.review_player import ReviewPlayerMixin
+from guipilot.recorder.window_review_page import WindowReviewPanel
+from guipilot.task_hierarchy import session_task_roles
 
 
 class Widget:
@@ -68,16 +71,115 @@ def test_only_task_and_two_range_mutators_are_registered_not_session_load_or_nav
         "exclude_range_button", "include_range_button"}
 
 
-def test_read_only_progress_does_not_create_task_boundary_hitareas_but_still_seeks():
-    app = SimpleNamespace(progress_canvas=Mock(), review_state=SimpleNamespace(steps=({}, {}, {}),
-        read_only=True, screenshot_by_source={}), selected_step=0, _draw_task_progress_track=Mock(),
-        _draw_progress_handle=Mock(), select_step=Mock(), progress_boundary_hitboxes=[(1, 1, 2, 2, 1)])
-    app.progress_canvas.winfo_width.return_value = 300
-    ReviewGalleryMixin.render_progress(app)
-    assert app.progress_boundary_hitboxes == []
-    assert app._draw_task_progress_track.call_args.kwargs["draw_boundaries"] is False
-    ReviewGalleryMixin.on_progress_click(app, SimpleNamespace(x=150, y=14))
-    assert app.select_step.call_count == 1
+class _Progress(ReviewGalleryMixin, ReviewAnnotationMixin):
+    def __init__(self, read_only):
+        # The last two tasks are closer together than one pixel at this width.
+        tasks = [
+            dict(task_id="p", start_step=0, end_step=200, user_instruction="用户目标", is_parent=True),
+            dict(task_id="a", start_step=200, end_step=400, user_instruction="选择入口"),
+            dict(task_id="b", start_step=400, end_step=410, user_instruction=""),
+            dict(task_id="c", start_step=410, end_step=800, user_instruction="打开背包"),
+            dict(task_id="q", start_step=800, end_step=801, user_instruction="新目标", is_parent=True),
+            dict(task_id="d", start_step=801, end_step=1000, user_instruction="查看提示"),
+        ]
+        self.review_state = SimpleNamespace(steps=range(1000), session={"task_segments": tasks},
+            read_only=read_only, screenshot_by_source={0: SimpleNamespace(role="observation")})
+        self.progress_canvas = Mock()
+        self.progress_canvas.winfo_width.return_value = 220
+        self._draw_progress_handle = Mock(return_value=99)
+        self.status = Mock()
+        self.pause_playback = Mock()
+        self.selected_step = 0
+        self.refresh_review_range_cache()
+
+    def select_step(self, step, **kwargs):
+        self.selected_step = step
+        self.render_progress()
+
+
+@pytest.mark.parametrize("read_only", [True, False])
+def test_task_markers_navigate_in_both_modes_and_reuse_static_track(read_only):
+    app = _Progress(read_only)
+    app.render_progress()
+    canvas = app.progress_canvas
+    markers = [c for c in canvas.create_line.call_args_list if "task_boundary" in c.kwargs.get("tags", ())]
+    assert [c.args[0] for c in markers] == [50, 90, 92, 170]
+    assert ["task_intent" in c.kwargs["tags"] for c in markers] == [True, False, True, True]
+    assert markers[0].kwargs["fill"] != markers[1].kwargs["fill"]
+    assert markers[0].args[1] < markers[1].args[1]
+    assert [b.label for b in app.progress_boundaries[170]] == ["用户指令", "子任务意图"]
+    count = canvas.create_line.call_count
+    for x, target in [(92, 410), (90, 400), (170, 800), (170, 801), (170, 800)]:
+        app.on_progress_click(SimpleNamespace(x=x, y=14))
+        assert app.selected_step == target
+    assert "同位置 2 段" in app.status.set.call_args.args[0]
+    app._draw_progress_handle.assert_called_once()
+    assert canvas.create_line.call_count == count
+    assert canvas.coords.call_count == 5
+    assert app.review_state.read_only == read_only
+
+    # Scrubbing through a column never snaps to the first task mapped to it.
+    app.on_progress_click(SimpleNamespace(x=170, y=14, type="6"))
+    assert app.selected_step == 799
+    app.on_progress_click(SimpleNamespace(x=110, y=14))
+    assert app.selected_step == 500
+
+
+def test_marker_cache_tracks_page_resize_and_metadata_edits():
+    app = _Progress(True)
+    app.render_progress()
+    app.review_state.history_page = SimpleNamespace(start_step=400, end_step=800)
+    app.render_progress()
+    assert list(app.progress_boundaries) == [15]
+    assert app.progress_boundaries[15][0].number == 4
+    app.progress_canvas.winfo_width.return_value = 420
+    app.render_progress()
+    assert list(app.progress_boundaries) == [20]
+    app.review_state.session["task_segments"][3]["user_instruction"] = ""
+    app.refresh_review_range_cache()
+    app.render_progress()
+    assert app.progress_boundaries[20][0].label == "任务边界"
+    app.review_state = None
+    app.render_progress()
+    assert app.progress_boundaries == {}
+
+
+def test_overlapping_markers_keep_navigation_priority_and_update_hover():
+    app = _Progress(True)
+    app.recording_prediction_window_ms = Mock()
+    app.review_load_pending_dir = None
+    panel = app.window_review = WindowReviewPanel(app)
+    panel._same_source = lambda: True
+    panel._select = Mock()
+    rows = (SimpleNamespace(annotation_step=800, context_only=True, skip_reason="", history_reason=""),)
+    panel.doc = SimpleNamespace(rows=rows, row=rows.__getitem__, history_starts=(0,), history_links=(),
+                                roles=session_task_roles(app.review_state.session))
+    app.review_state.window_review = panel.doc
+    canvas = app.progress_canvas
+    canvas.bbox.return_value = (5, 3, 120, 24)
+    try:
+        app.render_progress()
+        for y in (6, 25):
+            app.on_progress_click(SimpleNamespace(x=170, y=y))
+            panel._select.assert_called_with(0)
+        assert panel._select.call_count == 2 and app.selected_step == 0
+        event = SimpleNamespace(x=170, y=14)
+        panel._hover_progress(event)
+        assert "用户指令" in canvas.create_text.call_args.kwargs["text"]
+        app.on_progress_click(event)
+        panel._hover_progress(event)
+        hint = canvas.create_text.call_args.kwargs["text"]
+        assert "第 6 段" in hint and "子任务意图" in hint and "同位置 2 段" in hint
+        panel._hover_progress(SimpleNamespace(x=170, y=14, state=0x100))
+        assert canvas.create_text.call_count == 2
+        panel._compact = {0: 31}
+        app.render_progress()
+        assert canvas.create_polygon.call_args_list[-2].kwargs["tags"] == "compact"
+        panel._compact.clear()
+        app.render_progress()
+        assert canvas.create_polygon.call_count == 4  # 三次静态轨道，另一次压缩点
+    finally:
+        panel._workers.shutdown(wait=False)
 
 
 def test_read_only_gallery_selection_drag_is_inert_but_progress_drag_still_seeks():

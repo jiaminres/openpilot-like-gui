@@ -41,6 +41,17 @@ def dialog(monkeypatch):
         root.destroy()
 
 
+def test_think_example_preview_shows_the_visible_instruction_and_keeps_the_draft(dialog):
+    d = dialog
+    d._select_index(2)
+    text = "<think>根据提示打开菜单。\n本组完整操作： Esc3 esc2</think> 打开菜单"
+    d.editor.replace("1.0", "end-1c", text)
+    d.window.update()
+    assert "自动拼接" in d.preview_title.cget("text")
+    assert "打开菜单" in d.preview.cget("text") and "Esc3" not in d.preview.cget("text")
+    assert d._edits()["2"] == (text, False)
+
+
 def test_user_goal_assistant_output_and_empty_task_are_distinct(dialog):
     d = dialog
     assert "user" in d.role.cget("text") and "仅用于当前" in d.range.cget("text")
@@ -53,7 +64,7 @@ def test_user_goal_assistant_output_and_empty_task_are_distinct(dialog):
     assert d.range.cget("text") == "属于第 2 段的长任务"
     assert "跟随主线升级" in d.description.cget("text")
     assert "第 4 组" in d.preview_title.cget("text")
-    assert "<intention>进副本刷图</intention>" in d.preview.cget("text")
+    assert d.preview.cget("text").startswith("进副本刷图\n")
     d._select_index(3)
     assert "仅动作" in d.role.cget("text") and "仅动作 · 第 4 段" in d.tree.item("3", "values")[1]
     assert "<intention>" not in d.preview.cget("text")
@@ -89,7 +100,7 @@ def test_live_preview_reassigns_only_until_next_start_and_saves_exact_text(dialo
     text = "回到城镇\n与 NPC 交谈。" * 20
     d.editor.replace("1.0", "end-1c", text)
     d.window.update()
-    assert "…" in d.preview.cget("text") and "</intention>" in d.preview.cget("text")
+    assert "…" in d.preview.cget("text") and "录制动作" in d.preview.cget("text")
     assert "意图" in d.tree.item("3", "values")[1]
     d._select_index(2)
     d.toggle_parent()

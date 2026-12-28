@@ -62,6 +62,12 @@ def training_progress_view(latest, *, target_epochs: int, planned_samples: int =
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 _MACHINE_TAG = re.compile(r"\s*\[(?:qwen_production|qwen_training|guipilot_)[^\]]*\]")
 _TEST_SUMMARY = re.compile(r"^(?:=+\s*)?\d+\s+(?:passed|failed|skipped)\b", re.IGNORECASE)
+_HISTORY_SUMMARY = re.compile(r"^(?:\d\d:\d\d:\d\d \| 信息 \| )?历史摘要正文 \| 样本 \d+ \| ")
+
+
+def is_history_summary_line(line: str) -> bool:
+    """Model-generated text is display data, not a training status message."""
+    return _HISTORY_SUMMARY.match(line) is not None
 
 
 def training_display_log_lines(lines: Sequence[str]) -> tuple[str, ...]:
@@ -74,7 +80,7 @@ def training_display_log_lines(lines: Sequence[str]) -> tuple[str, ...]:
         if line.startswith("return_code="):
             code = line.partition("=")[2].strip()
             line = "训练进程已结束" if code == "0" else f"训练进程已退出（代码 {code}）"
-        else:
+        elif not is_history_summary_line(line):
             line = _MACHINE_TAG.sub("", line).rstrip()
         if line:
             result.append(line)

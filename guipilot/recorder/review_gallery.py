@@ -22,8 +22,8 @@ from .review_steps import (
     review_action_preview,
     review_visual_state,
     review_nearest_step,
-    review_step_is_read_only,
 )
+from .review_timeline import boundary_at
 
 
 _JADE = TEAL
@@ -47,70 +47,37 @@ class ReviewGalleryMixin:
     """绘制审核时间轴、虚拟化关键帧画廊和输入状态检查器。"""
 
     def render_progress(self: GuiRecorderDesktopApp) -> None:
-        """重绘审核页顶部任务进度条和当前帧手柄。"""
-
-        # ------------------------------- 清理旧进度对象 -------------------------------
-
-        # 顶部进度条每次选帧只重建少量任务线段、排除纹理和一个当前位置手柄。
+        """仅在素材、可见范围、压缩标注或尺寸变化时重画静态轨道。"""
         canvas = self.progress_canvas
-
-        # 进度 Canvas 的对象数量很少，整页删除比逐对象更新更直接。
-        canvas.delete("all")
-
-        # 边界命中框必须和本轮绘制坐标同步重建。
-        self.progress_boundary_hitboxes = []
-        self.progress_history_markers = {}
-
-        # ------------------------------- 计算进度轨几何 -------------------------------
-
-        # width 是当前 Canvas 可绘制宽度。
         width = canvas.winfo_width()
+        state = self.review_state
+        panel = getattr(self, "window_review", None)
+        left, right, y = 10, max(11, width - 10), 14
+        start, end = step_bounds(state) if state is not None else (0, 0)
+        handle_x = left + round((right - left) * (self.selected_step - start) / max(1, end - start - 1))
+        key = (id(canvas), width, id(state), start, end,
+               panel.progress_marker_key() if panel is not None else None)
+        if key == getattr(self, "_progress_track_key", None) and self._progress_handle_id is not None:
+            canvas.coords(self._progress_handle_id, handle_x, y)
+            canvas.delete("hint")
+            return
 
-        # Tk 首次布局前可能报告 1 像素，等待后续 Configure 事件重绘。
+        self._progress_track_key = None
+        self._progress_handle_id = None
+        self.progress_boundaries = {}
+        self.progress_history_markers = {}
+        canvas.delete("all")
         if width <= 1:
             return
-
-        # 左右各留 10 像素给手柄圆角和边界命中区域。
-        left = 10
-        right = max(left + 1, width - 10)
-
-        # y 是进度轨中心线。
-        y = 14
-
-        # ------------------------------- 绘制任务轨和边界 -------------------------------
-
-        self._draw_task_progress_track(
-            # canvas 是播放器任务进度轨绘图面。
-            canvas,
-            # left 是进度轨左端。
-            left,
-            # right 是进度轨右端。
-            right,
-            # y 是进度轨中心纵坐标。
-            y,
-            # draw_boundaries=True 同时绘制可编辑任务边界。
-            draw_boundaries=(self.review_state is not None
-                and not review_step_is_read_only(self.review_state, self.selected_step)),
-        )
-
-        # 没有时间轴时只显示任务底轨。
-        if self.review_state is None or not self.review_state.steps:
+        # 只读只禁止修改；任务标记和点击跳转不依赖编辑权限。
+        self._draw_task_progress_track(canvas, left, right, y, draw_boundaries=True)
+        if end <= start:
             return
-
-        # ------------------------------- 绘制当前帧手柄 -------------------------------
-
-        # count 是完整审核时间轴长度。
-        start, end = step_bounds(self.review_state)
-        count = end - start
-
-        # handle_x 把 selected_step 映射到进度轨像素；单帧录制固定落在左端。
-        handle_x = left + int((right - left) * (self.selected_step-start) / max(1, count - 1))
-
-        # PhotoImage 引用保存到控制器字段，防止 Tk 提前回收手柄图像。
-        self._draw_progress_handle(canvas, handle_x, y, "progress_handle_photo")
-        panel = getattr(self, "window_review", None)
+        self._progress_handle_id = self._draw_progress_handle(canvas, handle_x, y, "progress_handle_photo")
+        self._progress_track_key = key
         if panel is not None and panel.draw_history(canvas, left, right):
             return
+        count = end - start
         for step, reset in getattr(self.review_state, "history_markers", ()):
             if not start <= step < end:
                 continue
@@ -134,11 +101,13 @@ class ReviewGalleryMixin:
         if self.review_state is None or not self.review_state.steps:
             return
 
+        # 拖动仅按位置连续定位；单击优先命中历史、静默等独立图层。
         panel = getattr(self, "window_review", None)
-        if panel is not None and panel.hit_history(event.x, event.y):
+        dragging = getattr(event, "type", None) == tk.EventType.Motion
+        if not dragging and panel is not None and panel.hit_history(event.x, event.y):
             return
         markers = getattr(self, "progress_history_markers", {})
-        if markers and event.y <= 11:
+        if not dragging and markers and event.y <= 11:
             x = min(markers, key=lambda p: abs(p - event.x))
             if abs(x - event.x) <= 6:
                 step, reset = markers[x]
@@ -152,27 +121,15 @@ class ReviewGalleryMixin:
                 self.status.set("历史起点" if reset else "接续上次历史")
                 return
 
-        # ------------------------------- 优先命中任务边界 -------------------------------
-
-        for x1, y1, x2, y2, step_index in self.progress_boundary_hitboxes:
-            if x1 <= event.x <= x2 and y1 <= event.y <= y2:
-                # 人工跳转先暂停播放，避免下一 tick 立即覆盖选择。
+        if not dragging:
+            hit = boundary_at(self.progress_boundaries, event.x, event.y, self.selected_step)
+            if hit:
+                boundary, count = hit
                 self.pause_playback()
-
-                # 选择边界帧并同步画廊视口。
-                self.select_step(
-                    # step_index 是命中的任务边界帧。
-                    step_index,
-                    # 进度条点击不需要立即重建整套画廊卡片。
-                    redraw_gallery=False,
-                    # 人工跳转后取消原来的多选范围。
-                    clear_gallery_selection=True,
-                    # 画廊横向视口需要滚动到新选中帧。
-                    sync_gallery_view=True,
-                )
-
-                # 状态栏明确说明此次命中了任务边界。
-                self.status.set("已选择任务边界")
+                self.select_step(boundary.step, redraw_gallery=False, clear_gallery_selection=True,
+                                 sync_gallery_view=True)
+                extra = f"  ·  同位置 {count} 段，再次点击切换" if count > 1 else ""
+                self.status.set(f"第 {boundary.number} 段  ·  {boundary.label}{extra}")
                 return
 
         # ------------------------------- 映射普通进度位置 -------------------------------
@@ -1078,11 +1035,12 @@ class ReviewGalleryMixin:
         # 鼠标示意图只有五个固定按钮区域，按当前检查器宽度同比缩放几何。
         canvas = self.mouse_canvas
 
-        # 每次状态变化时重建固定数量的鼠标区域。
-        canvas.delete("all")
-
         # width 至少为 1，兼容 Tk 初次布局阶段。
         width = max(1, canvas.winfo_width())
+        signature = (frozenset(buttons_down), width)
+        if getattr(self, "_mouse_render_signature", None) == signature:
+            return
+        canvas.delete("all")
 
         # scale 只影响几何，不随窗口缩放文字字号。
         scale = self._inspector_visual_scale(width)
@@ -1217,6 +1175,7 @@ class ReviewGalleryMixin:
 
         # 底部第二侧键。
         part((x + int(62 * scale), lower_y, x + body_w, y + body_h), "MOUSE_X2", "侧2")
+        self._mouse_render_signature = signature
 
     def show_mouse_warning_tooltip(
         self: GuiRecorderDesktopApp,
@@ -1315,8 +1274,16 @@ class ReviewGalleryMixin:
 
         # ------------------------------- 重置并计算键帽几何 -------------------------------
 
-        # 只有真实视觉输入变化时才清空并重建键帽；签名在全部绘制成功后才提交。
-        canvas.delete("all")
+        # 每个圆角键帽有多个 Canvas 图元。尺寸不变时只重画发生变化的键，
+        # 同名的左右 Shift 共用一个 tag，先删旧的两个，再画新的两个。
+        previous = self.keyboard_render_signature
+        changed = None
+        if previous is not None and previous[1] == canvas_width:
+            changed = set(previous[0]) ^ keys_down
+            for key in changed:
+                canvas.delete(f"target_key_{key}")
+        else:
+            canvas.delete("all")
 
         # scale 只调整键帽几何。
         scale = self._inspector_visual_scale(canvas_width)
@@ -1353,6 +1320,8 @@ class ReviewGalleryMixin:
         def draw_key_px(label: str, key: str, x: int, y_pos: int, width: int) -> None:
             # ------------------------------- 解析键帽视觉状态 -------------------------------
 
+            if changed is not None and key not in changed:
+                return
             # 使用最终像素宽度绘制单个键帽，并为可编辑规范键绑定点击事件。
             is_active = key in keys_down
 
@@ -1728,8 +1697,11 @@ class ReviewGalleryMixin:
 
         # previous_step 用于判断延迟画廊重绘是否确有状态变化。
         previous_step = self.selected_step
+        if getattr(self, "playing", False) and self.playback_after_id is not None:
+            # A manual seek during playback supersedes the previous clock and pending tick.
+            self.pause_playback()
         panel = getattr(self, "window_review", None)
-        if panel is not None and not getattr(panel, "_selecting", False):
+        if panel is not None and not getattr(self, "playing", False) and not getattr(panel, "_selecting", False):
             panel.reset_view()
 
         # 目标下标裁剪到真实时间轴范围。

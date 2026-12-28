@@ -94,7 +94,7 @@ def test_native_task_and_observation_keep_only_qwen_envelopes():
 
   t = TinyTokenizer()
   goal = "继续主线"
-  target = tuple(t.encode("<intention>进图</intention> Right3"))
+  target = tuple(t.encode("进图\n Right3"))
   prompt = build_qwen_gui_conversation_prompt(
     tokenizer=t, system_prompt="助手", task_text=goal,
     history_turns=(GuiConversationHistoryTurn(7, target),), current_image_token_count=3,

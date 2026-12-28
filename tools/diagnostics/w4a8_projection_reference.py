@@ -1,4 +1,4 @@
-"""Preview-only dense projections: keep supplied W4 words or pack a BF16 base."""
+"""Standalone W4A8 projections for numerical checks, independent of desktop execution."""
 from __future__ import annotations
 
 from collections import defaultdict
@@ -8,7 +8,6 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from guipilot.executor.plan import ActionPlanCancelled
 from guipilot.models.qwen_lora import LoRALinear
 from guipilot.training.layers import is_lora_parameter_name, parameter_layer_index
 
@@ -69,12 +68,12 @@ class PackedProjection(nn.Module):
 
 class PackedResidentManager:
     """Single-load dense projections. The streamed loader and its addresses are never reused."""
-    def __init__(self, model, path: Path, device, *, cancel=None, progress=None):
+    def __init__(self, model, path: Path, device):
         from safetensors import safe_open
         from guipilot.training.safetensors_manifest import build_safetensors_manifest
 
         if device.type != "cuda" or torch.cuda.get_device_capability(device) != (12, 0):
-            raise ValueError("当前本地 W4A8 预演需要 SM120 GPU")
+            raise ValueError("当前本地 W4A8 投影需要 SM120 GPU")
         manifest = build_safetensors_manifest(path)
         jobs = defaultdict(list)
         size = 0
@@ -111,15 +110,12 @@ class PackedResidentManager:
         if free < size + 4 * 1024**3:
             raise RuntimeError(f"可用显存 {free/1024**3:.1f} GiB，量化主干估算 {size/1024**3:.1f} GiB，"
                                "另需至少 4 GiB 临时余量")
-        count = 0
         try:
             for shard, items in sorted(jobs.items()):
                 if Path(shard).name != shard:
                     raise ValueError("无效的模型分片路径")
                 with safe_open(str(path / shard), framework="pt", device="cpu") as f:
                     for key, module_path, attr, pack in items:
-                        if cancel is not None and cancel.is_set():
-                            raise ActionPlanCancelled("已停止转换")
                         owner = model.get_submodule(module_path)
                         scales = None
                         if attr == "weight_packed":
@@ -135,7 +131,7 @@ class PackedResidentManager:
                                 with safe_open(str(path / other), framework="pt", device="cpu") as other_file:
                                     return other_file.get_tensor(entry.name)
                             if component(".weight_shape").tolist() != [owner.out_features, owner.in_features]:
-                                raise ValueError("W4 预演矩阵的逻辑形状不符")
+                                raise ValueError("W4 投影矩阵的逻辑形状不符")
                             scales = component(".weight_scale").to(device)
                             value = f.get_tensor(key).to(device)
                         else:
@@ -144,9 +140,6 @@ class PackedResidentManager:
                             packed = PackedProjection(owner, value, supplied_scales=scales).eval()
                             self._restore.append((module_path, owner))
                             model.set_submodule(module_path, packed, strict=True)
-                            count += 1
-                            if progress and (count % 16 == 0 or count == projections):
-                                progress(count, projections)
                         else:
                             self._others.append((module_path, attr, getattr(owner, attr)))
                             setattr(owner, attr, nn.Parameter(value, requires_grad=False))

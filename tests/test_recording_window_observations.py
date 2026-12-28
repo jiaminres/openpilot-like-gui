@@ -22,7 +22,7 @@ from tests.test_record_session import FakeFrameSource, SequenceInputPoller, _arg
 
 
 def _record(root, *, window_ms=500, stamps, controls, events=(), overwrite=False,
-            initial_lag_us=0, colors=None):
+            initial_lag_us=0, colors=None, move_ms=None):
     now = [0.0]
     pending = deque(controls)
     timelines = []
@@ -63,6 +63,8 @@ def _record(root, *, window_ms=500, stamps, controls, events=(), overwrite=False
     args = _args(root, overwrite=overwrite)
     args.capture_callback_lateness_ms = 0
     args.prediction_window_ms = window_ms
+    if move_ms is not None:
+        args.mouse_move_interval_ms = move_ms
     with (
         patch.object(recorder, "configure_windows_dpi_awareness", return_value=True),
         patch.object(recorder, "create_recording_source", return_value=FakeFrameSource(width=16, height=8)),
@@ -84,6 +86,76 @@ def _pictures(raw):
     return {e["event_index"]: e["prediction_observation"] for e in raw if "prediction_observation" in e}
 
 
+@pytest.mark.parametrize("move_ms,spacing", [(None, 100), (50, 50), (0, 1)])
+def test_pointer_sampling_binds_only_kept_events_to_real_pictures(tmp_path, move_ms, spacing):
+    events = [GuiInputSnapshot(ms / 1000, i % 15 + 1, i % 7, capture_reason="mouse_move")
+              for i, ms in enumerate(range(100, 1771))]
+    metrics, raw = _record(tmp_path, stamps=range(3, 1830, 8), controls=[("finish", 1800)],
+                           events=events, move_ms=move_ms)
+    expected = sorted(set(range(100, 1771, spacing)) | {1770})
+    assert [e["timestamp_us"] for e in raw] == [t*1000 for t in expected]
+    assert metrics["mouse_motion_coalesced"] == len(events) - len(expected)
+    assert metrics["mouse_move_interval_ms"] == (100 if move_ms is None else move_ms)
+    steps = list(iter_recording_steps(tmp_path))
+    assert len(steps) == len({(ms-4)//8 for ms in expected})
+    for s in steps:
+        obs = s["input_observation"]
+        assert obs["capture_ended_us"] < obs["event_timestamp_us"] <= obs["capture_ended_us"] + 8000
+    for window_ms in (500, 750, 1000):
+        rows = build_window_samples(load_recording_session(tmp_path), tmp_path, window_ms=window_ms)
+        assert [e["event_index"] for r in rows for e in r.target_events] == list(range(len(raw)))
+        assert all(r.loss_enabled and not r.skip_reason for r in rows)
+        assert [r.history_break for r in rows] == [True] + [False] * (len(rows)-1)
+        assert all(r.actual_lead_ms == 320 for r in rows[1:])
+        if move_ms is None:
+            assert sum(len(r.target_ids) for r in rows) <= 8 * len(raw)
+
+
+def test_immediate_edges_keep_own_time_position_and_wheel_between_samples(tmp_path):
+    held = ("MOUSE_LEFT",)
+    events = [GuiInputSnapshot(.010, 1, 1, capture_reason="mouse_move"),
+              GuiInputSnapshot(.014, 2, 1, capture_reason="mouse_move"),
+              GuiInputSnapshot(.015, 3, 1, mouse_buttons_down=held, capture_reason="mouse_press"),
+              GuiInputSnapshot(.020, 4, 1, mouse_buttons_down=held, capture_reason="mouse_drag"),
+              GuiInputSnapshot(.023, 5, 1, mouse_buttons_down=held, capture_reason="mouse_drag"),
+              GuiInputSnapshot(.024, 6, 1, mouse_buttons_down=held, wheel_delta_y=-1, capture_reason="wheel"),
+              GuiInputSnapshot(.025, 7, 1, mouse_buttons_down=held, keys_down=("KEY_A",), capture_reason="key_press"),
+              GuiInputSnapshot(.026, 8, 1, mouse_buttons_down=held, capture_reason="key_release"),
+              GuiInputSnapshot(.030, 9, 1, mouse_buttons_down=held, capture_reason="mouse_drag"),
+              GuiInputSnapshot(.031, 10, 1, capture_reason="mouse_release"),
+              GuiInputSnapshot(.032, 11, 1, mouse_buttons_down=held, capture_reason="mouse_press"),
+              GuiInputSnapshot(.032, 11, 1, capture_reason="mouse_release")]
+    _, raw = _record(tmp_path, stamps=range(1, 62, 2), controls=[("finish", 60)], events=events)
+    wanted = [events[i] for i in (0, 2, 3, 5, 6, 7, 9, 10, 11)]
+    assert [(e["timestamp_us"], e["event_type"], e["input_state"]["cursor"]["x"]) for e in raw] == [
+        (round(s.timestamp_s*1e6), s.capture_reason, round(s.cursor_x*1500/16)) for s in wanted]
+    assert raw[3]["input_state"]["wheel_delta"]["dy"] == -1
+    assert raw[4]["input_state"]["keys_down"] == ["KEY_A"]
+    assert raw[-1]["input_state"]["mouse_buttons_down"] == []
+
+
+def test_slow_motion_with_short_stroke_idle_and_boundary_keeps_last_real_point(tmp_path):
+    events = [GuiInputSnapshot(t/1000, i, 0, capture_reason="mouse_move")
+              for i, t in enumerate((20, 25, 30, 190, 196, 205, 210, 220), 1)]
+    controls = [(None, 20), (None, 25), (None, 30), (None, 150), ("set_context_only", 200, True),
+                ("finish", 250)]
+    metrics, raw = _record(tmp_path, stamps=range(5, 260, 5), controls=controls, events=events)
+    assert [e["timestamp_us"] for e in raw] == [20000, 30000, 190000, 196000, 205000, 220000]
+    assert [e.get("context_only", False) for e in raw] == [False]*4 + [True]*2
+    assert metrics["mouse_motion_coalesced"] == 2
+
+
+@pytest.mark.parametrize("value", [-1, True, 0.1, "bad", ""])
+def test_mouse_move_interval_rejects_invalid_input(tmp_path, value):
+    with pytest.raises(ValueError, match="鼠标移动间隔"):
+        build_launch_config_from_values(dict(output_dir=str(tmp_path), system_prompt="测试",
+                                             mouse_move_interval_ms=value))
+    args = _args(tmp_path)
+    args.mouse_move_interval_ms = value
+    with pytest.raises(ValueError, match="鼠标移动间隔"):
+        recorder._validate_args(args)
+
+
 @pytest.mark.parametrize("stall_at", [0, 95])
 def test_delayed_commit_at_start_or_mid_recording_keeps_pixels_events_and_append(
         tmp_path, monkeypatch, stall_at):
@@ -98,7 +170,7 @@ def test_delayed_commit_at_start_or_mid_recording_keeps_pixels_events_and_append
     monkeypatch.setattr(recorder, "_writer_limits", lambda *args: (6, .5))
     events = [GuiInputSnapshot((50+i*8)/1000, i%16, i%8, capture_reason="mouse_move")
               for i in range(145)]
-    options = dict(stamps=list(range(1, 1250, 8)), controls=[("finish", 1230)], events=events)
+    options = dict(stamps=list(range(1, 1250, 8)), controls=[("finish", 1230)], events=events, move_ms=0)
     metrics, first = _record(tmp_path, **options)
     assert metrics["writer_queue_peak"] == 6
     assert metrics["writer_queue_delay_max_ms"] >= 100
@@ -128,7 +200,7 @@ def test_long_stall_keeps_only_the_committed_prefix_and_reports_congestion(tmp_p
     events = [GuiInputSnapshot(t/1000, n, 0, capture_reason="mouse_move")
               for n, t in enumerate(range(15, 145, 10), 1)]
     with pytest.raises(RuntimeError, match="queue is full.*队列=.*峰值="):
-        _record(tmp_path, stamps=range(10, 161, 10), controls=[("finish", 150)], events=events)
+        _record(tmp_path, stamps=range(10, 161, 10), controls=[("finish", 150)], events=events, move_ms=0)
     saved = tuple(iter_recording_input_events(tmp_path))
     frames = tuple(iter_recording_steps(tmp_path))
     assert 3 <= len(saved) < len(events)
@@ -199,7 +271,7 @@ def test_out_of_order_png_completion_is_published_in_order(tmp_path, monkeypatch
             barrier.set()
         return result
     monkeypatch.setattr(recorder, "prepare_recording_png", shuffled)
-    _record(tmp_path, stamps=[10, 20, 30, 40], controls=[("finish", 39)],
+    _record(tmp_path, stamps=[10, 20, 30, 40], controls=[("finish", 39)], move_ms=0,
             events=[GuiInputSnapshot(t/1000, t, 0, capture_reason="mouse_move") for t in (15,25,35)])
     frames = tuple(iter_recording_steps(tmp_path))
     assert len(frames) == 3
@@ -216,7 +288,7 @@ def test_png_worker_error_surfaces_and_does_not_publish_later_frames(tmp_path, m
         return original(frame, level)
     monkeypatch.setattr(recorder, "prepare_recording_png", broken)
     with pytest.raises(RuntimeError, match="background recording writer failed") as error:
-        _record(tmp_path, stamps=[10, 20, 30, 40], controls=[("finish", 39)],
+        _record(tmp_path, stamps=[10, 20, 30, 40], controls=[("finish", 39)], move_ms=0,
                 events=[GuiInputSnapshot(t/1000, t, 0, capture_reason="mouse_move") for t in (15,25,35)])
     assert isinstance(error.value.__cause__, OSError)
     assert [s["step_index"] for s in iter_recording_steps(tmp_path)] == [0]
@@ -235,7 +307,7 @@ def test_high_rate_pointer_edges_share_latest_eligible_picture_and_split_targets
                 capture_reason=("mouse_move" if not drag else "mouse_press" if not i else
                                 "mouse_release" if i == 1670 else "mouse_drag"))
               for i in range(1671)]
-    metrics, raw = _record(tmp_path, stamps=stamps, controls=[("finish", 1800)], events=events)
+    metrics, raw = _record(tmp_path, stamps=stamps, controls=[("finish", 1800)], events=events, move_ms=0)
     pics = list(iter_recording_steps(tmp_path))
     assert len(raw) == len(events)
     assert [e["event_index"] for e in raw] == list(range(len(events)))
@@ -316,6 +388,33 @@ def test_group_is_anchored_at_first_edge_and_right_boundary_is_exclusive(tmp_pat
     assert [r.image_age_us for r in rows] == [5000, 1000]
     with Image.open(tmp_path / rows[0].image_path) as img:
         assert img.getpixel((0, 0)) == (4, 4, 4)
+
+
+def test_finish_coincident_edge_survives_raw_review_training_and_quality(tmp_path):
+    from guipilot.data.session_training import load_turns, load_window_turns
+    from guipilot.decision_review import build_decision_review
+    from guipilot.recorder.recording_quality import check_alignment
+    from guipilot.recorder.review_steps import load_desktop_review_state
+    from guipilot.recorder.window_review import load_window_review
+
+    _, events = _record(tmp_path, stamps=[5, 95, 105], controls=[("finish", 100)], events=[
+        GuiInputSnapshot(.100, 0, 0, keys_down=("KEY_A",), capture_reason="key_press"),
+        GuiInputSnapshot(.101, 0, 0, capture_reason="key_release")])
+    assert [e["timestamp_us"] for e in events] == [100000]
+    session = load_recording_session(tmp_path)
+    assert session["session"]["recorder"]["recording_segments"][0]["end_us"] == 100000
+    assert "段末输入已保留" in (tmp_path / "recording.log").read_text(encoding="utf-8")
+    raw, bounds = load_turns((tmp_path,))
+    assert bounds[0].omitted_event_count == 0 and raw[0].raw_input_event_indices == (0,)
+    assert raw[0].decision_start_us == 100000 and raw[0].dt_ms == 1
+    assert not raw[0].result_frame_path
+    review = load_window_review(tmp_path, 500)
+    assert review.at_action(100000) == 0 and review.at_action(100001) is None
+    assert review.row(0).target_text == " A壹"
+    trained, _ = load_window_turns((tmp_path,), 500)
+    assert len(trained) == 1 and trained[0].action_token_ids == review.row(0).target_ids[:-1]
+    report = check_alignment(load_desktop_review_state(tmp_path), build_decision_review(tmp_path))
+    assert report.checked == 1 and report.mean_age_us == 5000 and not report.after_last
 
 
 def test_long_hold_has_just_press_and_release_direct_start_and_no_periodic_pictures(tmp_path):

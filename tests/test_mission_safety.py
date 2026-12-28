@@ -77,6 +77,7 @@ class Recording(DryRunKeyboardMouseExecutor):
         super().__init__()
         self.calls = []
         self.sent = threading.Event()
+        self.assert_safe_target = Mock()
 
     def execute(self, control):
         self.calls.append(control)
@@ -184,10 +185,8 @@ def test_late_next_plan_cannot_keep_a_key_held_forever():
     from guipilot.mission.timeline import PlanExpired
 
     executor = Recording()
-    executor.assert_safe_target = Mock()
     cancel = threading.Event()
     timer = clock(executor, cancel)
-    timer.native = True
     t = [2000]
     timer.now = lambda: t[0]
     with pytest.raises(PlanExpired):
@@ -198,6 +197,7 @@ def test_late_next_plan_cannot_keep_a_key_held_forever():
             t[0] = 2376
             assert cancel.wait(1)
     assert not executor.keys_down and len(executor.calls) == 1
+    executor.assert_safe_target.assert_called()
 
 
 def test_release_is_serialized_with_partial_press():

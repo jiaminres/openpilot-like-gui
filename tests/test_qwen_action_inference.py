@@ -12,8 +12,6 @@ from guipilot.inference import (
 from guipilot.models.gui_tokens import (
   FINAL_VOCAB_SIZE,
   GUI_ACTION_STEP_BEGIN,
-  INTENTION_BEGIN_TOKEN_ID,
-  INTENTION_END_TOKEN_ID,
   gui_token_id,
 )
 
@@ -254,15 +252,13 @@ def test_production_runtime_explicitly_advertises_cpu_history_chunk_ownership():
   assert GuiVLARuntimeModel.supports_cpu_history_clips is True
 
 
-def test_offline_trace_cpu_history_capability_reaches_real_provider_and_incremental_cache(monkeypatch):
-  from guipilot.inference.inspect_cli import _TraceCachedModel
-
+def test_live_provider_preserves_cpu_history_on_incremental_decode(monkeypatch):
   history = torch.zeros((1, 1, 12, 4, 4), dtype=torch.uint8)
   original = torch.Tensor.to
 
   def forbid_history_upload(value, *args, **kwargs):
     if value is history:
-      pytest.fail("capable offline runtime eagerly transferred complete CPU history")
+      pytest.fail("capable runtime eagerly transferred complete CPU history")
     return original(value, *args, **kwargs)
 
   class HostHistoryModel(CacheAwareScriptedLogitModel):
@@ -278,9 +274,8 @@ def test_offline_trace_cpu_history_capability_reaches_real_provider_and_incremen
 
   monkeypatch.setattr(torch.Tensor, "to", forbid_history_upload)
   model = HostHistoryModel([4, 5])
-  trace = _TraceCachedModel(model)
   prompt = build_gui_prompt(task_token_ids=[101], visual_memory_frame_indices=[3])
-  provider = QwenActionLogitsProvider.from_prompt(trace, prompt, history_clips=history,
+  provider = QwenActionLogitsProvider.from_prompt(model, prompt, history_clips=history,
     device="cpu", use_incremental_cache=True)
   provider(SimpleNamespace(prefix_token_ids=()))
   provider(SimpleNamespace(prefix_token_ids=(gui_token_id(4),)))
@@ -311,51 +306,23 @@ def test_optional_intention_can_choose_direct_action_without_inserting_tags():
   )
 
 
-def test_optional_intention_can_emit_explicit_empty_block_and_separator():
-  model = AbsoluteTokenScriptedModel(
-    [
-      INTENTION_BEGIN_TOKEN_ID,
-      INTENTION_END_TOKEN_ID,
-      gui_token_id(4373),
-      gui_token_id(5),
-    ]
-  )
-  result = generate_gui_action_from_model(
-    model,
-    [101],
-    intention_separator_token_ids=(10,),
-  )
-  assert result.token_ids[:4] == (
-    INTENTION_BEGIN_TOKEN_ID,
-    INTENTION_END_TOKEN_ID,
-    10,
-    GUI_ACTION_STEP_BEGIN,
-  )
-
-
 def test_optional_intention_allows_bounded_ordinary_text_before_action():
-  model = AbsoluteTokenScriptedModel(
-    [
-      INTENTION_BEGIN_TOKEN_ID,
-      42,
-      INTENTION_END_TOKEN_ID,
-      gui_token_id(4373),
-      gui_token_id(5),
-    ]
-  )
-  result = generate_gui_action_from_model(model, [101], max_intention_tokens=2)
-  assert result.token_ids[:4] == (
-    INTENTION_BEGIN_TOKEN_ID,
-    42,
-    INTENTION_END_TOKEN_ID,
-    GUI_ACTION_STEP_BEGIN,
-  )
+  tokens = [42, 10, GUI_ACTION_STEP_BEGIN, gui_token_id(4373), gui_token_id(5)]
+  result = generate_gui_action_from_model(AbsoluteTokenScriptedModel(tokens), [101],
+      max_intention_tokens=2, intention_separator_token_ids=(10,))
+  assert result.token_ids == tuple(tokens)
 
 
 def test_optional_intention_fails_when_text_does_not_close_within_bound():
-  model = AbsoluteTokenScriptedModel([INTENTION_BEGIN_TOKEN_ID, 42, 43])
+  model = AbsoluteTokenScriptedModel([42, 43, 44])
   with pytest.raises(ValueError, match="exceeded max_intention_tokens"):
-    generate_gui_action_from_model(model, [101], max_intention_tokens=1)
+    generate_gui_action_from_model(model, [101], max_intention_tokens=1, intention_separator_token_ids=(10,))
+
+
+def test_rejects_unexpected_control_before_first_step():
+  with pytest.raises(ValueError, match="Unexpected control"):
+    generate_gui_action_from_model(AbsoluteTokenScriptedModel([gui_token_id(4373)]), [101],
+                                   intention_separator_token_ids=(10,))
 
 
 class ScriptedLogitModel:

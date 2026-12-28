@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from PIL import Image
 
     from .live_annotation import LiveRecordingOverlay
+    from .review_timeline import TaskBoundary
 
 from guipilot.capture import configure_windows_dpi_awareness
 from guipilot.config_defaults import TRAINING_DEFAULTS, training_form_defaults
@@ -38,6 +39,7 @@ from .recording_page import RecordingPageMixin
 from .recording_config import (
     DEFAULT_CAPTURE_MAX_BUFFER_MIB,
     DEFAULT_CONTINUOUS_CAPTURE_FPS,
+    DEFAULT_MOUSE_MOVE_INTERVAL_MS,
 )
 from .review_steps import (
     DesktopReviewState,
@@ -339,8 +341,10 @@ class GuiRecorderDesktopApp(
         # gallery_handle_photo 缓存画廊时间轴手柄图片。
         self.gallery_handle_photo = None
 
-        # progress_boundary_hitboxes 保存任务边界按钮的 Canvas 命中矩形。
-        self.progress_boundary_hitboxes: list[tuple[int, int, int, int, int]] = []
+        # 边界仅用于浏览；同一像素可对应多个任务段。
+        self.progress_boundaries: dict[int, list[TaskBoundary]] = {}
+        self._progress_track_key = None
+        self._progress_handle_id = None
 
         # playing 表示播放器是否正在按时间戳推进。
         self.playing = False
@@ -348,17 +352,8 @@ class GuiRecorderDesktopApp(
         # playback_after_id 保证任意时刻最多只有一个播放定时器。
         self.playback_after_id = None
 
-        # fast_forward_active 控制临时快进倍率与图标激活状态。
-        self.fast_forward_active = False
-
-        # speed_overlay_text 是播放器中央的短时倍率提示。
-        self.speed_overlay_text = ""
-
-        # speed_overlay_until 是倍率提示失效的 monotonic 时间。
-        self.speed_overlay_until = 0.0
-
-        # speed_overlay_after_id 是隐藏倍率提示的 Tk after 句柄。
-        self.speed_overlay_after_id = None
+        self._playback_clock = None
+        self._playback_frames = None
 
         # current_page 标记当前可见工作页，用于暂停隐藏页面的图片解码和定时刷新。
         self.current_page = "record"
@@ -421,6 +416,9 @@ class GuiRecorderDesktopApp(
 
         self.recording_prediction_window_ms = tk.StringVar(
             value=str(getattr(args, "recording_prediction_window_ms", DEFAULT_PREDICTION_WINDOW_MS))
+        )
+        self.recording_mouse_move_interval_ms = tk.StringVar(
+            value=str(getattr(args, "recording_mouse_move_interval_ms", DEFAULT_MOUSE_MOVE_INTERVAL_MS))
         )
         self.recording_continuous_capture_fps = tk.StringVar(
             value=str(
@@ -1039,7 +1037,6 @@ class GuiRecorderDesktopApp(
             "gallery_render_after_id",
             "gallery_cache_poll_after_id",
             "gallery_cache_restart_after_id",
-            "speed_overlay_after_id",
         ):
             # 读取当前 Tk after 句柄。
             after_id = getattr(self, attr_name, None)
@@ -1085,9 +1082,6 @@ class GuiRecorderDesktopApp(
 
         # 当前播放器图片强引用单独释放。
         self.player_photo = None
-
-        # 倍率提示文本随页面隐藏清空。
-        self.speed_overlay_text = ""
 
         # mouse_tooltip 是独立 Toplevel，页面 pack_forget 不保证触发 Label/Canvas 的 Leave 事件。
         self.hide_mouse_warning_tooltip()
@@ -1138,7 +1132,6 @@ class GuiRecorderDesktopApp(
             "gallery_render_after_id",
             "gallery_cache_poll_after_id",
             "gallery_cache_restart_after_id",
-            "speed_overlay_after_id",
             "training_page_render_after_id",
             "_training_resource_after",
             "execution_poll_after_id",
@@ -1466,7 +1459,6 @@ class GuiRecorderDesktopApp(
             getattr(self, "training_launch_preflight_thread", None),
             self.training_stop_thread,
             getattr(self, "execution_worker_thread", None),
-            getattr(self, "execution_stop_thread", None),
             self.steps_write_thread,
             *self.review_load_threads,
             *self.gallery_cache_threads,

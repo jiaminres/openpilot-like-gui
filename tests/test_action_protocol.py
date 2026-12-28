@@ -90,7 +90,8 @@ def test_compose_is_explicit_legacy_by_default_and_idempotent(protocol):
     assert compose_system_prompt(combined, protocol=protocol) == combined
     # None never strips an intentionally pre-existing legacy string either.
     assert compose_system_prompt(combined, protocol=None) == combined
-    alternate = replace(protocol, text=protocol.text.replace("简短中文意图", "简短自然语言意图"))
+    alternate = replace(protocol, text=protocol.text.replace("简短意图正文", "简短自然语言意图"))
+    assert alternate.text != protocol.text
     with pytest.raises(ValueError, match="different or malformed"):
         compose_system_prompt(combined, protocol=alternate)
     with pytest.raises(ValueError, match="different or malformed"):

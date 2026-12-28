@@ -215,6 +215,85 @@ def test_no_event_log_does_not_invent_actions_from_picture_state(tmp_path):
     assert not build_window_samples(_session((0, 4, 0, 0, 820000)), tmp_path, steps=steps, events=[])
 
 
+@pytest.mark.parametrize("ms", [500, 750, 1000])
+@pytest.mark.parametrize("silent", [False, True])
+def test_pause_tick_release_in_single_edge_span_is_archived_once(tmp_path, ms, silent):
+    # Like session8: the entire middle span is one DOWN-arrow release at pause.
+    # The following span starts less than 1 ms later, with its own real image.
+    session = _session((0, 1, 0, 1, 150000), (1, 2, 1, 2, 300000), (2, 3, 2, 3, 320000))
+    spans = session["session"]["recorder"]["recording_segments"]
+    spans[1]["history_break"] = spans[2]["history_break"] = False
+    steps = [_step(0, 0), _step(1, 294526, _state(("KEY_DOWN",))), _step(2, 300001)]
+    events = [_event(0, 100000, "KEY_DOWN"), dict(_event(1, 300000), context_only=silent),
+              _event(2, 300002, "KEY_G")]
+    first, release, resumed = build_window_samples(session, tmp_path, steps=steps, events=events, window_ms=ms)
+    assert first.history_break and not release.history_break and not resumed.history_break
+    assert release.continued_history and resumed.continued_history
+    assert release.target_events == (events[1],) and resumed.target_events == (events[2],)
+    assert release.image_age_us == 5474 and release.duration_ms == 1
+    assert release.loss_enabled is not silent and release.context_only is silent
+    assert release.target_text == " down壹" and release.executed_history_ids == release.target_ids[:-1]
+    assert not release.prefix_ids and not resumed.prefix_ids
+    assert release.target_end_us <= resumed.observation_us
+    assert spans[1]["end_us"] == events[1]["timestamp_us"] == 300000
+
+
+@pytest.mark.parametrize("kind", ["key", "button", "wheel", "move"])
+def test_last_edge_in_dense_group_survives_stop_and_matches_history(tmp_path, kind):
+    session = _session((0, 1, 0, 2, 180000), (1, 2, 2, 3, 500000))
+    session["session"]["recorder"]["recording_segments"][1]["history_break"] = False
+    steps = [_step(0, 5000), _step(1, 230000)]
+    tail = {"key": _event(1, 180000), "button": _event(1, 180000, "KEY_A", buttons=("MOUSE_LEFT",)),
+            "wheel": _event(1, 180000, "KEY_A", wheel=1), "move": _event(1, 180000, "KEY_A", x=60)}
+    events = [_event(0, 100000, "KEY_A"), tail[kind], _event(2, 320000, "KEY_B")]
+    row, after = build_window_samples(session, tmp_path, steps=steps, events=events)
+    assert [e["event_index"] for e in row.target_events] == [0, 1]
+    assert after.continued_history and not after.history_break
+    expected = {"key": "key_up", "button": "button_down", "wheel": "wheel", "move": "absolute"}
+    assert _decode(row)[-1].kind == expected[kind]
+    groups = decode_window_actions((*row.executed_history_ids, WINDOW_END_ID), initial_state=row.source_state)
+    assert [e.kind for g in groups for e in g.events] == [e.kind for e in _decode(row)]
+    assert groups[-1].state == WindowState.from_input(tail[kind]["input_state"])
+
+
+def test_unsealed_or_corrupt_tail_never_receives_a_synthetic_end(tmp_path):
+    steps = [_step(0, 0), _step(1, 100000, _state(("KEY_A",)))]
+    events = [_event(0, 10000, "KEY_A"), _event(1, 100000)]
+    row, = build_window_samples(_session(), tmp_path, steps=steps, events=events)
+    assert row.history_break and "缺少录制结束记录" in row.history_reason
+    assert row.target_end_us == 100000 and row.target_events == (events[0],)
+    with pytest.raises(ValueError, match="before its last event"):
+        build_window_samples(_session((0, 2, 0, 2, 99999)), tmp_path, steps=steps, events=events)
+
+
+@pytest.mark.parametrize("reset_at", [None, 1, 2])
+def test_empty_linked_spans_preserve_history_and_pass_on_explicit_reset(tmp_path, reset_at):
+    # No image for the release, then a focus-only change with no action group.
+    session = _session((0, 1, 0, 1, 50000), (1, 1, 1, 2, 90000),
+                       (1, 2, 2, 3, 110000), (2, 3, 3, 4, 200000))
+    spans = session["session"]["recorder"]["recording_segments"]
+    for index, span in enumerate(spans[1:], 1):
+        span["history_break"] = index == reset_at
+    steps = [_step(0, 0), _step(1, 95000), _step(2, 115000, _state(("KEY_DOWN",)))]
+    events = [_event(0, 10000, "KEY_A"), _event(1, 90000), _event(2, 100000, focus=False),
+              _event(3, 120000, "KEY_DOWN", "KEY_G")]
+    first, resumed = build_window_samples(session, tmp_path, steps=steps, events=events)
+    assert first.target_end_us == 50000 and first.target_events == (events[0],)
+    assert resumed.initial_state["keys_down"] == ["KEY_DOWN"]
+    assert not resumed.prefix_ids and not resumed.queued_events
+    assert [(e.kind, e.value) for e in _decode(resumed)] == [("key_down", "G")]
+    if reset_at is None:
+        assert resumed.continued_history and not resumed.history_break and not resumed.history_reason
+        # History encodes the exact stop, whereas the prediction may round its last hold.
+        archived = decode_window_actions((*first.executed_history_ids, WINDOW_END_ID),
+                                         initial_state=first.source_state)
+        assert sum(group.duration_ms for group in archived) == 40
+        assert [(e.kind, e.value) for g in archived for e in g.events] == [("key_down", "A")]
+    else:
+        assert resumed.history_break and not resumed.continued_history and not first.executed_history_ids
+        assert resumed.history_reason == "录制段指定重置"
+
+
 def test_boundaries_never_mix_task_focus_exclusion_or_next_recording(tmp_path):
     steps = [_step(i, us) for i, us in enumerate([0, 820000, 1500000, 1800000, 2600000, 4500000])]
     events = [_event(0, 320000, "KEY_A"), _event(1, 1000000), _event(2, 1250000, "KEY_B"),

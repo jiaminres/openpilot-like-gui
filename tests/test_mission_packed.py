@@ -4,7 +4,7 @@ import json
 import pytest
 import torch
 
-from guipilot.mission.packed import pack_int4, PackedProjection
+from tools.diagnostics.w4a8_projection_reference import pack_int4, PackedProjection
 from guipilot.models.qwen_lora import LoRALinear
 
 
@@ -29,22 +29,12 @@ def test_packed_zero_and_nibble_order():
         pack_int4(w)
 
 
-def test_packed_preview_not_eligible_for_native_or_scripted(tmp_path):
-    from guipilot.inference.cli import main
-    from guipilot.recorder.execution_ui import ExecutionLaunchConfig
-    for kwargs in ({"model":"scripted"}, {"model":"gui-vla", "executor":"native"}):
-        with pytest.raises(ValueError, match="W4A8"):
-            ExecutionLaunchConfig(tmp_path, "test", "scenario", mission=True, packed_preview=True, **kwargs).validate()
-    with pytest.raises(ValueError, match="W4A8"):
-        main(["--mission","--w4a8-preview","--task","test","--executor","native"])
-
-
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires SM120")
 @torch.inference_mode()
 def test_packed_lora_and_restoration(tmp_path):
     from torch import nn
     from safetensors.torch import save_file
-    from guipilot.mission.packed import PackedResidentManager
+    from tools.diagnostics.w4a8_projection_reference import PackedResidentManager
     if torch.cuda.get_device_capability() != (12, 0):
         pytest.skip("requires SM120")
     torch.manual_seed(130)
@@ -84,7 +74,7 @@ def test_packed_lora_and_restoration(tmp_path):
 
 
 @torch.inference_mode()
-def test_packed_preview_adds_bias_and_scaled_lora_once(monkeypatch):
+def test_packed_projection_adds_bias_and_scaled_lora_once(monkeypatch):
     import sys
     from types import SimpleNamespace
     from unittest.mock import Mock

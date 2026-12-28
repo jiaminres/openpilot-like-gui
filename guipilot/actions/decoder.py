@@ -51,7 +51,7 @@ class GuiActionDecodeConfig:
   # max_mouse_buttons_per_step 限制单个 step 最多采样多少个鼠标按键 token。
   max_mouse_buttons_per_step: int = 2
 
-  # pre_action_token_ids 放在第一个 step 前，当前通常用于 <intention></intention> 前缀。
+  # pre_action_token_ids 放在第一个 step 前，不向空意图插入占位符。
   pre_action_token_ids: tuple[int, ...] = ()
 
   def validate(self) -> None:

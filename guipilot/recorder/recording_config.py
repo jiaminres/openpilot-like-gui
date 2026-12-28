@@ -11,7 +11,10 @@ from pathlib import Path
 from typing import Any, Literal, Mapping, cast
 
 from guipilot.config_defaults import DEFAULT_CONTINUOUS_CAPTURE_FPS
-from guipilot.window_policy import DEFAULT_PREDICTION_WINDOW_MS, validate_prediction_window
+from guipilot.window_policy import (
+    DEFAULT_MOUSE_MOVE_INTERVAL_MS, DEFAULT_PREDICTION_WINDOW_MS,
+    validate_mouse_move_interval, validate_prediction_window,
+)
 
 from .constants import (
     DEFAULT_RECORDER_ANNOTATION_HOTKEY,
@@ -54,6 +57,7 @@ def saved_capture_options(session: Mapping[str, Any]) -> dict[str, int | float]:
     size = capture.get("max_buffer_bytes", DEFAULT_CAPTURE_MAX_BUFFER_MIB * mib)
     return {
         "prediction_window_ms": capture.get("prediction_window_ms", DEFAULT_PREDICTION_WINDOW_MS),
+        "mouse_move_interval_ms": capture.get("mouse_move_interval_ms", DEFAULT_MOUSE_MOVE_INTERVAL_MS),
         "continuous_capture_fps": capture.get("frames_per_second", DEFAULT_CONTINUOUS_CAPTURE_FPS),
         "capture_max_buffer_mib": (size + mib - 1) // mib,
         "capture_ring_seconds": capture.get("ring_seconds", DEFAULT_CAPTURE_RING_SECONDS),
@@ -94,6 +98,7 @@ class RecorderLaunchConfig:
     capture_ring_seconds: float = DEFAULT_CAPTURE_RING_SECONDS
     capture_max_buffer_mib: int = DEFAULT_CAPTURE_MAX_BUFFER_MIB
     prediction_window_ms: int = DEFAULT_PREDICTION_WINDOW_MS
+    mouse_move_interval_ms: int = DEFAULT_MOUSE_MOVE_INTERVAL_MS
 
 
 def build_record_session_argv(
@@ -148,6 +153,8 @@ def build_record_session_argv(
         str(config.continuous_capture_fps),
         "--prediction-window-ms",
         str(config.prediction_window_ms),
+        "--mouse-move-interval-ms",
+        str(config.mouse_move_interval_ms),
         "--capture-callback-lateness-ms",
         str(config.capture_callback_lateness_ms),
         "--capture-ring-seconds",
@@ -251,6 +258,7 @@ def validate_recorder_launch_config(config: RecorderLaunchConfig) -> None:
     if not str(config.output_dir).strip():
         raise ValueError("output directory cannot be empty")
     validate_prediction_window(config.prediction_window_ms)
+    validate_mouse_move_interval(config.mouse_move_interval_ms)
 
     # ------------------------------- 校验图像压缩级别 -------------------------------
 
@@ -413,6 +421,12 @@ def build_launch_config_from_values(values: Mapping[str, Any]) -> RecorderLaunch
         return parsed
 
     prediction_window_ms = parse_int_field("prediction_window_ms", DEFAULT_PREDICTION_WINDOW_MS)
+    try:
+        mouse_move_interval_ms = parse_int_field(
+            "mouse_move_interval_ms", DEFAULT_MOUSE_MOVE_INTERVAL_MS, allow_zero=True
+        )
+    except ValueError as exc:
+        raise ValueError("鼠标移动间隔必须是非负整数（毫秒），0 表示不限制") from exc
     continuous_capture_fps = parse_float_field(
         "continuous_capture_fps", DEFAULT_CONTINUOUS_CAPTURE_FPS
     )
@@ -444,6 +458,7 @@ def build_launch_config_from_values(values: Mapping[str, Any]) -> RecorderLaunch
         output_mode=output_mode,
         continuous_capture_fps=continuous_capture_fps,
         prediction_window_ms=prediction_window_ms,
+        mouse_move_interval_ms=mouse_move_interval_ms,
         capture_callback_lateness_ms=values.get(
             "capture_callback_lateness_ms", DEFAULT_CAPTURE_CALLBACK_LATENESS_MS
         ),

@@ -3,7 +3,6 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 import inspect
-from math import isfinite
 from typing import Any
 from guipilot.action_representation import NATIVE_HISTORY_PAD_ID, NATIVE_TEXT_V1
 
@@ -21,20 +20,9 @@ from guipilot.actions import (
 # GuiPrompt 保存已经构造好的任务/历史/当前图像 token 上下文。
 from guipilot.inference.prompt import GuiPrompt
 
-# 空 intention token 用于保持推理输出格式与训练监督格式一致。
-from guipilot.models.gui_tokens import (
-  GUI_ACTION_STEP_BEGIN,
-  INTENTION_BEGIN_TOKEN_ID,
-  INTENTION_END_TOKEN_ID,
-  empty_intention_token_ids,
-)
+from guipilot.models.gui_tokens import GUI_ACTION_STEP_BEGIN
 
-
-# Qwen base BPE rows end before the added-token range beginning at 248044.
-QWEN_BASE_TEXT_TOKEN_COUNT = 248_044
 INTENTION_MODES = frozenset({"optional", "disabled", "required"})
-INTENTION_TEXT_ALLOWED_TOKEN_IDS = tuple(range(QWEN_BASE_TEXT_TOKEN_COUNT)) + (INTENTION_END_TOKEN_ID,)
-
 
 @dataclass(slots=True)
 class QwenActionLogitsProvider:
@@ -365,29 +353,6 @@ def generate_gui_action_from_prompt(
   )
 
 
-def _decode_config_with_default_intention(
-  decode_config: GuiActionDecodeConfig | None,
-  include_empty_intention: bool,
-) -> GuiActionDecodeConfig | None:
-  # 不需要空 intention 时，保留调用方配置。
-  if not include_empty_intention:
-    return decode_config
-
-  # 默认推理输出在 action 前补 <intention></intention>，与训练格式保持一致。
-  prefix = empty_intention_token_ids()
-
-  # 没有配置时创建只包含 pre_action_token_ids 的配置。
-  if decode_config is None:
-    return GuiActionDecodeConfig(pre_action_token_ids=prefix)
-
-  # 调用方已经设置 pre_action_token_ids 时不覆盖。
-  if decode_config.pre_action_token_ids:
-    return decode_config
-
-  # dataclass frozen，使用 replace 写入默认空 intention 前缀。
-  return replace(decode_config, pre_action_token_ids=prefix)
-
-
 def _generate_action_with_intention(
   provider: QwenActionLogitsProvider,
   *,
@@ -398,115 +363,41 @@ def _generate_action_with_intention(
   max_intention_tokens: int,
   intention_separator_token_ids: Sequence[int],
 ) -> GuiActionDecodeResult:
-  if include_empty_intention is not None:
-    # Compatibility is explicit; the default no longer inserts an untrained empty block.
-    if include_empty_intention:
-      resolved_config = _decode_config_with_default_intention(decode_config, True)
-      return decode_gui_action_from_provider(provider, config=resolved_config, controller=controller)
-    intention_mode = "disabled"
-  if intention_mode not in INTENTION_MODES:
-    raise ValueError(f"intention_mode must be one of {tuple(sorted(INTENTION_MODES))}")
+  """Legacy expanded vocabulary: an ordinary text prefix ends at the first GUI step.
+
+  An extended control row cannot appear inside ordinary text. No extra
+  intention rows, placeholders or classifier are needed.
+  """
+  cfg = decode_config or GuiActionDecodeConfig()
+  if intention_mode not in INTENTION_MODES or type(max_intention_tokens) is not int or max_intention_tokens < 0:
+    raise ValueError("Invalid intention mode or max_intention_tokens")
+  if include_empty_intention is not None or cfg.pre_action_token_ids or intention_mode == "disabled":
+    return decode_gui_action_from_provider(provider, config=cfg, controller=controller)
   if intention_mode == "optional" and getattr(provider.model, "train_start_tokens", True) is False:
     raise ValueError("Start-token loss was masked: select disabled or required intention mode")
-  if isinstance(max_intention_tokens, bool) or not isinstance(max_intention_tokens, int) or max_intention_tokens < 0:
-    raise ValueError("max_intention_tokens must be a non-negative integer")
-  if decode_config is not None and decode_config.pre_action_token_ids:
-    return decode_gui_action_from_provider(provider, config=decode_config, controller=controller)
 
-  prefix: list[int] = []
-  if intention_mode == "required":
-    prefix.append(INTENTION_BEGIN_TOKEN_ID)
-  elif intention_mode == "optional":
-    logits = provider(
-      GuiActionLogitsRequest(
-        state="intention_or_action",
-        prefix_token_ids=(),
-        allowed_token_ids=(GUI_ACTION_STEP_BEGIN, INTENTION_BEGIN_TOKEN_ID),
-      )
-    )
-    selected = _select_finite_token(
-      logits,
-      (GUI_ACTION_STEP_BEGIN, INTENTION_BEGIN_TOKEN_ID),
-      state="intention_or_action",
-    )
-    if selected == INTENTION_BEGIN_TOKEN_ID:
-      prefix.append(selected)
-
-  if prefix:
-    text_allowed = INTENTION_TEXT_ALLOWED_TOKEN_IDS
-    text_count = 0
-    while True:
-      logits = provider(
-        GuiActionLogitsRequest(
-          state=f"intention.token_{text_count}",
-          prefix_token_ids=tuple(prefix),
-          allowed_token_ids=text_allowed,
-        )
-      )
-      selected = _select_finite_token(logits, text_allowed, state="intention")
-      if selected == INTENTION_END_TOKEN_ID:
-        prefix.append(selected)
-        prefix.extend(_validated_prefix_ids(intention_separator_token_ids))
-        break
-      if text_count >= max_intention_tokens:
-        raise ValueError("intention exceeded max_intention_tokens without an end token")
-      prefix.append(selected)
-      text_count += 1
-
-  resolved_config = decode_config or GuiActionDecodeConfig()
-  if prefix:
-    resolved_config = replace(resolved_config, pre_action_token_ids=tuple(prefix))
-  return decode_gui_action_from_provider(provider, config=resolved_config, controller=controller)
-
-
-def _validated_prefix_ids(token_ids: Sequence[int]) -> tuple[int, ...]:
-  output = []
-  for index, token_id in enumerate(token_ids):
-    if isinstance(token_id, bool) or not isinstance(token_id, int) or token_id < 0:
-      raise ValueError(f"intention_separator_token_ids[{index}] must be a non-negative integer")
-    output.append(int(token_id))
-  return tuple(output)
-
-
-def _select_finite_token(logits, allowed_token_ids: Sequence[int], *, state: str) -> int:
-  if isinstance(logits, torch.Tensor):
-    if logits.ndim != 1:
-      raise ValueError(f"{state}: logits must be a one-dimensional vocabulary tensor")
-    if allowed_token_ids is INTENTION_TEXT_ALLOWED_TOKEN_IDS:
-      text_scores = logits[:QWEN_BASE_TEXT_TOKEN_COUNT]
-      end_score = logits[INTENTION_END_TOKEN_ID].reshape(1)
-      values = torch.cat((text_scores, end_score), dim=0)
-      finite_mask = torch.isfinite(values)
-      if not bool(finite_mask.any().item()):
-        raise ValueError(f"{state}: logits contain no finite allowed token score")
-      selected_index = int(values.masked_fill(~finite_mask, -torch.inf).argmax().item())
-      return (
-        INTENTION_END_TOKEN_ID
-        if selected_index == QWEN_BASE_TEXT_TOKEN_COUNT
-        else selected_index
-      )
-    allowed_tensor = torch.tensor(tuple(allowed_token_ids), dtype=torch.long, device=logits.device)
-    values = logits.index_select(0, allowed_tensor)
-    finite_mask = torch.isfinite(values)
-    if not bool(finite_mask.any().item()):
-      raise ValueError(f"{state}: logits contain no finite allowed token score")
-    selected_index = int(values.masked_fill(~finite_mask, -torch.inf).argmax().item())
-    return int(allowed_tensor[selected_index].item())
-
-  scored: list[tuple[int, float]] = []
-  for token_id in allowed_token_ids:
-    if isinstance(logits, Mapping):
-      value = logits.get(token_id, logits.get(str(token_id), float("-inf")))
-    else:
-      value = logits[token_id]
-    if hasattr(value, "item"):
-      value = value.item()
-    score = float(value)
-    if isfinite(score):
-      scored.append((int(token_id), score))
-  if not scored:
-    raise ValueError(f"{state}: logits contain no finite allowed token score")
-  return max(scored, key=lambda item: item[1])[0]
+  prefix = []
+  for _ in range(max_intention_tokens + len(intention_separator_token_ids) + 1):
+    logits = provider(GuiActionLogitsRequest("text_or_action", tuple(prefix), ()))
+    if not torch.isfinite(logits).all().item():
+      raise ValueError("Non-finite action logits")
+    # Without a tokenizer-provided text/action boundary there is only one
+    # valid start in the extended-vocabulary compatibility decoder.
+    direct_only = not intention_separator_token_ids and intention_mode == "optional"
+    selected = GUI_ACTION_STEP_BEGIN if direct_only else int(logits.argmax().item())
+    if selected == GUI_ACTION_STEP_BEGIN:
+      if not prefix and intention_mode == "required":
+        raise ValueError("Expected an intent before the first step")
+      if prefix and intention_separator_token_ids:
+        sep = tuple(intention_separator_token_ids)
+        if tuple(prefix[-len(sep):]) != sep:
+          raise ValueError("Missing newline after intent")
+      return decode_gui_action_from_provider(
+        provider, config=replace(cfg, pre_action_token_ids=tuple(prefix)), controller=controller)
+    if not 0 <= selected < 248044:
+      raise ValueError("Unexpected control before GUI step")
+    prefix.append(selected)
+  raise ValueError("intention exceeded max_intention_tokens")
 
 
 def _validate_history_clips(history_clips: torch.Tensor, visual_memory_count: int) -> None:

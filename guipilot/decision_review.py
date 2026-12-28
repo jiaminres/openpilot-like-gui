@@ -359,9 +359,10 @@ def build_decision_review(session_dir: str | Path, *, turns=None, steps=None, se
             if index not in screenshots or screenshots[index].role!="decision_source":
                 screenshots[index] = DecisionReviewScreenshot(index,"semantic_boundary",None,policy[1],
                     resolve_assistant_intent_text(session,key))
-        if initial or observation.get("strategy") == "event_primary":
+        if initial or observation.get("strategy") in ("event_primary", "late_interval_observation"):
             # Starting a recording is an observation even if a closer
-            # edge picture wins. A training window may still use it.
+            # edge picture wins. A resampled recording may also retain an
+            # earlier picture for lookback without keeping its motion event.
             screenshots.setdefault(index, DecisionReviewScreenshot(index, "observation", None, policy[1], None))
         previous = policy
     if steps:

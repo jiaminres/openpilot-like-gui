@@ -1377,9 +1377,14 @@ class GuiPilotQwen3_5MoeGatedDeltaNet(nn.Module):
 
             # 可写 Replay Cache 保存最终 Conv 窗口；训练 Suffix 的 Read-only Base 不在这里更新。
             if cache_params is not None and read_only_cache is None:
-                new_conv_state = F.pad(
-                    mixed_qkv, (self.conv_kernel_size - mixed_qkv.shape[-1], 0)
-                )
+                # 在线图回放可能有右侧填充。此时按真实终点取窗口，而不是
+                # 物理张量末尾。普通训练和精确长度推理不进入该分支。
+                if getattr(cache_params, "conv_indices", None) is not None:
+                    new_conv_state = cache_params.prefill_conv_window(mixed_qkv)
+                else:
+                    new_conv_state = F.pad(
+                        mixed_qkv, (self.conv_kernel_size - mixed_qkv.shape[-1], 0)
+                    )
                 cache_params.update_conv_state(new_conv_state, self.layer_idx)
 
             # 调用 Conv Module 而不是直接读取 weight，参数 Runtime 的 Forward Pre-Hook 会负责 H2D。
@@ -1413,6 +1418,8 @@ class GuiPilotQwen3_5MoeGatedDeltaNet(nn.Module):
 
         # g: [B, T, Hv]，负值衰减门，A_log 用 float32 避免低精度下溢。
         g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
+        if getattr(cache_params, "conv_indices", None) is not None:
+            g, beta = cache_params.prefill_gates(g, beta)
 
         # 当 value head 多于 key head 时，复制 q/k 以对齐 Hv。
         if self.num_v_heads // self.num_k_heads > 1:
@@ -2261,8 +2268,10 @@ class GuiPilotQwen3_5MoeVisionAttention(nn.Module):
         key_states = key_states.contiguous()
         value_states = value_states.contiguous()
 
-        # max_seqlen 是当前 packed batch 中最长视觉序列长度。
-        max_seqlen = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
+        # 单张截图的边界是 [0, S]，S 已在张量形状中。逐层 .item() 会
+        # 让 CPU 等待 GPU，且不能被 CUDA Graph 捕获。多帧仍取真实最长段。
+        max_seqlen = (seq_length if cu_seqlens.numel() == 2
+                      else int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item()))
 
         # flash-attn varlen 接口直接使用 cu_seqlens 隔离多张图/视频 patch，输出 [S, H, Dh]。
         attn_output = resolved_flash_attn_varlen(

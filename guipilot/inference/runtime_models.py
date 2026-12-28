@@ -3,15 +3,12 @@
 from dataclasses import dataclass
 import json
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import torch
 
 from guipilot.models.qwen_gui_vla import DEFAULT_QWEN36_LOCAL_PATH, GuiVLAModel
 from guipilot.models.backbone import ModelSpec
-from guipilot.models.gui_tokens import (FINAL_VOCAB_SIZE, gui_token_id, GUI_ACTION_STEP_BEGIN,
-                                       GUI_ACTION_STEP_END, QWEN_IM_END_TOKEN_ID)
 from guipilot.training import (
   TrainingScheduleConfig,
   build_qwen_safetensors_resident_manager,
@@ -20,13 +17,8 @@ from guipilot.training import (
 from guipilot.training.layers import is_lora_parameter_name, parameter_layer_index
 
 
-# SCRIPTED_ACTION_OFFSETS 是测试/演示模型循环输出的 GUI token offset 序列。
-SCRIPTED_ACTION_OFFSETS: tuple[int, ...] = (4, 4373, 5)
-
-
 @dataclass(frozen=True, slots=True)
 class RuntimeModelHandle:
-  # name 记录当前 runtime model 类型，例如 scripted 或 gui-vla。
   name: str
 
   # model 是真实可调用对象，签名需兼容 QwenActionLogitsProvider。
@@ -40,7 +32,6 @@ class RuntimeModelHandle:
   expected_rgb_height: int | None = None
 
   def close(self) -> None:
-    # 生产模型持有 resident manager，需要显式 close；脚本模型没有 close 时直接跳过。
     close = getattr(self.model, "close", None)
     if close is not None:
       close()
@@ -49,30 +40,14 @@ class RuntimeModelHandle:
 def build_runtime_model(
   name: str,
   *,
-  steps: int,
   device: str = "cpu",
   checkpoint_path: str | Path | None = None,
   model_path: str | Path = DEFAULT_QWEN36_LOCAL_PATH,
   qwen_resident_chunk_layers: int = 6,
-  scripted_action_steps: int = 1,
-  packed_preview: bool = False,
-  cancel=None,
-  progress=None,
 ) -> RuntimeModelHandle:
   # 生产 runtime 暂不允许外部 checkpoint_path 注入，避免旧 checkpoint 语义混入当前路径。
   if checkpoint_path is not None:
     raise ValueError("checkpoint_path is not supported by production runtime models")
-
-  # scripted 是确定性测试模型，不加载 Qwen 权重。
-  if name == "scripted":
-    if scripted_action_steps <= 0:
-      raise ValueError("scripted_action_steps must be positive")
-    # Only the first action's begin is sampled by the optional-intention
-    # selector; later begins are forced by the constrained decoder.
-    one_observation = [SCRIPTED_ACTION_OFFSETS[0], *(
-      list(SCRIPTED_ACTION_OFFSETS[1:]) * scripted_action_steps)]
-    model = ScriptedRuntimeModel(one_observation * max(1, steps), adaptive_plan_steps=scripted_action_steps)
-    return RuntimeModelHandle(name=name, model=model, device="cpu")
 
   # gui-vla 是真实生产推理模型，使用 resident manager 按需加载 Qwen 主干参数。
   if name == "gui-vla":
@@ -80,7 +55,6 @@ def build_runtime_model(
       model_path=model_path,
       device=device,
       qwen_resident_chunk_layers=qwen_resident_chunk_layers,
-      **(dict(packed_preview=True, cancel=cancel, progress=progress) if packed_preview else {}),
     )
     # vision 配置决定 live 输入尺寸；当前预处理期望录制区域按 2x 缩放到模型输入。
     vision = model.model.config.vision
@@ -96,80 +70,6 @@ def build_runtime_model(
   raise ValueError(f"Unsupported runtime model: {name}")
 
 
-class ScriptedRuntimeModel:
-  def __init__(self, best_offsets: list[int], *, adaptive_plan_steps: int | None = None):
-    # best_offsets 是每次调用时写入最高 logit 的 GUI token offset 列表。
-    self.best_offsets = best_offsets
-    self.adaptive_plan_steps = adaptive_plan_steps
-    self._completed_plan_steps = 0
-
-    # call_index 指向下一次调用应输出的 token。
-    self.call_index = 0
-
-    # 以下 last_* 字段仅供测试确认 runtime 是否传递了视觉 memory side metadata。
-    self.last_history_shape = None
-    self.last_frame_indices = None
-    self.last_pixel_values_shape = None
-
-  @property
-  def call_count(self) -> int:
-    # call_index 正好等于模型已经被调用的次数。
-    return self.call_index
-
-  def __call__(
-    self,
-    *,
-    input_ids,
-    attention_mask,
-    logits_to_keep,
-    history_clips=None,
-    frame_indices=None,
-    **model_kwargs,
-  ):
-    # 解码器每步只需要最后一个 token 的 logits。
-    if logits_to_keep != 1:
-      raise ValueError("ScriptedRuntimeModel expects logits_to_keep=1")
-
-    # attention_mask 与 input_ids 必须逐 token 对齐。
-    if attention_mask.shape != input_ids.shape:
-      raise ValueError("attention_mask must match input_ids shape")
-
-    # 记录传入的视觉历史和 side metadata，供测试断言。
-    self.last_history_shape = None if history_clips is None else list(history_clips.shape)
-    self.last_frame_indices = None if frame_indices is None else frame_indices.detach().cpu().tolist()
-    self.last_pixel_values_shape = (
-      None
-      if model_kwargs.get("pixel_values") is None
-      else list(model_kwargs["pixel_values"].shape)
-    )
-
-    # logits 形状为 [B=1, logits_to_keep=1, vocab]，默认全低分。
-    logits = torch.full((1, 1, FINAL_VOCAB_SIZE), -1000.0, dtype=torch.float32, device=input_ids.device)
-
-    # 当前 scripted token 的 logit 置高，使 greedy 解码稳定选择它。
-    if self.adaptive_plan_steps is None:
-      selected = gui_token_id(self.best_offsets[self.call_index])
-    else:
-      last = int(input_ids[0, -1])
-      if last == GUI_ACTION_STEP_BEGIN:
-        selected = gui_token_id(SCRIPTED_ACTION_OFFSETS[1])
-      elif last == gui_token_id(SCRIPTED_ACTION_OFFSETS[1]):
-        selected = GUI_ACTION_STEP_END
-        self._completed_plan_steps += 1
-      elif last == GUI_ACTION_STEP_END:
-        selected = (QWEN_IM_END_TOKEN_ID if self._completed_plan_steps >= self.adaptive_plan_steps
-                    else GUI_ACTION_STEP_BEGIN)
-        if selected == QWEN_IM_END_TOKEN_ID:
-          self._completed_plan_steps = 0
-      else:
-        selected = GUI_ACTION_STEP_BEGIN
-    logits[0, 0, selected] = 10.0
-
-    # 下次调用输出下一个 scripted token。
-    self.call_index += 1
-    return SimpleNamespace(logits=logits)
-
-
 class GuiVLARuntimeModel:
   # OpenpilotLikeVisionEncoder uploads each bounded clip chunk itself. Keep the
   # original CPU history here instead of eagerly staging all M clips on CUDA.
@@ -182,9 +82,6 @@ class GuiVLARuntimeModel:
     device: str | torch.device = "cuda",
     dtype: torch.dtype = torch.bfloat16,
     qwen_resident_chunk_layers: int = 6,
-    packed_preview: bool = False,
-    cancel=None,
-    progress=None,
   ) -> None:
     # resident chunk 层数必须为正，推理时至少要能 materialize 一层 Qwen 主干。
     if qwen_resident_chunk_layers <= 0:
@@ -193,7 +90,6 @@ class GuiVLARuntimeModel:
     # model_path 指向本地 Qwen3.6 模型目录。
     self.model_path = Path(model_path)
     manifest_path = self.model_path / "guipilot_production_manifest.json"
-    self.action_protocol = None
     self.sample_contract = None
     self.train_start_tokens = True
     from guipilot.model_training_mode import resolve_saved_training_mode
@@ -204,22 +100,10 @@ class GuiVLARuntimeModel:
     self.action_representation = (saved_action_representation(training_payload) if training_payload else NATIVE_TEXT_V1)
     self.training_mode = resolve_saved_training_mode(config_payload)
     if manifest_path.is_file():
-      from guipilot.training.production_checkpoint import load_checkpoint_action_protocol
-      from guipilot.action_protocol import validate_action_protocol_for_schema
-      from guipilot.models.gui_tokens import GuiTokenSchema
-      from guipilot.sample_contract import validate_sample_contract
-      manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-      state = manifest.get("training_state", {})
-      self.sample_contract = validate_sample_contract(state.get("sample_contract"), self.training_mode)
-      metadata = json.loads((self.model_path / "config.json").read_text(encoding="utf-8")).get("guipilot_training", {})
-      if validate_sample_contract(metadata.get("sample_contract"), self.training_mode) != self.sample_contract:
-        raise ValueError("config and manifest sample_contract disagree")
-      saved_protocol = load_checkpoint_action_protocol(self.model_path)
-      if saved_protocol is not None:
-        self.action_protocol = validate_action_protocol_for_schema(saved_protocol,
-            GuiTokenSchema.from_dict(metadata["semantic_action_schema" if self.action_representation == NATIVE_TEXT_V1 else "token_schema"]))
-      if state.get("action_representation", self.action_representation) != self.action_representation:
-        raise ValueError("Checkpoint/config action representation declarations disagree")
+      from guipilot.training.production_checkpoint import load_inference_checkpoint
+      from guipilot.mission.policy import inference_sample_settings
+      state = load_inference_checkpoint(self.model_path).training_state
+      self.sample_contract = inference_sample_settings(config_payload, {"training_state": state})
       self.train_start_tokens = state.get("train_start_tokens", True)
       if type(self.train_start_tokens) is not bool:
         raise ValueError("train_start_tokens metadata must be a boolean")
@@ -264,7 +148,7 @@ class GuiVLARuntimeModel:
 
     resident_manager = None
     try:
-      # 推理路径复用训练 resident manager；bucket slot 上限由 qwen_resident_chunk_layers 兼容映射。
+      # 工作台可显式选择整塔常驻。旧的单次 CLI 仍可分层读取。
       model_spec = ModelSpec.from_model_path(self.model_path)
       schedule = TrainingScheduleConfig(
         num_layers=model_spec.num_layers,
@@ -274,18 +158,14 @@ class GuiVLARuntimeModel:
       )
 
       # resident_manager 负责 Qwen 主干 safetensors 权重的按层 materialize/evict。
-      if packed_preview:
-        from guipilot.mission.packed import PackedResidentManager
-        resident_manager = PackedResidentManager(self.model, self.model_path, self.torch_device,
-                                                  cancel=cancel, progress=progress)
+      self.backbone_store = None
+      if qwen_resident_chunk_layers >= model_spec.num_layers:
+        self.backbone_store = load_whole_backbone(
+            self.model, self.model_path, model_spec.num_layers, self.torch_device, dtype)
       else:
         resident_manager = build_qwen_safetensors_resident_manager(
-          self.model,
-          model_path=self.model_path,
-          schedule=schedule,
-          device=self.torch_device,
-          dtype=dtype,
-        )
+          self.model, model_path=self.model_path, schedule=schedule,
+          device=self.torch_device, dtype=dtype)
       self.resident_manager = resident_manager
       self.model.eval()
     except BaseException as primary_error:
@@ -339,9 +219,15 @@ class GuiVLARuntimeModel:
       return
 
     cleanup_errors: list[BaseException] = []
+    # Graphs reference the resident tensors. Drop them before evicting weights.
+    self.execution_prefill = None
     try:
       # 先关闭主干 resident manager，释放按层驻留权重。
-      self.resident_manager.close()
+      if self.resident_manager is not None:
+        self.resident_manager.close()
+      if getattr(self, "backbone_store", None) is not None:
+        self.backbone_store.evict_from_model(self.model, self.backbone_store.names)
+        self.backbone_store = None
     except BaseException as exc:
       cleanup_errors.append(exc)
 
@@ -366,6 +252,48 @@ class GuiVLARuntimeModel:
       for secondary_error in cleanup_errors[1:]:
         primary_error.add_note(f"additional runtime cleanup failure: {secondary_error!r}")
       raise primary_error
+
+
+class PackedInference:
+  """LoRA handles its own BF16 delta. Keep only frozen packed words and scales."""
+
+  def project(self, layer, x):
+    from guipilot.inference.w4a8_ops import w4a8_linear
+    if torch.is_grad_enabled() or layer.training:
+      raise RuntimeError("W4 常驻投影仅允许无梯度推理")
+    y = w4a8_linear(x, layer.weight_packed, layer.weight_scale, fast_unpack=True, unit_mx=True)
+    return y if layer.bias is None else y + layer.bias
+
+
+def load_whole_backbone(model, path, num_layers, device, dtype):
+  from guipilot.training.safetensors_manifest import (
+      build_safetensors_manifest, load_cpu_master_store_from_safetensors)
+  from guipilot.models.qwen_lora import LoRALinear
+  manifest = build_safetensors_manifest(path)
+  frozen = [e for e in manifest.entries_for_layers(range(num_layers)) if not is_lora_parameter_name(e.name)]
+  expected = {n for n, _ in model.named_parameters()
+              if parameter_layer_index(n) is not None and not is_lora_parameter_name(n)}
+  if not frozen or {e.mapped_model_parameter_name() for e in frozen} != expected:
+    raise ValueError("完整推理主干与检查点参数不一致")
+  if device.type == "cuda":
+    if torch.cuda.mem_get_info(device)[0] < sum(e.byte_size for e in frozen) + (3 << 30):
+      raise RuntimeError("显存不足以常驻本模型，请结束训练或释放其他显存后重试")
+  store = load_cpu_master_store_from_safetensors(manifest, names=[e.name for e in frozen],
+                                                 dtype=dtype, model_name_prefix="qwen.", bucket_by_layer=True)
+  try:
+    # dtype=None is essential: converting the I32 packing words to BF16 destroys bits.
+    store.load_to_model(model, store.names, device=device, dtype=None)
+    if device.type == "cuda" and torch.cuda.get_device_capability(device) == (12, 0):
+      projector = PackedInference()
+      for layer in model.modules():
+        if isinstance(layer, LoRALinear) and layer.weight is None:
+          layer.frozen_compute = projector
+    if any(p.is_meta for p in model.parameters()):
+      raise RuntimeError("推理模型仍有未物化的参数")
+    return store
+  except BaseException:
+    store.evict_from_model(model, store.names)
+    raise
 
 
 def _resolve_device(device: str | torch.device) -> torch.device:

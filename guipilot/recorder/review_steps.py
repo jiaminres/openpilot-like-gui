@@ -79,21 +79,16 @@ def review_source_is_locked(session_dir: str | Path) -> bool:
     path = Path(session_dir) / "recording.lock"
     try:
         with path.open("rb", buffering=0) as handle:
-            if os.fstat(handle.fileno()).st_size == 0:
-                return False
-            try:
-                if os.name == "nt":
-                    import msvcrt
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBRLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
-            except OSError:
-                return True
             if os.name == "nt":
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                # The writer exclusively locks byte 0. Windows rejects reads of
+                # that byte via other handles. LK_NBRLCK itself is exclusive on
+                # Windows, so concurrent read-only regroupings would otherwise
+                # mistake each other's brief probes for an active recording.
+                handle.read(1)
+                return False
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
     except FileNotFoundError:
         return False
     except OSError:
@@ -101,8 +96,9 @@ def review_source_is_locked(session_dir: str | Path) -> bool:
     return False
 
 
-def review_frame_indices(state: DesktopReviewState) -> tuple[int, ...]:
-    return state.navigation_steps if state.decision_projection is not None else tuple(range(*step_bounds(state)))
+def review_frame_indices(state: DesktopReviewState) -> Sequence[int]:
+    # 原图上万张时，播放和单步跳转只需支持下标及二分，不要每帧复制完整索引。
+    return state.navigation_steps if state.decision_projection is not None else range(*step_bounds(state))
 
 
 def review_nearest_step(state: DesktopReviewState, index: int) -> int:

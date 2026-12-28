@@ -1,5 +1,6 @@
 """Normal review navigates canonical pictures while preserving original edit indices."""
 from dataclasses import replace
+from concurrent.futures import Future
 import json
 import os
 from pathlib import Path
@@ -16,7 +17,7 @@ from guipilot.decision_review import build_decision_review, decision_review_cach
 from guipilot.recorder import decision_review_loader as loader
 from guipilot.recorder.review_gallery import ReviewGalleryMixin
 from guipilot.recorder.review_loading import ReviewLoadingMixin
-from guipilot.recorder.review_player import ReviewPlayerMixin
+from guipilot.recorder.review_player import ReviewPlayerMixin, _PlaybackClock, _PlaybackFrames
 from guipilot.recorder.review_steps import (
     load_desktop_review_state, review_adjacent_step, review_annotation_step, review_frame_indices,
     review_nearest_step, review_source_is_locked, review_step_is_read_only, review_visual_state,
@@ -92,7 +93,9 @@ def test_appended_review_keeps_each_final_action_and_only_actual_terminal_pictur
     owner.effective_training_label.configure.assert_not_called()
 
 
-def test_idle_recording_with_only_a_start_image_is_not_a_result_or_an_action(tmp_path):
+@pytest.mark.parametrize("strategy,role", [("initial_snapshot", "initial"),
+                                           ("late_interval_observation", "late_interval_observation")])
+def test_image_without_an_input_remains_a_read_only_observation(tmp_path, strategy, role):
     import numpy as np
     from guipilot.capture import GuiInputSnapshot, RecordingSessionWriter
     from guipilot.recorder.review_steps import review_action_preview
@@ -102,7 +105,7 @@ def test_idle_recording_with_only_a_start_image_is_not_a_result_or_an_action(tmp
                                 continuous_capture={"observation_timing": "pre_event"}) as writer:
         writer.write_step(np.zeros((8, 16, 3), dtype=np.uint8), timestamp_ms=5,
                           input_snapshot=GuiInputSnapshot(.005, 0, 0),
-                          input_observation=dict(strategy="initial_snapshot", frame_role="initial"))
+                          input_observation=dict(strategy=strategy, frame_role=role, explicit_no_input=True))
         writer.finish_recording_segment(end_us=100_000)
     raw = load_desktop_review_state(root, allow_locked_read=True)
     projection = build_decision_review(root)
@@ -126,6 +129,56 @@ def test_player_tick_and_preload_skip_all_nonprojected_images(state):
     owner._schedule_playback_tick = Mock()
     ReviewPlayerMixin._play_tick(owner)
     assert owner.select_step.call_args.args == (3,)
+
+
+def test_playback_uses_elapsed_time_and_keeps_position_when_speed_changes(monkeypatch):
+    from guipilot.recorder import review_player
+
+    times = (0, 8, 16, 24, 33, 40, 400)
+    app = ReviewPlayerMixin()
+    app.review_state = SimpleNamespace(steps=[dict(timestamp_ms=t) for t in times], decision_projection=None)
+    app.playing, app.playback_after_id, app.selected_step = True, None, 0
+    app.root = SimpleNamespace(after=Mock(return_value="tick"), after_cancel=Mock())
+    app.speed = SimpleNamespace(get=lambda: "8.0x")
+    app._playback_clock = _PlaybackClock(0, 0, 1.)
+    monkeypatch.setattr(review_player.time, "perf_counter", lambda: .032)
+    app.on_speed_selected()
+    assert app._playback_clock.media_ms == 32
+    app.select_step = Mock()
+    monkeypatch.setattr(review_player.time, "perf_counter", lambda: .035)
+    app._play_tick()
+    assert app.select_step.call_args.args == (5,)  # 32 + 3 * 8 ms; skip expired motion frames
+
+
+def test_playback_prefetch_stays_bounded_and_discards_the_previous_page(tmp_path):
+    a = SimpleNamespace(session_dir=tmp_path, decision_projection=None,
+                        steps=[dict(timestamp_ms=i, frame={"path": f"{i}.png"}) for i in range(700)])
+    frames = _PlaybackFrames()
+    frames.pool.shutdown()
+    frames.pool = Mock()
+    frames.pool.submit.side_effect = lambda *_: Future()
+    clock, size = _PlaybackClock(0, 0, 8), (1200, 700)
+    frames.plan(a, 0, clock, .03, size)
+    assert len(frames.jobs) == 5 and min(frames.jobs) == 240
+    active = frames.jobs[240]
+    active.set_running_or_notify_cancel()
+    assert frames.ready(240) is None and frames.take(240, size) is None
+    image = Mock()
+    pending = list(frames.jobs.values())[1:]
+    a.history_page = SimpleNamespace(start_step=410, end_step=430)
+    frames.plan(a, 410, clock, .05, size)
+    active.set_result(image)
+    image.close.assert_called_once()
+    assert all(job.cancelled() for job in pending)
+    assert set(frames.jobs) == {411, 429}
+    last = Mock()
+    frames.jobs[429].set_result(last)
+    assert frames.ready(428) is None and frames.ready(429) == 429
+    assert frames.take(429, (500, 300)) is None
+    assert frames.take(429, size) is last
+    frames.close()
+    assert not frames.jobs and frames.steps is None
+    last.close.assert_not_called()  # ownership transferred to the renderer
 
 
 def test_arbitrary_progress_seek_is_snapped_without_renumbering_original_steps(state):

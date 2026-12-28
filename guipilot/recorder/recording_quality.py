@@ -6,6 +6,8 @@ import json
 import math
 from pathlib import Path
 
+from guipilot.recording_segments import action_stop_exclusive_us
+
 
 def _rate(value) -> float | None:
     """Optional metrics must not invalidate an otherwise usable save receipt."""
@@ -236,7 +238,10 @@ def check_alignment(state, projection, run=None) -> AlignmentReview:
         segments = state.session["session"]["recorder"].get("recording_segments")
         if (segments and segments[-1]["end_step"] == len(state.steps)
                 and segments[-1]["end_event"] == len(state.input_events)):
-            last = segments[-1]["end_us"]
+            segment = segments[-1]
+            last_event = (_event_us(state.input_events[-1])
+                          if segment["end_event"] > segment["start_event"] else None)
+            last = action_stop_exclusive_us(segment["end_us"], last_event)
         event_times = set()
         for pos, event in enumerate(state.input_events):
             stamp = _event_us(event)

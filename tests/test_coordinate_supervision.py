@@ -13,7 +13,7 @@ from tests.test_session_start_token_loss import samples as samples,recording as 
 
 
 def sample_with_actions(sample,actions,*,intent=()):
-    prefix=(T['<intention>'],*intent,T['</intention>'],1010) if intent else ()
+    prefix=(248068,*intent,248069,1010) if intent else ()
     target=(*prefix,*actions,QWEN_IM_END_TOKEN_ID,1010)
     return replace(sample,turn=replace(sample.turn,action_token_ids=tuple(actions)),target_ids=target,
         continuous_suffix_token_count=len(sample.current_suffix_ids)+len(target),program_separator_token_ids=(1010,),

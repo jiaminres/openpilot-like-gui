@@ -16,7 +16,6 @@ from guipilot.inference.conversation import (
 from guipilot.inference.prompt import GuiPrompt
 from guipilot.inference.qwen_action import QwenActionLogitsProvider
 from guipilot.model_training_mode import history_images_enabled
-from guipilot.sample_contract import uses_legacy_window_wrappers
 
 
 def fork_dynamic_cache(cache):
@@ -44,6 +43,11 @@ class Turn:
     ids: tuple
     index: int
     clip: np.ndarray | None
+    # Text-only user/tool messages do not own a visual slot. A compact
+    # frame-only strip shares one envelope, so only its first slot has a prefix.
+    offset: int | None = None
+    kind: str = "action"
+    text: str = ""
 
 
 class History:
@@ -53,10 +57,10 @@ class History:
         self.schema = config.token_schema
         self.tokenizer = config.tokenizer
         self.visual = history_images_enabled(model.training_mode)
-        self.protocol = model.action_protocol
         self.options = dict(schema=self.schema, action_representation=NATIVE_TEXT_V1)
         contract = getattr(model, "sample_contract", None) or {}
-        self.history_options = dict(self.options, legacy_gui_wrappers=uses_legacy_window_wrappers(contract.get("version")))
+        # Only these archived layouts need additional history delimiters.
+        self.history_options = dict(self.options, legacy_gui_wrappers=contract.get("version") in (4, 5))
         if self.visual:
             self.pad_offset = len(history_observation_parts(self.tokenizer, **self.history_options)[0])
         self.fixed, self.task_range = self._task_prefix(config)
@@ -71,7 +75,7 @@ class History:
         self.reused = 0
 
     def _task_prefix(self, config):
-        system = system_message_ids(self.tokenizer, config.system_prompt, schema=self.schema, protocol=self.protocol)
+        system = system_message_ids(self.tokenizer, config.system_prompt, schema=self.schema)
         left, task, right = task_message_parts(self.tokenizer, config.task_text, **self.history_options)
         start = len(system) + len(left)
         return system + left + task + right, (start, start + len(task))
@@ -104,18 +108,47 @@ class History:
         self.previous_intention_ids = ()
         self.previous = (step, rgb_to_yuv420_6ch(frame) if self.visual else None)
 
-    def _materialize(self, count):
-        turns = (self.turns[-1],) if count and count == len(self.turns)-1 else tuple(self.turns)[count:]
+    def _materialize(self, count, *, turns=None):
+        if turns is None:
+            turns = (self.turns[-1],) if count and count == len(self.turns)-1 else tuple(self.turns)[count:]
         ids = list(self.fixed) if not count and self.cache is None else []
-        indices, positions = [], []
+        indices, positions, frames = [], [], []
         for turn in turns:
-            if self.visual:
-                positions.append(len(ids) + self.pad_offset)
+            if self.visual and turn.clip is not None:
+                positions.append(len(ids) + (self.pad_offset if turn.offset is None else turn.offset))
                 indices.append(turn.index)
+                frames.append(turn.clip)
             ids.extend(turn.ids)
-        clips = (torch.from_numpy(np.stack([turn.clip for turn in turns])).unsqueeze(0)
-                 if indices else None)
+        # One closed turn is the live path. No need to copy its C6 frame
+        # just to introduce the batch and memory dimensions.
+        if len(frames) == 1:
+            clips = torch.from_numpy(frames[0])[None, None]
+        else:
+            clips = torch.from_numpy(np.stack(frames)).unsqueeze(0) if frames else None
         return tuple(ids), tuple(indices), tuple(positions), clips
+
+    def _prefill_chunks(self):
+        """After a system edit or compaction avoid a multi-GiB np.stack().
+
+        The hot path is one extra observation. During cold reconstruction
+        batch at most 32 low-resolution clips / ~2K history tokens at a time.
+        """
+        start = self.cached_turns
+        if len(self.turns)-start <= 1:
+            yield self._materialize(start)
+            return
+        pending = tuple(self.turns)[start:]
+        batch, count, slots = [], 0, 0
+        for turn in pending:
+            if batch and (slots >= 32 or count + len(turn.ids) > 2048):
+                yield self._materialize(start, turns=batch)
+                start += len(batch)
+                batch, count, slots = [], 0, 0
+            batch.append(turn)
+            count += len(turn.ids)
+            slots += int(turn.clip is not None)
+        if batch:
+            yield self._materialize(start, turns=batch)
 
     def provider(self, model, frame, cut, *, local_qwen=None):
         """An image-private cache fork or a full-pass reference provider."""
@@ -141,8 +174,14 @@ class History:
 
         device = self.config.device
         self.reused = self.cache.get_seq_length() if self.cache is not None else 0
-        ids, indices, positions, clips = self._materialize(self.cached_turns)
-        if ids:
+        prefix_length = self.reused
+        for ids, indices, positions, clips in self._prefill_chunks():
+            if not ids:
+                continue
+            check = getattr(self, "check", None)
+            if check:
+                check()
+            prefix_length += len(ids)
             inputs = torch.tensor([ids], device=device)
             kwargs = {}
             if clips is not None:
@@ -150,13 +189,24 @@ class History:
                 mask[0, list(positions)] = True
                 kwargs.update(history_clips=clips, frame_indices=torch.tensor([indices], device=device),
                               history_memory_mask=mask)
-            outputs = model(input_ids=inputs, logits_to_keep=1, use_cache=True, past_key_values=self.cache,
-                            attention_mask=torch.ones((1, self.length), device=device, dtype=torch.long),
-                            **kwargs)
+            try:
+                outputs = model(input_ids=inputs, logits_to_keep=1, use_cache=True, past_key_values=self.cache,
+                                attention_mask=torch.ones((1, prefix_length), device=device, dtype=torch.long),
+                                **kwargs)
+            except BaseException:
+                # DynamicCache mutates layer by layer. Never reuse a partially
+                # advanced cache when the user retries after a failed forward.
+                self.cache, self.cached_turns = None, 0
+                raise
             self.cache = outputs.past_key_values
-            if self.cache is None or self.cache.get_seq_length() != self.length:
+            if self.cache is None or self.cache.get_seq_length() != prefix_length:
+                self.cache, self.cached_turns = None, 0
                 raise RuntimeError("模型返回了错误的历史缓存长度")
-            self.cached_turns = len(self.turns)
+            del outputs, kwargs, clips
+        if prefix_length != self.length:
+            self.cache, self.cached_turns = None, 0
+            raise RuntimeError("历史分块长度不一致")
+        self.cached_turns = len(self.turns)
         cache = fork_dynamic_cache(self.cache)
         inputs = torch.tensor([suffix], device=device)
         types = (inputs == self.schema.image_pad_id).int()

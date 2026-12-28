@@ -236,6 +236,33 @@ def test_pause_fences_input_and_pixels_and_closes_without_a_stop_command(
     assert not (tmp_path / "test-control.json.focus.json").exists()
 
 
+def test_final_key_at_focus_cut_remains_in_old_span_and_linked_history(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from guipilot.window_actions import WINDOW_END_ID, decode_window_actions
+
+    root = tmp_path / "coincident"
+    watch = _Watch()
+    _fake_desktop(monkeypatch, watch)
+    poller = _Input(watch, switch_during_pop=False)
+    poller.snapshots[2] = replace(poller.snapshots[2], timestamp_s=.700)
+    monkeypatch.setattr(recorder, "create_recording_source", lambda **_: FakeFrameSource(width=16, height=8))
+    monkeypatch.setattr(recorder, "_default_input_poller", lambda **_: poller)
+    monkeypatch.setattr(recorder, "ContinuousFrameSampler", _Sampler)
+    result = recorder.run_recording_session(_bound_args(root))
+    assert result["ok"]
+    session = load_recording_session(root)
+    before, after = build_window_samples(session, root)
+    assert session["session"]["recorder"]["recording_segments"][0]["end_us"] == 700000
+    assert [e["timestamp_us"] for e in before.target_events] == [500000, 700000]
+    assert [e["timestamp_us"] for e in after.target_events] == [1200000, 1275000]
+    assert after.continued_history and not after.history_break and not after.queued_events
+    assert before.final_state["keys_down"] == ["KEY_A", "KEY_B"]
+    history = decode_window_actions((*before.executed_history_ids, WINDOW_END_ID),
+                                    initial_state=before.source_state)
+    assert [e.value for group in history for e in group.events] == ["A", "B"]
+    assert "段末输入已保留" in (root / "recording.log").read_text(encoding="utf-8")
+
+
 def test_cold_resume_uses_held_state_and_keeps_the_first_observable_release(tmp_path, monkeypatch):
     root = tmp_path / "hold"
     watch = _Watch()

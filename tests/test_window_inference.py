@@ -1,171 +1,91 @@
-"""Offline window evaluation uses native IDs and never routes to a keyboard."""
+"""Window checkpoints launch directly through the mission loop, never as legacy tags."""
 import json
-from types import SimpleNamespace
 
 import pytest
-import torch
 
-import guipilot.eval_cli as evaluation_cli
-from guipilot import eval as evaluation
-from guipilot.action_protocol import build_window_action_protocol
-from guipilot.action_representation import NATIVE_HISTORY_PAD_ID, NATIVE_TEXT_V1
-from guipilot.data import session_training
-from guipilot.inference import cli as live, inspect_cli
-from guipilot.inference.window_action import generate_window_unconstrained
+from guipilot.action_representation import NATIVE_TEXT_V1
+from guipilot.inference import cli as live
 from guipilot.models.gui_tokens import GuiTokenSchema
-from guipilot.recorder.execution_ui import ExecutionLaunchConfig, validate_production_eval_report
+from guipilot.recorder.execution_ui import ExecutionLaunchConfig, execution_command
 from guipilot.sample_contract import current_sample_contract, saved_prediction_window_ms
-from guipilot.window_actions import WINDOW_END_ID, WindowEvent, encode_window_actions
-
-
-class Tokenizer:
-    def convert_ids_to_tokens(self, values):
-        return [str(v) for v in values]
-
-    def decode(self, values, **kwargs):
-        return " ".join(map(str, values))
-
-
-class Script:
-    action_representation = NATIVE_TEXT_V1
-    supports_cpu_history_clips = True
-
-    def __init__(self, tokens):
-        self.tokens = tokens
-        self.calls = []
-        self.closed = False
-
-    def __call__(self, **kwargs):
-        token = self.tokens[len(self.calls)]
-        self.calls.append(kwargs)
-        logits = torch.full((1, 1, 248320), -100.0)
-        logits[0, 0, token] = 1.
-        return SimpleNamespace(logits=logits, past_key_values=SimpleNamespace())
-
-
-@pytest.fixture
-def case(monkeypatch):
-    start_state = dict(keys_down=["KEY_A"])
-    target = encode_window_actions([WindowEvent(0, "key_up", "A")], window_ms=3000, initial_state=start_state)
-    turn = SimpleNamespace(prediction_window_ms=750, window_id="edge-w750-l320-s0-e1-t320000", dt_ms=3000,
-                           assistant_prefix_ids=(357, 20), current_input_state=start_state,
-                           action_token_ids=target.token_ids[:-1], loss_enabled=True,
-                           source_step=3, target_step=None, assistant_intent_text=None, session_id="session")
-    sample = SimpleNamespace(turn=turn, target_ids=target.token_ids, action_representation=NATIVE_TEXT_V1,
-                             base_context_ids=(1,), history_token_count=2, continuous_segment_id=0,
-                             current_image_path="observations/screen.png")
-    prompt = (NATIVE_HISTORY_PAD_ID, 3, NATIVE_HISTORY_PAD_ID, 248056, *turn.assistant_prefix_ids)
-    full = torch.tensor([[*prompt, *target.token_ids]])
-    mask = torch.zeros_like(full, dtype=torch.bool)
-    mask[0, 2] = True
-    batch = SimpleNamespace(input_ids=full, context_lengths=(len(prompt),), frame_indices=torch.tensor([[0]]),
-                            history_memory_mask=mask, mm_token_type_ids=(full == 248056).to(torch.int32),
-                            history_clips=torch.zeros((1, 1, 6, 2, 4), dtype=torch.uint8),
-                            pixel_values=torch.ones((1, 42)), image_grid_thw=torch.tensor([[1, 2, 2]]),
-                            pixel_values_videos=None, video_grid_thw=None)
-    for module in (session_training, inspect_cli):
-        monkeypatch.setattr(module, "build_session_training_batch", lambda *a, **kw: batch)
-    return sample, Script(target.token_ids), prompt
+from guipilot.window_actions import WINDOW_END_ID, WindowActionDecoder, WindowEvent, WindowReplyDecoder, encode_window_actions
 
 
 @pytest.mark.parametrize("body, ok", [
-    ("<intention>进图</intention>", True),
-    ("<intention>进图", False), ("<intention></intention>", False),
-    ("<intention>进图<|im_end|></intention>", False),
-    ("<intention>进图<intention>再来</intention>", False),
-    ("<intention>进图</intention><intention>继续</intention>", False),
+    ("进图\n", True), ("<think>门已开启</think> 进图\n", True),
+    ("<think>进图", False), ("<think></think> 进图\n", False),
+    ("<think>进图<|im_end|></think> 进图\n", False),
+    ("<think>进图<think>再来</think> 进图\n", False),
+    ("<think>进图</think><think>继续</think> 进图\n", False),
+    ("<think>进图</think>\n", False),
+    ("<intention>进图</intention>\n", False),
     ("进图", False),
+    ("示例：\n", False), ("是否继续？\n", False),
 ])
-def test_intention_is_optional_and_must_close_before_the_first_new_pair(case, body, ok):
-    from guipilot.inference.window_action import compare_window_prediction
-    sample, _, _ = case
-    class Bpe(Tokenizer):
+def test_intention_is_optional_and_must_close_before_the_first_new_pair(body, ok):
+    class Bpe:
+        def encode(self, text, **kwargs):
+            return [ord(ch)+1000 for ch in text]
         def decode(self, ids, **kwargs):
             return "".join(chr(i-1000) if 1000 < i < 100000 else "!" for i in ids)
-    pieces = tuple(ord(ch) + 1000 for ch in body)
-    tokens = pieces + sample.target_ids
-    def predict(request):
-        logits = torch.zeros(WINDOW_END_ID + 1)
-        logits[tokens[len(request.prefix_token_ids)]] = 1.
-        return logits
-    result = generate_window_unconstrained(predict, Bpe(), window_ms=750, initial_state=sample.turn.current_input_state,
-                                           assistant_prefix_ids=sample.turn.assistant_prefix_ids)
-    assert result["strict_parse_ok"] is ok
+
+    held = {"keys_down": ["KEY_A"]}
+    reply = WindowReplyDecoder(Bpe(), initial_state=held)
+    actions = encode_window_actions([WindowEvent(0, "key_up", "A")], window_ms=3000, initial_state=held)
+    tokens = tuple(ord(ch) + 1000 for ch in body) + actions.token_ids
+
+    def decode():
+        for token in tokens:
+            reply.feed(token)
+        return reply.finish()
+
     if ok:
-        assert result["intention_text"] == "进图"
-        assert result["action_token_ids"] == list(sample.turn.action_token_ids)
-        assert result["assembled_token_ids"] == [*sample.turn.assistant_prefix_ids, *tokens]
-        sample.turn.assistant_intent_text = "进图"
-        sample.target_ids = tokens
-        comparison = compare_window_prediction(sample, result)
-        assert comparison["token_exact_match"] and comparison["control_exact_match"] and comparison["intention_exact_match"]
+        assert decode() == actions.groups
+        assert reply.intention_text == "进图"
     else:
-        assert not result["action_token_ids"] and not result["parsed_action_steps"]
+        with pytest.raises(ValueError):
+            decode()
 
 
-def test_initial_held_state_is_used_and_only_context_reaches_free_generation(case):
-    sample, model, prompt = case
-    result = inspect_cli.inspect_session_sample(model, sample, Tokenizer(), device="cpu",
-        max_history_prefix_tokens=32768, max_new_tokens=128)
-    assert result["strict_parse_ok"] and result["control_exact_match"] and result["token_exact_match"]
-    assert result["forced_token_count"] == 0 and not result["vocabulary_whitelist_used"]
-    assert result["raw_token_ids"] == list(sample.target_ids)
-    assert result["predicted_duration_ms"] == result["target_duration_ms"] == result["recorded_duration_ms"] == 3000
-    assert result["parsed_action_steps"][0]["events"][0]["kind"] == "key_up"
-    assert model.calls[0]["input_ids"].tolist() == [list(prompt)]
-    assert model.calls[0]["history_memory_mask"].tolist() == [[False, False, True, False, False, False]]
-    assert result["program_prefix_token_ids"] == [357,20]
-    assert result["assembled_token_ids"] == [357,20,*sample.target_ids]
-    assert [row["input_ids"].item() for row in model.calls[1:]] == list(sample.target_ids[:-1])
-    assert all("pixel_values" not in row and "history_clips" not in row for row in model.calls[1:])
+def test_native_think_with_full_action_copy_only_decodes_the_public_line_once():
+    from guipilot.subtask_text import THINK_OPEN_ID, THINK_CLOSE_ID
+    class Codes:
+        calls = 0
+        def decode(self, ids, **kwargs):
+            self.calls += 1
+            return "".join({THINK_OPEN_ID:"<think>", THINK_CLOSE_ID:"</think>",
+                            96:"练习\n本组完整操作：", 357:" A", 20:"5", 97:" 按键\n"}[i] for i in ids)
+        def encode(self, text, **kwargs):
+            assert text == "按键\n"
+            return [123]
+    tokenizer = Codes()
+    decoder = WindowReplyDecoder(tokenizer)
+    for token in (THINK_OPEN_ID, 96, 357, 20, THINK_CLOSE_ID, 97):
+        assert decoder.feed(token) is None
+    assert not decoder.in_actions and tokenizer.calls == 0
+    assert decoder.feed(357) is None
+    assert decoder.feed(20).duration_ms == 125
+    decoder.feed(WINDOW_END_ID)
+    assert len(decoder.finish()) == tokenizer.calls == 1
+    assert decoder.intention_ids == (123,)
+    with pytest.raises(ValueError):
+        WindowReplyDecoder(tokenizer, allow_thinking=False).feed(THINK_OPEN_ID)
 
 
-@pytest.mark.parametrize("mode", ["sample", "action", "intention", "empty-intention"])
-def test_window_never_accepts_legacy_guidance(case, mode):
-    sample, model, _ = case
-    with pytest.raises(ValueError, match="free"):
-        inspect_cli.inspect_session_sample(model, sample, Tokenizer(), device="cpu",
-            max_history_prefix_tokens=32768, max_new_tokens=128, output_mode=mode)
-    assert not model.calls
-
-
-def test_invalid_pairs_missing_end_or_duplicate_key_remain_visible(case):
-    sample, _, _ = case
-    for tokens in ((42, WINDOW_END_ID), sample.target_ids[:-1], (sample.target_ids[0], WINDOW_END_ID),
-                   encode_window_actions([WindowEvent(0, "key_down", "A")], window_ms=750).token_ids):
-        def provider(request):
-            i = len(request.prefix_token_ids)
-            assert request.prefix_token_ids == tuple(tokens[:i]) and request.allowed_token_ids == ()
-            logits = torch.zeros(248320)
-            logits[tokens[i]] = 10.
-            return logits
-        result = generate_window_unconstrained(provider, Tokenizer(), window_ms=750,
-            initial_state=sample.turn.current_input_state, max_new_tokens=len(tokens))
-        assert result["raw_token_ids"] == list(tokens) and result["strict_parse_error"]
-        assert not result["strict_parse_ok"] and not result["predicted_controls"]
-        assert result["truncated"] == (tokens[-1] != WINDOW_END_ID)
-
-
-def test_exact_native_stream_distinguished_from_equivalent_hold_and_invalid_plan(case):
-    sample, _, _ = case
-    shorter = encode_window_actions([WindowEvent(0, "key_up", "A")], window_ms=1000,
-                                    initial_state=sample.turn.current_input_state).token_ids
-    equivalent = (*shorter[:-1], *encode_window_actions([], window_ms=2000).token_ids)
-    for tokens, exact, same in ((sample.target_ids, True, True), (equivalent, False, True),
-                                (shorter, False, False), ((WINDOW_END_ID,), False, False),
-                                ((42, WINDOW_END_ID), False, False)):
-        result = evaluation.evaluate_gui_session_samples(Script(tokens), [sample], tokenizer=Tokenizer())
-        row = result.to_json_dict()["samples"][0]
-        assert row["token_exact_match"] is exact and row["control_exact_match"] is same
-        assert row["predicted_token_ids"] == list(tokens) and "predicted_offsets" not in row
-        assert row["window_id"] == sample.turn.window_id
+@pytest.mark.parametrize("invalid", [(42, WINDOW_END_ID), (357,), (357, WINDOW_END_ID), (357, 20, WINDOW_END_ID)])
+def test_incomplete_or_duplicate_key_is_rejected_while_held(invalid):
+    decoder = WindowActionDecoder(initial_state={"keys_down": ["KEY_A"]})
+    with pytest.raises(ValueError):
+        for token in invalid:
+            decoder.feed(token)
+        decoder.finish()
 
 
 def _model(tmp_path, *, config_contract=True, manifest_contract=True, version=6):
     root = tmp_path / "model"
     root.mkdir()
     metadata = dict(action_representation=NATIVE_TEXT_V1, semantic_action_schema=GuiTokenSchema().to_dict())
-    state = {}
+    state = dict(action_representation=NATIVE_TEXT_V1)
     if config_contract:
         metadata["sample_contract"] = dict(current_sample_contract("joint", 750), version=version)
     if manifest_contract:
@@ -176,66 +96,48 @@ def _model(tmp_path, *, config_contract=True, manifest_contract=True, version=6)
     return root
 
 
-@pytest.mark.parametrize("inspect", [True, False])
-@pytest.mark.parametrize("version", [5, 6])
-def test_offline_cli_uses_saved_cadence_and_reports_native_ids(tmp_path, monkeypatch, case, inspect, version):
+@pytest.mark.parametrize("version", [5, 6, 7])
+def test_saved_window_model_goes_from_workbench_to_mission_without_a_report(tmp_path, monkeypatch, version):
     from guipilot.training import production_checkpoint
 
-    sample, model, _ = case
-    module = inspect_cli if inspect else evaluation_cli
-    root = _model(tmp_path, version=version)
-    source = tmp_path / "session"
-    source.mkdir()
-    report = tmp_path / "report.json"
-    args = ["--model-path", str(root), "--session-dir", str(source), "--output", str(report),
-            "--device", "cpu"]
-    if inspect:
-        args += ["--sample-index", "0"]
-    protocol_module = production_checkpoint if inspect else module
-    monkeypatch.setattr(protocol_module, "load_checkpoint_action_protocol", lambda *_: build_window_action_protocol(750))
-    monkeypatch.setattr(module.GuiVLAModelConfig, "from_model_path", lambda _: SimpleNamespace(
-        vision=SimpleNamespace(image_height=2, image_width=4), action_representation=NATIVE_TEXT_V1,
-        training_mode="joint"))
-    monkeypatch.setattr(module, "load_qwen_tokenizer_for_gui", lambda *a, **kw: Tokenizer())
-
-    def build(*a, config, **kw):
-        assert kw["for_inference"] is True
-        assert kw["saved_window_version"] == version
-        assert config.prediction_window_ms == 750
-        assert config.action_protocol == build_window_action_protocol(750).to_dict()
-        return [sample]
-
-    monkeypatch.setattr(module, "build_session_training_samples", build)
-    monkeypatch.setattr(module, "build_runtime_model", lambda *a, **kw: SimpleNamespace(
-        model=model, device="cpu", close=lambda: setattr(model, "closed", True)))
-    assert module.main(args) == 0 and model.closed
-    result = json.loads(report.read_text(encoding="utf-8"))
-    assert result["input_protocol"] == "qwen_window_session" and not result["executes_actions"]
-    assert result["prediction_window_ms"] == 750
-    assert result["token_exact_namespace"] == "qwen_pair_edges_native_bpe"
-    assert result["samples"][0]["token_exact_match"] and result["samples"][0]["control_exact_match"]
-    if not inspect:
-        assert result["sample_contract"] == dict(current_sample_contract("joint", 750), version=version)
+    model = _model(tmp_path, version=version)
+    monkeypatch.setattr(production_checkpoint, "load_checkpoint_action_protocol",
+                        lambda path: pytest.fail("execution must not read the saved action protocol"))
+    launch = ExecutionLaunchConfig(model, "继续主线", "系统原文", executor="native", mission=True,
+                                   target_hwnd=123, allow_real_input=True,
+                                   arming_phrase=live.REAL_INPUT_ARMING_PHRASE)
+    command = execution_command(launch, control_file=tmp_path/"control.json", generation="one")
+    args = live.build_arg_parser().parse_args(command[command.index("guipilot.inference.cli")+1:])
+    live._validate_args(args)
+    assert args.mission_metadata["sample_contract"] == dict(current_sample_contract("joint", 750), version=version)
+    assert args.task == "继续主线" and args.system_prompt == "系统原文"
+    assert not any("report" in arg or "accuracy" in arg for arg in command if arg.startswith("--"))
+    config = json.loads((model/"config.json").read_text(encoding="utf-8"))
+    training = config["guipilot_training"]
+    training.pop("semantic_action_schema")
+    training["action_protocol"] = {"text": "旧的描述", "checksum": "obsolete"}
+    training["sample_contract"]["compact_policy"] = "older_setting"
+    (model/"config.json").write_text(json.dumps(config), encoding="utf-8")
+    live._validate_args(args)
+    assert live.load_runtime_token_schema(model) == GuiTokenSchema()
+    assert args.mission_metadata["sample_contract"]["prediction_window_ms"] == 750
 
 
 @pytest.mark.parametrize("config,manifest", [(True, False), (False, True), (True, True)])
-def test_window_model_is_offline_only_even_in_legacy_preview(tmp_path, config, manifest):
+def test_window_model_is_rejected_by_legacy_loop(tmp_path, config, manifest):
     root = _model(tmp_path, config_contract=config, manifest_contract=manifest)
-    with pytest.raises(ValueError, match="离线"):
-        ExecutionLaunchConfig(root, "test", "system", model="gui-vla").validate()
-    args = live.build_arg_parser().parse_args(["--model-path", str(root), "--task", "demo", "--source", "synthetic"])
-    with pytest.raises(ValueError, match="离线"):
+    with pytest.raises(ValueError, match="--mission"):
+        ExecutionLaunchConfig(root, "test", "system", executor="native", target_hwnd=1, allow_real_input=True,
+                              arming_phrase=live.REAL_INPUT_ARMING_PHRASE).validate()
+    args = live.build_arg_parser().parse_args([
+        "--model-path", str(root), "--task", "test", "--executor", "native", "--target-hwnd", "1",
+        "--left", "0", "--top", "0", "--capture-width", "16", "--capture-height", "8",
+        "--allow-real-input", "--real-input-arming-phrase", live.REAL_INPUT_ARMING_PHRASE])
+    with pytest.raises(ValueError, match="--mission"):
         live._validate_args(args)
 
 
-def test_mismatched_width_and_disguised_window_report_are_rejected(tmp_path):
+def test_mismatched_width_is_rejected():
     with pytest.raises(ValueError, match="disagree"):
         saved_prediction_window_ms({"guipilot_training": {"sample_contract": current_sample_contract("joint", 500)}},
                                    {"training_state": {"sample_contract": current_sample_contract("joint", 750)}})
-    report = tmp_path / "offline.json"
-    report.write_text(json.dumps(dict(input_protocol="qwen_session",
-                                      sample_contract=current_sample_contract("joint", 500))), encoding="utf-8")
-    with pytest.raises(ValueError, match="离线"):
-        validate_production_eval_report(report, tmp_path)
-    with pytest.raises(RuntimeError, match="offline"):
-        live._validate_eval_gate(SimpleNamespace(executor="dry-run", eval_report=report))

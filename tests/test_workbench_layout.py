@@ -93,6 +93,24 @@ def test_workbench_fields_navigation_and_execution_status(tmp_path, monkeypatch,
         assert windows.track.winfo_ismapped() and windows.play.winfo_ismapped()
         assert app.keyboard_canvas.winfo_ismapped() and app.mouse_canvas.winfo_ismapped()
         assert app.gallery_canvas.winfo_width() > 500
+        # Motion-dependent heights once made this panel bounce between two widths.
+        # Crossing the scroll threshold must not change the width of its children.
+        if scaling == 4/3:
+            inner = app.keyboard_canvas.master
+            scroll = inner.master
+            windows.instruction.configure(text="选择角色，按照各自主线进度完成任务。" * 5)
+            windows.intention.configure(text="请核对选中的装备、说明和相关操作，确认后再继续。" * 5)
+            root.update_idletasks()
+            panel_width = inner.winfo_width()
+            threshold = root.winfo_height() - scroll.winfo_height() + inner.winfo_reqheight()
+            assert scroll.yview()[1] < 1
+            for gap in (25, -1, 1, -10, 25):
+                root.geometry(f"1180x{threshold+gap}+0+0")
+                root.update()  # Let Windows deliver the toplevel's resize event.
+                assert inner.winfo_width() == panel_width
+                assert (scroll.yview() == (0., 1.)) == (gap > 0)
+            root.geometry("1180x760+0+0")
+            root.update()
         windows.toggle_codes()
         root.update()
         assert windows.codes.winfo_ismapped() and windows.prefix.entry.winfo_ismapped()
@@ -101,23 +119,29 @@ def test_workbench_fields_navigation_and_execution_status(tmp_path, monkeypatch,
         app.switch_page("execution")
         root.update_idletasks()
         assert app.execution_log.winfo_width() > 200
-        assert app.execution_start_button.winfo_width() > 140
-        assert str(app.execution_arm_entry.entry.cget("state")) == "disabled"
-        assert not app.execution_allow_real.get()
-        assert not app.execution_arming_phrase.get()
+        assert 32 <= app.execution_action_button.winfo_width() <= 46
+        assert not hasattr(app, "execution_arm_entry")
+        assert not hasattr(app, "execution_arm_check")
+        assert not hasattr(app, "execution_arming_phrase")
         # Replaced dropdowns must not leave callbacks pointing at deleted Tcl widgets.
         app.refresh_execution_windows()
         app.refresh_execution_windows()
         root.update()
         assert len(app.execution_window_label.trace_info()) == 1
-        assert "仅预演" in app.execution_mode_badge.cget("text")
-        # A running job may differ from what's selected on the settings form.
+        assert app.execution_mode_badge.cget("text") == "待启动"
+        assert app.execution_action_button.cget("state") == "disabled"
         app.execution_process = SimpleNamespace()
         try:
-            app.execution_mode = "native"
+            app._paint_execution_mode()
+            assert app.execution_mode_badge.cget("text") == "加载中"
+            app.worker_ready = True
+            app._paint_execution_mode()
+            assert app.execution_mode_badge.cget("text") == "模型就绪"
+            app.turn_active = True
             app._paint_execution_mode()
             assert "真实执行" in app.execution_mode_badge.cget("text")
         finally:
+            app.worker_ready = app.turn_active = False
             app.execution_process = None
         app.switch_page("record")
         root.update_idletasks()

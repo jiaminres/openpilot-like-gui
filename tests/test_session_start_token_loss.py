@@ -25,8 +25,6 @@ from guipilot.models.gui_tokens import (
     FINAL_VOCAB_SIZE,
     GUI_ACTION_STEP_BEGIN as BEGIN,
     GUI_ACTION_STEP_END as END,
-    INTENTION_BEGIN_TOKEN_ID as INTENT,
-    INTENTION_END_TOKEN_ID as INTENT_END,
     QWEN_IM_END_TOKEN_ID as EOS,
 )
 from tests.canonical_recording_helpers import EventfulTestSessionWriter
@@ -115,65 +113,56 @@ def test_direct_action_masks_start_and_program_tail_but_not_dt_key_end_or_eos(sa
     assert session_training_supervised_target_count(sample, train_start_tokens=False) == len(masked) - 2
 
 
-def test_nonempty_intention_masks_only_intent_start_and_action_starts(samples):
+def test_nonempty_intention_masks_only_separator_and_first_action_start(samples):
     sample = samples[1]
-    assert sample.target_ids[0] == INTENT
+    first = sample.target_ids.index(BEGIN)
+    assert sample.target_ids[:first] == tuple(_Tokenizer().encode("close menu\n"))
     assert sample.turn.assistant_intent_text == "close menu"
     masked = session_training_target_labels(sample, train_start_tokens=False)
-    ignored = [index for index, value in enumerate(masked) if value == IGNORE_INDEX]
-    assert ignored == [0, sample.target_ids.index(INTENT_END) + 1, sample.target_ids.index(BEGIN), len(masked) - 1]
-    end = sample.target_ids.index(INTENT_END)
-    assert masked[end] == INTENT_END
-    assert masked[end + 1] == IGNORE_INDEX  # only the program separator, not body newlines
-    assert masked[1:end] == sample.target_ids[1:end]
+    assert [i for i, v in enumerate(masked) if v == IGNORE_INDEX] == [first-1, first, len(masked)-1]
+    assert masked[:first-1] == sample.target_ids[:first-1]
 
 
-def test_explicit_empty_intention_also_masks_its_fixed_closing_tag(samples):
+def test_explicit_empty_intention_has_no_extra_tokens(samples):
     sample = next(item for item in samples if item.turn.assistant_intent_text == "")
-    assert sample.target_ids[:2] == (INTENT, INTENT_END)
+    assert sample.target_ids[0] == BEGIN
     masked = session_training_target_labels(sample, train_start_tokens=False)
-    ignored = [index for index, value in enumerate(masked) if value == IGNORE_INDEX]
-    assert ignored == [0, 1, 2, sample.target_ids.index(BEGIN), len(masked) - 1]
-    assert masked[2] == IGNORE_INDEX
+    assert [i for i, v in enumerate(masked) if v == IGNORE_INDEX] == [0, len(masked)-1]
     assert masked[-2:] == (EOS, IGNORE_INDEX)
 
 
 def test_only_first_action_start_is_fixed_later_starts_learn_trajectory_continuation(samples):
     dt = DT_TOKEN_ID_BY_MS[33]
-    # Even an unexpected GUI-looking token inside nonempty intent is not an
-    # action-structure position: mask positions, not that vocabulary class.
-    target = (INTENT, 1234, BEGIN, INTENT_END, 1010, BEGIN, dt, END, BEGIN, dt, END, EOS, 1010)
+    target = (1234, 1010, 1235, 1010, BEGIN, dt, END, BEGIN, dt, END, EOS, 1010)
     sample = replace(samples[0], target_ids=target)
     masked = session_training_target_labels(sample, train_start_tokens=False)
-    assert [i for i, value in enumerate(masked) if value == IGNORE_INDEX] == [0, 4, 5, 12]
-    assert masked[2] == BEGIN and masked[3] == INTENT_END
-    assert masked[8] == BEGIN
-    assert session_training_supervised_target_count(sample, train_start_tokens=False) == len(target) - 4
+    assert [i for i, value in enumerate(masked) if value == IGNORE_INDEX] == [3, 4, 11]
+    assert masked[1] == 1010 and masked[7] == BEGIN
+    assert session_training_supervised_target_count(sample, train_start_tokens=False) == len(target) - 3
 
 
 def test_body_newlines_stay_supervised_and_separator_matching_is_exact(samples):
     dt = DT_TOKEN_ID_BY_MS[33]
-    target = (INTENT, 1234, 1010, 1235, INTENT_END, 1010, BEGIN, dt, END, EOS, 1010)
+    target = (1234, 1010, 1235, 1010, BEGIN, dt, END, EOS, 1010)
     sample = replace(samples[0], target_ids=target)
     masked = session_training_target_labels(sample, train_start_tokens=False)
-    assert masked[2] == 1010
-    assert masked[5] == masked[-1] == IGNORE_INDEX
-    unexpected = replace(sample, target_ids=target[:5] + (999, 1010) + target[6:])
-    unexpected_labels = session_training_target_labels(unexpected, train_start_tokens=False)
-    assert unexpected_labels[5:7] == (999, 1010)
+    assert masked[1] == 1010
+    assert masked[3] == masked[-1] == IGNORE_INDEX
+    unexpected = replace(sample, target_ids=target[:3] + (999,) + target[4:])
+    assert session_training_target_labels(unexpected, train_start_tokens=False)[3] == 999
     unrecognized = replace(sample, program_separator_token_ids=(444,))
     unrecognized_labels = session_training_target_labels(unrecognized, train_start_tokens=False)
-    assert unrecognized_labels[5] == unrecognized_labels[-1] == 1010
+    assert unrecognized_labels[3] == unrecognized_labels[-1] == 1010
 
 
 def test_program_separator_can_be_multiple_tokens_without_masking_body_occurrences(samples):
     dt = DT_TOKEN_ID_BY_MS[33]
-    target = (INTENT, 900, 901, 1234, INTENT_END, 900, 901, BEGIN, dt, END, EOS, 900, 901)
+    target = (900, 901, 1234, 900, 901, BEGIN, dt, END, EOS, 900, 901)
     sample = replace(samples[0], target_ids=target, program_separator_token_ids=(900, 901))
     masked = session_training_target_labels(sample, train_start_tokens=False)
-    assert masked[1:3] == (900, 901)
-    assert [i for i, token in enumerate(masked) if token == IGNORE_INDEX] == [0, 5, 6, 7, 11, 12]
-    assert masked[4] == INTENT_END and masked[-3] == EOS
+    assert masked[:2] == (900, 901)
+    assert [i for i, token in enumerate(masked) if token == IGNORE_INDEX] == [3, 4, 5, 9, 10]
+    assert masked[-3] == EOS
 
 
 @pytest.mark.parametrize("train_start_tokens", [True, False])

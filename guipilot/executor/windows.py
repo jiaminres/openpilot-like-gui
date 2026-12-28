@@ -10,7 +10,7 @@ from guipilot.actions.control import GuiControl
 from guipilot.controls.safety import ActionGuard, SafetyLimits
 from guipilot.executor.keymap import GUI_KEY_WINDOWS_VK, WINDOWS_MOUSE_BUTTONS
 from guipilot.executor.plan import ExecutionViewport, validate_control_plan
-from guipilot.executor.window_guard import WindowGuard, WindowGuardWatchdog
+from guipilot.executor.window_guard import WindowGuard, WindowGuardWatchdog, WindowGuardViolation
 
 
 # 真实输入执行器必须显式传入该短语，防止误触发 SendInput。
@@ -109,12 +109,14 @@ class WindowsKeyboardMouseExecutor:
     if control.mouse_dx or control.mouse_dy:
       self.assert_safe_target()
       move_dx, move_dy = self._relative_physical_delta(control.mouse_dx, control.mouse_dy)
+      self._check_pointer(move_dx, move_dy)
       self.backend.move_relative(move_dx, move_dy)
       self.events.append(f"MOVE dx={move_dx} dy={move_dy} duration={control.duration_ms}ms")
 
     # 滚轮动作按单位格发送。
     if control.scroll_x or control.scroll_y:
       self.assert_safe_target()
+      self._check_pointer()
       self.backend.wheel(control.scroll_x, control.scroll_y)
       self.events.append(f"SCROLL x={control.scroll_x} y={control.scroll_y}")
 
@@ -214,6 +216,15 @@ class WindowsKeyboardMouseExecutor:
       int(round(int(dy_units) * max(height - 1.0, 1.0) / 1023.0)),
     )
 
+  def _check_pointer(self, dx=0, dy=0):
+    viewport, guard = self.config.viewport, self.config.window_guard
+    if viewport is None or guard is None or not isinstance(self.backend, WindowsSendInputBackend):
+      return
+    x, y = self.backend._cursor_pos()
+    left, top, width, height = viewport.physical_bbox
+    check_pointer_target((x+dx, y+dy), (left, top, width, height), guard.identity.hwnd,
+                         self.backend.pointer_window)
+
   def _sync_keys(self, desired_keys: list[str]) -> None:
     # desired 是目标保持按下的键集合。
     desired = set(desired_keys)
@@ -241,6 +252,7 @@ class WindowsKeyboardMouseExecutor:
     # 新增按钮发送 mouse_button_down。
     for button in sorted(desired - self.mouse_buttons_down):
       self.assert_safe_target()
+      self._check_pointer()
       button = _validate_mouse_button(button)
       # Pre-register so partial backend failures are covered by best-effort release.
       self.mouse_buttons_down.add(button)
@@ -323,6 +335,7 @@ class WindowsKeyboardMouseExecutor:
     if button in self.mouse_buttons_down:
       raise ValueError(f"Cannot click a mouse button that is already held: {button}")
     self.assert_safe_target()
+    self._check_pointer()
     self.mouse_buttons_down.add(button)
     self.backend.mouse_button_down(button)
     self.backend.mouse_button_up(button)
@@ -483,6 +496,14 @@ class WindowsSendInputBackend:
     if count != 1:
       raise ctypes.WinError(ctypes.get_last_error())
 
+  def pointer_window(self, x, y):
+    from ctypes import wintypes
+    find, root = self.user32.WindowFromPoint, self.user32.GetAncestor
+    find.argtypes, find.restype = (wintypes.POINT,), wintypes.HWND
+    root.argtypes, root.restype = (wintypes.HWND, wintypes.UINT), wintypes.HWND
+    hwnd = find(wintypes.POINT(x, y))
+    return int(root(hwnd, 2) or hwnd or 0) if hwnd else 0
+
   def _cursor_pos(self) -> tuple[int, int]:
     # GetCursorPos 读取当前屏幕坐标。
     point = self.POINT()
@@ -507,6 +528,14 @@ class WindowsSendInputBackend:
 
     # 未知按钮直接报错，禁止发送不可解释的输入。
     raise ValueError(f"Unsupported mouse button: {button}")
+
+
+def check_pointer_target(point, viewport, hwnd, owner):
+  """Foreground focus alone cannot protect a floating chat from an unlocated click."""
+  x, y = point
+  left, top, width, height = viewport
+  if not (left <= x < left+width and top <= y < top+height) or owner(x,y) != hwnd:
+    raise WindowGuardViolation("鼠标指向选区外或其他窗口，拒绝发送输入")
 
 
 def _vk_for_gui_key(key: str) -> int:

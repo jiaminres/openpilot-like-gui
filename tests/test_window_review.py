@@ -168,6 +168,26 @@ def test_unified_review_uses_shared_image_and_real_group_and_keeps_raw_controls(
         app.load_session(force=True)
         wait()
         assert panel.can_navigate and panel.doc.window_ms == 500 and len(panel.doc.rows) == 3
+        assert tuple(app.speed_dropdown._choices) == ("0.5x", "1.0x", "2.0x", "4.0x", "8.0x")
+        assert app.play_pause_button.master.winfo_children() == [app.play_pause_button]
+        app.speed.set("8.0x")
+        app.start_playback()
+        assert app.playing and app._playback_clock.speed == 8 and app._playback_frames is not None
+        app.speed.set("4.0x")
+        app.on_speed_selected()
+        assert app.playing and app._playback_clock.speed == 4
+        app.select_step(0)
+        assert not app.playing and app.playback_after_id is None and app._playback_frames is None
+        app.speed.set("1.0x")
+        keyboard = app.keyboard_canvas
+        stationary = keyboard.find_withtag("target_key_KEY_ESC")
+        both_shift = keyboard.find_withtag("target_key_KEY_SHIFT")
+        assert stationary and both_shift
+        app.render_keyboard({"KEY_A", "KEY_SHIFT"})
+        app.render_keyboard({"KEY_SHIFT"})
+        assert keyboard.find_withtag("target_key_KEY_ESC") == stationary
+        assert len(keyboard.find_withtag("target_key_KEY_SHIFT")) == len(both_shift)
+        app.render_inspector()
         assert panel.current and panel.index == 0 and "参与监督" in panel.status.cget("text")
         canvas = app.player_canvas
         assert len(canvas.find_withtag("frame_nav")) == 2

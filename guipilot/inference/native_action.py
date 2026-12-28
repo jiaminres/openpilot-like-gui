@@ -40,16 +40,10 @@ def native_program_prefix(tokenizer, output_mode: str, *, schema=None) -> tuple[
     resolved = schema or GuiTokenSchema()
     if output_mode == "free":
         return ()
-    if output_mode == "action":
+    if output_mode in ("action", "empty-intention"):
         return encode_semantic_gui_ids(tokenizer, (GUI_ACTION_STEP_BEGIN,), schema=resolved).token_ids
-    if output_mode == "empty-intention":
-        return encode_assistant_target(tokenizer, action_token_ids=(GUI_ACTION_STEP_BEGIN,),
-            intention_text="", include_message_end=False, schema=resolved).token_ids
     if output_mode == "intention":
-        ids = tuple(int(value) for value in tokenizer.encode("<intention>", add_special_tokens=False))
-        if not ids or any(value < 0 or value >= resolved.base_token_id for value in ids):
-            raise ValueError("native intention prefix must use only the unchanged tokenizer vocabulary")
-        return ids
+        return ()  # Plain text has no program-inserted opening tag.
     raise ValueError("Unknown native output mode")
 
 
@@ -67,7 +61,9 @@ def analyze_native_generated_tokens(token_ids, tokenizer, *, schema=None) -> dic
         special_ids = set(getattr(tokenizer, "all_special_ids", ()))
         special_ids.update((schema.im_start_id, schema.im_end_id, schema.vision_start_id,
                             schema.vision_end_id, schema.image_pad_id, NATIVE_HISTORY_PAD_ID))
-        if any(token in special_ids and not (index == len(original)-1 and token == schema.im_end_id)
+        from guipilot.subtask_text import THINK_OPEN_ID, THINK_CLOSE_ID
+        if any(token in special_ids and token not in (THINK_OPEN_ID, THINK_CLOSE_ID)
+               and not (index == len(original)-1 and token == schema.im_end_id)
                for index, token in enumerate(original)):
             raise ValueError("native output contains an unexpected special control ID")
         if "\ufffd" in text:
@@ -103,7 +99,6 @@ def generate_native_unconstrained(provider, tokenizer, *, max_new_tokens=2048, s
     prefix = native_program_prefix(tokenizer, output_mode, schema=schema)
     emitted, generated = list(prefix), []
     forced = [] if not prefix else [dict(position=0, token_ids=list(prefix), reason="selected_output_mode")]
-    waiting = output_mode == "intention"
     reason, error = "max_new_tokens", None
     started = time.monotonic()
     try:
@@ -129,20 +124,6 @@ def generate_native_unconstrained(provider, tokenizer, *, max_new_tokens=2048, s
             if token == schema.im_end_id:
                 reason = "eos"
                 break
-            if waiting:
-                text = _decode(tokenizer, emitted)
-                close = text.find("</intention>")
-                if close >= 0:
-                    tail = text[close + len("</intention>"):]
-                    # Only the exact program-supplied separator/start is
-                    # inserted. Existing generated suffixes are never repaired.
-                    if not tail:
-                        supplied = tuple(int(value) for value in tokenizer.encode("\n", add_special_tokens=False))
-                        supplied += native_program_prefix(tokenizer, "action", schema=schema)
-                        forced.append(dict(position=len(emitted), token_ids=list(supplied),
-                                           reason="fixed_action_start_after_intention"))
-                        emitted.extend(supplied)
-                    waiting = False
     except Exception as exc:
         reason, error = "generation_error", {"type": type(exc).__name__, "message": str(exc)}
     result = analyze_native_generated_tokens(emitted, tokenizer, schema=schema)
@@ -201,6 +182,8 @@ def generate_native_action_from_prompt(model, prompt, *, tokenizer, history_clip
     if not result["natural_message_end"] or not result["strict_parse_ok"] or result["generation_error"]:
         raise NativeActionGenerationError("Native output is incomplete or invalid; no actions executed", result)
     parsed = parse_native_action_text(result["assembled_text"], schema=schema)
+    if intention_mode == "required" and not parsed.intention_text:
+        raise ValueError("Native action is missing its required intent")
     if len(parsed.steps) > config.max_steps:
         raise NativeActionGenerationError("Native output exceeds maximum action segments; no trajectory truncated", result)
     if any(len(step.key_down_ids) > config.max_keys_per_step or
@@ -209,6 +192,8 @@ def generate_native_action_from_prompt(model, prompt, *, tokenizer, history_clip
     if parsed.intention_text is not None and len(tokenizer.encode(parsed.intention_text, add_special_tokens=False)) > max_intention_tokens:
         raise NativeActionGenerationError("Native intention exceeds its token limit", result)
     plan = (controller or GuiActionTokenController()).plan_tokens(parsed.semantic_action_token_ids, strict=True)
-    return NativeActionDecodeResult(tuple(result["assembled_token_ids"]), tuple(result["raw_token_ids"]),
+    public_ids = encode_assistant_target(tokenizer, action_token_ids=parsed.semantic_action_token_ids,
+        intention_text=parsed.intention_text, include_message_end=False, schema=schema).token_ids
+    return NativeActionDecodeResult(public_ids + ((schema or GuiTokenSchema()).im_end_id,), tuple(result["raw_token_ids"]),
         parsed.semantic_action_token_ids, plan.controls, parsed.intention_text, result["assembled_text"],
         tuple(result["forced_insertions"]))

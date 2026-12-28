@@ -110,7 +110,7 @@ def test_history_cuts_are_lazy_and_mode_N_B_switch_preserves_exact_unconsumed_de
 
 def test_action_only_offline_history_ids_equal_actual_runtime_text_history_without_empty_observations(tmp_path):
     from guipilot.inference.runtime import GuiAgentRuntime,GuiAgentRuntimeConfig
-    from guipilot.inference.runtime_models import ScriptedRuntimeModel
+    from tests.mission_stub import ScriptedRuntimeModel
     from guipilot.inference import conversation
     from guipilot.executor import DryRunKeyboardMouseExecutor,ControlPlanScheduler
     from guipilot.actions import GuiActionDecodeConfig
@@ -119,7 +119,7 @@ def test_action_only_offline_history_ids_equal_actual_runtime_text_history_witho
     data=build(path,ACTION_ONLY)
     first,second=data.samples[:2]
     tokenizer=Tokenizer()
-    model=ScriptedRuntimeModel([],adaptive_plan_steps=1)
+    model=ScriptedRuntimeModel(adaptive_plan_steps=1)
     model.training_mode=ACTION_ONLY
     clock=FakeClock()
     runtime=GuiAgentRuntime(model=model,executor=DryRunKeyboardMouseExecutor(),
@@ -191,17 +191,17 @@ def test_saved_legacy_artifact_stays_legacy_and_raw_native_base_defaults_joint()
 
 def test_action_only_runtime_retains_history_text_but_no_rgb_buffer_or_pixel_copy():
     from guipilot.inference.runtime import GuiAgentRuntime,GuiAgentRuntimeConfig
-    from guipilot.inference.runtime_models import ScriptedRuntimeModel
-    from guipilot.inference.cli import _ScriptedTokenizer
+    from tests.mission_stub import ScriptedRuntimeModel
+    from tests.mission_stub import StubTokenizer
     from guipilot.executor import DryRunKeyboardMouseExecutor,ControlPlanScheduler
     from guipilot.actions import GuiActionDecodeConfig
     from tests.test_executor_plan import FakeClock
     clock=FakeClock()
-    model=ScriptedRuntimeModel([],adaptive_plan_steps=1)
+    model=ScriptedRuntimeModel(adaptive_plan_steps=1)
     model.training_mode=ACTION_ONLY
     runtime=GuiAgentRuntime(model=model,executor=DryRunKeyboardMouseExecutor(),
         scheduler=ControlPlanScheduler(monotonic=clock.monotonic,sleep=clock.sleep),
-        config=GuiAgentRuntimeConfig.from_text(tokenizer=_ScriptedTokenizer(),system_prompt='system',task_text='task',
+        config=GuiAgentRuntimeConfig.from_text(tokenizer=StubTokenizer(),system_prompt='system',task_text='task',
             decode_config=GuiActionDecodeConfig(max_steps=2,stop_at_message_end=True)))
     assert runtime.visual_memory is None
     first=runtime.step(np.zeros((8,16,3),dtype=np.uint8))
@@ -213,4 +213,4 @@ def test_action_only_runtime_retains_history_text_but_no_rgb_buffer_or_pixel_cop
     assert model.last_history_shape is None
     with pytest.raises(ValueError,match='saved model'):
         GuiAgentRuntime(model=model,executor=DryRunKeyboardMouseExecutor(),
-            config=GuiAgentRuntimeConfig.from_text(tokenizer=_ScriptedTokenizer(),system_prompt='s',task_text='t',training_mode=JOINT))
+            config=GuiAgentRuntimeConfig.from_text(tokenizer=StubTokenizer(),system_prompt='s',task_text='t',training_mode=JOINT))

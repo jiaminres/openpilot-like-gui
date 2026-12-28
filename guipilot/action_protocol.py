@@ -49,7 +49,7 @@ def _validate_protocol_text(text: Any) -> str:
         if prefix in text:
             raise ValueError("action protocol contains a native/input-only or reserved marker")
     for tag in re.findall(r"<[^<>]*>", text):
-        if tag in ("<intention>", "</intention>"):
+        if re.fullmatch(r"</?intention>", tag):  # Only for reading pre-v7 checkpoint receipts.
             continue
         if tag in ("<|gui_action_step_begin|>", "<|gui_action_step_end|>",
                    "<|gui_mode_abs_pointer|>", "<|gui_mode_rel_mouse|>", "<|gui_mode_wheel|>",
@@ -123,7 +123,7 @@ def validate_action_protocol_for_schema(value: ActionProtocol | Mapping[str, Any
         raise ValueError("action protocol GUI schema hash differs from the active model schema")
     registry = schema.token_ids
     for label in re.findall(r"<[^<>]*>", resolved.text):
-        if label not in registry:
+        if label not in registry and not re.fullmatch(r"</?intention>", label):
             raise ValueError(f"action protocol label is absent from the active GUI schema: {label}")
     return resolved.to_dict()
 
@@ -208,19 +208,23 @@ def _keyboard_description(keys: Mapping[str, int], key_tokens: tuple[str, ...]) 
                      for name,vk in sorted(keys.items()))
 
 
-def build_window_action_protocol(window_ms: int, *, schema=None) -> ActionProtocol:
-    from guipilot.models.gui_tokens import GuiTokenSchema
+def window_action_protocol_text(window_ms: int) -> str:
+    """Canonical window description, also available before Torch is imported."""
     from guipilot.window_actions import window_system_prompt
     from guipilot.window_policy import validate_prediction_window, PREDICTION_LEAD_MS
-    resolved = schema or GuiTokenSchema()
-    text = (ACTION_PROTOCOL_BEGIN + "\n双词元动作流。以首次按下、松开或滚轮为起点，合并其后"
+    return (ACTION_PROTOCOL_BEGIN + "\n双词元动作流。以首次按下、松开或滚轮为起点，合并其后"
             f"{validate_prediction_window(window_ms)}毫秒内的密集操作，通常提前{PREDICTION_LEAD_MS}毫秒观察。"
             "这是合并范围，不是定时采样。长按和等待只写一次，末状态维持到下一次操作，可超过合并范围。"
             "历史图后的动作记录到下一观察时刻。当前回复开头的动作由程序预填，"
             "表示已经安排但尚未执行的操作。沿用其结束时的按住状态，从已有短码后续写。"
             "不要重复已有动作，全组只在最后结束一次。\n"
             + window_system_prompt() + "\n" + ACTION_PROTOCOL_END)
-    protocol = ActionProtocol(text, _digest(resolved.to_dict()))
+
+
+def build_window_action_protocol(window_ms: int, *, schema=None) -> ActionProtocol:
+    from guipilot.models.gui_tokens import GuiTokenSchema
+    resolved = schema or GuiTokenSchema()
+    protocol = ActionProtocol(window_action_protocol_text(window_ms), _digest(resolved.to_dict()))
     validate_action_protocol_for_schema(protocol, resolved)
     return protocol
 
@@ -242,7 +246,7 @@ def build_action_protocol(*, schema=None, supervision_scope: str | None = None,
     from guipilot.executor.keymap import GUI_KEY_WINDOWS_VK
     from guipilot.models.gui_tokens import (
         ABS_X_TOKENS, ABS_Y_TOKENS, DT_BUCKETS_MS, DT_TOKENS, DX_TOKENS, DY_TOKENS,
-        INTENTION_BEGIN_TOKEN, INTENTION_END_TOKEN, KEY_TOKENS, MODE_TOKEN_ITEMS,
+        KEY_TOKENS, MODE_TOKEN_ITEMS,
         MOUSE_BUTTON_TOKEN_ITEMS, WHEEL_X_TOKENS, WHEEL_Y_TOKENS, GuiTokenSchema,
     )
     resolved = GuiTokenSchema() if schema is None else schema
@@ -267,8 +271,8 @@ def build_action_protocol(*, schema=None, supervision_scope: str | None = None,
     example = (begin+tag(DT_TOKENS[DT_BUCKETS_MS.index(150)])+tag(KEY_TOKENS[down_index])+end
                +begin+tag(DT_TOKENS[DT_BUCKETS_MS.index(100)])+end)
     body = (
-        "根据任务、画面与历史输出本项目键鼠标签，不用普通click语句、JSON、Markdown或思考块。\n"
-        f"可直接输出动作串；也可先用{tag(INTENTION_BEGIN_TOKEN)}和{tag(INTENTION_END_TOKEN)}包住简短中文意图，换行后输出动作串。"
+        "根据任务、画面与历史输出本项目键鼠标签，不用普通click语句、JSON或Markdown。\n"
+        "可直接输出动作串；也可先写一行简短意图正文，换行后输出动作串。"
         f"程序已提供的入口不要重复。每段以{begin}开始，以{end}结束；相邻动作段之间不加文字或换行，完成后正常结束本轮回复。\n"
         "每段字段顺序固定：一个DT，然后可选的模式及成对两轴，再列完整键鼠按下集合；不带模式则不移动鼠标也不滚动。"
         "键盘与鼠标按钮表示本段要保持按下的完整集合：重复列出表示继续按住，未列出的释放，空集合表示全部松开。"
@@ -313,7 +317,7 @@ def build_action_protocol(*, schema=None, supervision_scope: str | None = None,
             entries = [f"{tag(token)}{index-512 if relative else index}" for index,token in enumerate(tokens)]
             table.extend("".join(entries[index:index+16]) for index in range(0,len(entries),16))
         text = ACTION_PROTOCOL_BEGIN+"\n"+domain+body+"\n"+"\n".join(table)+"\n"+ACTION_PROTOCOL_END
-    for label in re.findall(r"<\|gui_[^>]+\|>|</?intention>", text):
+    for label in re.findall(r"<\|gui_[^>]+\|>", text):
         tag(label)
     result = ActionProtocol(text, _digest(resolved.to_dict()))
     validate_action_protocol_for_schema(result, resolved)

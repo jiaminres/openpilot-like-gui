@@ -62,9 +62,3 @@ def training_action_protocol_status(model_path: str | Path, *, start_new_data_ph
     if "guipilot_training" not in payload and not (source / "guipilot_production_manifest.json").is_file():
         return NEW_PROTOCOL_STATUS
     return _saved_status(source)
-
-
-def execution_action_protocol_status(model_path: str | Path, *, model: str = "gui-vla") -> str:
-    if model == "scripted":
-        return "操作协议：演示脚本不加载模型协议，不能代表真实模型质量。"
-    return _saved_status(model_path)

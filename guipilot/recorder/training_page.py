@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, Sequence
 from guipilot.config_defaults import TRAINING_DEFAULTS, resolved_form_value, resolve_gui_path, training_runtime_environment
 from guipilot.action_representation import GUI_TOKENS_V1, NATIVE_TEXT_V1
 from guipilot.model_training_mode import JOINT
-from guipilot.sample_contract import validate_sample_contract
+from guipilot.sample_contract import validate_resume_contract
 from guipilot.supervision_scope import INCLUDE_START_TOKENS, resolve_supervision_scope, train_start_tokens_for_scope
 
 if TYPE_CHECKING:
@@ -26,7 +26,10 @@ from .desktop_widgets import AutoHideScrollbar
 from .theme import ACCENT, BORDER, CANVAS, FONT, INK, MUTED, SUBTLE, SURFACE, TEXT
 from .aurora import set_panel_heading
 from .action_protocol_ui import training_action_protocol_status
-from .training_presentation import TrainingProgressView, training_display_log_lines, training_progress_view, recent_log_progress
+from .training_presentation import (
+    TrainingProgressView, is_history_summary_line, training_display_log_lines,
+    training_progress_view, recent_log_progress,
+)
 from .training_controls import (
     MINT, VIOLET, VIOLET_DEEP, VIOLET_SOFT, TrainingScopeDropdown, choice_control,
     LOSS_RAW, TrainingSegments, draw_empty_loss, draw_loss_series, draw_resource_tiles, draw_training_progress,
@@ -538,7 +541,8 @@ class TrainingPageMixin:
             font=(FONT, -px(13)), spacing1=2, spacing3=3, yscrollcommand=output_scrollbar.set)
         self.training_output_box.pack(side="left", fill="both", expand=True)
         output_scrollbar.configure(command=self.training_output_box.yview)
-        for name, color in (("timestamp", MUTED), ("saved", MINT), ("warning", "#99570B"), ("failure", "#B83D48")):
+        for name, color in (("timestamp", MUTED), ("saved", MINT), ("summary", VIOLET_DEEP),
+                            ("warning", "#99570B"), ("failure", "#B83D48")):
             self.training_output_box.tag_configure(name, foreground=color)
         self.training_output_box.insert("1.0", "等待训练输出", "timestamp")
         self.training_output_box.configure(state="disabled")
@@ -1188,8 +1192,7 @@ class TrainingPageMixin:
             return
         state = getattr(selected, "training_state", {})
         try:
-            if validate_sample_contract(state.get("sample_contract")).get("version") == 4:
-                raise ValueError("旧窗口模型没有子任务摘要状态")
+            validate_resume_contract(state.get("sample_contract"))
         except ValueError:
             self.training_status_text.set(
                 "旧采样协议不能直接继续；请用开始训练衔接新阶段，选择独立输出目录。模型和优化器可保留，样本从头开始。")
@@ -1483,7 +1486,7 @@ class TrainingPageMixin:
                                   getattr(self, "training_max_context_tokens", None))
         execution = getattr(self, "execution_process", None)
         if execution is not None and execution.poll() is None:
-            raise RuntimeError("执行任务正在运行，请先停止执行再训练")
+            raise RuntimeError("执行任务仍占用模型，请先在执行页卸载模型再训练")
 
         # 空数据源不允许启动训练进程。
         if not session_dirs:
@@ -1631,7 +1634,7 @@ class TrainingPageMixin:
             return
         execution = getattr(self, "execution_process", None)
         if execution is not None and execution.poll() is None:
-            self.training_status_text.set("执行任务正在运行，请先停止执行再训练")
+            self.training_status_text.set("执行任务仍占用模型，请先在执行页卸载模型再训练")
             return
 
         # 上一进程的终止线程完全退出前不启动新训练，避免旧 taskkill 与新进程生命周期交叠。
@@ -2094,7 +2097,9 @@ class TrainingPageMixin:
         # ------------------------------- 解析生产阶段状态 -------------------------------
 
         # 最近日志先解析为简短阶段状态，再写入只读输出框。
-        phase_status = self._training_status_from_output_lines(lines)
+        # 模型正文可能提到“失败”、检查点或机器标签，不将它解析成训练器状态。
+        status_lines = tuple(line for line in lines if not is_history_summary_line(line))
+        phase_status = self._training_status_from_output_lines(status_lines)
 
         if phase_status:
             # 训练页状态显示详细阶段。
@@ -2105,7 +2110,7 @@ class TrainingPageMixin:
 
         # ------------------------------- 提取最近检查点 -------------------------------
 
-        for line in lines:
+        for line in status_lines:
             # 机器标签现在位于中文日志行尾的 [] 中，不能再依赖 startswith。
             if "qwen_production_fixed_step_artifact=finished" in line:
                 # 只保留适合右栏展示的检查点摘要。
@@ -2135,7 +2140,9 @@ class TrainingPageMixin:
             output_box.insert("1.0", "\n".join(display_lines) if display_lines else "等待训练输出")
             if isinstance(output_box, tk.Text):
                 for number, line in enumerate(display_lines, 1):
-                    if "错误" in line or "失败" in line or "Traceback" in line:
+                    if is_history_summary_line(line):
+                        output_box.tag_add("summary", f"{number}.0", f"{number}.end")
+                    elif "错误" in line or "失败" in line or "Traceback" in line:
                         output_box.tag_add("failure", f"{number}.0", f"{number}.end")
                     elif "警告" in line:
                         output_box.tag_add("warning", f"{number}.0", f"{number}.end")

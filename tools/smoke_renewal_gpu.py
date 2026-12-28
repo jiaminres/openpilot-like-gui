@@ -383,7 +383,7 @@ def run_smoke(args) -> int:
                if not any(update.get(role, {}).get("nonzero_tensors", 0) > 0 for update in gradient_updates)]
     memory = getattr(cycler.samples, "memory", None)
     report = {"model_path": str(args.model_path.resolve()), "architecture": spec.manifest(),
-              "summaries_generated": len(memory.records) if memory else 0,
+              "summaries_generated": memory.generated_count if memory else 0,
               "allocator_limit_gib": cap, "max_resident_layers": schedule.max_resident_layers,
               "max_history_prefix_tokens": args.context_tokens,
               "root_history_frames": cycler.samples[start_sample].history_frame_count if native else None,

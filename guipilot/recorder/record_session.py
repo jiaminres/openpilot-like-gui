@@ -40,7 +40,8 @@ from guipilot.capture import (
 from guipilot.capture.recording_source import RecordingSource, create_recording_source
 from guipilot.capture.session_recording import prepare_recording_png
 from guipilot.window_policy import (
-    DEFAULT_PREDICTION_WINDOW_MS, PREDICTION_LEAD_MS, PREDICTION_WINDOWS_MS, validate_prediction_window,
+    DEFAULT_MOUSE_MOVE_INTERVAL_MS, DEFAULT_PREDICTION_WINDOW_MS, PREDICTION_LEAD_MS, PREDICTION_WINDOWS_MS,
+    validate_mouse_move_interval, validate_prediction_window,
 )
 
 from .constants import (
@@ -65,6 +66,55 @@ from .recording_focus import RecordingFocus
 
 # Wait for the capture ring to be ready, never persist a startup/stop picture.
 _INITIAL_FRAME_WAIT_SECONDS = 2.0
+
+
+class _MouseMotionSampler:
+    """Only thin movement between real edges. Keep at most one unsaved endpoint."""
+
+    def __init__(self, interval_ms: int):
+        self.interval_us = interval_ms * 1000
+        self.last_us: int | None = None
+        self.pending: GuiInputSnapshot | None = None
+        self.coalesced = 0
+
+    def flush(self, baseline, emit):
+        # A short stroke may end before the second sample. The original event,
+        # never the idle/control time, owns its position and pre-event picture.
+        tail, self.pending = self.pending, None
+        self.last_us = None
+        if tail is not None:
+            if _snapshots_differ(baseline, tail):
+                emit(tail)
+            else:
+                self.coalesced += 1
+
+    def feed(self, snapshot, baseline, emit):
+        if not self.interval_us:
+            emit(snapshot)
+            return
+        if self.pending is not None and self.idle(snapshot.timestamp_s):
+            self.flush(baseline, emit)
+        movement = (snapshot.capture_reason in ("mouse_move", "mouse_drag", None)
+                    and not _snapshot_has_non_cursor_input_change(baseline, snapshot))
+        if self.pending is not None:
+            # A button/key/wheel snapshot already owns its exact cursor. Never
+            # postpone it or insert a stale, almost simultaneous point first.
+            self.coalesced += 1
+            self.pending = None
+        if not movement:
+            if snapshot.mouse_buttons_down != baseline.mouse_buttons_down:
+                self.last_us = None
+            emit(snapshot)
+            return
+        timestamp_us = round(snapshot.timestamp_s * 1_000_000)
+        if self.last_us is None or timestamp_us - self.last_us >= self.interval_us:
+            self.last_us = timestamp_us
+            emit(snapshot)
+        else:
+            self.pending = snapshot
+
+    def idle(self, now_s):
+        return self.pending is not None and round((now_s-self.pending.timestamp_s)*1_000_000) >= self.interval_us
 
 
 @contextmanager
@@ -180,6 +230,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         choices=PREDICTION_WINDOWS_MS,
         default=DEFAULT_PREDICTION_WINDOW_MS,
+    )
+    parser.add_argument(
+        "--mouse-move-interval-ms",
+        action=RecordingPrefill, type=int, default=DEFAULT_MOUSE_MOVE_INTERVAL_MS,
+        help="鼠标移动和拖动采样间隔（毫秒，默认 100，0 不限）；按键、点击和滚轮始终即时记录",
     )
     parser.add_argument(
         "--continuous-capture-fps",
@@ -470,6 +525,7 @@ def _run_continuous_recording_session(
                 continuous_capture={
                     "frames_per_second": config.frames_per_second,
                     "prediction_window_ms": args.prediction_window_ms,
+                    "mouse_move_interval_ms": args.mouse_move_interval_ms,
                     "observation_timing": "pre_event",
                     "callback_lateness_ms": config.callback_lateness_ms,
                     "ring_seconds": config.ring_seconds,
@@ -480,6 +536,7 @@ def _run_continuous_recording_session(
         )
 
         log = resources.enter_context(_capture_log(args.output_dir))
+        log(f"鼠标移动间隔={args.mouse_move_interval_ms} ms（0 不限）· 按键、鼠标按钮和滚轮即时记录")
         initial_snapshot = snapshot_after_discarding_pending_events(
             poller,
             ignored_key=args.annotation_hotkey,
@@ -520,6 +577,7 @@ def _run_continuous_recording_session(
         first_edge_us: int | None = None
         last_prediction_frame_id = -1
         prediction_candidates = 0
+        motion = _MouseMotionSampler(args.mouse_move_interval_ms)
 
         timeline = ContinuousFrameTimeline(config)
         state_sampler = getattr(poller, "current_state_snapshot", None)
@@ -730,6 +788,13 @@ def _run_continuous_recording_session(
                 following_event_index=following_event_index,
             )
 
+        def close_capture_span(end_us: int, *, link_next: bool) -> None:
+            async_writer.flush()
+            coincident = writer.current_segment_last_event_us == end_us
+            writer.finish_recording_segment(end_us=end_us, link_next=link_next)
+            if coincident:
+                log(f"段末输入已保留 · 最后事件={writer.event_count - 1} · 与暂停或结束同刻={end_us} us")
+
         def arm_input(kind: str) -> None:
             """Observe a fresh ring entry, never create a standalone startup picture."""
             nonlocal pending_presets, baseline_snapshot, input_source_accept_after_s
@@ -747,6 +812,9 @@ def _run_continuous_recording_session(
                 log(f"{kind}失败 · 等待 {timeout:g} 秒仍没有本段完整画面，输入未启用")
                 raise RuntimeError(f"continuous capture did not start within {timeout:g} seconds")
             with lease:
+                if capture_region is None:
+                    height, width = lease.rgb_frame.shape[:2]
+                    writer.bind_input_frame_size(width, height)
                 ready_s = max(lease.capture_ended_s, lease.input_sample_timestamp_s)
                 frame_ready_us = session_timestamp_us(ready_s)
                 ready_snapshot = snapshot_without_ignored_key(
@@ -809,8 +877,7 @@ def _run_continuous_recording_session(
                 raise
 
         def publish_input(snapshot: GuiInputSnapshot) -> None:
-            nonlocal next_event_index, baseline_snapshot, late_source_boundary_events_discarded, warmup_drops
-            nonlocal unanchored_drops
+            nonlocal late_source_boundary_events_discarded, warmup_drops
             if not _snapshot_requires_capture(baseline_snapshot, snapshot):
                 return
             event_timestamp_s = float(snapshot.timestamp_s)
@@ -825,6 +892,12 @@ def _run_continuous_recording_session(
             if event_timestamp_s <= input_source_accept_after_s:
                 late_source_boundary_events_discarded += 1
                 return
+            motion.feed(snapshot, baseline_snapshot, commit_input)
+
+        def commit_input(snapshot: GuiInputSnapshot) -> None:
+            nonlocal next_event_index, baseline_snapshot, unanchored_drops
+            event_timestamp_s = float(snapshot.timestamp_s)
+            event_timestamp_us = session_timestamp_us(event_timestamp_s)
             finalize_open_interval(event_timestamp_s, following_event_index=next_event_index)
             if not timeline.open_event(event_index=next_event_index, event_timestamp_s=event_timestamp_s,
                                        require_primary=first_edge_us is None,
@@ -846,7 +919,14 @@ def _run_continuous_recording_session(
                 raise RuntimeError("input poller must support atomic boundary FIFO draining")
             for pending in drain(cutoff_s):
                 publish_input(snapshot_without_ignored_key(pending, getattr(args, "annotation_hotkey", None)))
+            # The tail belongs to the old task/supervision/clock, never the next one.
+            motion.flush(baseline_snapshot, commit_input)
             input_source_accept_after_s = max(input_source_accept_after_s, float(cutoff_s))
+            return baseline_snapshot
+
+        def flush_idle_motion() -> GuiInputSnapshot:
+            if motion.pending is not None and motion.idle(time.perf_counter()):
+                motion.flush(baseline_snapshot, commit_input)
             return baseline_snapshot
 
         def set_context_only(enabled: bool) -> None:
@@ -1013,6 +1093,7 @@ def _run_continuous_recording_session(
                         ),
                         task_control_handler=task_control_handler,
                         control_boundary_handler=drain_control_boundary,
+                        idle_handler=flush_idle_motion,
                     )
                 )
 
@@ -1034,8 +1115,7 @@ def _run_continuous_recording_session(
                         following_event_index=None,
                     )
                     # Seal the last real action using the stop clock, not a later image.
-                    async_writer.flush()
-                    writer.finish_recording_segment(end_us=session_timestamp_us(finish_timestamp_s))
+                    close_capture_span(session_timestamp_us(finish_timestamp_s), link_next=False)
                     recording_finished_normally = True
                     metrics.observe_control_event(
                         "finish",
@@ -1062,10 +1142,9 @@ def _run_continuous_recording_session(
                     )
                     sampler.set_paused(True)
                     log(f"暂停 · {label} ({reason}) · 清空画面缓存 · 下一事件={next_event_index}")
-                    async_writer.flush()
                     capture_is_paused = True
                     pause_us = session_timestamp_us(pause_started_perf)
-                    writer.finish_recording_segment(end_us=pause_us, link_next=True)
+                    close_capture_span(pause_us, link_next=True)
                     first_edge_us = None
                     last_prediction_frame_id = -1
                     if focus is not None:
@@ -1120,6 +1199,7 @@ def _run_continuous_recording_session(
         session = writer.session_payload
         log(f"结束 · 新增 {next_event_index-run_start_event} 条操作 · 就绪 {warmup_count} 次"
             f" · 首图前及同刻忽略 {warmup_drops} 条 · 无图首操作 {unanchored_drops} 条"
+            f" · 合并鼠标轨迹点 {motion.coalesced} 条"
             f" · 迟到边界输入 {late_source_boundary_events_discarded} 条")
 
     recording_metrics = _recording_metrics_payload(summary, metrics)
@@ -1132,6 +1212,8 @@ def _run_continuous_recording_session(
             "focus_pauses": focus.pauses if focus else 0,
             "wheel_frozen_us": wheel_frozen_us,
             "prediction_window_ms": args.prediction_window_ms,
+            "mouse_move_interval_ms": args.mouse_move_interval_ms,
+            "mouse_motion_coalesced": motion.coalesced,
             "prediction_candidates": prediction_candidates,
             "prediction_observations": writer.prediction_observation_count,
             "prediction_new_images": writer.prediction_new_image_count,
@@ -1745,6 +1827,9 @@ def _validate_args(args: argparse.Namespace) -> None:
     args.prediction_window_ms = validate_prediction_window(
         getattr(args, "prediction_window_ms", DEFAULT_PREDICTION_WINDOW_MS)
     )
+    args.mouse_move_interval_ms = validate_mouse_move_interval(
+        getattr(args, "mouse_move_interval_ms", DEFAULT_MOUSE_MOVE_INTERVAL_MS)
+    )
 
     # annotation_hotkey 必须在创建 Raw Input 线程前规范化，后续过滤和热键注册使用同一名称。
     args.annotation_hotkey = normalize_recorder_annotation_hotkey(
@@ -1994,6 +2079,7 @@ def _sample_next_input_state(
     frame_timestamp_ms: int,
     task_control_handler: Callable[[RecorderControlCommand], bool] | None = None,
     control_boundary_handler: Callable[[float], GuiInputSnapshot] | None = None,
+    idle_handler: Callable[[], GuiInputSnapshot] | None = None,
 ) -> tuple[GuiInputSnapshot, dict[str, object], str | None]:
     """等待下一有效键鼠事件，同时响应生命周期和实时任务命令。"""
     focus = getattr(args, "recording_focus", None)
@@ -2068,8 +2154,10 @@ def _sample_next_input_state(
 
         event_ready = poller.wait_for_event(args.input_poll_ms / 1000.0)
 
-        # 超时后回到循环顶部检查控制命令。
+        # 空闲时只收尾真实移动，不凭定时器创建事件或截图。
         if not event_ready:
+            if idle_handler is not None:
+                baseline = idle_handler()
             continue
         if focus is not None and focus.loss() is not None:
             # Leave the FIFO intact so the boundary drain still sees any

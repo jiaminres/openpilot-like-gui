@@ -12,7 +12,7 @@ from guipilot.action_representation import NATIVE_TEXT_V1
 from guipilot.actions import GuiActionTokenController, GuiActionDecodeConfig
 from guipilot.actions.decoder import GuiActionLogitsRequest
 from guipilot.executor.keyboard_mouse import DryRunKeyboardMouseExecutor
-from guipilot.inference.cli import main
+from tests.mission_stub import StubWindowModel
 from guipilot.inference.runtime import GuiAgentRuntimeConfig
 from guipilot.mission.advisor import Advisor, RescueSettings
 from guipilot.mission.history import History, fork_dynamic_cache
@@ -62,10 +62,7 @@ def test_cache_fork_isolates_linear_and_full_updates():
     assert linear.conv_states.min() == 1 and linear.recurrent_states.min() == 1
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="production Flash/FLA requires CUDA")
-@pytest.mark.parametrize("joint", [False, True])
-@torch.inference_mode()
-def test_real_tiny_gpu_cache_matches_full_rebuild(joint, request):
+def tiny_execution_model(joint, device="cuda"):
     from guipilot.models.qwen3_5_moe_local import (
         GuiPilotQwen3_5MoeForConditionalGeneration, LocalQwen3_5MoeConfig)
     from guipilot.models.qwen_gui_vla import GuiVLAModel, GuiVLAModelConfig
@@ -97,13 +94,24 @@ def test_real_tiny_gpu_cache_matches_full_rebuild(joint, request):
             stage3_channels=64, stage3_blocks=1, stage3_heads=2, output_hidden_dim=64, encoder_mlp_dim=128),
         bridge=VisualMemoryBridgeConfig(memory_hidden_dim=64, bridge_hidden_dim=128, qwen_hidden_dim=64),
         final_vocab_size=248320, gui_base_vocab_size=248320), resize_qwen_vocab=False)
-    model.cuda().bfloat16().eval()
+    model.to(device).eval()
+    if device == "cuda":
+        model.bfloat16()
     for param in model.parameters():
         if param.ndim > 1:
             param.normal_(0., .02)
     model.qwen.model.language_model.layers[0].linear_attn.A_log.fill_(-2)
     model.training_mode = model.config.training_mode
     model.action_protocol = None
+    return model, spec
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="production Flash/FLA requires CUDA")
+@pytest.mark.parametrize("joint", [False, True])
+@torch.inference_mode()
+def test_real_tiny_gpu_cache_matches_full_rebuild(joint, request):
+    model, spec = tiny_execution_model(joint)
+    qwen = model.qwen
     if joint:
         model = _rolling_model(model, spec, request)
     h = History(config("cuda"), model)
@@ -127,7 +135,7 @@ def test_real_tiny_gpu_cache_matches_full_rebuild(joint, request):
             assert h.cache.get_seq_length() == h.length
 
 
-@pytest.mark.parametrize("version", [None, 4, 5, 6])
+@pytest.mark.parametrize("version", [None, 4, 5, 6, 7])
 @pytest.mark.parametrize("intent", [None, "回城交付任务"])
 def test_window_history_matches_training_including_explicit_slots_and_current_prefix(intent, version):
     from guipilot.capture.preprocess import rgb_to_yuv420_6ch, rgb_frame_to_qwen_native_image_features
@@ -145,7 +153,7 @@ def test_window_history_matches_training_including_explicit_slots_and_current_pr
     cut = example()
     h.observe(a, 0, Cut())
     if intent:
-        h.previous_intention_ids = tuple(cfg.tokenizer.encode(f"<intention>{intent}</intention>"))
+        h.previous_intention_ids = tuple(cfg.tokenizer.encode(intent+"\n"))
     h.observe(b, 1, cut)
     assert not h.previous_intention_ids
     provider = h.provider(lambda **kwargs: None, b, cut)
@@ -216,41 +224,72 @@ def test_short_stream_does_not_authorize_partial_execution():
 def test_subtask_text_is_emitted_once_and_cannot_trigger_input():
     class TextTokens(Tokenizer):
         def decode(self, ids, **kwargs):
-            return "".join({115: "<int", 116: "ention>", 117: " A5 a2", 118: "</intention>"}
+            return "".join({115: "<think>", 116: "示例：\n", 357: " A", 20: "5",
+                            117: "</think>", 118: " 打开菜单\n"}
                            .get(i, "?") for i in ids)
 
     metrics = Telemetry(Mock())
     metrics.begin(1, 0)
-    tokens = [115, 116, 117, 118, 357, 20, WINDOW_END_ID]
+    tokens = [115, 116, 357, 20, 117, 118, 357, 20, WINDOW_END_ID]
     def provider(request):
         logits = torch.zeros(WINDOW_END_ID+1)
         logits[tokens[len(request.prefix_token_ids)]] = 1
         return logits
-    groups, _ = decode_pairs(provider, TextTokens(), Cut(), config(), check=Mock(), telemetry=metrics)
-    assert metrics.intention_ids == (115, 116, 117, 118)
-    assert [c.kwargs["text"] for c in metrics.emit.call_args_list if c.args[0] == "intent"] == ["A5 a2"]
+    dispatched = []
+    groups, answer = decode_pairs(provider, TextTokens(), Cut(), config(), check=Mock(), telemetry=metrics,
+                                  dispatch=dispatched.append)
+    assert dispatched == list(groups)
+    assert "示例" not in answer and "<think>" not in answer
+    assert metrics.intention_ids == tuple(TextTokens().encode("打开菜单\n"))
+    assert [c.kwargs["text"] for c in metrics.emit.call_args_list if c.args[0] == "intent"] == ["打开菜单"]
     assert len(groups) == 1 and groups[0].duration_ms == 125
     assert len(groups[0].events) == 1 and groups[0].events[0].kind == "key_down"
 
 
-def test_mission_demo_and_events_are_real_dry_run(capsys):
-    assert main(["--mission", "--source", "synthetic", "--executor", "dry-run", "--task", "测试",
-                 "--width", "32", "--height", "32", "--model", "scripted", "--steps", "3"]) == 0
-    events = [json.loads(line[8:]) for line in capsys.readouterr().out.splitlines() if line.startswith("mission=")]
-    assert events[0]["task"] == "测试" and events[0]["window_ms"] == 500
-    assert events[-1]["reason"] == "observation_limit"
+def test_disabled_thinking_skips_only_the_opening_choice_and_never_adds_empty_tags():
+    from dataclasses import replace
+    from guipilot.subtask_text import THINK_OPEN_ID
+    tokens = [357, 20, WINDOW_END_ID]
+    def provider(request):
+        logits = torch.zeros(THINK_OPEN_ID+2)
+        logits[tokens[len(request.prefix_token_ids)]] = 1
+        if not request.prefix_token_ids:
+            logits[THINK_OPEN_ID] = 2
+        return logits
+    metrics = Telemetry(Mock())
+    metrics.begin(1, 0)
+    groups, _ = decode_pairs(provider, Tokenizer(), Cut(), replace(config(), allow_thinking=False),
+                             check=Mock(), telemetry=metrics)
+    assert metrics.stream_ids == tokens and not metrics.intention_ids
+    assert len(groups) == 1
+
+
+def test_mission_decodes_and_dispatches_each_action_once():
+    events = []
+    model = StubWindowModel()
+    cfg = config()
+    cfg.tokenizer.decode = model.decode
+    output = DryRunKeyboardMouseExecutor()
+    output.assert_safe_target = Mock()
+    advisor = Advisor(RescueSettings())
+    job = Mission(model=model, executor=output, controller=GuiActionTokenController(), config=cfg,
+                  capture=lambda _: np.zeros((32, 32, 3), dtype=np.uint8),
+                  emit=lambda event, **fields: events.append(dict(event=event, **fields)),
+                  cancel=threading.Event(), window_ms=500, advisor=advisor)
+    assert job.run(observations=3) == "observation_limit"
+    output.assert_safe_target.assert_called()
     actions = [e["action"] for e in events if e["event"] == "action"]
     assert sum("按下 RIGHT" in s for s in actions) == sum("松开 RIGHT" in s for s in actions) == 1
     assert any("定位" in s and "左键" in s for s in actions)
-    assert events[-1]["rescues"] == 0
+    assert advisor.used == 0 and not output.keys_down and not output.mouse_buttons_down
 
 
 @pytest.mark.parametrize("advice, expected", [("suggest","observation_limit"), ("complete","advisor_complete"),
                                               ("blocked","needs_user")])
 def test_real_mission_rescue_is_bounded_temporary_and_never_a_keyboard_driver(advice, expected):
-    from guipilot.mission.demo import DemoModel
-    model = DemoModel()
+    model = StubWindowModel()
     output = DryRunKeyboardMouseExecutor()
+    output.assert_safe_target = Mock()
     events, goals, when_requested = [], [], []
     cancel = threading.Event()
 
@@ -285,37 +324,6 @@ def test_real_mission_rescue_is_bounded_temporary_and_never_a_keyboard_driver(ad
     else:
         assert len(goals) == 1 and all(k != "action" for k, _ in events)
 
-
-def test_mission_validates_window_report_and_rejects_tampering(tmp_path):
-    from guipilot.mission.policy import validate_window_report
-    from guipilot.action_protocol import build_window_action_protocol
-    from guipilot.models.gui_tokens import GuiTokenSchema
-    from guipilot.sample_contract import current_sample_contract
-    from guipilot.deployment import EVAL_REPORT_SCHEMA
-    meta = dict(sample_contract=current_sample_contract("joint", 500),
-                semantic_action_schema=GuiTokenSchema().to_dict())
-    report = tmp_path/"report.json"
-    payload = dict(schema=EVAL_REPORT_SCHEMA, version=1, ok=True,
-                   model="gui-vla", checkpoint=str(tmp_path), sample_count=8,
-                   control_exact_accuracy=1.0, token_exact_accuracy=.75,
-                   input_protocol="qwen_window_session", evaluation_mode="offline_window_free_generation",
-                   action_representation=NATIVE_TEXT_V1, intention_mode="none", **meta,
-                   prediction_window_ms=500, token_exact_namespace="qwen_pair_edges_native_bpe",
-                   control_exact_namespace="scheduled_edges_motion_and_total_duration",
-                   history_content="executed_intervals_and_assistant_prefix", history_teacher_forced=True,
-                   executes_actions=False, max_history_prefix_tokens=32768,
-                   action_protocol=build_window_action_protocol(500).to_dict(),
-                   decode_config=dict(forced_token_count=0, max_new_tokens=2048, stop_at_message_end=True),
-                   samples=[dict(window_id=str(i), prediction_window_ms=500, control_exact_match=True,
-                                 strict_parse_ok=True, stop_reason="eos", predicted_controls=["1"], target_controls=["1"],
-                                 target_duration_ms=500, predicted_duration_ms=500) for i in range(8)])
-    report.write_text(json.dumps(payload))
-    assert validate_window_report(report, tmp_path, meta, max_history_prefix_tokens=32768).passed
-    for key, value in {"prediction_window_ms":750, "input_protocol":"qwen_session",
-                       "control_exact_accuracy":0.5, "samples":[], "checkpoint":str(tmp_path/"other")}.items():
-        report.write_text(json.dumps({**payload,key:value}))
-        with pytest.raises(ValueError):
-            validate_window_report(report, tmp_path, meta, max_history_prefix_tokens=32768)
 
 def _rolling_model(model, spec, request):
     from guipilot.training.layers import parameter_layer_index

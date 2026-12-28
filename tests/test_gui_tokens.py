@@ -16,10 +16,6 @@ from guipilot.models.gui_tokens import (
   GUI_BASE_TOKEN_ID,
   GUI_FRAME_MEMORY_PAD_ID,
   GUI_TOKEN_COUNT,
-  INTENTION_BEGIN_TOKEN,
-  INTENTION_BEGIN_TOKEN_ID,
-  INTENTION_END_TOKEN,
-  INTENTION_END_TOKEN_ID,
   KEY_END,
   KEY_START,
   MODE_BY_ID,
@@ -40,7 +36,6 @@ from guipilot.models.gui_tokens import (
   build_gui_token_specs,
   build_token_id_to_token_map,
   build_token_id_map,
-  empty_intention_token_ids,
 )
 
 
@@ -63,14 +58,10 @@ def test_gui_token_table_shape_and_ids():
   assert "<|gui_exec_commit|>" not in token_map
   assert "<|gui_keys_begin|>" not in token_map
   assert "<|gui_mode_idle|>" not in token_map
-  assert token_map[INTENTION_BEGIN_TOKEN] == INTENTION_BEGIN_TOKEN_ID
-  assert token_map[INTENTION_END_TOKEN] == INTENTION_END_TOKEN_ID
-  assert id_to_token[INTENTION_BEGIN_TOKEN_ID] == INTENTION_BEGIN_TOKEN
-  assert id_to_token[INTENTION_END_TOKEN_ID] == INTENTION_END_TOKEN
-  assert specs[INTENTION_BEGIN_TOKEN_ID - GUI_BASE_TOKEN_ID].range_name == "intention"
-  assert specs[INTENTION_END_TOKEN_ID - GUI_BASE_TOKEN_ID].range_name == "intention"
-  assert empty_intention_token_ids() == (INTENTION_BEGIN_TOKEN_ID, INTENTION_END_TOKEN_ID)
-  assert token_map["<|gui_reserved_000|>"] == INTENTION_END_TOKEN_ID + 1
+  assert "<intention>" not in token_map and "</intention>" not in token_map
+  assert SEQUENCE_MARKER_NAMES[248068] == "<think>"
+  assert SEQUENCE_MARKER_NAMES[248069] == "</think>"
+  assert token_map["<|gui_reserved_000|>"] == 252708
   assert token_map["<|gui_reserved_199|>"] == FINAL_VOCAB_SIZE - 1
   assert specs[-1].token == "<|gui_reserved_199|>"
   assert specs[-1].range_name == "reserved"
@@ -132,5 +123,5 @@ def test_gui_action_token_protocol_ids_and_text_ranges():
   assert id_to_token[252_689] == "<|gui_dt_008ms|>"
   assert id_to_token[252_699] == "<|gui_dt_500ms|>"
   assert id_to_token[252_705] == "<|gui_dt_3000ms|>"
-  assert INTENTION_BEGIN_TOKEN_ID == 252_706
-  assert INTENTION_END_TOKEN_ID == 252_707
+  assert id_to_token[252_706] == "<|gui_retired_000|>"
+  assert id_to_token[252_707] == "<|gui_retired_001|>"

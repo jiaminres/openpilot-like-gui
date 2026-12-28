@@ -119,14 +119,8 @@ DT_BUCKETS_MS: tuple[int, ...] = (
 # DT_TOKENS 根据毫秒值生成文字，例如 8 -> <|gui_dt_008ms|>、3000 -> <|gui_dt_3000ms|>。
 DT_TOKENS: tuple[str, ...] = tuple(f"<|gui_dt_{milliseconds:03d}ms|>" for milliseconds in DT_BUCKETS_MS)
 
-# INTENTION_BEGIN_TOKEN 开始 assistant 在 action 前输出的自然语言意图。
-INTENTION_BEGIN_TOKEN = "<intention>"
-
-# INTENTION_END_TOKEN 结束自然语言意图，后续紧接 action step token。
-INTENTION_END_TOKEN = "</intention>"
-
-# INTENTION_TOKENS 固定保持 begin/end 顺序，供 ID 批量派生。
-INTENTION_TOKENS: tuple[str, ...] = (INTENTION_BEGIN_TOKEN, INTENTION_END_TOKEN)
+# 退役的两个位置不能挪动后续标签；这不是 Qwen 的原生 think 词元。
+RETIRED_ROWS = ("<|gui_retired_000|>", "<|gui_retired_001|>")
 
 # RESERVED_TOKENS 完整保留 200 个未来协议扩展位置，当前不承载业务语义。
 RESERVED_TOKENS: tuple[str, ...] = tuple(f"<|gui_reserved_{index:03d}|>" for index in range(200))
@@ -149,9 +143,9 @@ GUI_TOKEN_SEGMENTS: tuple[tuple[str, tuple[str, ...]], ...] = (
     # 水平和垂直滚轮各占 65 个连续 token。
     ("wheel_x", WHEEL_X_TOKENS),
     ("wheel_y", WHEEL_Y_TOKENS),
-    # 时间、意图和预留段放在数值 action 段之后。
+    # 时间、退役位置和预留段放在数值 action 段之后。
     ("dt", DT_TOKENS),
-    ("intention", INTENTION_TOKENS),
+    ("retired", RETIRED_ROWS),
     ("reserved", RESERVED_TOKENS),
 )
 
@@ -263,7 +257,7 @@ class GuiTokenSchema:
 # dx 250511..251534（bucket 0..1023 -> 位移 -512..511）；
 # dy 251535..252558（bucket 0..1023 -> 位移 -512..511）；
 # wheel_x 252559..252623、wheel_y 252624..252688（数值 -32..32）；
-# dt 252689..252705（8ms..3000ms）；intention 252706..252707；reserved 252708..252907。
+# dt 252689..252705（8ms..3000ms）；retired 252706..252707；reserved 252708..252907。
 
 # 结构 token ID 严格沿用 STRUCTURE_TOKENS 的声明顺序。
 (
@@ -282,12 +276,6 @@ class GuiTokenSchema:
     # 248326 -> <|gui_frame_memory_pad|>。
     GUI_FRAME_MEMORY_PAD_ID,
 ) = tuple(GUI_TOKEN_ID_BY_TEXT[token] for token in STRUCTURE_TOKENS)
-
-# intention token ID 严格沿用 INTENTION_TOKENS 的声明顺序，当前分别是 252706 和 252707。
-INTENTION_BEGIN_TOKEN_ID, INTENTION_END_TOKEN_ID = tuple(
-    # 从统一 token 文字索引读取 ID，避免 DT 段长度变化后保留旧硬编码。
-    GUI_TOKEN_ID_BY_TEXT[token] for token in INTENTION_TOKENS
-)
 
 # GUI_ACTION_STEP_BEGIN 是 parser/decoder/录制器共同使用的 step 起始 ID 简洁别名。
 GUI_ACTION_STEP_BEGIN = GUI_ACTION_STEP_BEGIN_TOKEN_ID
@@ -355,7 +343,7 @@ WHEEL_X_END = GUI_TOKEN_ID_BY_TEXT[WHEEL_X_TOKENS[-1]]
 WHEEL_Y_START = GUI_TOKEN_ID_BY_TEXT[WHEEL_Y_TOKENS[0]]
 WHEEL_Y_END = GUI_TOKEN_ID_BY_TEXT[WHEEL_Y_TOKENS[-1]]
 
-# Qwen 原生 marker 手工声明；GUI 结构和 intention marker 直接从词表声明派生。
+# Qwen 原生 marker 不占用 GUI 扩展行。
 SEQUENCE_MARKER_NAMES = {
     # Qwen chat message 的开始和结束 marker。
     QWEN_IM_START_TOKEN_ID: "<|im_start|>",
@@ -364,10 +352,12 @@ SEQUENCE_MARKER_NAMES = {
     QWEN_VISION_START_TOKEN_ID: "<|vision_start|>",
     QWEN_VISION_END_TOKEN_ID: "<|vision_end|>",
     QWEN_NATIVE_IMAGE_TOKEN_ID: "<|image_pad|>",
-    # GUI 结构和 intention token 已在统一词表中声明，直接展开其 ID -> 文字映射。
+    # 统一标记实际的 Qwen 原生词元。
+    248068: "<think>",
+    248069: "</think>",
     **{
         GUI_TOKEN_ID_BY_TEXT[token]: token
-        for token in (*STRUCTURE_TOKENS, *INTENTION_TOKENS)
+        for token in STRUCTURE_TOKENS
     },
 }
 
@@ -496,13 +486,6 @@ def build_token_id_to_token_map() -> dict[int, str]:
 
     # 反转唯一 token 文字映射，供调试输出和测试按 ID 查文字。
     return {token_id: token for token, token_id in GUI_TOKEN_ID_BY_TEXT.items()}
-
-
-def empty_intention_token_ids() -> tuple[int, int]:
-    """返回显式空意图的边界 token。"""
-
-    # begin/end 之间不放文本 token，即表示人工标注的显式空 intention。
-    return (INTENTION_BEGIN_TOKEN_ID, INTENTION_END_TOKEN_ID)
 
 
 def extend_tokenizer_for_gui(tokenizer, *, schema: GuiTokenSchema | None = None) -> int:

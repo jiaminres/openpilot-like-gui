@@ -58,10 +58,12 @@ class GuiAgentRuntimeConfig:
   intention_mode: str = "disabled"
   max_intention_tokens: int = 64
   max_history_prefix_tokens: int = 32768
+  # Kept for callers of the legacy runtime only; never used to gate execution.
   action_protocol: dict[str, Any] | None = None
   training_mode: str | None = None
   action_representation: str | None = None
   max_native_new_tokens: int = 2048
+  allow_thinking: bool = True
 
   @classmethod
   def from_sequences(
@@ -121,6 +123,7 @@ class GuiAgentRuntimeConfig:
     training_mode: str | None = None,
     action_representation: str | None = None,
     max_native_new_tokens: int = 2048,
+    allow_thinking: bool = True,
   ) -> "GuiAgentRuntimeConfig":
     system = str(system_prompt).strip()
     task = str(task_text).strip()
@@ -154,6 +157,7 @@ class GuiAgentRuntimeConfig:
       max_intention_tokens=max_intention_tokens,
       max_history_prefix_tokens=max_history_prefix_tokens,
       action_protocol=action_protocol,
+      allow_thinking=allow_thinking,
       training_mode=None if training_mode is None else normalize_training_mode(training_mode),
       action_representation=None if action_representation is None else normalize_action_representation(action_representation),
       max_native_new_tokens=max_native_new_tokens,
@@ -292,23 +296,6 @@ class GuiAgentRuntime:
         raise ValueError("runtime training_mode disagrees with the saved model")
     self.training_mode = normalize_training_mode(saved_mode or config.training_mode or JOINT)
     self.history_images_enabled = history_images_enabled(self.training_mode)
-    from guipilot.action_protocol import ActionProtocol
-    configured_protocol = config.action_protocol
-    if isinstance(configured_protocol, ActionProtocol):
-      configured_protocol = configured_protocol.to_dict()
-    if configured_protocol is not None:
-      configured_protocol = ActionProtocol.from_dict(configured_protocol).to_dict()
-    if hasattr(model, "action_protocol"):
-      saved_protocol = model.action_protocol
-      if isinstance(saved_protocol, ActionProtocol):
-        saved_protocol = saved_protocol.to_dict()
-      if saved_protocol is not None:
-        saved_protocol = ActionProtocol.from_dict(saved_protocol).to_dict()
-      if configured_protocol is not None and configured_protocol != saved_protocol:
-        raise ValueError("runtime action protocol disagrees with the model checkpoint")
-      self.action_protocol = saved_protocol
-    else:
-      self.action_protocol = configured_protocol
     if (self.action_representation == GUI_TOKENS_V1 and config.tokenizer is not None and getattr(model, "train_start_tokens", True) is False
         and config.intention_mode == "optional"):
       raise ValueError("This checkpoint did not train start tokens; select direct action or required intention")
@@ -403,7 +390,6 @@ class GuiAgentRuntime:
         history_turns=tuple(self.history_turns),
         current_image_token_count=native.image_token_count,
         token_schema=self.config.token_schema,
-        action_protocol=self.action_protocol,
         include_history_visual_memory=self.history_images_enabled,
         action_representation=self.action_representation,
       )
@@ -537,8 +523,7 @@ class GuiAgentRuntime:
     tokenizer = self.config.tokenizer
     schema = self.config.token_schema
     common = {"action_representation": self.action_representation} if self.action_representation == NATIVE_TEXT_V1 else {}
-    fixed = len(system_message_ids(tokenizer, self.config.system_prompt, schema=schema,
-                                  protocol=self.action_protocol)) + len(
+    fixed = len(system_message_ids(tokenizer, self.config.system_prompt, schema=schema)) + len(
       task_message_ids(tokenizer, self.config.task_text, schema=schema, **common))
     cap = self.config.max_history_prefix_tokens
     if fixed > cap:

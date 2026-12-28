@@ -18,6 +18,7 @@ from guipilot.capture.session_recording import validate_task_coverage
 from guipilot.supervision_ranges import CaptureSupervision
 from guipilot.task_hierarchy import session_task_roles
 from guipilot.recording_segments import (
+    action_stop_exclusive_us,
     is_terminal,
     recording_input_event_timestamp_us,
     recording_observation_available_timestamp_us,
@@ -27,6 +28,7 @@ from guipilot.recording_segments import (
 from guipilot.window_actions import (
     WindowEvent, WindowState, cursor_bins, encode_window_actions, events_from_state_change,
 )
+from guipilot.subtask_text import subtask_prefix, with_assembled_actions
 from guipilot.window_policy import (
     DEFAULT_PREDICTION_WINDOW_MS, PREDICTION_LEAD_MS, validate_prediction_window,
 )
@@ -86,9 +88,7 @@ class WindowSample:
 
     @property
     def response_text(self) -> str:
-        if self.subtask_intent is None:
-            return self.target_text
-        return f"<intention>{self.subtask_intent}</intention>{self.target_text}"
+        return subtask_prefix(self.subtask_intent) + self.target_text
 
     @property
     def keep_in_context(self) -> bool:
@@ -293,7 +293,7 @@ def project_window_annotations(rows: Sequence[WindowSample], session: Row) -> tu
             # start, nor may a wholly silent task leak into the following task.
             intent = role.take_intention(emitted, supervised=row.loss_enabled)
             row = replace(row, parent_task_id=role.parent_id, task_text=role.instruction,
-                          subtask_intent=intent)
+                          subtask_intent=with_assembled_actions(intent, row.target_text))
         projected.append(row)
     return tuple(projected)
 
@@ -368,10 +368,14 @@ def _windows(session, steps, events, segment_index, stop_us, window_ms, lead_ms)
     times = tuple(recording_observation_available_timestamp_us(step) for step in steps)
     if any(a > b for a, b in zip(times, times[1:])):
         raise ValueError("录制观察可用时刻倒序")
+    event_times = tuple(map(recording_input_event_timestamp_us, events))
     if stop_us is None:
         # Unsealed old footage: no subsequent run or input can extend it.
         stop_us = recording_observation_timestamp_us(steps[-1])
-    event_times = tuple(map(recording_input_event_timestamp_us, events))
+    elif event_times:
+        # This slice contains only events committed to this physical span.
+        # The same exclusive end drives candidate selection, labels and replay.
+        stop_us = action_stop_exclusive_us(stop_us, event_times[-1])
     policies = tuple(_policy(session, step) for step in steps)
     task_start = {}
     for timestamp, policy in zip(times, policies, strict=True):
@@ -497,29 +501,25 @@ def build_window_samples(session: Row, root: str | Path, *, window_ms: int = DEF
     if any(a > b for a, b in zip(event_times, event_times[1:])):
         raise ValueError("录制输入事件时间倒序")
     rows = []
-    may_continue = False
+    # 已封口的接续段没有生成操作组时，原样传递历史或待生效的重置。
+    # 不回扫空段的输入推断断点；下一段的按住状态由它自己的首图提供。
+    break_reason = "会话开始"
     for index, span in enumerate(recording_spans(session, steps, event_times)):
         # Recording spans remain physical fences for images, input, timing
         # and labels. The explicit link applies only to completed history.
-        may_continue = may_continue and not span.history_break
+        if span.end_us is None:
+            break_reason = "本段缺少录制结束记录"
+        elif span.history_break:
+            break_reason = "录制段指定重置" if rows else "会话开始"
         first = True
         for row in _windows(session, steps[span.start_step:span.end_step],
                             events[span.start_event:span.end_event], index, span.end_us,
                             window_ms, lead_ms):
-            if first and may_continue and row.keep_in_context:
-                row = replace(row, history_break=False, continued_history=True)
-            elif first and row.keep_in_context:
-                if span.end_us is None:
-                    reason = "录制段未正常封口"
-                elif not rows:
-                    reason = "会话开始"
-                elif span.history_break:
-                    reason = "录制段指定重置"
-                elif rows[-1].skip_reason:
-                    reason = "前组不可用：" + rows[-1].skip_reason
+            if first and row.keep_in_context:
+                if break_reason is None:
+                    row = replace(row, history_break=False, continued_history=True)
                 else:
-                    reason = "前段未封口或缺少可接续操作"
-                row = replace(row, history_reason=reason)
+                    row = replace(row, history_reason=break_reason)
             if not row.history_break:
                 try:
                     executed = executed_between_observations(rows[-1], row)
@@ -535,23 +535,7 @@ def build_window_samples(session: Row, root: str | Path, *, window_ms: int = DEF
                 progress(row.target_events[-1]["event_index"]+1 if row.target_events else span.start_event,
                          len(events), len(rows))
             first = False
-            may_continue = row.keep_in_context
+            break_reason = None if row.keep_in_context else "前组不可用：" + row.skip_reason
         if span.end_us is None:
-            may_continue = False
-        elif first and may_continue and span.end_event > span.start_event:
-            # An idle interval with no new edges may retain the old history.
-            # Never bridge an unobservable input or a focus change.
-            if span.start_step == span.end_step:
-                may_continue = False
-            else:
-                before = steps[span.start_step]["input_state"]
-                for event in events[span.start_event:span.end_event]:
-                    state = event["input_state"]
-                    wheel = state.get("wheel_delta", {})
-                    if (WindowState.from_input(state) != WindowState.from_input(before)
-                            or wheel.get("dx") or wheel.get("dy")
-                            or state.get("focus") != before.get("focus")):
-                        may_continue = False
-                        break
-                    before = state
+            break_reason = "前段缺少录制结束记录"
     return project_window_annotations(rows, session) if apply_annotations else tuple(rows)

@@ -50,6 +50,8 @@ def test_cli_restores_only_omitted_capture_options(tmp_path):
 
     original = resolve()
     assert original.continuous_capture_fps == 60 and original.capture_max_buffer_mib == 192
+    assert original.mouse_move_interval_ms == 100
+    assert resolve("--mouse-move-interval-ms", "0").mouse_move_interval_ms == 0
     assert record_session._region_from_args(original).bbox == (-225, 20, -25, 150)
     changed = resolve("--continuous-capture-fps", "120", "--capture-max-buffer-mib", "512",
                       "--viewport-left", "20", "--viewport-top", "30",
@@ -117,6 +119,7 @@ def test_directory_switch_and_change_capture_settings(client, tmp_path):
     assert app.system_prompt.get() == ""
     assert app.record_prompt_text.get("1.0", "end-1c") == ""
     assert float(app.recording_continuous_capture_fps.get()) == 120
+    assert app.recording_move_entry.entry.get() == "100"
     assert not empty.exists()
     app.output_dir.set(str(first))
     app.root.update()
@@ -126,6 +129,8 @@ def test_directory_switch_and_change_capture_settings(client, tmp_path):
 
     assert app.recording_prediction_window_ms.get() == "500"
     app.recording_prediction_window_ms.set("750")
+    app.recording_move_entry.entry.delete(0, "end")
+    app.recording_move_entry.entry.insert(0, "60")
     app.recording_continuous_capture_fps.set("120")
     app.recording_capture_max_buffer_mib.set("384")
     app.desktop_viewport_rect = (15, 30, 275, 210)
@@ -137,6 +142,7 @@ def test_directory_switch_and_change_capture_settings(client, tmp_path):
     argv = build_record_session_argv(config, app._selected_viewport_geometry())
     assert "--event-main-frame-window-ms" not in argv
     assert argv[argv.index("--prediction-window-ms") + 1] == "750"
+    assert argv[argv.index("--mouse-move-interval-ms") + 1] == "60"
     assert not any("lead" in value for value in argv)
     payload = record(record_session.build_arg_parser().parse_args(argv[3:]))
     assert payload["step_count"] == 4 and payload["event_count"] == 4
@@ -144,6 +150,7 @@ def test_directory_switch_and_change_capture_settings(client, tmp_path):
     settings = data["recorder"]["continuous_capture"]
     assert settings["frames_per_second"] == 120
     assert settings["prediction_window_ms"] == 750
+    assert settings["mouse_move_interval_ms"] == 60
     assert settings["max_buffer_bytes"] == 384 * 1024**2
     assert "main_frame_window_ms" not in settings
     assert data["capture"]["region"] == dict(left=15, top=30, width=260, height=180)
@@ -160,6 +167,10 @@ def test_directory_switch_and_change_capture_settings(client, tmp_path):
     assert float(app.recording_continuous_capture_fps.get()) == 120
     assert app.recording_capture_max_buffer_mib.get() == "384"
     assert app.recording_prediction_window_ms.get() == "750"
+    assert app.recording_mouse_move_interval_ms.get() == "60"
+    restored = record_session.build_arg_parser().parse_args(["--output-dir", str(first), "--system-prompt", "甲"])
+    record_session._restore_cli_capture_options(restored)
+    assert restored.mouse_move_interval_ms == 60
     assert app.desktop_viewport_rect == (15, 30, 275, 210)
 
 
@@ -190,6 +201,54 @@ def test_prompt_override_requires_confirmation_and_stays_with_initial_path(clien
     assert app.recording_capture_max_buffer_mib.get() == "256"
 
 
+def test_execution_shares_scene_templates_but_not_recording_or_chat_drafts(client, tmp_path):
+    from guipilot.mission.dialogue import TOOLS, ConversationStore, Message
+    from guipilot.recorder.prompt_templates import split_recording_prompt
+
+    app = client(tmp_path / "素材")
+    app.switch_page("execution")
+    app.chat_store = ConversationStore(tmp_path / "对话")
+    app.system_prompt.set(recording_system_prompt("录制草稿"))
+    name, full = next(iter(RECORDING_PROMPT_TEMPLATES.items()))
+    _, scene = split_recording_prompt(full)
+    assert "<intention>" not in full.lower() and "</intention>" not in full.lower()
+    assert full.count("<think>") == full.count("</think>") == 1
+    assert "本组完整操作：" in full and "不给正文加标签" in full
+    picker = app.execution_prompt_templates
+    editor = app.execution_system_text
+    assert picker._choices == app.record_prompt_templates._choices == tuple(RECORDING_PROMPT_TEMPLATES)
+    assert picker._menu.entrycget(0, "label") == name
+    with patch.object(execution_page.messagebox, "askyesno", return_value=False) as confirm:
+        picker._menu.invoke(0)
+        assert editor.get("1.0", "end-1c") == app.chat.scene == scene
+        assert app.chat.system() == full
+        picker._menu.invoke(0)
+        confirm.assert_not_called()
+        editor.insert("end", "我的修改")
+        picker._menu.invoke(0)
+        confirm.assert_called_once()
+        assert picker._var.get() == "套用模板"
+        assert editor.get("1.0", "end-1c") == scene + "我的修改"
+    for message in (Message("user", "开始"), Message("rule_question", "允许吗？"),
+                    Message("grant", "只选中角色"), Message("rule", "只选中角色")):
+        app.chat.append(message)
+    with patch.object(execution_page.messagebox, "askyesno", return_value=True):
+        picker._menu.invoke(0)
+    assert app.chat.system() == full + "\n\n【本会话授权规则】\n只选中角色"
+    assert app.system_prompt.get() == recording_system_prompt("录制草稿")
+    assert app.execution_process is None and not app.turn_active
+    app.chat_store.save(app.chat)
+    uid = app.chat.uid
+    app.new_conversation()
+    assert app.chat.scene == scene and not app.chat.messages and not app.chat.rules
+    app.execution_system_text.insert("end", "本轮专用指令")
+    app.new_conversation()
+    assert app.chat.scene == execution_page.SYSTEM_PROMPT and app.chat.system().endswith(TOOLS)
+    app.show_conversation(app.chat_store.load(uid))
+    assert app.chat.scene == editor.get("1.0", "end-1c") == scene
+    assert app.chat.rules == "只选中角色"
+
+
 def test_choose_leveling_template_edit_record_and_reload(client, tmp_path):
     from guipilot.data.session_training import load_window_turns
 
@@ -206,6 +265,8 @@ def test_choose_leveling_template_edit_record_and_reload(client, tmp_path):
     assert "通用操作" not in scene
     value = COMMON_OPERATIONS + "\n\n" + scene
     assert value == RECORDING_PROMPT_TEMPLATES[name] == app._record_values()["system_prompt"]
+    assert "<intention>" not in value.lower() and "</intention>" not in value.lower()
+    assert "本组完整操作：" in value and "0–1023" in value
     assert all(term in value for term in ("通用操作", "正式服", "主线", "格兰之森", "重力之泉"))
     assert "确定不穿戴且无需保留后，直接出售给 NPC 商店" in scene
     assert "来源或用途不明的物品不卖" in scene and "玩家交易、拍卖行交易" in scene

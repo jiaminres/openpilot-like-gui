@@ -2,7 +2,8 @@
 
 The dispatch thread owns physical input; generation can run concurrently with
 the tail of the previous plan. At most one previous tail + one new plan exist.
-Only fully decoded, bounded messages are admitted, not partial model output.
+Admit only complete groups. An unfinished coordinate, key pair or simultaneous
+chord can never be dispatched, even if decoding stops halfway through it.
 """
 from __future__ import annotations
 
@@ -15,7 +16,7 @@ from guipilot.actions.control import GuiControl
 from guipilot.executor.plan import ActionPlanCancelled
 from guipilot.mission.policy import STOP_HOTKEY
 from guipilot.window_actions import (
-    WindowGroup, WindowState, encode_window_actions, executor_key_name,
+    WindowEvent, WindowGroup, WindowState, encode_window_actions, executor_key_name,
 )
 from guipilot.window_policy import PREDICTION_LEAD_MS
 
@@ -110,21 +111,45 @@ class Ledger:
             prefix, state = encoded.token_ids[:-1], encoded.groups[-1].state
         return Cut(history, prefix, state, remaining)
 
+    def close_interval(self, now):
+        """Seal a pause with *actual* edges, never the queued suffix.
+
+        Called only after the dispatch thread has released the physical keys.
+        The next user instruction therefore starts with a neutral state.
+        """
+        if self.start is None:
+            return ()
+        self.pending.clear()
+        elapsed = max(1, now - self.start,
+                      self.executed[-1].offset_ms + 1 if self.executed else 0)
+        for kind, names in (("key_up", self.current.keys_down),
+                            ("button_up", self.current.mouse_buttons_down)):
+            self.executed.extend(WindowEvent(elapsed, kind, name) for name in names)
+        if self.current != WindowState():
+            elapsed += 1
+        self.current = WindowState()
+        self.end = 0
+        result = self.observe(self.start + elapsed)
+        self.start = None
+        return result.executed_ids
+
 
 class PlanClock:
     """One cancellable thread per mission; clock units are monotonic milliseconds."""
-    def __init__(self, executor, cancel, emit, *, limits, decode, native=False, now=None):
+    def __init__(self, executor, cancel, emit, *, limits, decode, now=None):
         self.executor = executor
         self.cancel = cancel
         self.emit = emit
         self.limits, self.decode = limits, decode
-        self.native = native
         self.now = now or (lambda: time.perf_counter_ns() // 1_000_000)
         self.ledger = Ledger()
         self._cv = threading.Condition()
         self._closed = False
         self._failure = None
         self._finishing = False
+        self._stream_step = None
+        self._stream_count = self._stream_duration = 0
+        self.released_at = None
         self._thread = threading.Thread(target=self._run, name="guipilot-dispatch", daemon=True)
 
     def __enter__(self):
@@ -144,8 +169,7 @@ class PlanClock:
             raise self._failure
         if self.cancel.is_set() or self._closed:
             raise ActionPlanCancelled("任务已停止")
-        if self.native:
-            self.executor.assert_safe_target()
+        self.executor.assert_safe_target()
 
     def submit(self, groups, step):
         if not groups or len(groups) > self.decode.max_steps:
@@ -158,11 +182,26 @@ class PlanClock:
             self.executor.validate_plan(controls)
             now = self.now()
             late = max(0, now - self.ledger.end) if self.ledger.end else 0
-            if self.native and late > 250 and (self.ledger.current.keys_down or self.ledger.current.mouse_buttons_down):
+            if late > 250 and (self.ledger.current.keys_down or self.ledger.current.mouse_buttons_down):
                 raise PlanExpired("后续动作未能及时接续")
             self.ledger.append(max(now, self.ledger.end), groups, step)
             self._cv.notify_all()
             return late
+
+    def submit_group(self, group, step):
+        # Offsets produced by WindowActionDecoder are relative to this *reply*,
+        # not to the previous group's end. Rebase once; never add offsets twice.
+        if self._stream_step != step:
+            self._stream_step = step
+            self._stream_count = self._stream_duration = 0
+        if (group.offset_ms != self._stream_duration or group.duration_ms <= 0
+                or self._stream_count >= self.decode.max_steps
+                or self._stream_duration + group.duration_ms > 30000):
+            raise ValueError("动作流不连续、数量超限或累计超过 30 秒")
+        late = self.submit((replace(group, offset_ms=0),), step)
+        self._stream_count += 1
+        self._stream_duration += group.duration_ms
+        return late
 
     def observe(self):
         with self._cv:
@@ -183,6 +222,11 @@ class PlanClock:
     def finish(self):
         with self._cv:
             self._finishing = True
+            self.wait_for_queue()
+
+    def wait_for_queue(self):
+        """Wait for the real tail once, without disabling the live overdue guard."""
+        with self._cv:
             while self.ledger.pending or self.now() < self.ledger.end:
                 self.check()
                 self._cv.wait(.02)
@@ -194,6 +238,25 @@ class PlanClock:
             self.executor.drain()
             self._cv.notify_all()
 
+    def cut_for_refresh(self):
+        """Pause physical input during potentially long prefix compaction.
+
+        Snapshot the *real* ledger under the dispatch lock; the pending
+        prefix from the earlier observation is not an executed action.
+        """
+        with self._cv:
+            self.check()
+            self.executor.release_all_best_effort()
+            if self.executor.keys_down or self.executor.mouse_buttons_down:
+                raise RuntimeError("重建上下文前无法确认释放键鼠")
+            self.executor.drain()
+            log = self.ledger
+            self.ledger = Ledger()
+            self._cv.notify_all()
+            self.emit("action", step=self._stream_step or 0, action="释放保持键", keys=(), buttons=(),
+                      wheel=None, sent_ms=self.now(), late_ms=0)
+            return log.close_interval(self.now())
+
     def _run(self):
         try:
             with self._cv:
@@ -203,7 +266,7 @@ class PlanClock:
                     future = self.ledger.pending
                     if not future:
                         state = self.ledger.current
-                        if (self.native and not self._finishing and self.ledger.end
+                        if (not self._finishing and self.ledger.end
                                 and now > self.ledger.end + 250
                                 and (state.keys_down or state.mouse_buttons_down)):
                             raise PlanExpired("下一计划晚到超过 250 ms，已释放全部保持键")
@@ -213,14 +276,19 @@ class PlanClock:
                     if due > now:
                         self._cv.wait(min(.015, (due-now)/1000))
                         continue
-                    if self.native and now > due + 250:
+                    if now > due + 250:
                         raise PlanExpired("动作调度已超时，拒绝突发补发")
                     control = group_control(group, self.limits, self.decode)
                     self.executor.execute(control)
                     self.executor.drain()
                     self.ledger.commit(now)
                     self._cv.notify_all()
-                    self.emit("action", step=step, action=describe_group(group), late_ms=now-due)
+                    # UI observes a complete simultaneous state, never planned
+                    # or partially decoded keys. Pure pointer motion has no cap.
+                    wheel = next((e.value for e in group.events if e.kind == "wheel"), None)
+                    self.emit("action", step=step, action=describe_group(group), late_ms=now-due,
+                              keys=group.state.keys_down, buttons=group.state.mouse_buttons_down,
+                              wheel=wheel, sent_ms=now)
                     # Preserve distinct millisecond edges even after a scheduling hiccup.
                     if future and future[0][0] <= now:
                         self._cv.wait(.001)
@@ -230,5 +298,6 @@ class PlanClock:
                 self.cancel.set()
         finally:
             self.executor.release_all_best_effort()
+            self.released_at = self.now()
             with self._cv:
                 self._cv.notify_all()

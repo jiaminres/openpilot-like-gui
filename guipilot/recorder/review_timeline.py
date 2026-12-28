@@ -5,6 +5,51 @@ from bisect import bisect_right
 from dataclasses import dataclass
 
 from guipilot.recording_segments import recording_observation_timestamp_us
+from guipilot.task_hierarchy import TaskRole
+
+
+@dataclass(frozen=True, slots=True)
+class TaskBoundary:
+    step: int
+    number: int
+    role: TaskRole
+
+    @property
+    def has_intent(self) -> bool:
+        return self.role.is_child and bool(self.role.text)
+
+    @property
+    def label(self) -> str:
+        if self.has_intent:
+            return "子任务意图"
+        return "用户指令" if self.role.instruction and not self.role.is_child else "任务边界"
+
+
+def task_boundary_columns(tasks, roles, left, right, origin, limit):
+    """One stroke per pixel, retaining every task in chronological order for navigation."""
+    columns = {}
+    for number, task in enumerate(tasks, 1):
+        step = task["start_step"]
+        if not origin < step < limit:
+            continue  # 页首属于历史起点，不能在此叠加上一页的边界。
+        x = left + round((right - left) * (step - origin) / (limit - origin))
+        columns.setdefault(x, []).append(TaskBoundary(step, number, roles[task["task_id"]]))
+    return columns
+
+
+def boundary_at(columns, x, y, selected_step):
+    """Choose the nearest stroke. Repeated clicks on a shared pixel cycle its tasks."""
+    if not columns or not 3 <= y <= 24:
+        return None
+    for offset in (0, -1, 1, -2, 2):
+        group = columns.get(x + offset)
+        if not group:
+            continue
+        if len(group) == 1:
+            return group[0], 1
+        current = next((i for i, b in enumerate(group) if b.step == selected_step), -1)
+        return group[(current + 1) % len(group)], len(group)
+    return None
 
 
 @dataclass(frozen=True, slots=True)

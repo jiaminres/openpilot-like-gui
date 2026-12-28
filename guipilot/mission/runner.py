@@ -18,12 +18,14 @@ from guipilot.inference.native_action import NativeActionGenerationError
 from guipilot.inference.runtime import GuiAgentRuntime
 from guipilot.mission.advisor import AdviceUnavailable, Advisor
 from guipilot.mission.history import History
+from guipilot.mission.dialogue import parse_reply
 from guipilot.mission.timeline import PlanClock, describe_group
-from guipilot.models.gui_tokens import INTENTION_BEGIN_TOKEN_ID, INTENTION_END_TOKEN_ID
+from guipilot.models.gui_tokens import GUI_ACTION_STEP_BEGIN
 from guipilot.window_actions import (
-    WINDOW_END_ID, WindowReplyDecoder, display_key_name,
+    WINDOW_END_ID, WindowReplyDecoder, display_key_name, is_action_head,
 )
 from guipilot.mission.policy import STOP_HOTKEY
+from guipilot.subtask_text import THINK_OPEN_ID
 
 
 class Stuck(Exception):
@@ -70,11 +72,11 @@ def intention(reply, tokenizer):
     if hasattr(reply, "intention_text"):
         return (reply.intention_text or "").strip()
     tokens = tuple(reply.token_ids)
-    if not tokens or tokens[0] != INTENTION_BEGIN_TOKEN_ID or not hasattr(tokenizer, "decode"):
+    if not tokens or tokens[0] == GUI_ACTION_STEP_BEGIN or not hasattr(tokenizer, "decode"):
         return ""
-    if INTENTION_END_TOKEN_ID not in tokens:
+    if GUI_ACTION_STEP_BEGIN not in tokens:
         return ""
-    return tokenizer.decode(list(tokens[1:tokens.index(INTENTION_END_TOKEN_ID)]),
+    return tokenizer.decode(list(tokens[:tokens.index(GUI_ACTION_STEP_BEGIN)]),
                             skip_special_tokens=False).strip()
 
 
@@ -108,44 +110,92 @@ class Telemetry:
                   decode_tps=round((n-1)/elapsed, 2) if n > 1 and elapsed > 0 else None, **data)
 
 
-def decode_pairs(provider, tokenizer, cut, config, *, check, telemetry):
-    decoder = WindowReplyDecoder(tokenizer, initial_state=cut.state)
+def decode_pairs(provider, tokenizer, cut, config, *, check, telemetry,
+                 dispatch=None, allow_dialogue=False, text_only=False):
+    """One immutable reply branch: text/tool OR intent + complete action groups.
+
+    A prose response containing example key pairs must never cause input.
+    Conversely, after the first group has been accepted no trailing tool may
+    take effect. A malformed continuation aborts the live queue.
+    """
+    thinking = getattr(config, "allow_thinking", True)
+    decoder = WindowReplyDecoder(tokenizer, initial_state=cut.state, skip_redundant_edges=True,
+                                 allow_thinking=thinking)
     raw, groups = [], []
+    spaces = 0
     for _ in range(config.max_native_new_tokens):
         check()
         logits = provider(GuiActionLogitsRequest("window_full_vocabulary", tuple(raw), ()))
         check()
         if not torch.isfinite(logits).all().item():
             raise RuntimeError("推理结果包含非有限数值")
+        if not thinking and not raw and logits.numel() > THINK_OPEN_ID:
+            # Qwen 原生单词元；关闭时只阻止新推导起头，不伪造空块、动作或队列前缀。
+            logits = logits.clone()
+            logits[THINK_OPEN_ID] = -torch.inf
         token = int(logits.argmax().item())
         telemetry.arrived()
         raw.append(token)
         telemetry.stream_ids.append(token)
+        if allow_dialogue and not text_only and len(raw) == 1 and token == WINDOW_END_ID:
+            # 已知队尾后直接结束：本轮没有新增操作，不是空聊天消息或完成工具调用。
+            return (), None
+        if text_only and len(raw) == 1 and is_action_head(token):
+            raise InvalidReply("规则确认只能返回规则工具调用，未发送键鼠")
+        if text_only or (allow_dialogue and token == WINDOW_END_ID and not decoder.in_actions):
+            if token == WINDOW_END_ID:
+                try:
+                    answer = tokenizer.decode(raw[:-1], skip_special_tokens=False)
+                    if not thinking and "<think>" in answer:
+                        raise ValueError("当前已关闭推导")
+                    return (), parse_reply(answer)
+                except ValueError as exc:
+                    raise InvalidReply(str(exc)) from exc
+            continue
+        # 当前原生 Qwen 词表的 220 是单独的 ASCII 空格。只在已经识别
+        # 为动作后忽略，保留模型的原始 KV 和前缀，不改意图、对话或工具参数。
+        if token == 220 and decoder.in_actions:
+            spaces += 1
+            if spaces > 4:
+                raise InvalidReply("动作中出现连续多余空格，没有可执行的参数")
+            continue
+        spaces = 0
         try:
             group = decoder.feed(token)
         except ValueError as exc:
             raise InvalidReply(f"动作格式不完整：{exc}") from exc
-        if decoder.intention_text and not telemetry.intention_ids:
+        if group is not None and decoder.intention_text and not telemetry.intention_ids:
             telemetry.intention_ids = tuple(decoder.intention_ids)
-            telemetry.emit("intent", step=telemetry.step, text=decoder.intention_text[:500])
+            telemetry.emit("intent", step=telemetry.step, text=decoder.intention_text)
         if group is not None:
             groups.append(group)
             if len(groups) > config.decode_config.max_steps:
                 raise ValueError("模型输出动作过多，拒绝截断")
+            if dispatch is not None:
+                check()
+                dispatch(group)
             telemetry.emit("plan", step=telemetry.step, action=describe_group(group))
+            # 真实选角测试出现过 65 次 Hold瞬，十几秒都在解同一张旧图。
+            # 只在完整且空闲的短等待连续重复时换图，不丢掉已排入队列的时长。
+            if (allow_dialogue and dispatch is not None and len(groups) >= 8
+                    and group.duration_ms <= 33 and not group.state.keys_down
+                    and not group.state.mouse_buttons_down
+                    and all(not g.events and g.duration_ms == group.duration_ms for g in groups[-8:])):
+                return tuple(groups), None
         if token == WINDOW_END_ID:
-            return decoder.finish(), tokenizer.decode(raw[:-1], skip_special_tokens=False)
+            complete = decoder.finish()
+            return complete, tokenizer.decode(raw[:-1], skip_special_tokens=False).partition("</think>")[-1]
     raise InvalidReply("动作流未正常结束")
 
 
 class Mission:
     """Keeps the original user goal authoritative across compaction and short rescue hints."""
     def __init__(self, *, model, executor, controller, config, capture, emit, cancel,
-                 window_ms=None, native=False, advisor: Advisor):
+                 window_ms=None, advisor: Advisor):
         self.model, self.executor, self.controller = model, executor, controller
         self.base = config
         self.capture, self.emit, self.cancel = capture, emit, cancel
-        self.window_ms, self.native = window_ms, native
+        self.window_ms = window_ms
         self.advisor = advisor
         self.metrics = Telemetry(emit)
         self.recent = deque(maxlen=5)
@@ -177,8 +227,7 @@ class Mission:
             self.timer.check()
         if self.cancel.is_set():
             raise ActionPlanCancelled("已停止")
-        if self.native:
-            self.executor.assert_safe_target()
+        self.executor.assert_safe_target()
 
     def _release(self):
         if self.timer:
@@ -186,7 +235,7 @@ class Mission:
         else:
             self.executor.release_all_best_effort()
             self.executor.drain()
-        if self.native and (self.executor.keys_down or self.executor.mouse_buttons_down):
+        if self.executor.keys_down or self.executor.mouse_buttons_down:
             raise RuntimeError("未能确认键鼠全部释放，停止求助与后续执行")
 
     def _legacy_logits(self, output, kwargs):
@@ -218,7 +267,7 @@ class Mission:
             raise Stuck("模型报告遇到困难")
         descriptions = []
         for control in reply.controls:
-            if self.native and STOP_HOTKEY in map(display_key_name, (*control.keys_down, *control.keys)):
+            if STOP_HOTKEY in map(display_key_name, (*control.keys_down, *control.keys)):
                 raise ValueError("动作包含紧急停止热键")
             descriptions.append(describe_control(control))
         for action in descriptions:
@@ -235,9 +284,7 @@ class Mission:
             if exc.inspection.get("generation_error"):
                 raise
             text = exc.inspection.get("assembled_text", "")
-            if text.lstrip().startswith("<think>"):
-                reason = "出现协议外的 think 标签，整条动作未执行"
-            elif not exc.inspection.get("natural_message_end"):
+            if not exc.inspection.get("natural_message_end"):
                 reason = "输出达到上限但未闭合消息，整条动作未执行"
             else:
                 reason = "模型输出未通过动作解析，整条动作未执行"
@@ -294,7 +341,7 @@ class Mission:
             if self.window_ms:
                 self.timer = stack.enter_context(PlanClock(
                     self.executor, self.cancel, self.emit, limits=self.controller.limits,
-                    decode=self.config.decode_config, native=self.native))
+                    decode=self.config.decode_config))
             for index in range(observations):
                 self._check()
                 self.step = index + 1

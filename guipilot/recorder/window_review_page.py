@@ -12,6 +12,7 @@ from tkinter import messagebox, ttk
 from PIL import Image, ImageTk
 
 from guipilot.config_defaults import resolve_gui_path
+from guipilot.subtask_text import visible_intent
 from guipilot.window_policy import PREDICTION_WINDOWS_MS, validate_prediction_window
 from guipilot.supervision_scope import MOUSE_COORDINATES_ONLY
 from .desktop_widgets import RoundedDropdown
@@ -21,7 +22,7 @@ from .task_plan_dialog import TaskPlanDialog
 from .window_review import (
     load_window_review, save_task_boundaries, save_task_plan, save_supervision_ranges, window_clock,
 )
-from .review_timeline import ReviewTimeline
+from .review_timeline import ReviewTimeline, boundary_at
 from .history_pages import clock_label, history_pages, removal_blocker, step_bounds
 from .review_steps import review_source_is_locked, review_nearest_step
 
@@ -497,7 +498,7 @@ class WindowReviewPanel:
         role = self.doc.roles.get(task_id) if self.doc and task_id else None
         for label, value in (
                 (self.instruction, role.instruction if role else ""),
-                (self.intention, role.text if role and role.is_child else "")):
+                (self.intention, visible_intent(role.text) if role and role.is_child else "")):
             value = value.strip()
             if label.cget("text") != (value or "—"):
                 label.configure(text=value or "—", fg=INK if value else MUTED)
@@ -666,10 +667,17 @@ class WindowReviewPanel:
             index = self.doc.for_source(self.app.review_state, step)
         if index is not None and index not in self.visible_groups:
             index = None
-        if self._shown == (id(self.doc), step, index):
+        # 普通回放中多张原图常属于同一组。只动播放器和原始输入，
+        # 不要反复清空、重插整组短码和释义，也不打断用户查看本组。
+        shown = (id(self.doc), step, index)
+        if self._shown == shown:
+            return
+        if (index is not None and self.app.playing and not self._view_model and self._shown
+                and self._shown[0] == id(self.doc) and self._shown[2] == index):
+            self._shown = shown
             return
         self.pause()
-        self._shown = id(self.doc), step, index
+        self._shown = shown
         self.index = index
         self._time = 0
         self._last_state = None
@@ -947,8 +955,10 @@ class WindowReviewPanel:
         if hasattr(self, "delete_page"):
             editable = (self.doc and self.page and not self.doc.read_only and not self.busy and not self._audit
                         and self._same_source() and not removal_blocker(self.doc.session, self.pages, self.page))
-            self.delete_page.configure(state="normal" if editable else "disabled")
-            self.page_picker.configure(state="normal" if self.doc and not self.busy else "disabled")
+            for widget, enable in ((self.delete_page, editable), (self.page_picker, self.doc and not self.busy)):
+                desired = "normal" if enable else "disabled"
+                if str(widget.cget("state")) != desired:
+                    widget.configure(state=desired)
         enabled = bool(ready and row and self.ready)
         for button, ok in (
             (self.plan_button, self.doc and self.doc.session["task_segments"] and not self.busy and self._same_source()),
@@ -961,7 +971,9 @@ class WindowReviewPanel:
             desired = "normal" if ok else "disabled"
             if str(button.cget("state")) != desired:
                 button.configure(state=desired)
-        self.image_button.configure(text="看原图" if self._view_model else "看训练图")
+        caption = "看原图" if self._view_model else "看训练图"
+        if self.image_button.cget("text") != caption:
+            self.image_button.configure(text=caption)
 
     def _coordinate_only(self):
         return (hasattr(self.app, "training_supervision_scope_label") and
@@ -1010,14 +1022,15 @@ class WindowReviewPanel:
         self.now.pack_forget()
         self._controls()
 
-    def _clear_details(self):
+    def _clear_details(self, *, clear_labels=True):
         self.details.configure(state="normal")
         self.details.delete("1.0", "end")
-        self.details.configure(state="disabled")
-        for label in (self.phase, self.new_duration, self.play_clock):
-            label.configure(text="")
-        self.prefix.set("", "无已知动作")
-        self.target.set("", "无训练目标")
+        if clear_labels:
+            self.details.configure(state="disabled")
+            for label in (self.phase, self.new_duration, self.play_clock):
+                label.configure(text="")
+            self.prefix.set("", "无已知动作")
+            self.target.set("", "无训练目标")
         self._line_times = {}
         self._moment_lines = {}
         self.track.delete("all")
@@ -1048,8 +1061,8 @@ class WindowReviewPanel:
                                       else "新增 · 仅坐标监督" if coords else "新增 · 监督")
 
     def _show(self):
-        self._clear_details()
         row = self.current
+        self._clear_details(clear_labels=not row)
         if not row:
             self.now.pack_forget()
             self.position.set("")
@@ -1066,7 +1079,6 @@ class WindowReviewPanel:
         self.prefix.set(row.prefix_text, "无已知动作")
         self.target.set(row.response_text + ("<|im_end|>" if row.target_ids else ""), "无可用目标")
         self._labels()
-        self.details.configure(state="normal")
         for m in self.replay.moments:
             line = len(self._line_times) + 1
             self._line_times[line] = m.ms
@@ -1317,6 +1329,12 @@ class WindowReviewPanel:
         self._submit("_audit", lambda: audit_training_history(doc, model, budget, cancel), ready,
                      failed=lambda e: self.audit_text.configure(text=f"未核对：{e}", fg=_WARN))
 
+    def progress_marker_key(self):
+        # 审核预算可能在不更换素材的情况下完成或清空。
+        if not self.doc or not self._same_source():
+            return None
+        return id(self.doc), self.page, id(self._compact), len(self._compact)
+
     def draw_history(self, canvas, left, right):
         if not self.doc or not self._same_source():
             return False
@@ -1378,20 +1396,34 @@ class WindowReviewPanel:
     def _hover_progress(self, event):
         canvas = self.app.progress_canvas
         canvas.delete("hint")
+        if getattr(event, "state", 0) & 0x100:  # Tk Button1Mask: 拖动期间只定位，不弹提示。
+            return
         i = self._hit(event.x, event.y)
         if i is None:
-            return
-        row = self.doc.row(i)
-        if event.y >= 22:
-            reason = row.skip_reason or "静默 · 仅留上下文"
-        elif i in self._compact:
-            reason = f"历史压缩 · 保留 {self._compact[i]} 张历史图"
+            hit = boundary_at(self.app.progress_boundaries, event.x, event.y, self.app.selected_step)
+            if not hit:
+                return
+            boundary, count = hit
+            text = f"第 {boundary.number} 段  ·  {boundary.label}"
+            if count > 1:
+                text += f"  ·  同位置 {count} 段，点击切换"
         else:
-            reason = row.history_reason or "接续上一录制段"
-        if i in self._prefixes:
-            reason += f"  ·  前缀预算（含摘要预留）{self._prefixes[i]:,} 词元"
+            row = self.doc.row(i)
+            if event.y >= 22:
+                reason = row.skip_reason or "静默 · 仅留上下文"
+            elif i in self._compact:
+                reason = f"历史压缩 · 保留 {self._compact[i]} 张历史图"
+            else:
+                reason = row.history_reason or "接续上一录制段"
+            if i in self._prefixes:
+                reason += f"  ·  前缀预算（含摘要预留）{self._prefixes[i]:,} 词元"
+            text = f"第 {i+1} 组  ·  {reason}"
         width = canvas.winfo_width()
-        label = canvas.create_text(width//2, 14, text=f"第 {i+1} 组  ·  {reason}", fill=SURFACE,
+        # 避免悬停信息盖住用户正在辨认的竖线。
+        center = width//2
+        if i is None and width >= 480 and abs(event.x-center) < 130:
+            center = width * (3 if event.x <= center else 1) // 4
+        label = canvas.create_text(center, 14, text=text, fill=SURFACE,
                                    font=(FONT, -12), tags="hint")
         x1, _, x2, _ = canvas.bbox(label)
         bg = canvas.create_rectangle(x1-6, 3, x2+6, 25, fill=_NIGHT, outline="", tags="hint")

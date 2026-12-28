@@ -59,6 +59,17 @@ class RecordingSpan:
     history_break: bool
 
 
+def action_stop_exclusive_us(end_us: int, last_event_us: int | None) -> int:
+    """Convert an actual, sealed stop to a half-open action interval.
+
+    The writer has already assigned events by [start_event, end_event).
+    A last event can share the pause/stop timestamp. Include that one clock
+    tick, not a millisecond of the next recording. Never apply this rule to
+    a frame-derived fallback, a task boundary or a prediction window cut.
+    """
+    return end_us + 1 if last_event_us == end_us else end_us
+
+
 def _role(step: Mapping) -> str:
     observation = step.get("input_observation") or {}
     return observation.get("frame_role") or observation.get("strategy") or ""

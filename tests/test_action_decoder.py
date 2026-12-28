@@ -3,8 +3,6 @@ import pytest
 
 from guipilot.models.gui_tokens import (
   GUI_BASE_TOKEN_ID,
-  INTENTION_BEGIN_TOKEN_ID,
-  INTENTION_END_TOKEN_ID,
   gui_token_id,
 )
 
@@ -123,19 +121,19 @@ def test_constrained_decoder_keeps_pre_action_prefix_out_of_control_plan():
 
   result = decode_gui_action_from_provider(
     provider,
-    config=GuiActionDecodeConfig(pre_action_token_ids=(INTENTION_BEGIN_TOKEN_ID, INTENTION_END_TOKEN_ID)),
+    config=GuiActionDecodeConfig(pre_action_token_ids=(42, 198)),
   )
 
   assert result.token_offsets == (
-    INTENTION_BEGIN_TOKEN_ID - GUI_BASE_TOKEN_ID,
-    INTENTION_END_TOKEN_ID - GUI_BASE_TOKEN_ID,
+    42 - GUI_BASE_TOKEN_ID,
+    198 - GUI_BASE_TOKEN_ID,
     4,
     4373,
     5,
   )
   assert calls[0].prefix_token_ids == (
-    INTENTION_BEGIN_TOKEN_ID,
-    INTENTION_END_TOKEN_ID,
+    42,
+    198,
     gui_token_id(4),
   )
   assert result.controls[0].mouse_dx == 0

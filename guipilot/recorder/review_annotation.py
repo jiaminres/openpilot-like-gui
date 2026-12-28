@@ -11,10 +11,12 @@ if TYPE_CHECKING:
     from .desktop_controller import GuiRecorderDesktopApp
 
 from guipilot.capture import load_recording_session
-from guipilot.task_hierarchy import task_history_starts
+from guipilot.task_hierarchy import session_task_roles, task_history_starts
 
 from .constants import TRAINING_MODE_EXCLUDE, TRAINING_MODE_INCLUDE
 from .history_pages import step_bounds
+from .review_timeline import task_boundary_columns
+from .theme import MUTED, TEAL
 from .review_metadata import (
     _join_notes,
     choose_task_color,
@@ -121,7 +123,7 @@ class ReviewAnnotationMixin:
         width: int = 8,
         draw_boundaries: bool = False,
     ) -> None:
-        """绘制任务颜色轨、训练排除纹理和可编辑任务边界。"""
+        """绘制任务颜色轨、训练排除纹理以及供浏览定位的任务边界。"""
 
         # ------------------------------- 绘制中性底轨 -------------------------------
 
@@ -160,7 +162,7 @@ class ReviewAnnotationMixin:
         track_width = max(1, right - left)
 
         # task_ranges 是已补齐空洞且互不重叠的派生任务区间。
-        task_ranges = [task for task in self._task_ranges()
+        task_ranges = [task for task in self.review_task_ranges
                        if task["start_step"] < limit and task["end_step"] > origin]
 
         for task in task_ranges:
@@ -221,22 +223,19 @@ class ReviewAnnotationMixin:
             width=width + 2,
         )
 
-        # 只有任务编辑进度条需要绘制可命中的内部边界控件。
+        # 主进度条供定位，画廊中的缩略轨道仅显示分段颜色。
         if draw_boundaries:
-            self._draw_task_boundary_controls(
-                # canvas 是接收边界线和命中区域的任务时间轴画布。
-                canvas,
-                # task_ranges 保存每个任务段的起止 Step。
-                task_ranges,
-                # left 是进度轨可用区域的左边界。
-                left,
-                # right 是进度轨可用区域的右边界。
-                right,
-                # y 是边界拖动柄的垂直中心。
-                y,
-                # step_count 是把 Step 下标换算为进度比例的分母。
-                step_count=step_count,
-            )
+            doc = getattr(self.review_state, "window_review", None)
+            roles = doc.roles if doc is not None else session_task_roles(self.review_state.session)
+            self.progress_boundaries = task_boundary_columns(
+                self.review_task_ranges, roles, left, right, origin, limit)
+            for x, group in self.progress_boundaries.items():
+                # 同列优先显出已有意图；短线表示其余任务边界（含父指令）。
+                intent = any(b.has_intent for b in group)
+                extent = 10 if intent else 6
+                canvas.create_line(x, y - extent, x, y + extent, width=1,
+                                   fill=TEAL if intent else MUTED,
+                                   tags=("task_boundary", "task_intent" if intent else "task_other"))
 
     def _draw_training_exclusion_progress_overlay(
         self: GuiRecorderDesktopApp,
@@ -338,75 +337,6 @@ class ReviewAnnotationMixin:
                 # 推进到下一条斜纹。
                 sx += stripe_step
 
-    def _draw_task_boundary_controls(
-        self: GuiRecorderDesktopApp,
-        canvas: tk.Canvas,
-        task_ranges: Sequence[Mapping[str, Any]],
-        left: int,
-        right: int,
-        y: int,
-        *,
-        step_count: int,
-    ) -> None:
-        """绘制内部任务边界，并登记进度条点击命中矩形。"""
-
-        # ------------------------------- 校验边界可编辑性 -------------------------------
-
-        # 少于两个 step 时没有合法的内部任务边界。
-        if step_count <= 1:
-            return
-
-        # track_width 用于把 step 下标映射到进度轨像素。
-        track_width = max(1, right - left)
-
-        # ------------------------------- 绘制内部任务边界 -------------------------------
-
-        # 首个任务从 step 0 开始，不属于可删除的内部边界，因此从第二段遍历。
-        origin, _ = step_bounds(self.review_state)
-        for task in task_ranges[1:]:
-            # 边界下标被约束在 (0, step_count)。
-            step_index = max(1, min(step_count - 1, int(task["start_step"]) - origin))
-
-            # x 是任务边界在进度条中的水平位置。
-            x = left + int(round(track_width * step_index / step_count))
-
-            # 竖线显示边界主体。
-            canvas.create_line(
-                # x1=x 固定边界主体横坐标。
-                x,
-                # y1 位于进度轨中心上方 15 像素。
-                y - 15,
-                # x2=x 保持边界主体垂直。
-                x,
-                # y2 位于进度轨中心下方 15 像素。
-                y + 15,
-                # fill 是任务边界深色提示色。
-                fill="#4C3C88",
-                # width=2 保证边界在彩色进度轨上清晰可见。
-                width=2,
-            )
-
-            # 顶部短横线增强边界的可拖拽视觉提示。
-            canvas.create_line(
-                # x1 位于边界中心左侧 5 像素。
-                x - 5,
-                # y1 与竖线顶端对齐。
-                y - 15,
-                # x2 位于边界中心右侧 5 像素。
-                x + 5,
-                # y2 与竖线顶端对齐，形成水平短柄。
-                y - 15,
-                # fill 与边界主体使用相同提示色。
-                fill="#4C3C88",
-                # width 与边界主体一致。
-                width=2,
-            )
-
-            # 命中框比可见线更宽，便于鼠标准确点击。
-            self.progress_boundary_hitboxes.append(
-                (x - 8, y - 20, x + 8, y + 20, origin + step_index)
-            )
-
     def _task_ranges(self: GuiRecorderDesktopApp) -> list[dict[str, Any]]:
         # 没有 session 时返回独立空列表，调用方可直接编辑。
         if self.review_state is None:
@@ -425,6 +355,7 @@ class ReviewAnnotationMixin:
     def refresh_review_range_cache(self: GuiRecorderDesktopApp) -> None:
         """在审核 session 元数据变化后重建任务和训练排除派生区间。"""
 
+        self._progress_track_key = None
         # ------------------------------- 清理未载入状态 -------------------------------
 
         if self.review_state is None:
@@ -769,7 +700,7 @@ class ReviewAnnotationMixin:
             if doc and number and text:
                 role = doc.roles[task_id]
                 if role.is_child:
-                    title = f"任务段 {number}  ·  子任务意图"
+                    title = f"任务段 {number}  ·  子任务意图" + ("（含推导）" if text.startswith("<think>") else "")
                 elif role.is_parent:
                     title = f"任务段 {number}  ·  长任务指令"
             self.review_task_heading.set(title)

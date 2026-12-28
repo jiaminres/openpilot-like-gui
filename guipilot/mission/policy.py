@@ -4,16 +4,24 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from guipilot.action_representation import NATIVE_TEXT_V1
-from guipilot.deployment import EvalReportGateConfig, validate_eval_report_payload
-from guipilot.sample_contract import saved_prediction_window_ms, validate_sample_contract
+from guipilot.action_representation import GUI_TOKENS_V1, NATIVE_TEXT_V1, saved_action_representation
 
 MAX_SECONDS = 7200
 MAX_OBSERVATIONS = 50000
 STOP_HOTKEY = "F10"
 
 
-def window_metadata(path: Path):
+def inference_sample_settings(config, manifest):
+    """Only select the decoder and history layout. This is not a resume check."""
+    for section in (config.get("guipilot_training"), manifest.get("training_state")):
+        settings = section.get("sample_contract") if isinstance(section, dict) else None
+        if isinstance(settings, dict) and "prediction_window_ms" in settings:
+            return settings
+    return None
+
+
+def execution_window_metadata(path: Path, *, mission: bool, intention_mode: str) -> dict | None:
+    """Select the trained action grammar before binding a window or loading weights."""
     def read(name):
         file = path / name
         data = json.loads(file.read_text(encoding="utf-8")) if file.is_file() else {}
@@ -21,67 +29,34 @@ def window_metadata(path: Path):
             raise ValueError("训练产物配置格式错误")
         return data
 
+    if not (path / "config.json").is_file():
+        raise ValueError("请选择完整的本地模型或训练产物目录")
+    receipt = path / "guipilot_download_receipt.json"
+    if receipt.exists() and read(receipt.name).get("status") != "complete":
+        raise ValueError("模型下载尚未完成，不能启动")
     config = read("config.json")
     manifest = read("guipilot_production_manifest.json")
-    window = saved_prediction_window_ms(config, manifest)
-    if window is None:
-        return None
-    metadata = config.get("guipilot_training", {})
+    settings = inference_sample_settings(config, manifest)
+    if settings is not None and not mission:
+        raise ValueError("预测窗口模型请使用执行页或 --mission，旧版逐帧循环不支持提前排队。")
+    metadata = config.get("guipilot_training")
+    if not isinstance(metadata, dict):
+        raise ValueError("真实执行须选择项目训练产物，不能使用尚未训练GUI模块的原生基座")
     state = manifest.get("training_state", {})
-    if (not isinstance(state, dict) or not isinstance(metadata, dict)
-            or manifest.get("full_weight_coverage") is not True
-            or not state.get("sample_contract") or not metadata.get("sample_contract")
-            or metadata.get("action_representation") != NATIVE_TEXT_V1
-            or state.get("action_representation") != NATIVE_TEXT_V1):
-        raise ValueError("预测窗口执行需要完整的原生文本训练产物及双份一致的采样配置")
-    from guipilot.action_protocol import build_window_action_protocol
-    from guipilot.training.production_checkpoint import load_checkpoint_action_protocol
-    protocol = load_checkpoint_action_protocol(path)
-    if protocol is None or protocol.to_dict() != build_window_action_protocol(window).to_dict():
-        raise ValueError("预测窗口模型的双词元操作协议与执行器不一致")
-    return metadata
-
-
-def validate_window_report(report, path, metadata, *, max_history_prefix_tokens, max_new_tokens=2048,
-                           min_samples=8, min_token_accuracy=0.0):
-    if report is None or not Path(report).is_file():
-        raise ValueError("真实执行需要预测窗口评估报告")
-    from guipilot.action_protocol import build_window_action_protocol
-    payload = json.loads(Path(report).read_text(encoding="utf-8"))
-    contract = validate_sample_contract(metadata["sample_contract"])
-    window = contract["prediction_window_ms"]
-    required = dict(
-        input_protocol="qwen_window_session", evaluation_mode="offline_window_free_generation",
-        sample_contract=contract, prediction_window_ms=window,
-        action_representation=NATIVE_TEXT_V1, intention_mode="none",
-        control_exact_namespace="scheduled_edges_motion_and_total_duration",
-        token_exact_namespace="qwen_pair_edges_native_bpe",
-        history_content="executed_intervals_and_assistant_prefix", history_teacher_forced=True,
-        executes_actions=False, max_history_prefix_tokens=max_history_prefix_tokens,
-        action_protocol=build_window_action_protocol(window).to_dict(),
-        semantic_action_schema=metadata["semantic_action_schema"],
-        decode_config=dict(forced_token_count=0, max_new_tokens=max_new_tokens, stop_at_message_end=True))
-    if not isinstance(payload, dict):
-        raise ValueError("评估报告应为 JSON 对象")
-    for key, value in required.items():
-        if json.dumps(payload.get(key), sort_keys=True) != json.dumps(value, sort_keys=True):
-            raise ValueError(f"预测窗口报告与当前执行配置不一致：{key}")
-    gate = validate_eval_report_payload(payload, config=EvalReportGateConfig(
-        min_samples=max(8, min_samples), min_control_exact_accuracy=1.0,
-        min_token_exact_accuracy=min_token_accuracy, expected_model="gui-vla", expected_checkpoint=path))
-    if not gate.passed:
-        raise ValueError("预测窗口评估未通过：" + "; ".join(gate.failures))
-    rows = payload.get("samples")
-    if (not isinstance(rows, list) or len(rows) != payload.get("sample_count")
-            or any(not isinstance(row, dict) or row.get("control_exact_match") is not True
-                   or not row.get("window_id") or row.get("prediction_window_ms") != window
-                   or row.get("strict_parse_ok") is not True or row.get("stop_reason") != "eos"
-                   or row.get("strict_parse_error") is not None
-                   or not isinstance(row.get("target_controls"), list)
-                   or type(row.get("target_duration_ms")) is not int
-                   or row["target_duration_ms"] <= 0
-                   or row.get("predicted_controls") != row.get("target_controls")
-                   or row.get("target_duration_ms") != row.get("predicted_duration_ms")
-                   for row in rows)):
-        raise ValueError("预测窗口报告缺少逐样本的控制匹配依据")
-    return gate
+    if not isinstance(state, dict) or not state:
+        raise ValueError("真实执行需要完整训练产物")
+    start_tokens = state.get("train_start_tokens", True)
+    if type(start_tokens) is not bool:
+        raise ValueError("train_start_tokens metadata must be a boolean")
+    representation = saved_action_representation(state)
+    if saved_action_representation(metadata) != representation:
+        raise ValueError("模型配置与检查点的动作表示不一致")
+    if settings is None:
+        if representation == GUI_TOKENS_V1 and not start_tokens and intention_mode == "optional":
+            raise ValueError("此模型未训练起始标签，请选直接动作或先意图")
+        return None
+    if manifest.get("full_weight_coverage") is not True or representation != NATIVE_TEXT_V1:
+        raise ValueError("预测窗口执行需要完整的原生文本模型")
+    if intention_mode == "required":
+        raise ValueError("双词元模型不能强制插入意图，请选择由模型决定")
+    return {**metadata, "sample_contract": settings}

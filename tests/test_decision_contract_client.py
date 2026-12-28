@@ -6,12 +6,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from guipilot.deployment import EVAL_REPORT_SCHEMA
-from guipilot.sample_contract import current_sample_contract
 from guipilot.recorder.app import build_arg_parser
-from guipilot.recorder.execution_page import ExecutionPageMixin, INTENTION_LABELS, MODEL_LABELS
+from tests.test_execution_client import armed_config
 from guipilot.recorder.execution_ui import (
-    ARMING_PHRASE, ExecutionLaunchConfig, execution_command, validate_production_eval_report,
+    ARMING_PHRASE, ExecutionLaunchConfig, execution_command,
 )
 from guipilot.recorder.recording_config import (
     RecorderLaunchConfig, build_launch_config_from_values, build_record_session_argv,
@@ -136,8 +134,7 @@ def test_programmatic_old_recording_controls_are_explicitly_rejected(tmp_path, f
 
 @pytest.mark.parametrize("mode", ["disabled", "required", "optional"])
 def test_execution_modes_and_history_cap_are_explicitly_propagated(mode, tmp_path):
-    config = ExecutionLaunchConfig(model_path=tmp_path, task="test", system_prompt="test",
-                                   intention_mode=mode, max_history_prefix_tokens=8192)
+    config = armed_config(tmp_path, intention_mode=mode, max_history_prefix_tokens=8192)
     argv = execution_command(config, control_file=tmp_path / "stop.json", generation="one")
     assert argv[argv.index("--intention-mode")+1] == mode
     assert argv[argv.index("--max-history-prefix-tokens")+1] == "8192"
@@ -161,12 +158,9 @@ def test_execution_history_budget_is_a_positive_integer(bad, tmp_path):
 def test_model_start_token_policy_is_checked_before_launch_without_changing_user_mode(
     tmp_path, trained, mode, allowed,
 ):
-    (tmp_path / "config.json").write_text("{}", encoding="utf-8")
+    config = armed_config(tmp_path, training_state={"train_start_tokens": trained}, intention_mode=mode)
     manifest_path = tmp_path / "guipilot_production_manifest.json"
-    manifest_path.write_text(json.dumps({"training_state": {"train_start_tokens": trained}}), encoding="utf-8")
     original = manifest_path.read_bytes()
-    config = ExecutionLaunchConfig(model_path=tmp_path, task="test", system_prompt="test",
-                                   model="gui-vla", intention_mode=mode)
     if allowed:
         config.validate()
         argv = execution_command(config, control_file=tmp_path / "stop", generation="one")
@@ -180,7 +174,7 @@ def test_model_start_token_policy_is_checked_before_launch_without_changing_user
 
 @pytest.mark.parametrize("cap", [1, 64, 512])
 def test_action_steps_is_an_upper_cap_not_a_fixed_one_step_default(tmp_path, cap):
-    config = ExecutionLaunchConfig(model_path=tmp_path, task="test", system_prompt="test", action_steps=cap)
+    config = armed_config(tmp_path, action_steps=cap)
     config.validate()
     assert ExecutionLaunchConfig.__dataclass_fields__["action_steps"].default == 64
     argv = execution_command(config, control_file=tmp_path / "stop", generation="one")
@@ -193,58 +187,11 @@ def test_action_segment_cap_rejects_invalid_or_unbounded_values(tmp_path, bad):
         ExecutionLaunchConfig(model_path=tmp_path, task="test", system_prompt="test", action_steps=bad).validate()
 
 
-def report(tmp_path, **changes):
-    payload = {"schema": EVAL_REPORT_SCHEMA, "version": 1, "ok": True,
-               "decode_config": {"max_steps": 64, "stop_at_message_end": True}, "input_protocol": "qwen_session",
-               "model": "gui-vla", "checkpoint": str(tmp_path), "sample_count": 8,
-               "token_exact_accuracy": 1., "control_exact_accuracy": 1.,
-               "sample_contract": current_sample_contract(), "intention_mode": "disabled",
-               "max_history_prefix_tokens": 32768}
-    payload.update(changes)
-    path = tmp_path / "report.json"
-    path.write_text(json.dumps(payload), encoding="utf-8")
-    return path
-
-
-@pytest.mark.parametrize("changes,match", [({"intention_mode": None}, "输出模式"),
-                                        ({"intention_mode": "required"}, "输出模式"),
-                                        ({"max_history_prefix_tokens": 8192}, "历史前缀"),
-                                        ({"sample_contract": None}, "关键决策帧协议"),
-                                        ({"decode_config": {"max_steps": 64, "stop_at_message_end": False}}, "完整轨迹")])
-def test_native_report_gate_binds_mode_cap_and_current_contract(tmp_path, changes, match):
-    with pytest.raises(ValueError, match=match):
-        validate_production_eval_report(report(tmp_path, **changes), tmp_path, intention_mode="disabled")
-
-
-def test_native_ui_rejects_old_model_contract_before_report_validation(tmp_path):
+def test_native_ui_rejects_empty_training_state_before_launch(tmp_path):
     (tmp_path / "config.json").write_text(json.dumps({"guipilot_training": {}}), encoding="utf-8")
     (tmp_path / "guipilot_production_manifest.json").write_text(json.dumps({"training_state": {}}), encoding="utf-8")
     config = ExecutionLaunchConfig(model_path=tmp_path, task="test", system_prompt="test", model="gui-vla",
                                    source="screen", executor="native", target_hwnd=123,
                                    allow_real_input=True, arming_phrase=ARMING_PHRASE)
-    with pytest.raises(ValueError, match="旧采样协议不可执行"):
+    with pytest.raises(ValueError, match="完整训练产物"):
         config.validate()
-
-
-def test_offline_evaluation_button_passes_same_prefix_mode_and_budget_without_launching(tmp_path, monkeypatch):
-    from guipilot.recorder import execution_page
-    model, session = tmp_path / "model", tmp_path / "session"
-    model.mkdir()
-    session.mkdir()
-    (model / "config.json").write_text("{}", encoding="utf-8")
-    (session / "session.json").write_text("{}", encoding="utf-8")
-    launches = []
-    owner = SimpleNamespace(
-        _execution_busy=lambda: None, execution_model_label=Value(next(iter(MODEL_LABELS))),
-        execution_model_path=Value(str(model)), execution_eval_session=Value(str(session)),
-        execution_action_steps=Value("1"), execution_max_history_prefix_tokens=Value("8192"),
-        execution_intention_label=Value(next(k for k, v in INTENTION_LABELS.items() if v == "required")),
-        _launch_execution_job=lambda *a, **kw: launches.append((a, kw)), execution_status=Value(), root=None,
-    )
-    monkeypatch.setattr(execution_page, "gui_work_dir", lambda: tmp_path)
-    monkeypatch.setattr(execution_page.messagebox, "showerror", lambda *_a, **_kw: pytest.fail("unexpected UI error"))
-    ExecutionPageMixin.start_execution_evaluation(owner)
-    argv = launches[0][0][0]
-    assert argv[argv.index("--intention-mode")+1] == "required"
-    assert argv[argv.index("--max-history-prefix-tokens")+1] == "8192"
-    assert not (tmp_path / "execution").exists()

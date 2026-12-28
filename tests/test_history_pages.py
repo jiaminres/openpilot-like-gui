@@ -342,11 +342,24 @@ def test_client_filters_first_then_cancel_delete_and_confirm_on_disposable_sessi
         panel.choose_page(panel.pages[1])
         assert isinstance(app.review_task_field.text, tk.Text)
         assert app.review_task_field.text.winfo_height() > 100
+        save = app.review_task_field._save_button
+        assert not save.winfo_manager()
+        assert not hasattr(app, "action_text") and not hasattr(app, "review_task_preview")
+        bar_height = save.master.winfo_height()
         app.review_task_field.text.replace("1.0", "end-1c", "测试\n草稿")
+        root.update()
+        assert save.winfo_ismapped() and save.master.winfo_height() == bar_height
+        app.review_task_field.text.edit_undo()
+        root.update()
+        assert not save.winfo_manager()
+        app.review_task_field.text.edit_redo()
+        root.update()
+        assert save.winfo_ismapped()
         app.update_current_task_field()
         assert app.review_task_field.value() == "测试\n草稿"
         app.save_current_task_text()
         wait()
+        assert not save.winfo_manager()
         assert load_recording_session(root_dir)["task_segments"][1]["user_instruction"] == "测试\n草稿"
         panel.move(1)
         assert app.review_task_field.value() == "任务 C"
@@ -366,6 +379,50 @@ def test_client_filters_first_then_cancel_delete_and_confirm_on_disposable_sessi
         app.recording_prediction_window_ms.set("750")
         wait()
         assert panel.page.number == 2 and panel.visible_groups == range(1, 3)
+        # The annotation itself stays editable in both views. The prediction
+        # strip belongs only to the decision picture, not the raw screenshot.
+        first, second = panel.doc.session["task_segments"][1:3]
+        note_only = "<think>按 A 攻击。\n本组完整操作： A3 a2</think>"
+        updated = save_task_plan(panel.doc, {
+            first["task_id"]: ("推进主线", True), second["task_id"]: (note_only, False),
+        })
+        panel._publish_edits(panel.doc, updated, "测试", tasks=True)
+        panel._select(2)
+        root.update()
+        assert panel.intention.cget("text") == "—"
+        assert "仅推导" in app.review_task_heading.get()
+        assert panel.target.text == panel.current.target_text and "<think>" not in panel.target.text
+        panel.toggle_image()
+        root.update()
+        assert not panel.target.text and not panel.prefix.text
+        assert app.review_task_field.text.winfo_ismapped()
+        assert app.review_task_field.text.tag_ranges("derivation")
+        assert not app.review_task_field.text.tag_ranges("intent")
+        assert app.review_task_field.value() == note_only
+        assert not save.winfo_manager()
+        app.select_step(5 if app.selected_step == 4 else 4)
+        root.update()
+        assert not panel.ready and not panel.target.text
+        assert app.review_task_field.value() == note_only
+        unchanged = _bytes(root_dir)
+        app.save_current_task_text()
+        wait()
+        assert _bytes(root_dir) == unchanged
+        assert load_recording_session(root_dir)["task_segments"][2]["user_instruction"] == note_only
+        editor = app.review_task_field.text
+        draft = "<think>" + "按键测试" * 120 + "</think> 查看城镇的任务追踪"
+        editor.replace("1.0", "end-1c", draft)
+        root.update()
+        assert editor.get("intent.first", "intent.last") == "查看城镇的任务追踪"
+        assert editor.tag_cget("intent", "foreground") != editor.tag_cget("derivation", "foreground")
+        assert save.winfo_ismapped()
+        app.select_step(5)
+        assert app.review_task_field.value() == draft
+        app.save_current_task_text()
+        wait()
+        assert panel.intention.cget("text") == "查看城镇的任务追踪"
+        assert not save.winfo_manager() and editor.bbox("intent.last-1c")
+        assert load_recording_session(root_dir)["task_segments"][2]["user_instruction"] == draft
         original = _bytes(root_dir)
         progress = app.review_load_progress
         targets = []

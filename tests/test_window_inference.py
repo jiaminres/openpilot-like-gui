@@ -17,7 +17,10 @@ from guipilot.window_actions import WINDOW_END_ID, WindowActionDecoder, WindowEv
     ("<think>进图<|im_end|></think> 进图\n", False),
     ("<think>进图<think>再来</think> 进图\n", False),
     ("<think>进图</think><think>继续</think> 进图\n", False),
-    ("<think>进图</think>\n", False),
+    ("<think>进图</think>\n", True),
+    ("<think>进图</think>", False),
+    ("<think>进图</think>\n\n", False),
+    ("<think></think>\n", False),
     ("<intention>进图</intention>\n", False),
     ("进图", False),
     ("示例：\n", False), ("是否继续？\n", False),
@@ -41,20 +44,25 @@ def test_intention_is_optional_and_must_close_before_the_first_new_pair(body, ok
 
     if ok:
         assert decode() == actions.groups
-        assert reply.intention_text == "进图"
+        if body.endswith("</think>\n"):
+            assert reply.intention_text is None and not reply.intention_ids
+        else:
+            assert reply.intention_text == "进图"
     else:
         with pytest.raises(ValueError):
             decode()
 
 
-def test_native_think_with_full_action_copy_only_decodes_the_public_line_once():
+@pytest.mark.parametrize("public", [True, False])
+def test_native_think_with_full_action_copy_only_decodes_the_public_line_once(public):
     from guipilot.subtask_text import THINK_OPEN_ID, THINK_CLOSE_ID
     class Codes:
         calls = 0
         def decode(self, ids, **kwargs):
             self.calls += 1
             return "".join({THINK_OPEN_ID:"<think>", THINK_CLOSE_ID:"</think>",
-                            96:"练习\n本组完整操作：", 357:" A", 20:"5", 97:" 按键\n"}[i] for i in ids)
+                            96:"练习\n本组完整操作：", 357:" A", 20:"5",
+                            97:" 按键\n" if public else "\n"}[i] for i in ids)
         def encode(self, text, **kwargs):
             assert text == "按键\n"
             return [123]
@@ -67,7 +75,8 @@ def test_native_think_with_full_action_copy_only_decodes_the_public_line_once():
     assert decoder.feed(20).duration_ms == 125
     decoder.feed(WINDOW_END_ID)
     assert len(decoder.finish()) == tokenizer.calls == 1
-    assert decoder.intention_ids == (123,)
+    assert decoder.intention_ids == ((123,) if public else ())
+    assert decoder.intention_text == ("按键" if public else None)
     with pytest.raises(ValueError):
         WindowReplyDecoder(tokenizer, allow_thinking=False).feed(THINK_OPEN_ID)
 

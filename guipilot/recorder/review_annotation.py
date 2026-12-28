@@ -15,7 +15,7 @@ from guipilot.task_hierarchy import session_task_roles, task_history_starts
 
 from .constants import TRAINING_MODE_EXCLUDE, TRAINING_MODE_INCLUDE
 from .history_pages import step_bounds
-from .review_timeline import task_boundary_columns
+from .review_timeline import SILENT_INK, silent_bands, task_boundary_columns
 from .theme import MUTED, TEAL
 from .review_metadata import (
     _join_notes,
@@ -123,11 +123,11 @@ class ReviewAnnotationMixin:
         width: int = 8,
         draw_boundaries: bool = False,
     ) -> None:
-        """绘制任务颜色轨、训练排除纹理以及供浏览定位的任务边界。"""
+        """绘制任务颜色轨、静默标记以及供浏览定位的任务边界。"""
 
         # ------------------------------- 绘制中性底轨 -------------------------------
 
-        # 先画完整中性底轨，再叠加任务颜色、训练排除纹理和可选边界控制。
+        # 先画完整中性底轨，再叠加任务颜色、静默标记和可选边界控制。
         canvas.create_line(
             # x1=left 是进度轨左端。
             left,
@@ -209,21 +209,11 @@ class ReviewAnnotationMixin:
 
         # ------------------------------- 叠加训练状态与边界 -------------------------------
 
-        # 排除训练区间使用斜纹覆盖，但保留底部任务颜色语义。
-        self._draw_training_exclusion_progress_overlay(
-            # canvas 是当前任务时间轴画布。
-            canvas,
-            # left 是进度轨可用区域的左边界。
-            left,
-            # right 是进度轨可用区域的右边界。
-            right,
-            # y 是进度轨中心线纵坐标。
-            y,
-            # width 是斜纹线宽，需要覆盖任务段原有描边。
-            width=width + 2,
-        )
-
-        # 主进度条供定位，画廊中的缩略轨道仅显示分段颜色。
+        # 两条进度轨共用同一条独立的紫色标记带，避免密集的任务颜色遮住静默。
+        band_y = y + 14 if draw_boundaries else y + 9
+        for x1, x2 in silent_bands(self.review_training_exclusion_ranges, origin, limit, left, right):
+            canvas.create_rectangle(x1, band_y-3, x2, band_y+3, fill=SILENT_INK, outline="",
+                                    tags="silent_band")
         if draw_boundaries:
             doc = getattr(self.review_state, "window_review", None)
             roles = doc.roles if doc is not None else session_task_roles(self.review_state.session)
@@ -236,106 +226,6 @@ class ReviewAnnotationMixin:
                 canvas.create_line(x, y - extent, x, y + extent, width=1,
                                    fill=TEAL if intent else MUTED,
                                    tags=("task_boundary", "task_intent" if intent else "task_other"))
-
-    def _draw_training_exclusion_progress_overlay(
-        self: GuiRecorderDesktopApp,
-        canvas: tk.Canvas,
-        left: int,
-        right: int,
-        y: int,
-        *,
-        width: int,
-    ) -> None:
-        """在任务进度轨上绘制训练排除区间的斜纹覆盖。"""
-
-        # ------------------------------- 准备时间轴映射 -------------------------------
-
-        # 没有时间轴时不存在可映射到进度条的排除区间。
-        if self.review_state is None or not self.review_state.steps:
-            return
-
-        # step_count 是所有区间端点的比例分母。
-        origin, limit = step_bounds(self.review_state)
-        step_count = limit - origin
-
-        # track_width 是可绘制的水平像素跨度。
-        track_width = max(1, right - left)
-
-        # half 控制斜纹相对中心线的上下高度。
-        half = max(4, width // 2)
-
-        # ------------------------------- 绘制排除区间 -------------------------------
-
-        # 排除区间在 session metadata 变化时预计算，滚动和播放重绘不再重复解析全部 segment。
-        for start, end in self.review_training_exclusion_ranges:
-            if start >= limit or end <= origin:
-                continue
-            start, end = max(start, origin) - origin, min(end, limit) - origin
-            # x1 映射排除区间左边界。
-            x1 = left + int(round(track_width * start / step_count))
-
-            # 尾部区间强制抵达 right，其它区间按比例映射右开边界。
-            x2 = (
-                right
-                if end >= step_count
-                else left + int(round(track_width * end / step_count))
-            )
-
-            # 极短排除区间至少保留一个可见像素。
-            if x2 <= x1:
-                x2 = min(right, x1 + 1)
-
-            # 灰色粗线先遮住任务色，建立排除区域底色。
-            canvas.create_line(
-                # x1 是排除区间映射后的左端。
-                x1,
-                # y1=y 与任务进度轨中心对齐。
-                y,
-                # x2 是排除区间映射后的右端。
-                x2,
-                # y2=y 保持排除底轨水平。
-                y,
-                # fill 是训练排除区间的中性底色。
-                fill="#FDEAE1",
-                # width 略宽于任务轨，以完整覆盖原任务颜色。
-                width=width,
-                # capstyle="butt" 避免相邻排除区间端点超出真实边界。
-                capstyle="butt",
-            )
-
-            # stripe_step 是相邻斜纹起点间距。
-            stripe_step = 9
-
-            # stripe_len 是每条斜纹的水平投影长度。
-            stripe_len = 7
-
-            # 首条斜纹从区间左侧外开始，确保边缘也能被裁剪覆盖。
-            sx = x1 - stripe_len
-
-            while sx <= x2:
-                # ax/bx 把斜纹裁剪到当前排除区间内。
-                ax = max(x1, sx)
-                bx = min(x2, sx + stripe_len)
-
-                if bx > ax:
-                    # 由左下到右上绘制一条黑色斜纹。
-                    canvas.create_line(
-                        # x1=ax 是裁剪后的斜纹左端。
-                        ax,
-                        # y1 位于进度轨中心下方。
-                        y + half,
-                        # x2=bx 是裁剪后的斜纹右端。
-                        bx,
-                        # y2 位于进度轨中心上方。
-                        y - half,
-                        # fill 是排除状态的高对比纹理色。
-                        fill="#B04B39",
-                        # width=1 保持斜纹细密且不遮住全部底色。
-                        width=1,
-                    )
-
-                # 推进到下一条斜纹。
-                sx += stripe_step
 
     def _task_ranges(self: GuiRecorderDesktopApp) -> list[dict[str, Any]]:
         # 没有 session 时返回独立空列表，调用方可直接编辑。
@@ -671,36 +561,25 @@ class ReviewAnnotationMixin:
         task = self._task_for_step(index)
         text = (screen.task_text if screen is not None and not getattr(self, "window_review", None)
                 else str(task.get("user_instruction", "")))
+        doc = getattr(getattr(self, "window_review", None), "doc", None)
+        task_id = task.get("task_id", "")
+        role = doc.roles.get(task_id) if doc else None
         field = getattr(self, "review_task_field", None)
         if field is not None:
-            # A redraw or a frame advance within the same task must not reset
-            # the caret, undo stack, scroll position, or an unsaved edit.
-            key = (getattr(self.review_state, "session_dir", None), task.get("task_id"),
-                   task.get("start_step"), text)
-            if getattr(self, "_review_task_key", None) != key:
-                self._review_task_key = key
-                editor = field.text
-                state = editor.cget("state")
-                editor.configure(state="normal")
-                editor.replace("1.0", "end-1c", text)
-                editor.mark_set("insert", "1.0")
-                editor.yview_moveto(0)
-                editor.edit_reset()
-                editor.edit_modified(False)
-                editor.configure(state=state)
+            key = (getattr(self.review_state, "session_dir", None), task_id, task.get("start_step"), text)
+            field.load(key, text, child=bool(role and role.is_child))
         else:
             self.current_task_text.set(text)
         if hasattr(self, "review_task_heading"):
-            doc = getattr(getattr(self, "window_review", None), "doc", None)
-            task_id = task.get("task_id", "")
-            # IDs stay stable when a boundary is removed; present the same
-            # ordinal as the task-plan tree, even when there is an ID gap.
+            # IDs stay stable when a boundary is removed. Use the task-plan ordinal.
             number = doc.task_numbers.get(task_id) if doc else None
             title = task_heading(str(number) if number else task_id, text)
-            if doc and number and text:
-                role = doc.roles[task_id]
+            if role and number and text:
                 if role.is_child:
-                    title = f"任务段 {number}  ·  子任务意图" + ("（含推导）" if text.startswith("<think>") else "")
+                    kind = "子任务意图" if role.public_intent else "仅推导"
+                    if role.public_intent and role.text.startswith("<think>"):
+                        kind = "推导＋意图"
+                    title = f"任务段 {number}  ·  {kind}"
                 elif role.is_parent:
                     title = f"任务段 {number}  ·  长任务指令"
             self.review_task_heading.set(title)
@@ -723,7 +602,10 @@ class ReviewAnnotationMixin:
             if int(task["start_step"]) <= annotation_index < int(task["end_step"]):
                 # 输入框首尾空白不写入 session metadata。
                 field = getattr(self, "review_task_field", None)
-                task["user_instruction"] = field.value() if field is not None else self.current_task_text.get().strip()
+                value = field.value() if field is not None else self.current_task_text.get().strip()
+                if value == task.get("user_instruction", "").strip():
+                    return  # Ctrl+S 与保存按钮遵循同一规则，未改动时不更新素材时间戳。
+                task["user_instruction"] = value
                 panel = getattr(self, "window_review", None)
                 if panel and panel.doc:
                     panel.save_task_text(task, task["user_instruction"])

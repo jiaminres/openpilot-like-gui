@@ -86,7 +86,7 @@ def test_workbench_fields_navigation_and_execution_status(tmp_path, monkeypatch,
         windows = app.window_review
         assert not hasattr(windows, "source_button") and not hasattr(windows, "windows_button")
         assert app.player_canvas.winfo_width() > 300 and app.player_canvas.winfo_height() > 210
-        assert windows.details.winfo_width() > 240 and windows.details.winfo_height() > 100
+        assert not windows.group_details.winfo_manager()
         assert windows.plan_button.winfo_ismapped() and windows.status.winfo_ismapped()
         assert [widget.cget("text") for widget in app.review_range_widgets] == ["设为静默", "参与监督"]
         assert not hasattr(windows, "quiet") and not hasattr(app, "effective_intent_label")
@@ -113,9 +113,9 @@ def test_workbench_fields_navigation_and_execution_status(tmp_path, monkeypatch,
             root.update()
         windows.toggle_codes()
         root.update()
-        assert windows.codes.winfo_ismapped() and windows.prefix.entry.winfo_ismapped()
+        assert not windows.codes.winfo_ismapped() and not windows.prefix.entry.winfo_ismapped()
+        assert windows.code_button.cget("state") == "disabled"
         assert app.player_canvas.winfo_ismapped() and app.gallery_canvas.winfo_ismapped()
-        windows.toggle_codes()
         app.switch_page("execution")
         root.update_idletasks()
         assert app.execution_log.winfo_width() > 200

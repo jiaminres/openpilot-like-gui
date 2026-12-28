@@ -18,16 +18,17 @@ _RESERVED = re.compile(
     r"<\||</?\s*(?:think|intention|tool_call|tool_response|function|parameter)\b|[\x00\ufffd]", re.I)
 
 
-def split_think(text: str, *, allow_empty_think: bool = False) -> tuple[str, str]:
+def split_think(text: str, *, allow_empty_think: bool = False,
+                allow_note_only: bool = False) -> tuple[str, str]:
     """Separate one optional leading block before parsing prose, tools or actions."""
     text = text.strip()
     note = ""
     if text.startswith(THINK_OPEN):
         note, end, text = text[len(THINK_OPEN):].partition(THINK_CLOSE)
         if not end or (not note.strip() and not allow_empty_think):
-            raise ValueError("推导标签必须成对且内容非空：<think>推导</think> 子任务意图")
+            raise ValueError("推导标签必须成对且内容非空：<think>推导</think>")
         text = text.strip()
-        if not text:
+        if not text and not allow_note_only:
             raise ValueError("推导标签后还需要填写子任务意图")
     if _RESERVED.search(note) or re.search(r"</?\s*think\b", text, re.I):
         raise ValueError("请勿嵌套标签或填写消息、工具及旧版意图标签")
@@ -36,7 +37,8 @@ def split_think(text: str, *, allow_empty_think: bool = False) -> tuple[str, str
 
 def split_subtask(text: str) -> tuple[str, str]:
     """Return (optional derivation, visible intent). The caller owns the raw draft."""
-    note, text = split_think(text)
+    # 只有动作标注可以省略公开意图。普通问答和工具调用仍须有正文。
+    note, text = split_think(text, allow_note_only=True)
     if _RESERVED.search(text):
         raise ValueError("意图正文不能包含消息、工具或旧版意图标签")
     if ASSEMBLED_ACTIONS in note:
@@ -59,7 +61,8 @@ def with_assembled_actions(text: str | None, target_text: str) -> str | None:
     explanation = note.partition(ASSEMBLED_ACTIONS)[0].rstrip()
     if not target_text.startswith(" ") or "\n" in target_text or "<" in target_text:
         raise ValueError("缺少可拼接的本组新增动作短码")
-    return f"{THINK_OPEN}{explanation}{ASSEMBLED_ACTIONS}{target_text}{THINK_CLOSE} {visible}"
+    block = f"{THINK_OPEN}{explanation}{ASSEMBLED_ACTIONS}{target_text}{THINK_CLOSE}"
+    return f"{block} {visible}" if visible else block
 
 
 def visible_intent(text: str | None) -> str:
@@ -71,8 +74,9 @@ def subtask_prefix(text: str | None, *, history: bool = False) -> str:
     if not text or not text.strip():
         return ""
     note, intent = split_subtask(text)
-    # There is exactly one public line. Only the next line is action syntax.
-    # The editor still preserves the original multiline text.
+    # 无公开意图时，推导与真正动作之间只换行一次；历史中连换行也不留。
     intent = " ".join(line.strip() for line in intent.splitlines() if line.strip())
-    prefix = f"{THINK_OPEN}{note}{THINK_CLOSE} " if note and not history else ""
-    return prefix + intent + ACTION_LINE
+    if note and not history:
+        block = f"{THINK_OPEN}{note}{THINK_CLOSE}"
+        return (f"{block} {intent}" if intent else block) + ACTION_LINE
+    return intent + ACTION_LINE if intent else ""

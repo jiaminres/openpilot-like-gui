@@ -52,6 +52,20 @@ def test_think_example_preview_shows_the_visible_instruction_and_keeps_the_draft
     assert d._edits()["2"] == (text, False)
 
 
+def test_note_without_public_goal_is_editable_but_not_a_chat_intention(dialog):
+    d = dialog
+    d._select_index(2)
+    text = "<think>目标已经靠近，A 是里·鬼剑术。\n本组完整操作： A3 a2</think>"
+    d.editor.replace("1.0", "end-1c", text)
+    d.window.update()
+    _, role, caption, _ = d.tree.item("2", "values")
+    assert "仅推导" in role and "目标已经靠近" in caption
+    assert "A3" not in caption and "未填写意图" not in caption
+    assert "不发送聊天意图" in d.preview.cget("text")
+    assert d._edits()["2"] == (text, False)
+    assert task_roles(d.tasks)["2"].public_intent == ""
+
+
 def test_user_goal_assistant_output_and_empty_task_are_distinct(dialog):
     d = dialog
     assert "user" in d.role.cget("text") and "仅用于当前" in d.range.cget("text")

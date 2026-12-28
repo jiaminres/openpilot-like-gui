@@ -508,7 +508,7 @@ class WindowActionDecoder:
 
 
 class WindowReplyDecoder:
-    """Only a direct action or the action line after an intent may drive input.
+    """Only direct actions or the action line after a note or intent drive input.
 
     Action IDs also occur inside normal prose and worked examples. Never
     search a string for a plausible pair or dispatch a prefix of a note.
@@ -536,13 +536,17 @@ class WindowReplyDecoder:
             return  # A line of short codes inside a worked example is still text.
         if not self.allow_thinking and THINK_OPEN in text:
             raise ValueError("当前已关闭推导")
-        # Require a single nonempty public line; a chat/tool transcript or
-        # quoted multiline example cannot become a sequence of inputs.
+        # Require one public line or a complete, nonempty note followed
+        # immediately by the action newline. No blank line or trailing prose.
         body = text.removesuffix(ACTION_LINE)
         if not body or body != body.rstrip() or (body.lstrip().startswith("<") and not body.startswith(THINK_OPEN)):
             return
-        _, intent = split_subtask(body)
-        if not intent or len(intent.splitlines()) != 1 or len(intent) > 8192:
+        note, intent = split_subtask(body)
+        if note and not intent:
+            # 推导末尾的示例不执行；没有正文时不产生聊天消息或历史换行。
+            self.in_actions = True
+            return
+        if len(intent.splitlines()) != 1 or len(intent) > 8192:
             return
         # Questions and example introductions are prose. Do not execute
         # a line of example codes while a chat response is streaming.

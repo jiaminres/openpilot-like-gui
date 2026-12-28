@@ -8,7 +8,7 @@ from tkinter import font, messagebox, ttk
 from PIL import ImageTk
 
 from guipilot.task_hierarchy import task_history_starts, task_parent_indices, task_roles
-from guipilot.subtask_text import split_subtask
+from guipilot.subtask_text import ASSEMBLED_ACTIONS, split_subtask
 from .aurora import silk
 from .desktop_geometry import desktop_monitor_rectangles
 from .desktop_widgets import RoundedButton, RoundedDropdown
@@ -341,9 +341,11 @@ class TaskPlanDialog:
             note, visible = split_subtask(text)
         except ValueError:
             note, visible = "", text  # The draft may be halfway through a tag.
-        caption = fit(visible or empty, metric, max(24, self.tree.column("text", "width")-8))
+        caption = fit(visible or note.partition(ASSEMBLED_ACTIONS)[0] or empty, metric,
+                      max(24, self.tree.column("text", "width")-8))
         if note and group is not None:
-            label = f"   ↳ 推导＋意图 · 第 {i+1} 段"
+            kind = "推导＋意图" if visible else "仅推导"
+            label = f"   ↳ {kind} · 第 {i+1} 段"
         tags = [tag] if tag else []
         if i % 2 and tag not in ("parent", "missing"):
             tags.append("even")
@@ -411,7 +413,7 @@ class TaskPlanDialog:
                 span = f"属于第 {parent+1} 段的长任务"
                 goal = self.tasks[parent].get("user_instruction", "").strip()
                 help_text = "用户指令：" + (goal or "尚未填写，请先补全长任务。")
-                label = "子任务意图 · 可写 <think>推导</think> 正文"
+                label = "子任务 · <think>推导</think> 与正文均可选"
                 title = f"输出示意  ·  仅第 {group+1} 组附加意图" if group is not None else "本段不生成意图"
                 if group is None:
                     role = "无监督组"
@@ -420,7 +422,11 @@ class TaskPlanDialog:
                 elif text:
                     try:
                         note, visible = split_subtask(text)
-                        body = fit(visible, self._preview_font, available-34, 2) + "\n＋ 本组录制动作"
+                        if visible:
+                            body = fit(visible, self._preview_font, available-34, 2) + "\n＋ 本组录制动作"
+                        else:
+                            role = "assistant  ·  仅推导"
+                            body = "推导后直接接本组动作，不发送聊天意图。"
                         if note:
                             title = f"第 {group+1} 组 · 推导末尾自动拼接本组短码"
                     except ValueError as exc:
@@ -430,7 +436,7 @@ class TaskPlanDialog:
                 else:
                     role = "assistant  ·  仅动作"
                     title = f"输出示意  ·  第 {group+1} 组"
-                    body = "留空只生成动作。可写正文或 <think>推导</think> 正文；推导末行和执行短码自动生成。"
+                    body = "留空只生成动作。只写 <think>推导</think> 时不会产生聊天意图；需要公开子目标时再写正文。"
         if group is None and (parent is None or marked):
             body = "本段无监督组。" + body
         self.role.configure(text=role, bg=bg, fg=color)

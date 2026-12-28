@@ -12,6 +12,7 @@ if TYPE_CHECKING:
 from .desktop_widgets import AutoHideScrollbar, RoundedDropdown
 from .quick_tasks import TaskTextField
 from guipilot.config_defaults import resolve_gui_path
+from guipilot.subtask_text import THINK_OPEN, THINK_CLOSE
 from .review_steps import review_step_is_read_only
 from .aurora import set_panel_heading
 from .theme import ACCENT, ACCENT_HOVER, BORDER, CANVAS, FONT, INK, MUTED, SUBTLE, SURFACE, TEXT
@@ -20,6 +21,71 @@ _DEEP = "#07695F"
 _MINT = "#E6F7F2"
 _NOTICE = "#FFF3DF"
 _NOTICE_INK = "#99500B"
+
+
+class ReviewTaskField(TaskTextField):
+    """Show the original, editable annotation; tags affect display only."""
+
+    def __init__(self, parent, save, button):
+        super().__init__(parent, "", save, changed=self._changed)
+        self._save_button = button
+        self._saved = ""
+        self._child = False
+        self._key = None
+        self.configure(height=206)
+        self.text.configure(font=(FONT, -14), fg=INK, spacing1=2, spacing2=4, spacing3=3)
+        self.text.tag_configure("derivation", font=(FONT, -13), foreground="#536482")
+        self.text.tag_configure("delimiter", font=("Consolas", -13), foreground="#6255AD")
+        self.text.tag_configure("intent", font=(FONT, -14, "bold"), foreground=_DEEP, background=_MINT)
+        self.text.tag_raise("sel")
+
+    def load(self, key, text, *, child):
+        # 切换同一任务内的图片不重置草稿、撤销栈、光标和滚动位置。
+        if (key, child) == self._key:
+            return
+        self._key = (key, child)
+        self._saved, self._child = text.strip(), child
+        editor = self.text
+        state = editor.cget("state")
+        editor.configure(state="normal")
+        editor.replace("1.0", "end-1c", text)
+        editor.edit_reset()
+        editor.edit_modified(False)
+        editor.configure(state=state)
+        self._changed()
+        start = "intent.first" if editor.tag_ranges("intent") else "1.0"
+        editor.mark_set("insert", start)
+        # 长推导后尽量展示整段意图；无法一屏读完时从意图开头显示。
+        editor.yview(start)
+
+    def _changed(self):
+        editor = self.text
+        raw = editor.get("1.0", "end-1c")
+        dirty = raw.strip() != self._saved
+        if dirty != bool(self._save_button.winfo_manager()):
+            if dirty:
+                self._save_button.grid()
+            else:
+                self._save_button.grid_remove()
+        for tag in ("derivation", "delimiter", "intent"):
+            editor.tag_remove(tag, "1.0", "end")
+        if not self._child or not raw.strip():
+            return
+        # 用户可能正输入一半标签。只识别完整边界，不改原文，也不在键入时校验。
+        start = editor.search(r"\S", "1.0", stopindex="end", regexp=True)
+        if not start:
+            return
+        if raw.lstrip().startswith(THINK_OPEN):
+            end = editor.search(THINK_CLOSE, start, stopindex="end")
+            after = f"{end}+{len(THINK_CLOSE)}c" if end else "end-1c"
+            editor.tag_add("derivation", start, after)
+            editor.tag_add("delimiter", start, f"{start}+{len(THINK_OPEN)}c")
+            if not end:
+                return
+            editor.tag_add("delimiter", end, after)
+            start = editor.search(r"\S", after, stopindex="end", regexp=True)
+        if start:
+            editor.tag_add("intent", start, "end-1c")
 
 
 def _review_action(button, *, soft: bool = False, warning: bool = False) -> None:
@@ -40,14 +106,16 @@ class ReviewPageMixin:
         """Keep read-only state visible independently of transient status text."""
         state = getattr(self, "review_state", None)
         panel = getattr(self, "window_review", None)
+        doc = getattr(panel, "doc", None)
+        locked = bool((state and state.read_only) or (doc and doc.read_only))
         pending = bool(getattr(self, "review_load_pending_dir", None) or (panel and panel.busy))
         reason = ""
         if pending:
             reason = "正在载入或刷新决策视图 · 暂不可编辑"
         elif state is None:
             reason = "尚未载入素材 · 标注操作暂不可用"
-        elif state.read_only:
-            reason = "当前会话只读 · 任务、意图和训练范围不可修改"
+        elif locked:
+            reason = "素材只读 · 可拖选查看，结束录制或训练后刷新再编辑"
         elif review_step_is_read_only(state, self.selected_step):
             if state.screenshot_by_source[self.selected_step].role == "observation":
                 reason = "观察画面只读 · 本图没有待执行动作"
@@ -60,8 +128,8 @@ class ReviewPageMixin:
         ranges = getattr(self, "review_range_widgets", ())
         selection = getattr(self, "gallery_selection", ())
         timeline = getattr(panel, "timeline", None)
-        range_ready = bool(timeline and state and not state.read_only and selection and not pending
-                           and panel.doc and not panel.doc.read_only and panel._same_source())
+        range_ready = bool(timeline and state and not locked and selection and not pending
+                           and doc and panel._same_source())
         for widget in getattr(self, "review_edit_widgets", ()):
             target = getattr(widget, "entry", widget)
             enabled = range_ready if widget in ranges else not reason
@@ -70,8 +138,8 @@ class ReviewPageMixin:
             if not hasattr(target, "cget") or str(target.cget("state")) != desired:
                 target.configure(state=desired)
         if hasattr(self, "review_range_hint"):
-            hint = "拖选下方缩略图，按截图时间设置"
-            if selection and timeline:
+            hint = "只读 · 可拖选查看，暂不能保存" if locked else "拖选下方缩略图，按截图时间设置"
+            if selection and timeline and doc:
                 from .window_review import window_clock
                 spans = timeline.selected_spans(selection)
                 if len(spans) == 1:
@@ -79,6 +147,13 @@ class ReviewPageMixin:
                     hint = f"{window_clock(panel.display_time(start))}  至  {window_clock(panel.display_time(end))}"
                 else:
                     hint = f"已选 {len(selection)} 张 · {len(spans)} 个时间范围"
+                rows = [doc.row(i) for i in timeline.groups_in_spans(spans)]
+                silent = sum(r.context_only for r in rows)
+                supervised = sum(r.loss_enabled for r in rows)
+                summary = f"监督 {supervised:,}  ·  静默 {silent:,}" if rows else "本窗口没有决策图"
+                if len(rows) > supervised + silent:
+                    summary += f"  ·  不可用 {len(rows)-supervised-silent}"
+                hint += "\n" + ("只读  ·  " if locked else "") + summary
             self.review_range_hint.configure(text=hint)
         banner = getattr(self, "review_read_only_banner", None)
         if banner is not None:
@@ -531,18 +606,19 @@ class ReviewPageMixin:
         editor_bar = tk.Frame(task_box, bg=SURFACE)
         editor_bar.pack(fill="x", pady=(10, 6))
 
-        self.review_task_field = TaskTextField(task_box, "", self.save_current_task_text)
-        self.review_task_field.configure(height=158)
-        self.review_task_field.pack(fill="x")
-        task_text_entry = self.review_task_field.text
-        task_text_entry.configure(font=(FONT, -14), spacing1=1, spacing2=4, spacing3=3)
-
+        editor_bar.grid_columnconfigure(0, weight=1)
+        editor_bar.grid_rowconfigure(0, minsize=30)
+        tk.Label(editor_bar, textvariable=self.review_task_heading, bg=SURFACE,
+                 fg=TEXT, font=(FONT, -13), anchor="w").grid(row=0, column=0, sticky="ew")
         save_task_button = self.record_button(editor_bar, "保存当前任务", self.save_current_task_text, primary=False)
         _review_action(save_task_button)
-        save_task_button.configure(width=106, height=30)
-        save_task_button.pack(side="right")
-        tk.Label(editor_bar, textvariable=self.review_task_heading, bg=SURFACE,
-                 fg=TEXT, font=(FONT, -13), anchor="w").pack(side="left", fill="x", expand=True)
+        save_task_button.configure(width=98, height=30)
+        save_task_button.grid(row=0, column=1, sticky="e")
+        save_task_button.grid_remove()
+        self.review_task_field = ReviewTaskField(task_box, self.save_current_task_text, save_task_button)
+        self.review_task_field.pack(fill="x")
+        task_text_entry = self.review_task_field.text
+
         # ------------------------------- 批量训练有效性工具 -------------------------------
 
         # training_box 聚合画廊范围的训练有效性命令。
@@ -732,8 +808,8 @@ class ReviewPageMixin:
         self.progress_canvas = tk.Canvas(
             # 进度条位于控制条下方。
             player_panel,
-            # 固定高度保持任务轨道紧凑。
-            height=28,
+            # 底部单独留出静默标记带，避免任务竖线把标记遮住。
+            height=33,
             # 背景与播放器面板一致。
             background=SURFACE,
             # 关闭默认焦点边框。
@@ -1059,77 +1135,6 @@ class ReviewPageMixin:
         # 离开鼠标图时关闭提示。
         self.mouse_canvas.bind("<Leave>", self.hide_mouse_warning_tooltip)
 
-        # ------------------------------- 派生操作预览 -------------------------------
-
-        # action_title 标识下面只读文本是当前 Step 到下一 Step 的训练动作。
-        action_title = tk.Label(
-            # 标题放在鼠标摘要下方。
-            right,
-            # 文本保持简短。
-            text="原始操作 · 逐帧释义",
-            # 背景与检查器一致。
-            background=SURFACE,
-            # 深色粗体建立小节层级。
-            foreground=INK,
-            # 9pt 粗体与右栏其他小节标题一致。
-            font=("Microsoft YaHei UI", 9, "bold"),
-        )
-
-        # 标题左对齐并与操作框保留间距。
-        action_title.pack(anchor="w", pady=(8, 5))
-
-        # action_shell 提供只读操作预览的圆角边框。
-        action_shell, action_box = self._rounded_container(
-            # 圆角框位于检查器内容中。
-            right,
-            # Provide a usable local viewport; longer paths remain scrollable.
-            height=130,
-            # 操作只读，底色与可编辑输入区分。
-            fill="#F0F8FB",
-            # 圆角外部与检查器背景一致。
-            bg=SURFACE,
-            # 10 像素圆角匹配紧凑工具卡。
-            radius=10,
-            # 浅灰边框区分只读区域。
-            border="#CDEAE8",
-            # 为文本保留内部边距。
-            pad=10,
-        )
-
-        # 操作预览框横向铺满检查器。
-        action_shell.pack(fill="x")
-
-        # action_text 支持多行展示派生动作。
-        self.action_text = tk.Text(
-            # Text 放入圆角内容容器。
-            action_box,
-            height=8,
-            # 长动作说明按单词边界换行。
-            wrap="word",
-            font=("Microsoft YaHei UI", 9), foreground=TEXT,
-            padx=7, pady=5, spacing3=3, highlightthickness=0,
-            # 关闭 Text 自身边框。
-            borderwidth=0,
-            # 使用极浅灰底区分只读文本。
-            background="#F0F8FB",
-        )
-
-        # Text 横向铺满圆角框。
-        self.action_text.pack(side="left", fill="both", expand=True)
-        self.action_scrollbar = AutoHideScrollbar(action_box, orient="vertical", command=self.action_text.yview,
-            width=10, bd=0, relief="flat")
-        self.action_scrollbar.pack(side="right", fill="y", before=self.action_text)
-        self.action_text.configure(yscrollcommand=self.action_scrollbar.set)
-        def scroll_action_text(event):
-            delta = int(getattr(event, "delta", 0))
-            if delta:
-                self.action_text.yview_scroll((-1 if delta > 0 else 1) * max(1, abs(delta) // 120), "units")
-            return "break"  # Do not scroll the inspector instead of this text.
-        self.action_text.bind("<MouseWheel>", scroll_action_text)
-
-        # 操作预览由录制状态派生，禁止用户在未持久化的 Text 控件内直接修改。
-        self.action_text.configure(state="disabled")
-
         # ------------------------------- 递归绑定检查器滚轮 -------------------------------
 
         # 页面进入事件循环后给全部检查器子控件绑定统一滚轮处理器。
@@ -1185,6 +1190,7 @@ class ReviewPageMixin:
 
         # 画廊 Canvas 横向铺满面板。
         self.gallery_canvas.pack(fill="x")
+        self.window_review.build_silent_nav(self.gallery_canvas)
 
         # 宽度变化后重新计算可见卡片数量。
         self.gallery_canvas.bind("<Configure>", lambda _event: self.render_gallery())
@@ -1195,7 +1201,9 @@ class ReviewPageMixin:
         # 初始末端比例设为 1，空画廊视为完整可见。
         self.gallery_scroll_last = 1.0
 
-        # 鼠标按下决定单选、框选或进度轨跳转。
+        self.gallery_canvas.bind("<Motion>", self._gallery_pan_cursor)
+        self.gallery_canvas.bind("<Leave>", lambda _: self._gallery_pan_cursor())
+        # 鼠标按下决定标题平移、框选或进度轨跳转。
         self.gallery_canvas.bind("<ButtonPress-1>", self.on_gallery_press)
 
         # 按住拖动扩展或收缩关键帧选择。

@@ -182,16 +182,105 @@ def test_overlapping_markers_keep_navigation_priority_and_update_hover():
         panel._workers.shutdown(wait=False)
 
 
-def test_read_only_gallery_selection_drag_is_inert_but_progress_drag_still_seeks():
-    app = SimpleNamespace(review_state=SimpleNamespace(read_only=True, screenshot_by_source={}),
-        selected_step=0, gallery_drag_mode="selection", gallery_drag_start=0, gallery_selection={2},
-        _gallery_index_at=lambda _x, _y: 3, render_gallery=Mock(), _seek_gallery_progress=Mock())
-    ReviewGalleryMixin.on_gallery_drag(app, SimpleNamespace(x=200, y=50))
-    assert app.gallery_selection == {2} and app.gallery_drag_start is None
-    assert app.render_gallery.call_count == 0
+@pytest.mark.parametrize("read_only", [True, False])
+def test_gallery_drag_can_inspect_any_session_without_writing_or_seeking(read_only):
+    app = ReviewGalleryMixin()
+    app.review_state = SimpleNamespace(read_only=read_only, steps=range(20))
+    app.gallery_keyframes = tuple(range(20))
+    app.gallery_canvas = SimpleNamespace(canvasx=lambda x: x + 260, winfo_width=lambda: 700)
+    app.root = Mock()
+    app.playing = False
+    app.gallery_selection = set()
+    app.render_gallery = Mock()
+    app.select_step = Mock()
+    app._seek_gallery_progress = Mock()
+    app.on_gallery_press(SimpleNamespace(x=264, y=146))  # caption outside the card
+    assert not app.gallery_selection
+    app.on_gallery_press(SimpleNamespace(x=300, y=146))
+    app.on_gallery_drag(SimpleNamespace(x=5, y=46))  # y is on the progress line
+    assert app.gallery_selection == {2, 3, 4}
+    app.on_gallery_drag(SimpleNamespace(x=422, y=88))
+    assert app.gallery_selection == {4, 5}
+    app.on_gallery_release(None)
+    assert app.gallery_drag_start is None
+    app.root.after_cancel.assert_called_once()
+    app._seek_gallery_progress.assert_not_called()
     app.gallery_drag_mode = "progress"
-    ReviewGalleryMixin.on_gallery_drag(app, SimpleNamespace(x=200, y=8))
+    app.on_gallery_drag(SimpleNamespace(x=200, y=8))
     app._seek_gallery_progress.assert_called_once_with(200)
+
+
+@pytest.mark.parametrize("n", [25, 62056])
+def test_header_pan_uses_card_spacing_not_recording_duration_and_preserves_range(n):
+    app = ReviewGalleryMixin()
+    app.review_state = SimpleNamespace(steps=range(n))
+    app.gallery_keyframes = range(n)
+    app.gallery_selection = {3, 4, 5}
+    app.selected_step, app.current_page = 9, "review"
+    app.playing = app._closing = False
+    app.root, app.render_gallery, app._seek_gallery_progress = Mock(), Mock(), Mock()
+    app.select_step = Mock(side_effect=lambda i, **options: setattr(app, "selected_step", i))
+    canvas = app.gallery_canvas = Mock()
+    canvas.winfo_width.return_value = 800
+    left = [650]
+    canvas.canvasx.side_effect = lambda x: x + left[0]
+    canvas.xview_moveto.side_effect = lambda fraction: left.__setitem__(0, round(fraction*(n*130 + 20)))
+
+    def event(x, y=15):
+        return SimpleNamespace(x=x, y=y)
+
+    app.on_gallery_press(event(500))
+    app.on_gallery_release(event(499))
+    app.select_step.assert_not_called()
+    app.on_gallery_press(event(500))
+    for x in (497, 467, 403, 361, 280, 240):
+        app.on_gallery_drag(event(x, 40))
+    assert left[0] == 910
+    app.root.after.assert_called_once()
+    app._render_gallery_pan()
+    app.select_step.assert_called_once_with(11, redraw_gallery=False, clear_gallery_selection=False)
+    app.on_gallery_drag(event(640, 87))
+    app.on_gallery_release(event(630, 127))
+    assert left[0] == 520 and app.selected_step == 8 and app.gallery_selection == {3, 4, 5}
+    app.root.after_cancel.assert_called_once()
+    assert app.gallery_scroll_after_id is None and app.gallery_drag_mode is None
+    app.on_gallery_press(event(400))
+    app.on_gallery_release(event(400-130*n))
+    assert app.selected_step == n-1 and left[0] == n*130 + 20 - 800
+    app.on_gallery_press(event(400))
+    app.on_gallery_release(event(400+130*n))
+    assert app.selected_step == 0 and left[0] == 0
+    app._seek_gallery_progress.assert_not_called()
+
+
+def test_drag_can_extend_past_viewport_and_stops_on_release():
+    app = ReviewGalleryMixin()
+    app.review_state = SimpleNamespace(read_only=True, steps=range(20))
+    app.gallery_keyframes = tuple(range(20))
+    canvas = app.gallery_canvas = Mock()
+    canvas.winfo_width.return_value = 512
+    canvas.xview.return_value = (0, .2)
+    offset = [0]
+    canvas.canvasx.side_effect = lambda x: x + offset[0]
+    canvas.xview_scroll.side_effect = lambda direction, _: offset.__setitem__(0, offset[0] + direction*130)
+    app.root, app.select_step, app.render_gallery = Mock(), Mock(), Mock()
+    app.playing = app._closing = False
+    app.current_page = "review"
+    app.gallery_selection = set()
+    app.on_gallery_press(SimpleNamespace(x=50, y=90))
+    drag = SimpleNamespace(x=580, y=145)
+    app.on_gallery_drag(drag)
+    assert app.gallery_selection == {0, 1, 2, 3}
+    app._scroll_gallery_drag()
+    assert app.gallery_selection == {0, 1, 2, 3, 4}
+    app.on_gallery_release(drag)
+    app._scroll_gallery_drag()
+    canvas.xview_scroll.assert_called_once_with(1, "units")
+    assert app.gallery_scroll_after_id is None and app.gallery_drag_mode is None
+    # Even a press and release with no intervening Motion selects both ends.
+    app.on_gallery_press(SimpleNamespace(x=290, y=88))
+    app.on_gallery_release(SimpleNamespace(x=45, y=88))
+    assert app.gallery_selection == {1, 2, 3}
 
 
 def test_stale_image_drag_flags_cannot_preview_or_schedule_any_write_in_decision_view():
@@ -207,29 +296,28 @@ def test_stale_image_drag_flags_cannot_preview_or_schedule_any_write_in_decision
     app._write_recording_steps_async.assert_not_called()
 
 
-def test_long_merged_action_is_complete_and_viewport_returns_to_first_line():
-    text = "\n".join(f"鼠标移动到第{index}个位置；保持10毫秒" for index in range(120))
-    decision = SimpleNamespace(human_action_text=text, action_segments=(), annotation_step=0)
+def test_inspector_keeps_mouse_warnings_and_key_states_without_a_text_preview():
+    decision = SimpleNamespace(action_segments=(), annotation_step=0)
     state = SimpleNamespace(decision_projection=object(), steps=({"input_state": {
-        "keys_down": [], "mouse_buttons_down": [], "cursor": {"x": 0, "y": 0}}},), session={},
-        decision_by_source={0: decision}, screenshot_by_source={0: SimpleNamespace(role="decision_source")})
+        "keys_down": ["KEY_A"], "mouse_buttons_down": ["MOUSE_LEFT"], "cursor": {"x": -1, "y": 0}}},),
+        decision_by_source={0: decision})
     app = SimpleNamespace(review_state=state, selected_step=0, render_keyboard=Mock(), render_mouse=Mock(),
-        hide_mouse_warning_tooltip=Mock(), mouse_label=Mock(), action_text=Mock(),
-        effective_training_label=Mock(), effective_intent_label=Mock(), effective_intent_for_step=lambda _: ("", ""))
+                          hide_mouse_warning_tooltip=Mock(), mouse_label=Mock())
     ReviewGalleryMixin.render_inspector(app)
-    assert app.action_text.insert.call_args.args[1] == text
-    app.action_text.yview_moveto.assert_called_once_with(0)
-    assert app.action_text.configure.call_args.kwargs["state"] == "disabled"
+    app.render_keyboard.assert_called_once_with({"KEY_A"})
+    app.render_mouse.assert_called_once_with({"MOUSE_LEFT"})
+    assert "窗口外" in app.mouse_warning_text
+    assert "-1, 0" in app.mouse_label.configure.call_args.kwargs["text"]
+    app.review_state = None
+    ReviewGalleryMixin.render_inspector(app)
+    app.render_keyboard.assert_called_with(set())
+    app.render_mouse.assert_called_with(set())
+    assert not hasattr(app, "action_text")
 
 
-def test_action_box_has_local_scrollbar_and_wheel_does_not_move_inspector():
-    tree = ast.parse(inspect.getsource(ReviewPageMixin))
-    wheel = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "scroll_action_text")
-    app = SimpleNamespace(action_text=SimpleNamespace(yview_scroll=Mock()))
-    namespace = {"self": app}
-    exec(compile(ast.Module(body=[wheel], type_ignores=[]), "review-local-wheel", "exec"), namespace)
-    assert namespace["scroll_action_text"](SimpleNamespace(delta=-120)) == "break"
-    app.action_text.yview_scroll.assert_called_once_with(1, "units")
+def test_inspector_no_longer_renders_or_formats_duplicate_per_frame_explanations():
     body = inspect.getsource(ReviewPageMixin._build_review_tab)
-    assert "self.action_scrollbar" in body and "yscrollcommand=self.action_scrollbar.set" in body
-    assert "可上下滚动查看" not in body
+    assert "原始操作" not in body and "逐帧释义" not in body
+    inspector = inspect.getsource(ReviewGalleryMixin.render_inspector)
+    assert "action_preview" not in inspector and "action_text" not in inspector
+    assert "本组释义" in inspect.getsource(WindowReviewPanel.build_inspector)

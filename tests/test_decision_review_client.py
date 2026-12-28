@@ -85,10 +85,10 @@ def test_appended_review_keeps_each_final_action_and_only_actual_terminal_pictur
 
     owner = SimpleNamespace(review_state=state, selected_step=first.source_step,
         render_keyboard=Mock(), render_mouse=Mock(), hide_mouse_warning_tooltip=Mock(),
-        mouse_label=Mock(), action_text=Mock(), effective_training_label=Mock(),
+        mouse_label=Mock(), effective_training_label=Mock(),
         effective_intent_label=Mock(), effective_intent_for_step=lambda _: ("", ""))
     ReviewGalleryMixin.render_inspector(owner)
-    assert "按键：B" in owner.action_text.insert.call_args.args[1]
+    owner.render_keyboard.assert_called_once_with({"KEY_B"})
     assert first.result_step is None
     owner.effective_training_label.configure.assert_not_called()
 
@@ -190,24 +190,18 @@ def test_arbitrary_progress_seek_is_snapped_without_renumbering_original_steps(s
     assert owner.selected_step == 5
 
 
-def test_normal_inspector_shows_merged_hold_release_and_read_only_result_not_raw_events(state):
-    owner = SimpleNamespace(review_state=state, selected_step=0, keyboard_canvas=Mock(),
-        render_keyboard=Mock(), render_mouse=Mock(), hide_mouse_warning_tooltip=Mock(),
-        mouse_label=Mock(), action_text=Mock(), effective_training_label=Mock(), effective_intent_label=Mock(),
-        effective_intent_for_step=lambda _step: ("意图", "当前意图"))
+def test_inspector_shows_keys_and_release_without_raw_event_text(state):
+    owner = SimpleNamespace(review_state=state, selected_step=0, render_keyboard=Mock(), render_mouse=Mock(),
+        hide_mouse_warning_tooltip=Mock(), mouse_label=Mock(), window_review=Mock())
     ReviewGalleryMixin.render_inspector(owner)
-    preview = owner.action_text.insert.call_args.args[1]
-    assert "A" in preview and "保持100毫秒" in preview
-    for forbidden in ("记录事件", "轮询观察", "无独立画面", "event_index", "+0"):
-        assert forbidden not in preview
+    owner.render_keyboard.assert_called_once_with({"KEY_A"})
     owner.selected_step = 3
     ReviewGalleryMixin.render_inspector(owner)
-    assert owner.render_keyboard.call_args.args[0] == set()
-    assert "无按下" in owner.action_text.insert.call_args.args[1]
+    owner.render_keyboard.assert_called_with(set())
     owner.selected_step = 7
     ReviewGalleryMixin.render_inspector(owner)
-    assert "没有待执行动作" in owner.action_text.insert.call_args.args[1]
-    owner.effective_training_label.configure.assert_not_called()
+    owner.window_review.paint.assert_called_with(force=True)
+    assert not hasattr(owner, "action_text")
 
 
 def test_read_only_snapshot_works_with_training_lock_without_any_source_write(tmp_path):

@@ -1,11 +1,25 @@
 """Gallery coordinates are capture times, not the actions predicted from them."""
 from __future__ import annotations
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 
 from guipilot.recording_segments import recording_observation_timestamp_us
 from guipilot.task_hierarchy import TaskRole
+
+SILENT_INK = "#6735B9"
+SILENT_BG = "#F1E9FF"
+
+
+def silent_bands(ranges, origin, limit, left, right):
+    """Project half-open step ranges, keeping single silent frames visible."""
+    scale = (right - left) / max(1, limit - origin - 1)
+    for start, end in ranges:
+        if start >= limit or end <= origin:
+            continue
+        x1 = left + round((max(start, origin) - origin) * scale)
+        x2 = left + round((min(end, limit) - 1 - origin) * scale)
+        yield x1 - 3, x2 + 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -16,12 +30,14 @@ class TaskBoundary:
 
     @property
     def has_intent(self) -> bool:
-        return self.role.is_child and bool(self.role.text)
+        return bool(self.role.public_intent)
 
     @property
     def label(self) -> str:
         if self.has_intent:
             return "子任务意图"
+        if self.role.is_child and self.role.text:
+            return "仅推导"
         return "用户指令" if self.role.instruction and not self.role.is_child else "任务边界"
 
 
@@ -103,6 +119,16 @@ class ReviewTimeline:
                 self.cards.append(GalleryCard(*key, step, indices, origin))
                 indices = ()
         self.times = tuple(card.time_us for card in self.cards)
+        # Different files may share one timestamp. Range writes affect every
+        # group at that instant, not only the representative on the thumbnail.
+        self.group_times = tuple(sorted((time, i) for (time, _), indices in groups.items() for i in indices))
+
+    def groups_in_spans(self, spans):
+        for start, end in spans:
+            left = bisect_left(self.group_times, (start,))
+            right = bisect_left(self.group_times, (end,), lo=left)
+            for pos in range(left, right):
+                yield self.group_times[pos][1]
 
     def selected_spans(self, selection) -> list[tuple[int, int]]:
         """A selected picture covers the time up to the next distinct capture."""

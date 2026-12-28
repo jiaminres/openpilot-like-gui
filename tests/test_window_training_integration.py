@@ -168,11 +168,44 @@ def test_worked_example_is_learned_once_never_replayed_or_used_as_coordinates(tm
     assert all(r.context_only and not r.subtask_intent for r in redirected)
     assert not any("本组完整操作：" in r.response_text for r in silent.effective)
     original = (tmp_path/"session.json").read_bytes()
-    for invalid, is_parent in [(text, True), ("<think>不完整", False), ("<think>无正文</think>", False),
+    for invalid, is_parent in [(text, True), ("<think>不完整", False), ("<think>无正文</think>", True),
+                               ("<think> </think>", False),
                                ("<think>示例 <tool_call></think> 进图", False)]:
         with pytest.raises(ValueError):
             save_task_plan(silent, {child["task_id"]: (invalid, is_parent)})
         assert original == (tmp_path/"session.json").read_bytes()
+
+
+@pytest.mark.parametrize("ms", [500, 750, 1000])
+def test_note_only_examples_keep_previous_visible_goal_and_no_history_text(tmp_path, monkeypatch, ms):
+    from guipilot.recorder.window_review import save_task_plan, load_window_review
+    from guipilot.subtask_text import subtask_prefix
+    doc = _task_material(tmp_path)
+    parent, goal, action, other, *_ = doc.session["task_segments"]
+    save_task_plan(doc, {
+        parent["task_id"]: ("执行主线", True), goal["task_id"]: ("进入地下城", False),
+        action["task_id"]: ("<think>按 A 攻击</think>", False),
+        other["task_id"]: ("下一位角色", True),
+    })
+    rows = load_window_review(tmp_path, ms).effective
+    plan = _build(tmp_path, ms, monkeypatch)
+    i = next(i for i, r in enumerate(rows) if r.task_id == action["task_id"])
+    row, sample = rows[i], plan[i]
+    prefix = f"<think>按 A 攻击\n本组完整操作：{row.target_text}</think>\n"
+    tok = DeterministicTextTokenizer()
+    assert row.response_text == prefix + row.target_text
+    assert sample.target_ids == tuple(tok.encode(prefix)) + row.target_ids
+    assert not subtask_prefix(row.subtask_intent, history=True)
+    assert sample.turn.subtask_id == action["task_id"]
+    assert sample.turn.memory_subtask == goal["task_id"]
+    entries = training.history_context_entries(plan[i+1].history_state)
+    assert [e.intent for e in entries if e.intent] == ["进入地下城"]
+    assert entries[-1].intent is None and entries[-1].subtask_id == goal["task_id"]
+    assert entries[-1].ids == (
+        training.tool_response_message_ids(tok, (training.NATIVE_HISTORY_ANCHOR_ID,))
+        + training.message_ids(tok, "assistant", row.executed_history_ids))
+    assert plan[i+1].turn.assistant_intent_text is None
+    assert plan[-1].turn.memory_subtask == other["task_id"]
 
 
 def test_parent_switch_after_compaction_reuses_batch_prefix_and_only_labels_new_actions(tmp_path, monkeypatch):

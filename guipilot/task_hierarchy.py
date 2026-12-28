@@ -15,6 +15,8 @@ class TaskRole:
     text: str
     parent_id: str | None
     instruction: str
+    # 在校验任务树时只拆一次，避免时间轴每次重绘都解析所有推导与短码。
+    public_intent: str = ""
 
     @property
     def is_parent(self) -> bool:
@@ -82,14 +84,15 @@ def task_roles(segments: Sequence[Mapping[str, Any]], *,
         if i == parent_index and not text:
             raise ValueError(f"第 {i+1} 段请先填写长任务指令")
         try:
-            note, _ = split_subtask(text)
+            note, public = split_subtask(text)
             if note and (parent_index is None or parent_index == i):
                 raise ValueError("只有子任务意图能加推导标签，用户指令不能带推导")
         except ValueError as exc:
             raise ValueError(f"第 {i+1} 段：{exc}") from exc
         parent = segments[parent_index] if parent_index is not None else None
         roles[task_id] = TaskRole(task_id, text, parent["task_id"] if parent else None,
-                                  parent["user_instruction"].strip() if parent else text)
+                                  parent["user_instruction"].strip() if parent else text,
+                                  public_intent=public if parent is not None and parent_index != i else "")
     return roles
 
 

@@ -44,6 +44,10 @@ class WindowReview:
     roles: dict[str, TaskRole] = field(init=False, repr=False)
     starts: tuple[int, ...] = field(init=False, repr=False)
     samples: tuple[int | None, ...] = field(init=False, repr=False)
+    _annotation_steps: tuple[int, ...] = field(init=False, repr=False)
+    _intent_sources: tuple[str | None, ...] = field(init=False, repr=False)
+    silent_indices: tuple[int, ...] = field(init=False, repr=False)
+    capture_modes: CaptureSupervision = field(init=False, repr=False, compare=False)
     positions: dict[str, int] = field(init=False, repr=False)
 
     def __post_init__(self):
@@ -51,12 +55,26 @@ class WindowReview:
         object.__setattr__(self, "_effective", project_window_annotations(self.rows, self.session))
         object.__setattr__(self, "starts", tuple(r.target_start_us for r in self.rows))
         object.__setattr__(self, "positions", {r.window_id: i for i, r in enumerate(self.rows)})
-        samples = []
+        samples, sources = [], []
         number = 0
+        parent = active = None
         for row in self._effective:
             number += int(row.loss_enabled)
             samples.append(number if row.loss_enabled else None)
+            # 和训练历史一样，公开意图从实际发出它的首个监督组生效。
+            # 仅推导、静默和空白段不替换目标；绝不将沿用的文字写回子任务。
+            if row.history_break or not row.keep_in_context or row.parent_task_id != parent:
+                active = None
+            parent = row.parent_task_id
+            if row.subtask_intent and self.roles[row.task_id].public_intent:
+                active = row.task_id
+            sources.append(active)
         object.__setattr__(self, "samples", tuple(samples))
+        object.__setattr__(self, "_intent_sources", tuple(sources))
+        object.__setattr__(self, "_annotation_steps", tuple(row.annotation_step for row in self.rows))
+        object.__setattr__(self, "silent_indices", tuple(i for i, row in enumerate(self._effective)
+                                                         if row.context_only))
+        object.__setattr__(self, "capture_modes", CaptureSupervision(self.session))
         object.__setattr__(self, "task_numbers", {
             t["task_id"]: i for i, t in enumerate(self.session["task_segments"], 1)})
         object.__setattr__(self, "history_starts", tuple(i for i, row in enumerate(self.rows)
@@ -66,6 +84,20 @@ class WindowReview:
 
     def row(self, index):
         return self._effective[index]
+
+    def intent_source(self, task_id, *, group=None, step=None):
+        """决策图用确切组号；原图只向前查，含无独立操作组的截图。"""
+        role = self.roles.get(task_id)
+        if not role or not role.is_child:
+            return None
+        if group is None:
+            if step is None:
+                return None
+            group = bisect_right(self._annotation_steps, step) - 1
+        if group < 0 or self._effective[group].parent_task_id != role.parent_id:
+            return None
+        source = self._intent_sources[group]
+        return self.roles.get(source)
 
     @property
     def effective(self):

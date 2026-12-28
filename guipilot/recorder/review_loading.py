@@ -119,6 +119,8 @@ class ReviewLoadingMixin:
                 self.player_canvas.delete("all")
         if getattr(self, "playing", False):
             self.pause_playback()
+        if getattr(self, "gallery_drag_mode", None):
+            self._end_gallery_drag()
 
         # 清除已经退出的 worker 引用，避免频繁切换目录时列表无限增长。
         self.review_load_threads = [
@@ -541,6 +543,24 @@ class ReviewLoadingMixin:
 
         # ------------------------------- 提交新审核状态 -------------------------------
 
+        # 训练释放锁后，刷新同一份素材可继续处理只读期间圈出的范围。
+        # 目录、素材版本、页面或合并口径改变时，旧索引不能用于新时间轴。
+        previous = self.review_state
+        windows = getattr(self, "window_review", None)
+        keep_selection = (
+            preserve_step and previous and windows and windows.timeline and timeline
+            and previous.session_dir == state.session_dir and previous.history_page == state.history_page
+            and state.source_versions and state.source_versions == previous.source_versions
+            and windows.doc and state.window_review and windows.doc.window_ms == state.window_review.window_ms
+        )
+        selected = set(self.gallery_selection) if keep_selection else set()
+        if selected and windows.timeline.cards != timeline.cards:
+            selected.clear()
+        # A prediction-only card may not be the original picture of the
+        # nearest raw input. Restore its group as well as its selection.
+        selected_group = windows.index if selected and windows.training_image else None
+        if getattr(self, "gallery_drag_mode", None):
+            self._end_gallery_drag()
         # review_state 成为标注、播放器和画廊的统一只读会话快照。
         self.review_state = state
 
@@ -610,9 +630,14 @@ class ReviewLoadingMixin:
                     button.configure(state="disabled")
 
         # ------------------------------- 只渲染当前可见标注页 -------------------------------
-        windows = getattr(self, "window_review", None)
         if windows is not None:
             windows.attach(state, timeline=timeline, pages=pages)
+        if selected and windows.timeline is timeline:
+            self.gallery_selection = selected
+            if selected_group is not None and selected_group in windows.visible_groups:
+                windows._pin_group(selected_group)
+                self.selected_step = windows._pin[0]
+                windows.sync()
         if self.current_page == "review":
             # 当前页面可见，立即消费待渲染标志。
             self.review_render_pending = False
@@ -625,7 +650,9 @@ class ReviewLoadingMixin:
                 self._sync_gallery_view_to_selected_step()
                 self.render_gallery()
             else:
-                self.rebuild_gallery()
+                self.rebuild_gallery(preserve_selection=bool(self.gallery_selection))
+                if self.gallery_selection:
+                    self._sync_gallery_view_to_selected_step()
 
             # 播放器先绘制当前帧，画廊由 rebuild_gallery 单独绘制。
             self.render_selected_step(redraw_gallery=False)
@@ -676,9 +703,8 @@ class ReviewLoadingMixin:
         # ------------------------------- 保存可恢复选择 -------------------------------
 
         # 语义元数据更新时按真实 step 保存选择，关键帧列表重排后仍可恢复相同帧。
-        selected_steps = (
-            set(self._gallery_selected_steps()) if preserve_selection else set()
-        )
+        timeline = getattr(getattr(self, "window_review", None), "timeline", None)
+        selected_steps = set(self._gallery_selected_steps()) if preserve_selection and not timeline else set()
 
         # ------------------------------- 规范关键帧周期 -------------------------------
 
@@ -709,11 +735,12 @@ class ReviewLoadingMixin:
         # ------------------------------- 恢复选择并清理缓存 -------------------------------
 
         # 默认手工重建/切换 session 清空选择；语义刷新则把仍存在的 step 映射回新列表下标。
-        self.gallery_selection = {
-            keyframe_index
-            for keyframe_index, step_index in enumerate(self.gallery_keyframes)
-            if step_index in selected_steps
-        }
+        if not (preserve_selection and timeline):
+            self.gallery_selection = {
+                keyframe_index
+                for keyframe_index, step_index in enumerate(self.gallery_keyframes)
+                if step_index in selected_steps
+            }
 
         # 新关键帧布局不能沿用旧 PhotoImage LRU。
         self.gallery_photo_cache.clear()

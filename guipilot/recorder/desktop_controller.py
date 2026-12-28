@@ -212,8 +212,11 @@ class GuiRecorderDesktopApp(
         # gallery_drag_start 是鼠标框选开始时的画廊卡片下标。
         self.gallery_drag_start: int | None = None
 
-        # gallery_drag_mode 取 select 或 deselect，保证一次拖动行为一致。
+        # 标题平移、进度跳转和缩略图框选三种手势互斥。
         self.gallery_drag_mode: str | None = None
+        self.gallery_drag_end: int | None = None
+        self.gallery_scroll_after_id = None
+        self._pan_origin_x = self._pan_origin_left = 0
 
         # player_photo 持有当前播放器 PhotoImage 强引用。
         self.player_photo = None
@@ -965,7 +968,7 @@ class GuiRecorderDesktopApp(
                 self.review_visuals_suspended = False
 
                 # 根据当前关键帧间隔重建画廊索引和缓存任务。
-                self.rebuild_gallery()
+                self.rebuild_gallery(preserve_selection=bool(self.gallery_selection))
 
                 # 首次显示当前步骤，不重复触发已经安排的画廊重绘。
                 self.render_selected_step(redraw_gallery=False)
@@ -1021,6 +1024,7 @@ class GuiRecorderDesktopApp(
         """离开标注页时停止纯展示任务并释放所有 Tk/Pillow 图片引用。"""
         if getattr(self, "window_review", None) is not None:
             self.window_review.pause()
+        self._end_gallery_drag()
 
         # ------------------------------- 停止标注页定时任务 -------------------------------
 
@@ -1035,6 +1039,7 @@ class GuiRecorderDesktopApp(
             "player_resize_after_id",
             "player_preload_after_id",
             "gallery_render_after_id",
+            "gallery_scroll_after_id",
             "gallery_cache_poll_after_id",
             "gallery_cache_restart_after_id",
         ):
@@ -1130,6 +1135,7 @@ class GuiRecorderDesktopApp(
             "player_resize_after_id",
             "player_preload_after_id",
             "gallery_render_after_id",
+            "gallery_scroll_after_id",
             "gallery_cache_poll_after_id",
             "gallery_cache_restart_after_id",
             "training_page_render_after_id",

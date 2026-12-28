@@ -16,18 +16,19 @@ from .desktop_widgets import softened_hex_color
 from .history_pages import step_bounds
 from .theme import ACCENT, MUTED, SUBTLE, SURFACE, TEAL, TEXT
 from .review_steps import (
-    action_preview_for_step,
     format_ms,
     gallery_keyframe_index_for_step,
-    review_action_preview,
     review_visual_state,
     review_nearest_step,
 )
-from .review_timeline import boundary_at
+from .review_timeline import SILENT_BG, SILENT_INK, boundary_at
 
 
 _JADE = TEAL
 _VIOLET = ACCENT
+_CARD_WIDTH = 118
+_CARD_STRIDE = _CARD_WIDTH + 12
+_HEADER_HEIGHT = 30
 
 
 def _gallery_count(app):
@@ -222,7 +223,7 @@ class ReviewGalleryMixin:
         )
 
         # track_y 是任务进度轨中心线。
-        track_y = 42
+        track_y = 39
 
         # ------------------------------- 处理空会话或空关键帧 -------------------------------
 
@@ -294,14 +295,9 @@ class ReviewGalleryMixin:
         y = 60
 
         # item_w/item_h 是单张缩略图卡片尺寸。
-        item_w = 118
+        item_w = _CARD_WIDTH
         item_h = 74
-
-        # item_gap 是相邻卡片水平间距。
-        item_gap = 12
-
-        # item_stride 是卡片在完整内容坐标中的步长。
-        item_stride = item_w + item_gap
+        item_stride = _CARD_STRIDE
 
         # count 是真实录制 Step 总数，用于当前位置映射。
         start, end = step_bounds(self.review_state)
@@ -320,8 +316,16 @@ class ReviewGalleryMixin:
         viewport_left = int(canvas.canvasx(0))
         viewport_right = viewport_left + width
         canvas.coords(title_item, viewport_left + 14, 10)
-        if not cache_building and cache_done >= cache_total:
-            selection_count = len(self.gallery_selection)
+        selection_count = len(self.gallery_selection)
+        if _gallery_count(self) > 1:
+            # 标题行是相对滑动区；只在静默导航和右侧状态之间显示提示。
+            silent_bar = getattr(getattr(self, "window_review", None), "silent_bar", None)
+            x1 = (111 + silent_bar.winfo_reqwidth() if silent_bar and silent_bar.winfo_manager() else 106)
+            x2 = width - (252 if cache_building and not selection_count else 125)
+            if x2 - x1 >= 152:
+                canvas.create_text(viewport_left + (x1+x2)//2, 16, text="↔  左右拖动逐帧浏览",
+                                   fill=MUTED, font=("Microsoft YaHei UI", -12), tags="pan_hint")
+        if selection_count or (not cache_building and cache_done >= cache_total):
             status = f"已选 {selection_count} 帧" if selection_count else f"共 {_gallery_count(self)} 帧"
             canvas.create_text(viewport_right - 14, 10, text=status, anchor="ne",
                                fill=_JADE if selection_count else MUTED,
@@ -361,12 +365,12 @@ class ReviewGalleryMixin:
             canvas.create_line(
                 # x1=track_left 是缓存进度轨左端。
                 track_left,
-                # y1 位于任务进度轨下方 12 像素。
-                track_y + 12,
+                # 缓存进度紧贴卡片上沿，不遮挡静默标记。
+                track_y + 15,
                 # x2=track_right 是缓存进度轨右端。
                 track_right,
                 # y2 与起点纵坐标相同，保持水平。
-                track_y + 12,
+                track_y + 15,
                 # fill 是尚未完成部分的中性颜色。
                 fill="#E2E8F0",
                 # width=3 是缓存进度轨线宽。
@@ -380,11 +384,11 @@ class ReviewGalleryMixin:
                 # x1=track_left 是已完成进度起点。
                 track_left,
                 # y1 位于任务进度轨下方 12 像素。
-                track_y + 12,
+                track_y + 15,
                 # x2=progress_x 按缓存完成比例计算。
                 progress_x,
                 # y2 与起点纵坐标相同，保持水平。
-                track_y + 12,
+                track_y + 15,
                 # fill 使用绿色表达已完成状态。
                 fill=TEAL,
                 # width 与完整缓存底轨一致。
@@ -394,7 +398,7 @@ class ReviewGalleryMixin:
             )
 
             # 构建尚未结束时在标题右侧显示进度消息。
-            if cache_building or cache_done < cache_total:
+            if not selection_count:
                 canvas.create_text(
                     # x=track_right 让文本右边缘对齐可见轨道终点。
                     track_right,
@@ -409,6 +413,9 @@ class ReviewGalleryMixin:
                     # 紧凑状态字号。
                     font=("Microsoft YaHei UI", 9),
                 )
+
+        # 平移只移动卡片，标题和全局进度轨在补绘下一批缩略图之前也应保持固定。
+        canvas.addtag_all("gallery_header")
 
         # ------------------------------- 虚拟化可见关键帧卡片 -------------------------------
 
@@ -447,6 +454,8 @@ class ReviewGalleryMixin:
 
             card = timeline.cards[index] if timeline else None
             group = panel.gallery_group(card) if card else None
+            silent = sum(panel.doc.row(i).context_only for i in card.groups) if card else 0
+            marked = bool(card and not card.groups and panel.doc.capture_modes.at(card.time_us) == "exclude")
             step_index = card.raw_step if card else self.gallery_keyframes[index]
             task = self._task_for_step(panel.doc.row(group).annotation_step if group is not None else step_index)
 
@@ -458,6 +467,10 @@ class ReviewGalleryMixin:
 
             # gallery_selection 存储关键帧下标。
             selected = index in self.gallery_selection
+            if selected:
+                card_fill = "#C6F2EC"
+            elif silent or marked:
+                card_fill = SILENT_BG
 
             # 选中描边使用产品主色。
             current = index == active_card
@@ -593,6 +606,28 @@ class ReviewGalleryMixin:
                                         tags=f"gallery_{index}")
                 canvas.create_text(x+4+badge_w//2, y+13, text=card.origin, fill=SURFACE,
                                    font=("Microsoft YaHei UI", -12, "bold"), tags=f"gallery_{index}")
+            if silent or marked or (card and len(card.groups) > 1):
+                # A single picture can supervise several groups. Always expose
+                # silence, even if the representative caption is a normal group.
+                if silent:
+                    count = len(card.groups)
+                    label = f"静默 {silent}/{count}" if silent < count else (
+                        f"静默 ×{count}" if count > 1 else "静默")
+                elif marked:
+                    label = "静默区"
+                else:
+                    label = f"共 {len(card.groups)} 组"
+                tags = (f"gallery_{index}", "silent_badge" if silent or marked else "shared_badge")
+                right = x + item_w - 6
+                item = canvas.create_text(right-5, y+13, anchor="e", text=label, fill=SURFACE,
+                                          font=("Microsoft YaHei UI", -11, "bold"), tags=tags)
+                left = canvas.bbox(item)[0] - 4
+                bg = canvas.create_rectangle(left, y+3, right, y+23, outline="",
+                                             fill=SILENT_INK if silent or marked else "#263759", tags=tags)
+                canvas.tag_lower(bg, item)
+            if selected:
+                canvas.create_rectangle(x-1, y+item_h-5, x+item_w-3, y+item_h-2, outline="",
+                                        fill=_JADE, tags=(f"gallery_{index}", "selected_card"))
 
             # 时间文本放在卡片下方。
             canvas.create_text(
@@ -605,7 +640,7 @@ class ReviewGalleryMixin:
                 # text 是当前 Step 毫秒时间格式化后的显示值。
                 text=caption,
                 # fill 是卡片时间的次级文字颜色。
-                fill=_JADE if selected else _VIOLET if current else ink,
+                fill=SILENT_INK if silent or marked else _JADE if selected else _VIOLET if current else ink,
                 # font 使用画廊卡片紧凑字号。
                 font=("Microsoft YaHei UI", -12, "bold" if current else "normal"),
                 # tags 把时间文字绑定到当前卡片点击目标。
@@ -715,14 +750,40 @@ class ReviewGalleryMixin:
         # ------------------------------- 调度虚拟化重绘 -------------------------------
 
         # 虚拟化画廊需要在滚动后重建新的可见卡片；16ms 合并连续滚轮/拖动事件。
-        if changed and self.current_page == "review" and not self._closing:
+        if (changed and self.current_page == "review" and not self._closing
+                and self.gallery_drag_mode != "pan"):
             self._schedule_gallery_render(delay_ms=16)
+
+    def _gallery_pan_cursor(self, event=None):
+        canvas = self.gallery_canvas
+        active = self.gallery_drag_mode == "pan" or (
+            event and self.gallery_drag_mode is None and 0 <= event.y < _HEADER_HEIGHT
+            and self.review_state and _gallery_count(self) > 1)
+        cursor = "sb_h_double_arrow" if active else ""
+        if canvas.cget("cursor") != cursor:
+            canvas.configure(cursor=cursor)
 
     def on_gallery_press(
         self: GuiRecorderDesktopApp,
         event: tk.Event,
     ) -> None:
-        """根据按下位置启动进度拖动、卡片选择或清空选择。"""
+        """鼠标按下时决定手势，拖动途中跨过其他区域也不切换。"""
+        self._end_gallery_drag()
+        if self.review_state is None or getattr(self, "review_load_pending_dir", None):
+            return
+        if 0 <= event.y < _HEADER_HEIGHT:
+            panel = getattr(self, "window_review", None)
+            if _gallery_count(self) < 2 or (panel and not panel.can_navigate):
+                return
+            current = _current_card(self)
+            if current is None:
+                return
+            self.gallery_drag_mode = "pan"
+            self.gallery_drag_start = current
+            self._pan_origin_x = event.x
+            self._pan_origin_left = int(self.gallery_canvas.canvasx(0))
+            self._gallery_pan_cursor(event)
+            return
 
         # ------------------------------- 命中进度轨 -------------------------------
 
@@ -751,18 +812,12 @@ class ReviewGalleryMixin:
             return
         panel = getattr(self, "window_review", None)
         timeline = getattr(panel, "timeline", None)
-        # selection 模式后续拖动扩展连续卡片范围。
+        # 只读限制的是写入，不是检查时间范围。暂停后再选，避免播放 tick 清空刚选的帧。
+        if self.playing:
+            self.pause_playback()
         self.gallery_drag_mode = "selection"
-
-        # gallery_drag_start 固定为本次按下卡片。
         self.gallery_drag_start = index
-
-        # 单击先切换该卡片的多选状态。
-        if self.review_state.read_only:
-            self.gallery_drag_mode = self.gallery_drag_start = None
-            self.gallery_selection.clear()
-        else:
-            self._toggle_gallery_selection(index)
+        self._toggle_gallery_selection(index)
 
         # 主播放器跳转到该关键帧，但本次统一在末尾重绘画廊。
         if timeline:
@@ -777,7 +832,10 @@ class ReviewGalleryMixin:
         self: GuiRecorderDesktopApp,
         event: tk.Event,
     ) -> None:
-        """持续处理画廊进度拖动或连续卡片范围选择。"""
+        """标题平移、全局进度定位和选择连续帧是互斥操作。"""
+        if self.gallery_drag_mode == "pan":
+            self._pan_gallery(event.x)
+            return
 
         # ------------------------------- 处理进度拖动 -------------------------------
 
@@ -788,35 +846,112 @@ class ReviewGalleryMixin:
 
         # ------------------------------- 校验卡片选择拖动 -------------------------------
 
-        if self.review_state is not None and self.review_state.read_only:
-            self.gallery_drag_start = self.gallery_drag_mode = None
-            return
-        if self.gallery_drag_start is None:
+        if self.gallery_drag_mode != "selection" or self.gallery_drag_start is None:
             return
 
-        # 当前鼠标必须仍命中某张画廊卡片。
-        index = self._gallery_index_at(event.x, event.y)
+        self._extend_gallery_selection(event.x)
+        self._gallery_drag_x = event.x
+        width = self.gallery_canvas.winfo_width()
+        if self.gallery_scroll_after_id is None and (event.x < 16 or event.x >= width-16):
+            self.gallery_scroll_after_id = self.root.after(240, self._scroll_gallery_drag)
 
-        if index is None:
+    def _pan_gallery(self, x, *, finish=False):
+        """手指与缩略图按像素同步，播放器只跟随跨过的卡片。"""
+        delta = self._pan_origin_x - x
+        if self.gallery_drag_end is None:
+            if abs(delta) < 4:
+                return  # 标题行轻点不定位、不暂停、不清空选区。
+            if self.playing:
+                self.pause_playback()
+            if getattr(self, "window_review", None):
+                self.window_review.pause()
+            self.gallery_render_sync_to_selected = False
+        canvas = self.gallery_canvas
+        count = _gallery_count(self)
+        first = self.gallery_drag_start
+        offset = (abs(delta) + _CARD_STRIDE // 2) // _CARD_STRIDE
+        target = max(0, min(count - 1, first + (offset if delta > 0 else -offset)))
+        if finish:
+            delta = (target - first) * _CARD_STRIDE
+        width = canvas.winfo_width()
+        total = max(width, 20 + count * _CARD_STRIDE)
+        left = max(0, min(total - width, self._pan_origin_left + delta))
+        previous = int(canvas.canvasx(0))
+        if left != previous:
+            canvas.xview_moveto(left / total)
+            canvas.move("gallery_header", int(canvas.canvasx(0)) - previous, 0)
+        # 合并高频 Motion，仅渲染最新一张；即使事件被合并，松手也要精确落帧。
+        self.gallery_drag_end = target
+        if finish:
+            if self.gallery_scroll_after_id is not None:
+                self.root.after_cancel(self.gallery_scroll_after_id)
+            self._render_gallery_pan()
+        elif self.gallery_scroll_after_id is None and target != _current_card(self):
+            self.gallery_scroll_after_id = self.root.after(16, self._render_gallery_pan)
+
+    def _render_gallery_pan(self):
+        self.gallery_scroll_after_id = None
+        if self.gallery_drag_mode != "pan" or self._closing or self.current_page != "review":
             return
+        target = self.gallery_drag_end
+        if target is not None and target != _current_card(self):
+            panel = getattr(self, "window_review", None)
+            if getattr(panel, "timeline", None):
+                panel.select_card(target, from_gallery=True)
+            else:
+                self.select_step(self.gallery_keyframes[target], redraw_gallery=False, clear_gallery_selection=False)
+            self.render_gallery()
 
-        # ------------------------------- 更新连续选择集合 -------------------------------
-
-        # range 同时包含拖动起点和当前卡片，允许向左或向右选择。
-        self.gallery_selection = set(
-            range(
-                min(self.gallery_drag_start, index),
-                max(self.gallery_drag_start, index) + 1,
-            )
-        )
-
-        # 重绘可见卡片以更新选择边框。
+    def _extend_gallery_selection(self, x):
+        # 拖出画布时只能选到可见边缘，不能越过未展示的卡片。
+        x = min(max(x, 0), self.gallery_canvas.winfo_width() - 1)
+        index = self._gallery_index_at(x, 0, dragging=True)
+        if index is None or index == self.gallery_drag_end:
+            return
+        self.gallery_drag_end = index
+        start, stop = sorted((self.gallery_drag_start, index))
+        self.gallery_selection = set(range(start, stop + 1))
         self.render_gallery()
 
-    def on_gallery_release(self: GuiRecorderDesktopApp, _event) -> None:
-        # 释放后清空拖动起点和模式，下一次按下重新判定交互类型。
-        self.gallery_drag_start = None
+    def _scroll_gallery_drag(self):
+        self.gallery_scroll_after_id = None
+        if self.gallery_drag_mode != "selection" or self._closing or self.current_page != "review":
+            return
+        canvas = self.gallery_canvas
+        x = self._gallery_drag_x
+        direction = -1 if x < 16 else 1 if x >= canvas.winfo_width()-16 else 0
+        first, last = canvas.xview()
+        if direction == 0 or (direction < 0 and first <= 0) or (direction > 0 and last >= 1):
+            return
+        canvas.xview_scroll(direction, "units")
+        self._extend_gallery_selection(x)
+        self.gallery_scroll_after_id = self.root.after(115, self._scroll_gallery_drag)
+
+    def _end_gallery_drag(self):
+        pan = getattr(self, "gallery_drag_mode", None) == "pan"
+        if getattr(self, "gallery_scroll_after_id", None) is not None:
+            self.root.after_cancel(self.gallery_scroll_after_id)
+        self.gallery_scroll_after_id = None
+        self.gallery_drag_start = self.gallery_drag_end = None
         self.gallery_drag_mode = None
+        if pan:
+            self._gallery_pan_cursor()
+
+    def on_gallery_release(self: GuiRecorderDesktopApp, event) -> None:
+        if self.gallery_drag_mode == "pan":
+            try:
+                if event:
+                    self._pan_gallery(event.x, finish=True)
+            finally:
+                self._end_gallery_drag()
+                self._gallery_pan_cursor(event)
+            return
+        if event and self.gallery_drag_mode == "selection" and self.gallery_drag_start is not None:
+            # 快速划过时 Windows 可能合并 Motion，松手坐标就是最终端点。
+            end = self._gallery_index_at(event.x, event.y, dragging=True)
+            if self.gallery_drag_end is not None or end != self.gallery_drag_start:
+                self._extend_gallery_selection(event.x)
+        self._end_gallery_drag()
         refresh = getattr(self, "_refresh_review_edit_controls", None)
         if callable(refresh):
             refresh()
@@ -830,13 +965,13 @@ class ReviewGalleryMixin:
 
     def _gallery_clear_selection_hit(self: GuiRecorderDesktopApp, y: int) -> bool:
         # 卡片文字下方空白区作为明确的“清空选择”命中带。
-        return int(y) >= 136
+        return int(y) >= 157
 
     def _gallery_progress_hit(self: GuiRecorderDesktopApp, _x: int, y: int) -> bool:
         # 进度轨占据固定垂直带；x 会在 seek 时再夹到可用宽度。
         if self.review_state is None or not self.review_state.steps:
             return False
-        return 28 <= int(y) <= 56
+        return _HEADER_HEIGHT <= int(y) < 56
 
     def _seek_gallery_progress(self: GuiRecorderDesktopApp, x: int) -> None:
         """把画廊固定进度轨的局部 x 坐标映射为真实 step。"""
@@ -879,7 +1014,7 @@ class ReviewGalleryMixin:
             sync_gallery_view=True,
         )
 
-    def _gallery_index_at(self: GuiRecorderDesktopApp, x: int, y: int) -> int | None:
+    def _gallery_index_at(self: GuiRecorderDesktopApp, x: int, y: int, *, dragging=False) -> int | None:
         """以 O(1) 把 Canvas 事件坐标映射为画廊卡片索引。"""
 
         # ------------------------------- 转换滚动坐标 -------------------------------
@@ -887,37 +1022,34 @@ class ReviewGalleryMixin:
         # 横坐标先转换到可滚动画布坐标，再按固定卡片 stride 做 O(1) 命中测试。
         canvas_x = int(self.gallery_canvas.canvasx(x))
 
-        # item_w 是卡片主体宽度。
-        item_w = 118
-
-        # gap 是相邻卡片水平间距。
-        gap = 12
-
         # start 是第一张卡片命中区的水平起点。
         start = 6
 
         # ------------------------------- 排除卡片区域外坐标 -------------------------------
 
-        if y < 56 or y > 136 or canvas_x < start:
+        count = _gallery_count(self)
+        if dragging:
+            return min(count - 1, max(0, (canvas_x - start + 4) // _CARD_STRIDE)) if count else None
+        if y < 56 or y >= 157 or canvas_x < start:
             return None
 
         # ------------------------------- 计算候选卡片 -------------------------------
 
         # index 是固定 stride 对应的候选全局关键帧索引。
-        index = (canvas_x - start) // (item_w + gap)
+        index = (canvas_x - start) // _CARD_STRIDE
 
         # local 是鼠标在候选 stride 内的水平偏移。
-        local = (canvas_x - start) % (item_w + gap)
+        local = (canvas_x - start) % _CARD_STRIDE
 
         # 允许卡片右侧少量选择边框区域，但不把完整 gap 算作卡片。
-        if 0 <= index < _gallery_count(self) and local <= item_w + 4:
+        if 0 <= index < count and local <= _CARD_WIDTH + 4:
             return int(index)
 
         # 其它位置属于卡片间隙或 scrollregion 空白。
         return None
 
     def render_inspector(self: GuiRecorderDesktopApp) -> None:
-        """重绘当前帧的键盘、鼠标、动作、训练状态和意图摘要。"""
+        """重绘当前帧键鼠状态，决策图再按组内回放时间更新。"""
 
         # ------------------------------- 清理空审核状态 -------------------------------
 
@@ -927,12 +1059,6 @@ class ReviewGalleryMixin:
             self.render_keyboard(set())
             self.render_mouse(set())
             self.mouse_label.configure(text="鼠标位置：—", foreground=_JADE, background="#ECF9F7")
-
-            # 动作文本短暂解锁后清空，再恢复只读状态。
-            self.action_text.configure(state="normal")
-            self.action_text.delete("1.0", "end")
-            self.action_text.insert("1.0", "选中关键帧后显示对应的键鼠操作。")
-            self.action_text.configure(state="disabled")
             return
 
         # ------------------------------- 解析当前目标输入状态 -------------------------------
@@ -987,36 +1113,6 @@ class ReviewGalleryMixin:
             foreground="#B23C31" if outside else _JADE,
             background="#FFF0EC" if outside else "#ECF9F7",
         )
-
-        # ------------------------------- 构造动作预览 -------------------------------
-
-        # events 使用当前训练动作空间解释 selected_step 到下一 step 的动作。
-        events = (review_action_preview(self.review_state, self.selected_step)
-            if self.review_state.decision_projection is not None else action_preview_for_step(
-            self.review_state.steps,
-            self.selected_step,
-            action_space=self.training_action_space.get(),
-            input_events=self.review_state.input_events,
-        ))
-
-        # Text 平时保持只读，只在重绘期间短暂解锁并一次替换完整预览。
-        self.action_text.configure(state="normal")
-        self.action_text.delete("1.0", "end")
-
-        if events:
-            # 多个键鼠变化各占一行。
-            action_preview = "\n".join(events)
-        elif self.selected_step >= len(self.review_state.steps) - 1:
-            # 最后一帧没有后续 target。
-            action_preview = "最后一帧无后续操作"
-        else:
-            # 没有边缘变化时，该步只表达持续保持和时间推进。
-            action_preview = "本步仅等待，无键鼠状态变化"
-
-        # 写入完整预览并恢复只读状态。
-        self.action_text.insert("1.0", action_preview)
-        self.action_text.yview_moveto(0)
-        self.action_text.configure(state="disabled")
 
         # All supervision indicators come from the current training projection.
         panel = getattr(self, "window_review", None)
@@ -1811,17 +1907,16 @@ class ReviewGalleryMixin:
         viewport_width = max(1, int(canvas.winfo_width()))
 
         # 卡片宽度和间距必须与 render_gallery 保持一致。
-        item_w = 118
-        gap = 12
+        item_w = _CARD_WIDTH
 
         # item_x/item_center 是当前关键帧卡片在完整 scrollregion 中的位置。
-        item_x = 10 + keyframe_index * (item_w + gap)
+        item_x = 10 + keyframe_index * _CARD_STRIDE
         item_center = item_x + item_w // 2
 
         # content_width 至少等于视口宽度，避免短画廊产生负滚动范围。
         content_width = max(
             viewport_width,
-            20 + _gallery_count(self) * (item_w + gap),
+            20 + _gallery_count(self) * _CARD_STRIDE,
         )
 
         # max_left 是视口左边界能够达到的最大内容坐标。

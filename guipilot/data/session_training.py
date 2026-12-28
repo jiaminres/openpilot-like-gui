@@ -217,6 +217,12 @@ class SessionTrainingTurn:
     linked_history_index: int | None = None
     # Physical recorder segment, distinct from the user-facing parent task.
     subtask_id: str | None = None
+    # 仅推导段是动作示范，不是聊天中的新目标。压缩时沿用前一公开子目标。
+    history_subtask_id: str | None = None
+
+    @property
+    def memory_subtask(self) -> str | None:
+        return self.history_subtask_id or self.subtask_id
 
     @property
     def history_key(self) -> tuple[int, int]:
@@ -662,9 +668,10 @@ class LazySessionTrainingInputPlan(Sequence[SessionTrainingSample]):
             raise ValueError("压缩历史缺少当前用户指令")
 
         # 只从已归档的操作取意图。当前监督目标尚未执行，不能提供给摘要模型。
-        current = [e for e in turns if e.subtask_id == turn.subtask_id]
-        old = tuple(e.intent for e in turns if e.subtask_id != turn.subtask_id and e.intent)
-        if pinned is not None and pinned.subtask_id != turn.subtask_id:
+        active = turn.memory_subtask
+        current = [e for e in turns if e.subtask_id == active]
+        old = tuple(e.intent for e in turns if e.subtask_id != active and e.intent)
+        if pinned is not None and pinned.subtask_id != active:
             old = (pinned.intent,) + old
             pinned = None
         self._base_task, self._pinned_intent = task, pinned
@@ -703,7 +710,7 @@ class LazySessionTrainingInputPlan(Sequence[SessionTrainingSample]):
             intent = next((e.intent for e in current if e.intent), None)
             if intent:
                 self._pinned_intent = HistoryContextEntry(
-                    ids=memory_ids(tokenizer, intent, current=True), subtask_id=turn.subtask_id,
+                    ids=memory_ids(tokenizer, intent, current=True), subtask_id=turn.memory_subtask,
                     parent_id=turn.task_id, intent=intent)
             pinned_size = len(self._pinned_intent.ids) if self._pinned_intent else 0
             available -= pinned_size
@@ -2460,7 +2467,8 @@ def history_entry_from_completed_turn(
         ids=observation + message_start_ids(tokenizer, "assistant") + response,
         frame_pair=pair, frame_index=index, force_keep=False,
         entry_kind=HistoryContextEntryKind.TURN, task_text=turn.task_text,
-        parent_id=getattr(turn, "task_id", None), subtask_id=getattr(turn, "subtask_id", None),
+        parent_id=getattr(turn, "task_id", None),
+        subtask_id=getattr(turn, "memory_subtask", getattr(turn, "subtask_id", None)),
         intent=intent or None,
         visual_memory_positions=memory_positions,
     )
@@ -3785,6 +3793,7 @@ def load_window_turns(session_dirs: tuple[Path, ...], window_ms: int, *,
         stop = rows[-1].target_end_us if rows else origin
         chain = -1
         prev = None
+        active_subtask = None
         for row in rows:
             if not row.keep_in_context:
                 prev = None
@@ -3802,6 +3811,13 @@ def load_window_turns(session_dirs: tuple[Path, ...], window_ms: int, *,
                 turns[-1] = replace(turns[-1], target_step=row.source_step,
                                     result_frame_path=row.image_path, result_observation_us=row.observation_us,
                                     executed_history_ids=prev.executed_history_ids)
+            # 仅实际出现的公开意图切换历史目标，静默和仅推导沿用原目标。
+            # 不把尚未生成的正文传入历史；每个父任务与新历史各有独立起点。
+            if (not prev or row.history_break or row.parent_task_id != prev.parent_task_id
+                    or row.parent_task_id is None):
+                active_subtask = row.parent_task_id
+            if row.parent_task_id is not None and visible_intent(row.subtask_intent):
+                active_subtask = row.task_id
             turns.append(SessionTrainingTurn(
                 sequence_index=len(turns), session_index=session_index, session_dir=root,
                 session_id=session_id(session), system_prompt=prompt, source_step=row.source_step,
@@ -3809,6 +3825,7 @@ def load_window_turns(session_dirs: tuple[Path, ...], window_ms: int, *,
                 sequence_position_ms=base_ms+(row.observation_us-origin)//1000, dt_ms=row.duration_ms,
                 task_text=row.task_text, task_id=row.parent_task_id or row.task_id,
                 subtask_id=row.task_id if row.parent_task_id is not None else None,
+                history_subtask_id=active_subtask,
                 assistant_intent_text=row.subtask_intent,
                 current_input_state=row.initial_state, target_input_state=row.final_state,
                 action_space=row.action_space, action_token_ids=tuple(row.target_ids[:-1]),

@@ -25,7 +25,7 @@ from guipilot.training.gradient_memory import cuda_gradient_memory_summary
 from guipilot.training.qwen_streaming_cache import StreamingStepContext
 from guipilot.training.sample_progress import SampleProgress
 from guipilot.training.intent_summary import prepare_intent_memory
-from guipilot.training.token_loss_policy import NATIVE_LOSS_FORMULA
+from guipilot.training.token_loss_policy import native_loss_formula
 
 
 def _core():
@@ -379,6 +379,9 @@ def run_qwen_streaming_training_loop(
     qat = runtime.qat_post_materialize_hook
     with TrainingMetricsJsonlWriter(metrics_jsonl_path, append=metrics_append) as writer:
         for index in range(steps):
+            stop_cursor = getattr(text_pair_cycler, "stop_sample_cursor", None)
+            if stop_cursor is not None and text_pair_cycler.sample_cursor >= stop_cursor:
+                break
             started = perf_counter()
             profiler = core._TrainStepProfiler(
                 enabled=core.train_profile_enabled_for_loop_step(
@@ -404,10 +407,10 @@ def run_qwen_streaming_training_loop(
                         maximum_accumulation, steps-index, steps_until_save=distance,
                     )
                     window_weight_mass = float(window_tokens)
-                    if loss_weighting == "inverse_frequency":
+                    if loss_weighting == "inverse_frequency" or getattr(text_pair_cycler, "has_think_objective", False):
                         preview_weights = getattr(text_pair_cycler, "next_accumulation_window_weight_mass", None)
                         if not callable(preview_weights):
-                            raise RuntimeError("inverse-frequency training requires an exact frozen weight-mass preview")
+                            raise RuntimeError("weighted training requires an exact frozen weight-mass preview")
                         weight_window_size, window_weight_mass = preview_weights(
                             maximum_accumulation, steps-index, steps_until_save=distance,
                         )
@@ -561,6 +564,7 @@ def run_qwen_streaming_training_loop(
                         raise RuntimeError("inverse-frequency batch is missing its frozen target-position weights")
                     current_weight_mass = (float(current_tokens) if weights is None else
                                            float(weights.sum(dtype=torch.float64).item()))
+                    current_weight_mass += sum(getattr(train_batch, "suppress_think_rows", ()))
                     next_weight_mass = consumed_weight_mass + current_weight_mass
                     if (not math.isfinite(current_weight_mass) or current_weight_mass < 0
                             or next_weight_mass > window_weight_mass and not math.isclose(
@@ -734,7 +738,9 @@ def run_qwen_streaming_training_loop(
                     **batch_metrics, **cache_metrics,
                 }
                 if payload["output_head_kind"] == "native_frozen":
-                    payload["loss_formula"] = NATIVE_LOSS_FORMULA
+                    contract = getattr(text_pair_cycler, "sample_contract", None) or {}
+                    payload["loss_formula"] = native_loss_formula(
+                        contract.get("prediction_window_ms"), payload.get("supervision_scope"))
                 optimizer_step = getattr(runtime.resident_optimizer, "checkpoint_step", None)
                 if optimizer_step is not None:
                     payload["optimizer_step"] = int(optimizer_step)
@@ -751,6 +757,8 @@ def run_qwen_streaming_training_loop(
                     payload.update(epoch=(metric_step-1)//metrics_epoch_steps+1,
                                    epoch_position=(metric_step-1) % metrics_epoch_steps+1,
                                    epoch_steps=metrics_epoch_steps)
+                    if stop_cursor is not None:
+                        payload["epoch_steps"] = text_pair_cycler.epoch_step_count
                 if progress is not None:
                     row_epoch, row_epoch_step = progress.completed_epochs + 1, progress.current_epoch_step + 1
                     progress = progress.advance(text_pair_cycler.sample_cursor)
@@ -769,7 +777,12 @@ def run_qwen_streaming_training_loop(
                                 "model_max_position_embeddings"):
                         payload[key] = cache_metrics[key]
                 if metrics_target_steps is not None:
-                    payload["target_steps"] = metrics_target_steps
+                    if stop_cursor is not None and text_pair_cycler.sample_cursor == stop_cursor:
+                        # The actual number of microsteps can differ from the
+                        # initial estimate when a new draw moves Compact cuts.
+                        payload["target_steps"] = metric_step
+                    else:
+                        payload["target_steps"] = metrics_target_steps
                 payload.update(resident_parameter_gradient_arena_metrics(runtime))
                 payload.update(frozen_host_registration_metrics(runtime))
                 compute = getattr(engine, "frozen_compute", None)
@@ -833,7 +846,7 @@ def run_qwen_streaming_training_loop(
     optimizer = runtime.resident_optimizer
     return core.QwenLoraResidentTrainingLoopResult(
         model_path=runtime.model_path, device=str(device), dtype=str(runtime.dtype),
-        seq_len=max_seq_len, batch_size=max_batch_size, steps=steps, losses=tuple(losses),
+        seq_len=max_seq_len, batch_size=max_batch_size, steps=len(losses), losses=tuple(losses),
         metrics_path=Path(metrics_jsonl_path),
         resident_parameter_load_stats=runtime.resident_parameter_load_stats,
         backbone_resident=runtime.backbone_store_stats,

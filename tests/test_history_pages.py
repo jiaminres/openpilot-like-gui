@@ -131,12 +131,12 @@ def test_prediction_paths_and_overlapping_annotations_follow_retained_clocks(tmp
     for i in range(3):
         simulate(root, stamps=[1, 95, 675, 685, 995, 1010, 1190, 1201, 1380, 1430, 1640, 1910],
                  controls=[("finish", 1900)], window_ms=(500, 750, 1000)[i],
-                 events=[GuiInputSnapshot(t/1000, k+1, 1, capture_reason="mouse_move")
+                 events=[GuiInputSnapshot(t/1000, k+1, 1, capture_reason="wheel", wheel_delta_y=1)
                          for k, t in enumerate((100, 1000, 1500, 1700))])
     doc = load_window_review(root, 500)
     pages = _pages(doc)
     assert len(pages) == 3 and len(doc.rows) == 9
-    assert all(doc.rows[i].image_path.startswith("predictions/") for i in (1, 4, 7))
+    assert all(doc.rows[i].image_path.startswith("frames/") for i in (1, 4, 7))
     s = load_recording_session(root)
     s["frame_intent_overrides"] = {"8": {"mode": "empty", "text": ""}}
     s["frame_training_overrides"]["9"] = {"mode": "include"}
@@ -147,7 +147,7 @@ def test_prediction_paths_and_overlapping_annotations_follow_retained_clocks(tmp
                            for n in (4, 8, 12)]
     write_recording_session_metadata(root, s)
     doc = load_window_review(root, 500)
-    times = [r.image_timestamp_us for r in doc.rows[1::3]]
+    times = [r.target_start_us for r in doc.rows[1::3]]
     doc = save_supervision_ranges(doc, [(t, t+1) for t in times], "exclude")
     assert [r.loss_enabled for r in doc.effective] == [True, False, False]*3
     remove_history_page(doc, pages[remove])
@@ -400,6 +400,36 @@ def test_client_filters_first_then_cancel_delete_and_confirm_on_disposable_sessi
         assert not app.review_task_field.text.tag_ranges("intent")
         assert app.review_task_field.value() == note_only
         assert not save.winfo_manager()
+        field = app.review_task_field
+        assert field.think_toggle.winfo_ismapped() and field.think_status.cget("text") == "首词 ×4"
+        assert field.think_toggle.winfo_rooty() < field.text.winfo_rooty()
+        field.think_toggle.invoke()
+        assert save.winfo_manager() and not field.supervise_think_open
+        dlg = panel.open_plan()
+        root.update()
+        assert dlg.tree.set("2", "think") == "抑制思考"
+        dlg._toggle_selected()
+        assert dlg.tree.set("2", "think") == "鼓励思考"
+        dlg.close()
+        assert not field.supervise_think_open and save.winfo_manager()
+        field.think_toggle.invoke()
+        assert not save.winfo_manager()
+        field.think_toggle.invoke()
+        app.save_current_task_text()
+        wait()
+        assert not save.winfo_manager()
+        assert not load_recording_session(root_dir)["task_segments"][2]["supervise_think_open"]
+        assert field.think_status.cget("text") == "双路径"
+        dlg = panel.open_plan()
+        root.update()
+        assert dlg.tree.set("2", "think") == "抑制思考"
+        dlg._select_index(2)
+        dlg._toggle_selected()
+        dlg.apply()
+        wait()
+        assert field.supervise_think_open and field.think_status.cget("text") == "首词 ×4"
+        assert not save.winfo_manager() and panel.doc.row(2).supervise_think_open
+        assert "supervise_think_open" not in load_recording_session(root_dir)["task_segments"][2]
         app.select_step(5 if app.selected_step == 4 else 4)
         root.update()
         assert not panel.ready and not panel.target.text

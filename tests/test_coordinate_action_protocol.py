@@ -19,7 +19,7 @@ BASE = Path.home() / ".cache" / "huggingface" / "manual_models" / "Qwen3.8-27B-M
 
 def test_ordinary_scopes_share_the_plain_intent_checksum_without_the_full_coordinate_prompt():
     legacy=build_action_protocol()
-    assert legacy.checksum=='2d3c048fc0ea516385ebbc8eb5a6ea66289771f0fc538f767ee56c971d459b37'
+    assert legacy.checksum=='778c55eaa4fc7734796eb4dd8063ea646ed8336cc3e4a5ccad81542de17541c1'
     assert "简短意图正文" in legacy.text and "<intention>" not in legacy.text
     for scope in (None,INCLUDE_START_TOKENS,EXCLUDE_START_TOKENS):
         assert build_action_protocol(supervision_scope=scope).to_dict()==legacy.to_dict()
@@ -31,11 +31,11 @@ def test_ordinary_scopes_share_the_plain_intent_checksum_without_the_full_coordi
 def test_full_prompt_enumerates_every_actual_coordinate_and_explicit_numeric_meaning():
     protocol=build_action_protocol(supervision_scope=MOUSE_COORDINATES_ONLY)
     assert has_full_mouse_coordinate_protocol(protocol)
-    entries=re.findall(r'<\|gui_(abs_x|abs_y|dx|dy)_(\d{4})\|>(-?\d+)(?=<\||\n|$)',protocol.text)
-    assert len(entries)==4096
+    entries=re.findall(r'<\|gui_(abs_x|abs_y)_(\d{4})\|>(-?\d+)(?=<\||\n|$)',protocol.text)
+    assert len(entries)==2000
     assert {(family,int(number)):int(value) for family,number,value in entries}=={
-        (family,index):index if family.startswith('abs_') else index-512
-        for family in ('abs_x','abs_y','dx','dy') for index in range(1024)}
+        (family,index):index
+        for family in ('abs_x','abs_y') for index in range(1000)}
     assert 'DNF' in protocol.text and '单位' in protocol.text
     assert ActionProtocol.from_dict(protocol.to_dict())==protocol
     text=compose_system_prompt('DNF助手',protocol=protocol)

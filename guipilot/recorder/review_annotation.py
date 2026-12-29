@@ -1,4 +1,4 @@
-"""审核页任务编排和截图时间范围监督。"""
+"""审核页任务编排和原始输入事件时间范围监督。"""
 
 from __future__ import annotations
 
@@ -420,6 +420,7 @@ class ReviewAnnotationMixin:
 
                 # 用左右两段替换原命中任务。
                 right.pop("is_parent", None)
+                right.pop("supervise_think_open", None)
                 output.extend([left, right])
                 changed = True
             else:
@@ -502,6 +503,13 @@ class ReviewAnnotationMixin:
 
         # ------------------------------- 提交合并结果 -------------------------------
 
+        # 保留所选说明的首标签监督；新手写或不带推导的文本恢复默认值。
+        source = next((t for t in (left, right) if t.get("user_instruction", "").strip() == merged_text), {})
+        if merged_text.startswith("<think>") and not source.get("supervise_think_open", True):
+            merged["supervise_think_open"] = False
+        else:
+            merged.pop("supervise_think_open", None)
+
         # 用 merged 替换左右两个相邻任务段。
         if right.get("ends_parent"):
             merged["ends_parent"] = True
@@ -567,7 +575,9 @@ class ReviewAnnotationMixin:
         field = getattr(self, "review_task_field", None)
         if field is not None:
             key = (getattr(self.review_state, "session_dir", None), task_id, task.get("start_step"), text)
-            field.load(key, text, child=bool(role and role.is_child))
+            field.load(key, text, child=bool(role and role.is_child), task_id=task_id,
+                       supervise=task.get("supervise_think_open", True),
+                       has_group=bool(doc and task_id in doc.first_supervised))
         else:
             self.current_task_text.set(text)
         if hasattr(self, "review_task_heading"):
@@ -603,9 +613,16 @@ class ReviewAnnotationMixin:
                 # 输入框首尾空白不写入 session metadata。
                 field = getattr(self, "review_task_field", None)
                 value = field.value() if field is not None else self.current_task_text.get().strip()
-                if value == task.get("user_instruction", "").strip():
+                supervise = (field.supervise_think_open if field is not None
+                             else task.get("supervise_think_open", True))
+                if (value == task.get("user_instruction", "").strip()
+                        and supervise == task.get("supervise_think_open", True)):
                     return  # Ctrl+S 与保存按钮遵循同一规则，未改动时不更新素材时间戳。
                 task["user_instruction"] = value
+                if supervise:
+                    task.pop("supervise_think_open", None)
+                else:
+                    task["supervise_think_open"] = False
                 panel = getattr(self, "window_review", None)
                 if panel and panel.doc:
                     panel.save_task_text(task, task["user_instruction"])

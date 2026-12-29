@@ -1,4 +1,5 @@
 import json
+import pytest
 
 import numpy as np
 
@@ -205,7 +206,7 @@ def test_export_recording_session_actions_script_outputs_json(tmp_path, capsys):
   assert records[0].sample.native_current_image_path == ""
 
 
-def test_input_state_target_action_token_ids_can_emit_relative_mouse():
+def test_input_state_target_action_token_ids_scales_an_absolute_point():
   target_ids = input_state_target_action_token_ids(
     {
       "keys_down": ["KEY_H"],
@@ -226,14 +227,14 @@ def test_input_state_target_action_token_ids_can_emit_relative_mouse():
       }
     },
     dt_ms=50,
-    action_space="relative_mouse",
+    action_space="absolute_pointer",
   )
 
   parsed = parse_gui_action_tokens(target_ids, strict=True)
 
-  assert parsed.steps[0].mode == "relative_mouse"
-  assert parsed.steps[0].dx_units == 19
-  assert parsed.steps[0].dy_units == -15
+  assert parsed.steps[0].mode == "absolute_pointer"
+  assert parsed.steps[0].abs_x_bin == 485
+  assert parsed.steps[0].abs_y_bin == 452
   assert parsed.steps[0].key_down_ids == (7,)
   assert parsed.steps[0].mouse_buttons_down == ("left",)
 
@@ -378,7 +379,7 @@ def test_input_state_target_action_token_ids_splits_large_wheel_delta_and_preser
   assert all(step.mouse_buttons_down == ("left",) for step in parsed.steps)
 
 
-def test_export_uses_session_relative_action_space(tmp_path):
+def test_export_rejects_retired_action_space(tmp_path):
   session_dir = _write_session(tmp_path)
   session = load_recording_session(session_dir)
   session["training"] = {"action_space": "relative_mouse"}
@@ -386,14 +387,9 @@ def test_export_uses_session_relative_action_space(tmp_path):
   session_path.write_text(json.dumps(session, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
   output_jsonl = session_dir / "gui_actions.jsonl"
 
-  export_recording_session_gui_action_jsonl(session_dir, output_jsonl, task_token_ids=(101, 102))
-
-  records = load_gui_action_jsonl(output_jsonl)
-  parsed = parse_gui_action_tokens(records[0].sample.target_action_ids, strict=True)
-  assert records[0].metadata["training_action_space"] == "relative_mouse"
-  assert parsed.steps[0].mode == "relative_mouse"
-  assert parsed.steps[0].dx_units == 511
-  assert parsed.steps[0].dy_units == 511
+  with pytest.raises(ValueError, match="absolute_pointer"):
+    export_recording_session_gui_action_jsonl(session_dir, output_jsonl, task_token_ids=(101, 102))
+  assert not output_jsonl.exists()
 
 
 def test_export_includes_training_validity_loss_mask(tmp_path):

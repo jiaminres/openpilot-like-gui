@@ -117,7 +117,7 @@ class TrainingPictures:
         if self.context_only:
             parts.append(f"静默 {self.context_only} 组")
         if self.warmup:
-            parts.append(f"预热 {self.warmup} 组")
+            parts.append(f"回看短于上限 {self.warmup} 组")
         if self.p95_us is not None:
             parts.append(f"取图偏差 P95 {self.p95_us / 1000:.1f} ms · 最大 {self.maximum_us / 1000:.1f} ms")
         return "  ·  ".join(parts)

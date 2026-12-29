@@ -23,14 +23,14 @@ def sample_with_actions(sample,actions,*,intent=()):
 def pointer_target():
     return (T['<|gui_action_step_begin|>'],T['<|gui_dt_150ms|>'],T['<|gui_mode_abs_pointer|>'],
         T['<|gui_abs_x_0742|>'],T['<|gui_abs_y_0517|>'],T['<|gui_mb_left|>'],T['<|gui_action_step_end|>'],
-        T['<|gui_action_step_begin|>'],T['<|gui_dt_100ms|>'],T['<|gui_mode_rel_mouse|>'],
-        T['<|gui_dx_0513|>'],T['<|gui_dy_0511|>'],T['<|gui_key_000|>'],T['<|gui_action_step_end|>'])
+        T['<|gui_action_step_begin|>'],T['<|gui_dt_100ms|>'],T['<|gui_mode_abs_pointer|>'],
+        T['<|gui_abs_x_0513|>'],T['<|gui_abs_y_0511|>'],T['<|gui_key_000|>'],T['<|gui_action_step_end|>'])
 
 
 def test_coordinates_only_action_fragment_positions_not_intent_tags_or_body_coordinates(samples):
     value=sample_with_actions(samples[0],pointer_target(),intent=(42,1010,T['<|gui_abs_x_0001|>']))
     labels=session_training_target_labels(value,supervision_scope=MOUSE_COORDINATES_ONLY)
-    expected=(T['<|gui_abs_x_0742|>'],T['<|gui_abs_y_0517|>'],T['<|gui_dx_0513|>'],T['<|gui_dy_0511|>'])
+    expected=(T['<|gui_abs_x_0742|>'],T['<|gui_abs_y_0517|>'],T['<|gui_abs_x_0513|>'],T['<|gui_abs_y_0511|>'])
     assert tuple(token for token in labels if token!=-100)==expected
     assert labels[3]==-100  # Same special coordinate ID inside intention is NOT an action position.
     assert session_training_supervised_target_count(value,supervision_scope=MOUSE_COORDINATES_ONLY)==4

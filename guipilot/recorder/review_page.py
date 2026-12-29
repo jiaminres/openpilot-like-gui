@@ -11,8 +11,9 @@ if TYPE_CHECKING:
 
 from .desktop_widgets import AutoHideScrollbar, RoundedDropdown
 from .quick_tasks import TaskTextField
+from .think_choice import ThinkChoice
 from guipilot.config_defaults import resolve_gui_path
-from guipilot.subtask_text import THINK_OPEN, THINK_CLOSE
+from guipilot.subtask_text import THINK_OPEN, THINK_CLOSE, split_subtask
 from .review_steps import review_step_is_read_only
 from .aurora import set_panel_heading
 from .theme import ACCENT, ACCENT_HOVER, BORDER, CANVAS, FONT, INK, MUTED, SUBTLE, SURFACE, TEXT
@@ -32,6 +33,21 @@ class ReviewTaskField(TaskTextField):
         self._saved = ""
         self._child = False
         self._key = None
+        self.task_id = None
+        self._saved_supervision = True
+        self._draft_supervision = True
+        self._has_group = False
+        self._editable = False
+        self._has_note = False
+        self.think_supervision = tk.BooleanVar(master=parent, value=False)
+        # 始终保留这一行；换段、保存或进入只读状态时，编辑框不跳动。
+        bar = tk.Frame(parent, bg=SURFACE, height=30)
+        bar.pack(fill="x", pady=(0, 5))
+        bar.pack_propagate(False)
+        self.think_toggle = ThinkChoice(bar, self.think_supervision, self._toggle_supervision)
+        self.think_status = tk.Label(bar, font=(FONT, -12, "bold"), bg=SUBTLE, fg=MUTED, padx=8, pady=3)
+        self.think_status.pack(side="right")
+        self._update_save()
         self.configure(height=206)
         self.text.configure(font=(FONT, -14), fg=INK, spacing1=2, spacing2=4, spacing3=3)
         self.text.tag_configure("derivation", font=(FONT, -13), foreground="#536482")
@@ -39,11 +55,18 @@ class ReviewTaskField(TaskTextField):
         self.text.tag_configure("intent", font=(FONT, -14, "bold"), foreground=_DEEP, background=_MINT)
         self.text.tag_raise("sel")
 
-    def load(self, key, text, *, child):
+    def load(self, key, text, *, child, task_id=None, supervise=True, has_group=False):
         # 切换同一任务内的图片不重置草稿、撤销栈、光标和滚动位置。
-        if (key, child) == self._key:
+        if (key, child, supervise) == self._key:
+            if self._has_group != has_group:
+                self._has_group = has_group
+                self._update_save()
             return
-        self._key = (key, child)
+        self._has_group = has_group
+        self._key = (key, child, supervise)
+        self.task_id = task_id
+        self._saved_supervision = supervise
+        self._draft_supervision = supervise
         self._saved, self._child = text.strip(), child
         editor = self.text
         state = editor.cget("state")
@@ -58,15 +81,62 @@ class ReviewTaskField(TaskTextField):
         # 长推导后尽量展示整段意图；无法一屏读完时从意图开头显示。
         editor.yview(start)
 
-    def _changed(self):
-        editor = self.text
-        raw = editor.get("1.0", "end-1c")
-        dirty = raw.strip() != self._saved
+    def set_editable(self, editable):
+        if self._editable != editable:
+            self._editable = editable
+            self._update_save()
+
+    @property
+    def supervise_think_open(self):
+        return self._draft_supervision if self._has_note else True
+
+    @property
+    def dirty(self):
+        return self.value() != self._saved or self.supervise_think_open != self._saved_supervision
+
+    def reload_after_plan(self):
+        # 即使在编排中又切回了磁盘原值，已确认的编排也应替换左栏草稿。
+        self._key = None
+
+    def _toggle_supervision(self):
+        self._draft_supervision = self.think_supervision.get()
+        self._update_save()
+
+    def _update_save(self):
+        applicable = self._has_note and self._has_group
+        enabled = self._editable and applicable
+        self.think_supervision.set(applicable and self.supervise_think_open)
+        self.think_toggle.set_enabled(enabled)
+        if applicable:
+            self.think_toggle.pack(side="left")
+        else:
+            self.think_toggle.pack_forget()
+        if not self._child:
+            label = "用户指令" if self.task_id else "未载入"
+        elif not self._has_group:
+            label = "无监督组"
+        elif not self._has_note:
+            label = "无推导"
+        else:
+            label = "首词 ×4" if self.supervise_think_open else "双路径"
+        color, bg = (_DEEP, _MINT) if self.supervise_think_open else (_NOTICE_INK, _NOTICE)
+        self.think_status.configure(text=label, fg=color if applicable else MUTED,
+                                    bg=bg if applicable else SUBTLE)
+        dirty = self.dirty
         if dirty != bool(self._save_button.winfo_manager()):
             if dirty:
                 self._save_button.grid()
             else:
                 self._save_button.grid_remove()
+
+    def _changed(self):
+        editor = self.text
+        raw = editor.get("1.0", "end-1c")
+        try:
+            self._has_note = self._child and bool(split_subtask(raw)[0])
+        except ValueError:
+            self._has_note = False  # 编辑中的半个标签不是监督目标。
+        self._update_save()
         for tag in ("derivation", "delimiter", "intent"):
             editor.tag_remove(tag, "1.0", "end")
         if not self._child or not raw.strip():
@@ -128,6 +198,8 @@ class ReviewPageMixin:
         ranges = getattr(self, "review_range_widgets", ())
         selection = getattr(self, "gallery_selection", ())
         timeline = getattr(panel, "timeline", None)
+        if hasattr(self, "review_task_field"):
+            self.review_task_field.set_editable(not reason)
         range_ready = bool(timeline and state and not locked and selection and not pending
                            and doc and panel._same_source())
         for widget in getattr(self, "review_edit_widgets", ()):
@@ -138,7 +210,7 @@ class ReviewPageMixin:
             if not hasattr(target, "cget") or str(target.cget("state")) != desired:
                 target.configure(state=desired)
         if hasattr(self, "review_range_hint"):
-            hint = "只读 · 可拖选查看，暂不能保存" if locked else "拖选下方缩略图，按截图时间设置"
+            hint = "只读 · 可拖选查看，暂不能保存" if locked else "拖选下方缩略图，按操作时间设置"
             if selection and timeline and doc:
                 from .window_review import window_clock
                 spans = timeline.selected_spans(selection)
@@ -302,7 +374,7 @@ class ReviewPageMixin:
 
         # ------------------------------- 左侧配置栏外壳 -------------------------------
 
-        # 左栏只编辑任务段和截图时间范围。
+        # 左栏只编辑任务段和操作时间范围。
         left_shell, left = self._rounded_container(
             # 左栏与播放器工作区并列放入 root。
             root,
@@ -504,52 +576,6 @@ class ReviewPageMixin:
         rebuild_gallery_button.pack(side="left", fill="x", expand=True, padx=(6, 0))
         self.window_review.build_navigation(left_inner)
 
-        # ------------------------------- 训练坐标空间 -------------------------------
-
-        # 训练坐标空间标签说明鼠标动作编码口径。
-        self._record_label(left_inner, "训练坐标空间")
-
-        # action_space_row 承载两个互斥模式按钮。
-        action_space_row = tk.Frame(left_inner, background=SURFACE)
-
-        # 模式按钮横向均分可用宽度。
-        action_space_row.pack(fill="x", pady=(2, 8))
-
-        # absolute_action_space_button 选择屏幕绝对坐标。
-        self.absolute_action_space_button = self.record_button(
-            # 按钮位于模式行左侧。
-            action_space_row,
-            # 文本使用人工可读的模式名称。
-            "绝对坐标",
-            # 回调通过统一元数据入口写入 absolute_pointer。
-            lambda: self.set_training_action_space("absolute_pointer"),
-            # 初始样式随后由状态渲染器修正。
-            primary=True,
-        )
-
-        # 绝对坐标按钮占据一半宽度。
-        self.absolute_action_space_button.pack(
-            side="left", fill="x", expand=True, padx=(0, 8)
-        )
-
-        # relative_action_space_button 选择相对鼠标位移。
-        self.relative_action_space_button = self.record_button(
-            # 按钮位于模式行右侧。
-            action_space_row,
-            # 文本说明训练动作不再使用屏幕绝对点。
-            "相对坐标",
-            # 回调写入 relative_mouse 协议值。
-            lambda: self.set_training_action_space("relative_mouse"),
-            # 构造时先使用未选中样式。
-            primary=False,
-        )
-
-        # 相对坐标按钮占据另一半宽度。
-        self.relative_action_space_button.pack(side="left", fill="x", expand=True)
-
-        # 根据当前 session 元数据同步两个按钮的选中样式。
-        self.render_training_action_space_buttons()
-
         # ------------------------------- 任务切分工具 -------------------------------
 
         # task_box 聚合任务边界和任务文本操作。
@@ -638,7 +664,7 @@ class ReviewPageMixin:
         exclude_range_button.pack(side="left", fill="x", expand=True, padx=(0, 6))
         include_range_button.pack(side="left", fill="x", expand=True)
         self.review_range_hint = tk.Label(training_box, bg=SURFACE, fg=MUTED, anchor="w", justify="left",
-                                          font=(FONT, -12), text="拖选下方缩略图，按截图时间设置")
+                                          font=(FONT, -12), text="拖选下方缩略图，按操作时间设置")
         self.review_range_hint.pack(fill="x", pady=(8, 0))
 
         # ------------------------------- 中央工作区骨架 -------------------------------

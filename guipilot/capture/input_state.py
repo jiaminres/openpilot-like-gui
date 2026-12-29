@@ -906,8 +906,8 @@ class WindowsRawInputStatePoller:
         if not hasattr(self, "suppressed_mouse_buttons"):
             self.suppressed_mouse_buttons = set()
 
-        # Motion is recorded independently of screenshots, including hover and
-        # camera movement without a pressed button.
+        # Record the pointer at physical interactions only. Hover traffic must
+        # never fill the edge FIFO or displace a button release.
         capture_cursor: tuple[int, int] | None = None
         motion = bool(dx or dy) and not button_events
         if button_events or wheel_raw_delta_x or wheel_raw_delta_y or motion:
@@ -962,17 +962,18 @@ class WindowsRawInputStatePoller:
                         )
                     )
 
-            # Each raw movement is a recording edge, including free motion.
+            # A press/release packet already carries its precise endpoint.
             if (
                 not input_excluded
                 and not self.suppressed_mouse_buttons
+                and self.mouse_buttons_down
                 and motion
                 and capture_cursor is not None
             ):
                 self._append_pending_state_event(
                     self._current_state_event(
                         timestamp_s=event_timestamp_s,
-                        capture_reason="mouse_drag" if self.mouse_buttons_down else "mouse_move",
+                        capture_reason="mouse_drag",
                         cursor=capture_cursor,
                     )
                 )

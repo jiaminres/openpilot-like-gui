@@ -1,7 +1,7 @@
 """Supervision is attached to the recording clock, never to a merge width.
 
-All intervals are [start_us, end_us) in *capture* time. Intervals do not
-change grouping, causal history, or whether an observation is usable.
+All intervals are [start_us, end_us) in *input event* time. Boundaries may
+split targets, never reset history or depend on the sampled lead.
 """
 from __future__ import annotations
 
@@ -46,7 +46,7 @@ class CaptureSupervision:
             points.extend(((item["start_us"], 0, item["mode"]), (item["end_us"], 0, "")))
         for start, end in spans:
             if type(start) is not int or type(end) is not int or not 0 <= start < end:
-                raise ValueError("选中的截图时间范围无效")
+                raise ValueError("选中的操作时间范围无效")
             points.extend(((start, 1, 1), (end, 1, -1)))
         # End an old interval before starting an adjacent one. No fragment
         # can reach a future append unless its screenshot is also selected.

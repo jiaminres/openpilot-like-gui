@@ -9,7 +9,7 @@ import numpy as np
 import torch
 
 from guipilot.action_representation import NATIVE_TEXT_V1
-from guipilot.capture.preprocess import rgb_frame_to_qwen_native_image_features, rgb_to_yuv420_6ch
+from guipilot.capture.preprocess import history_rgb, rgb_frame_to_qwen_native_image_features, rgb_to_yuv420_6ch
 from guipilot.inference.conversation import (
     current_turn_prefix_ids, history_observation_parts, history_turn_ids, system_message_ids, task_message_parts,
 )
@@ -57,6 +57,7 @@ class History:
         self.schema = config.token_schema
         self.tokenizer = config.tokenizer
         self.visual = history_images_enabled(model.training_mode)
+        self.vision = getattr(getattr(getattr(model, "model", model), "config", None), "vision", None)
         self.options = dict(schema=self.schema, action_representation=NATIVE_TEXT_V1)
         contract = getattr(model, "sample_contract", None) or {}
         # Only these archived layouts need additional history delimiters.
@@ -90,6 +91,11 @@ class History:
         self.fixed = fixed
         self.cache, self.cached_turns = None, 0
 
+    def _history_clip(self, frame):
+        if self.vision is not None:
+            frame = history_rgb(frame, height=2*self.vision.image_height, width=2*self.vision.image_width)
+        return rgb_to_yuv420_6ch(frame)
+
     def observe(self, frame, step, cut):
         if self.previous is not None:
             if not cut.executed_ids:
@@ -106,7 +112,7 @@ class History:
                 while self.turns and self.length > keep:
                     self.length -= len(self.turns.popleft().ids)
         self.previous_intention_ids = ()
-        self.previous = (step, rgb_to_yuv420_6ch(frame) if self.visual else None)
+        self.previous = (step, self._history_clip(frame) if self.visual else None)
 
     def _materialize(self, count, *, turns=None):
         if turns is None:

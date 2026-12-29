@@ -22,9 +22,9 @@ def test_generate_gui_action_from_model_uses_prompt_plus_generated_prefix():
     [
       4,
       4373,
-      8,
-      2191 + 520,
-      3215 + 512,
+      7,
+      143 + 520,
+      1167 + 512,
       5,
     ]
   )
@@ -34,9 +34,9 @@ def test_generate_gui_action_from_model_uses_prompt_plus_generated_prefix():
   assert result.token_offsets == (
     4,
     4373,
-    8,
-    2191 + 520,
-    3215 + 512,
+    7,
+    143 + 520,
+    1167 + 512,
     5,
   )
   assert model.input_id_history[0] == [101, 102, 103]
@@ -46,23 +46,23 @@ def test_generate_gui_action_from_model_uses_prompt_plus_generated_prefix():
     103,
     gui_token_id(4),
   ]
-  assert model.input_id_history[-1][-1] == gui_token_id(3215 + 512)
-  assert result.controls[0].mouse_dx == 8
-  assert result.controls[0].mouse_dy == 0
+  assert model.input_id_history[-1][-1] == gui_token_id(1167 + 512)
+  assert result.controls[0].abs_x_norm == .52
+  assert result.controls[0].abs_y_norm == .512
 
 
 def test_generate_gui_action_from_prompt_uses_structured_prefix():
   prompt = build_gui_prompt(task_token_ids=[101, 102, 103], include_current_image_block=True)
-  model = ScriptedLogitModel([4, 4373, 8, 2191 + 512, 3215 + 512, 5])
+  model = ScriptedLogitModel([4, 4373, 7, 143 + 512, 1167 + 512, 5])
 
   result = generate_gui_action_from_prompt(model, prompt, device="cpu")
 
   assert result.token_offsets == (
     4,
     4373,
-    8,
-    2191 + 512,
-    3215 + 512,
+    7,
+    143 + 512,
+    1167 + 512,
     5,
   )
   assert model.input_id_history[0][0] == gui_token_id(0)
@@ -78,7 +78,7 @@ def test_generate_gui_action_from_prompt_passes_visual_memory_metadata():
   )
   history_clips = torch.zeros((1, 2, 12, 4, 4), dtype=torch.uint8)
   pixel_values = torch.ones((1, 3, 2, 2), dtype=torch.float32)
-  model = MemoryAwareScriptedLogitModel([4, 4373, 8, 2191 + 512, 3215 + 512, 5])
+  model = MemoryAwareScriptedLogitModel([4, 4373, 7, 143 + 512, 1167 + 512, 5])
 
   result = generate_gui_action_from_prompt(
     model,
@@ -88,7 +88,7 @@ def test_generate_gui_action_from_prompt_passes_visual_memory_metadata():
     device="cpu",
   )
 
-  assert result.controls[0].mouse_dx == 0
+  assert result.controls[0].abs_x_norm == .512
   assert model.memory_call_count == 6
   assert model.last_frame_indices == [[3, 4]]
   assert model.last_history_shape == (1, 2, 12, 4, 4)
@@ -135,7 +135,7 @@ def test_incremental_provider_sends_visual_inputs_once_and_then_single_token_del
     current_image_token_ids=[248_056],
     include_current_image_block=True,
   )
-  model = CacheAwareScriptedLogitModel([4, 4373, 8, 2191 + 512, 3215 + 512, 5])
+  model = CacheAwareScriptedLogitModel([4, 4373, 7, 143 + 512, 1167 + 512, 5])
   mm_types = torch.zeros((1, len(prompt.token_ids)), dtype=torch.int32)
   mm_types[0, prompt.token_ids.index(248_056)] = 1
 
@@ -151,7 +151,7 @@ def test_incremental_provider_sends_visual_inputs_once_and_then_single_token_del
     use_incremental_cache=True,
   )
 
-  assert result.controls[0].mouse_dx == 0
+  assert result.controls[0].abs_x_norm == .512
   assert model.input_lengths[0] > 1
   assert model.input_lengths[1:] == [1] * (len(model.input_lengths) - 1)
   assert model.visual_presence[0] is True
@@ -159,7 +159,7 @@ def test_incremental_provider_sends_visual_inputs_once_and_then_single_token_del
   assert model.history_presence[0] is True
   assert model.history_presence[1:] == [False] * (len(model.history_presence) - 1)
 
-  reference = CacheAwareScriptedLogitModel([4, 4373, 8, 2191 + 512, 3215 + 512, 5])
+  reference = CacheAwareScriptedLogitModel([4, 4373, 7, 143 + 512, 1167 + 512, 5])
   reference_result = generate_gui_action_from_prompt(
     reference,
     prompt,

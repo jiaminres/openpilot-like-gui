@@ -102,7 +102,7 @@ class TrainingRuntimeConfig:
       from guipilot.window_policy import validate_prediction_window
       validate_prediction_window(self.prediction_window_ms)
       if self.action_representation != NATIVE_TEXT_V1:
-        raise ValueError("双词元动作窗口要求原生 Qwen 分词表")
+        raise ValueError("键鼠动作窗口要求原生 Qwen 分词表")
     if self.action_representation == NATIVE_TEXT_V1:
       if self.training_mode != JOINT:
         raise ValueError("原生分词训练固定联合训练主干、原生视觉塔和历史编码器")

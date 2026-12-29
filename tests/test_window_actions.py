@@ -17,12 +17,12 @@ def _ids(*pairs):
 
 
 def test_reference_vocabulary_and_minimal_import():
-    assert len(PAIRS) == len(set(PAIRS.values())) == 9833
-    assert sum(text[-1] not in "壹贰叁肆伍陆柒二三四五六七八九十" for text in PAIRS) == 7193
+    assert len(PAIRS) == len(set(PAIRS.values())) == 5737
+    assert sum(text[-1] not in "壹贰叁肆伍陆柒二三四五六七八九十" for text in PAIRS) == 3097
     assert all(s.startswith(" ") and len(pair) == 2 for s, pair in PAIRS.items())
     assert PAIRS[" FX微"] == (27959, 96420)
     assert PAIRS[" ML半"] == (19014, 96569)
-    assert PAIRS[" Hu V"] == (21122, 629)
+    assert " Hu V" not in PAIRS
     assert PAIRS[" scroll W"] == (8786, 457)
     assert " Hold0" not in PAIRS and " WH0" not in PAIRS
     assert "<|" not in window_system_prompt()
@@ -44,7 +44,7 @@ def test_lookup_all_pairs_and_no_ambiguous_tail():
         assert describe_action_pair(*pair)["text"] == text
     assert describe_action_pair(357, 95986)["duration_ms"] == 3000
     assert describe_action_pair(357, 108331)["duration_ms"] == 3
-    assert describe_action_pair(*PAIRS[" RR A"])["value"] == 10
+    assert describe_action_pair(*PAIRS[" WH A"])["value"] == 10
     with pytest.raises(ValueError):
         describe_action_pair(22041, 15)
 
@@ -84,7 +84,7 @@ def test_stream_atomic_commit_and_early_end():
 
 
 def test_execution_skips_redundant_edges_without_losing_other_actions_or_time():
-    ids = _ids(" ml三", " HR0", " VS0", " ml1", " A0", " A2", " A3", " a1", " a0", " B1")
+    ids = (*PAIRS[" ml三"], 498, 20, 16, 17, 11, 20, 16, 17, 60, *_ids(" ml1", " A0", " A2", " A3", " a1", " a0", " B1"))
     with pytest.raises(ValueError, match="invalid edge"):
         decode_window_actions(ids)
     decoder = WindowActionDecoder(skip_redundant_edges=True)
@@ -107,7 +107,7 @@ def test_execution_uses_queued_state_and_still_rejects_damaged_pairs():
     assert held.events == () and held.state.mouse_buttons_down == ("left",)
     assert release.events == (WindowEvent(50, "button_up", "left"),)
     assert idle.events == () and idle.state == WindowState()
-    for ids in (_ids(" A0", " a1"), _ids(" HR0", " ml1"), (15278, WINDOW_END_ID)):
+    for ids in (_ids(" A0", " a1"), (498, 19, *PAIRS[" ml1"]), (15278, WINDOW_END_ID)):
         decoder = WindowActionDecoder(skip_redundant_edges=True)
         with pytest.raises(ValueError):
             for token in ids:
@@ -117,8 +117,11 @@ def test_execution_uses_queued_state_and_still_rejects_damaged_pairs():
 @pytest.mark.parametrize("ids", [
     (1,), (True,), (357,), (357, WINDOW_END_ID), (357, 18), (22041, 15), (357, 999999),
     _ids(" Ctrl0"), _ids(" A0", " Hold1"), _ids(" A0", " a1"), _ids(" A1", " A1"), _ids(" a3"),
-    _ids(" HR0"), _ids(" VS0", " Hold3"), _ids(" HR0", " Hold3"), _ids(" HR0", " RR0", " Hold3"),
-    _ids(" HR0", " VS0"), _ids(" WH1"), _ids(" WH1", " wh2", " Hold5"),
+    (498, WINDOW_END_ID), (498, 15, 11, 60, *_ids(" Hold3")),
+    (498, 15, 15, 15, 15, 11, 15, 60, *_ids(" Hold3")),
+    (498, 15, 11, 220, 220, 15, 60, *_ids(" Hold3")),
+    (498, 15, 11, 15, 60, WINDOW_END_ID), (498, 15, 11, 15, 60, 498, 16, 11, 15, 60, *_ids(" Hold3")),
+    (21607, 15, 29649, 15, *_ids(" Hold3")), _ids(" WH1"), _ids(" WH1", " wh2", " Hold5"),
     (WINDOW_END_ID, 357), (357, 15, WINDOW_END_ID),
 ])
 def test_rejects_partial_corrupt_or_overrunning(ids):
@@ -126,38 +129,53 @@ def test_rejects_partial_corrupt_or_overrunning(ids):
         decode_window_actions(ids, window_ms=500)
 
 
+@pytest.mark.parametrize("head", [498, 58])
+@pytest.mark.parametrize("after_comma", [(), (220,)])
+def test_decimal_point_commit_needs_duration(head, after_comma):
+    decoder = WindowActionDecoder()
+    for token in (head, 19, 24, 24, 11, *after_comma, 24, 21, 16, 60, 19014):
+        assert decoder.feed(token) is None
+        assert not decoder.state.mouse_buttons_down
+    group = decoder.feed(19)
+    assert group.events == (WindowEvent(0, "absolute", (499, 961)), WindowEvent(0, "button_down", "left"))
+    assert group.duration_ms == 100
+
+
 def test_drag_mask_and_wheel_impulses():
     events = [WindowEvent(0, "absolute", (512, 512)), WindowEvent(0, "button_down", "left"),
               WindowEvent(75, "absolute", (576, 512)), WindowEvent(175, "button_up", "left")]
     target = encode_window_actions(events, window_ms=250)
-    assert target.text == " HR0 VS0 ML3 HT0 VS0 Hold4 ml3"
-    assert target.coordinate_positions == (0, 1, 2, 3, 6, 7, 8, 9)
+    assert target.text == " [512,512] ML3 [576,512] Hold4 ml3"
+    assert target.coordinate_positions == (*range(9), *range(11, 20))
     assert not target.coordinate_mask[-1]
     assert [event for group in target.groups for event in group.events] == events
     assert target.groups[1].state.mouse_buttons_down == ("left",)
     assert target.groups[2].state.mouse_buttons_down == ()
-    result = decode_window_actions(_ids(" DR1", " RR0", " WH W", " scroll1", " Hold5"),
+    result = decode_window_actions((498, 16, 11, 220, 15, 60, *_ids(" WH W", " scroll1", " Hold5")),
                                    window_ms=500)
-    assert result[0].events == (WindowEvent(0, "relative", (1, 0)), WindowEvent(0, "wheel", (32, -1)))
+    assert result[0].events == (WindowEvent(0, "absolute", (1, 0)), WindowEvent(0, "wheel", (32, -1)))
 
 
 def test_all_coordinate_buckets_round_trip():
-    for value in range(1024):
-        for kind, shift in (("absolute", 0), ("relative", 512)):
-            event = WindowEvent(0, kind, (value-shift, 1023-value-shift))
-            target = encode_window_actions([event], window_ms=500)
-            assert target.groups[0].events == (event,)
-            assert target.coordinate_mask == (True, True, True, True, False, False, False)
+    for value in range(1000):
+        event = WindowEvent(0, "absolute", (value, 999-value))
+        target = encode_window_actions([event], window_ms=500)
+        assert target.groups[0].events == (event,)
+        assert target.text == f" [{value},{999-value}] Hold半"
+        assert target.coordinate_mask == (True,) * (len(target.token_ids)-3) + (False, False, False)
+    for xy in ((0, 1000), (-1, 5)):
+        with pytest.raises(ValueError):
+            WindowEvent(0, "absolute", xy)
 
 
 def test_recorded_state_changes_not_repeated_and_large_impulses_not_lost():
     before = dict(keys_down=["KEY_A"], cursor={"x": 0, "y": 1500})
     after = dict(keys_down=["KEY_A"], mouse_buttons_down=["MOUSE_LEFT"],
                  cursor={"x": 1500, "y": 0}, wheel_delta={"dx": -65, "dy": 2})
-    events = events_from_state_change(before, after, offset_ms=10, action_space="relative_mouse")
+    events = events_from_state_change(before, after, offset_ms=10)
     result = encode_window_actions(events, window_ms=320, initial_state=before)
     emitted = [e for g in result.groups for e in g.events]
-    for kind, expected in (("relative", (1023, -1023)), ("wheel", (-65, 2))):
+    for kind, expected in (("absolute", (999, 0)), ("wheel", (-65, 2))):
         assert tuple(sum(e.value[i] for e in emitted if e.kind == kind) for i in (0, 1)) == expected
     assert not any(e.kind == "key_down" for e in emitted)
     assert result.groups[-1].state == WindowState(("A",), ("left",))
@@ -212,9 +230,9 @@ def test_short_and_long_durations_fit_one_pair_without_future_target(ms):
 def test_explicit_tail_and_late_drag_do_not_replay_or_truncate():
     assert encode_window_actions([WindowEvent(0, "key_down", "A")], window_ms=499).text == " A半"
     assert encode_window_actions([WindowEvent(0, "key_down", "A")], window_ms=1999).text == " A二"
-    events = [WindowEvent(0, "button_down", "left"), WindowEvent(3000, "relative", (0, 1))]
+    events = [WindowEvent(0, "button_down", "left"), WindowEvent(3000, "absolute", (0, 1))]
     target = encode_window_actions(events, window_ms=18000)
-    assert target.text == " ML三 DR0 RR1 Hold十 Hold五"
+    assert target.text == " ML三 [0,1] Hold十 Hold五"
     groups = decode_window_actions(target.token_ids, window_ms=500)
     assert [e for g in groups for e in g.events] == events
     assert sum(g.duration_ms for g in groups) == 18000

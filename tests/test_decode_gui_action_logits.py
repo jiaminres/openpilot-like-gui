@@ -9,9 +9,9 @@ def test_decode_gui_action_logits_script_offsets_json(tmp_path, capsys):
     json.dumps(
       [
         {"4373": 1.0},
-        {"8": 1.0, "999": 100.0},
-        {str(2191 + 540): 1.0},
-        {str(3215 + 512): 1.0},
+        {"7": 1.0, "999": 100.0},
+        {str(143 + 540): 1.0},
+        {str(1167 + 512): 1.0},
         {str(10 + 7): 1.0},
         {"138": 1.0},
         {"5": 1.0},
@@ -25,8 +25,6 @@ def test_decode_gui_action_logits_script_offsets_json(tmp_path, capsys):
       "--logits-json",
       str(logits_path),
       "--scores-are-offsets",
-      "--max-mouse-delta",
-      "20",
       "--json",
     ]
   )
@@ -34,11 +32,11 @@ def test_decode_gui_action_logits_script_offsets_json(tmp_path, capsys):
   payload = json.loads(capsys.readouterr().out)
   assert result == 0
   assert payload["ok"] is True
-  assert payload["token_offsets"] == [4, 4373, 8, 2191 + 540, 3215 + 512, 10 + 7, 138, 5]
-  assert payload["controls"][0]["mouse_dx"] == 20
+  assert payload["token_offsets"] == [4, 4373, 7, 143 + 540, 1167 + 512, 10 + 7, 138, 5]
+  assert payload["controls"][0]["abs_x_norm"] == .54
   assert payload["controls"][0]["keys_down"] == ["gui_key_007"]
   assert payload["events"] == [
-    "MOVE dx=20 dy=0 duration=50ms",
+    "MOVE_ABS x=0.54 y=0.512 duration=50ms",
     "KEY_DOWN gui_key_007",
     "MOUSE_DOWN left",
     "KEY_UP gui_key_007",

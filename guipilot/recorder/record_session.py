@@ -11,7 +11,6 @@ import queue
 import sys
 import threading
 import time
-from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
@@ -37,10 +36,11 @@ from guipilot.capture import (
     load_recording_session,
     recording_output_lock,
 )
+from guipilot.pointer import POINTER_SCALE
 from guipilot.capture.recording_source import RecordingSource, create_recording_source
 from guipilot.capture.session_recording import prepare_recording_png
 from guipilot.window_policy import (
-    DEFAULT_MOUSE_MOVE_INTERVAL_MS, DEFAULT_PREDICTION_WINDOW_MS, PREDICTION_LEAD_MS, PREDICTION_WINDOWS_MS,
+    DEFAULT_MOUSE_MOVE_INTERVAL_MS, DEFAULT_PREDICTION_WINDOW_MS, PREDICTION_WINDOWS_MS,
     validate_mouse_move_interval, validate_prediction_window,
 )
 
@@ -89,6 +89,13 @@ class _MouseMotionSampler:
                 self.coalesced += 1
 
     def feed(self, snapshot, baseline, emit):
+        # A key edge may arrive after an arbitrary unheld mouse movement.
+        # Persist the last interaction position, not a fabricated move at key time.
+        if (not snapshot.mouse_buttons_down and not baseline.mouse_buttons_down
+                and not snapshot.wheel_delta_x and not snapshot.wheel_delta_y):
+            if set(snapshot.keys_down) == set(baseline.keys_down):
+                return
+            snapshot = replace(snapshot, cursor_x=baseline.cursor_x, cursor_y=baseline.cursor_y)
         if not self.interval_us:
             emit(snapshot)
             return
@@ -97,8 +104,7 @@ class _MouseMotionSampler:
         movement = (snapshot.capture_reason in ("mouse_move", "mouse_drag", None)
                     and not _snapshot_has_non_cursor_input_change(baseline, snapshot))
         if self.pending is not None:
-            # A button/key/wheel snapshot already owns its exact cursor. Never
-            # postpone it or insert a stale, almost simultaneous point first.
+            # A physical press/release or wheel already owns its endpoint.
             self.coalesced += 1
             self.pending = None
         if not movement:
@@ -215,11 +221,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # viewport-height 是捕获区域物理像素高度。
     parser.add_argument("--viewport-height", type=int, dest="capture_height")
 
-    # reference 尺寸定义持久化鼠标坐标的归一化整数空间，当前生产默认 1500x1500。
-    parser.add_argument("--coordinate-reference-width", type=int, default=1500)
+    # reference 尺寸定义持久化鼠标坐标的归一化整数空间，当前生产默认 1000x1000。
+    parser.add_argument("--coordinate-reference-width", type=int, default=POINTER_SCALE, choices=(POINTER_SCALE,))
 
     # reference-height 与宽度共同定义鼠标动作 token 的设备无关坐标空间。
-    parser.add_argument("--coordinate-reference-height", type=int, default=1500)
+    parser.add_argument("--coordinate-reference-height", type=int, default=POINTER_SCALE, choices=(POINTER_SCALE,))
 
     # PNG 0 级压缩优先实时吞吐，仍保持无损像素格式。
     parser.add_argument("--png-compression-level", type=int, default=0)
@@ -234,7 +240,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--mouse-move-interval-ms",
         action=RecordingPrefill, type=int, default=DEFAULT_MOUSE_MOVE_INTERVAL_MS,
-        help="鼠标移动和拖动采样间隔（毫秒，默认 100，0 不限）；按键、点击和滚轮始终即时记录",
+        help="拖动采样间隔（毫秒，默认 100，0 不限）；不录自由移动，按键、点击和滚轮即时记录",
     )
     parser.add_argument(
         "--continuous-capture-fps",
@@ -536,7 +542,7 @@ def _run_continuous_recording_session(
         )
 
         log = resources.enter_context(_capture_log(args.output_dir))
-        log(f"鼠标移动间隔={args.mouse_move_interval_ms} ms（0 不限）· 按键、鼠标按钮和滚轮即时记录")
+        log(f"拖动采样间隔={args.mouse_move_interval_ms} ms（0 不限）· 不录自由移动，按键、鼠标按钮和滚轮即时记录")
         initial_snapshot = snapshot_after_discarding_pending_events(
             poller,
             ignored_key=args.annotation_hotkey,
@@ -573,10 +579,7 @@ def _run_continuous_recording_session(
         capture_is_paused = False
         context_only = False  # Run-local. A fresh append must not inherit an earlier silent tail.
         wheel_frozen_us = 0
-        lead_us = PREDICTION_LEAD_MS * 1000
-        first_edge_us: int | None = None
-        last_prediction_frame_id = -1
-        prediction_candidates = 0
+        has_edge = False
         motion = _MouseMotionSampler(args.mouse_move_interval_ms)
 
         timeline = ContinuousFrameTimeline(config)
@@ -825,7 +828,7 @@ def _run_continuous_recording_session(
             discarded = len(poller.drain_pending_events_through(input_source_accept_after_s))
             # A wheel is not a new segment. Keep its ordered release ledger
             # unless the gate actually skipped input while waiting for pixels.
-            if first_edge_us is None or discarded:
+            if not has_edge or discarded:
                 baseline_snapshot = ready_snapshot
             warmup_count += 1
             warmup_drops += discarded
@@ -844,37 +847,14 @@ def _run_continuous_recording_session(
             raise
 
         def queue_input(snapshot: GuiInputSnapshot, event_us: int) -> None:
-            """Only real edges can anchor a group. The capture ring is never polled on a timer."""
-            nonlocal first_edge_us, prediction_candidates, last_prediction_frame_id
-            lease = None
-            # A cold start has no queued action prefix. For all subsequent
-            # edges preserve the closest causal look-back for any merge width.
-            if first_edge_us is None:
-                first_edge_us = event_us
-            else:
-                target_us = event_us - lead_us
-                if target_us >= max(first_edge_us, segment_offset_us):
-                    prediction_candidates += 1
-                    target_s = timeline_origin_s + (target_us - segment_offset_us) / 1e6
-                    lease = timeline.acquire_observation(target_s, since_s=timeline_origin_s)
-                    if lease is not None:
-                        if lease.frame_id == last_prediction_frame_id:
-                            lease.release()
-                            lease = None
-                        else:
-                            last_prediction_frame_id = lease.frame_id
-            try:
-                async_writer.write_input_event(
-                    timestamp_ms=event_us // 1000, timestamp_us=event_us,
-                    event_type=snapshot.capture_reason or "input_event", input_snapshot=snapshot,
-                    context_only=context_only,
-                    prediction_lease=lease,
-                    prediction_capture_us=session_timestamp_us(lease.capture_ended_s) if lease else None,
-                )
-            except BaseException:
-                if lease is not None:
-                    lease.release()
-                raise
+            # Look-back is chosen from edge photographs at training time.
+            nonlocal has_edge
+            async_writer.write_input_event(
+                timestamp_ms=event_us // 1000, timestamp_us=event_us,
+                event_type=snapshot.capture_reason or "input_event", input_snapshot=snapshot,
+                context_only=context_only,
+            )
+            has_edge = True
 
         def publish_input(snapshot: GuiInputSnapshot) -> None:
             nonlocal late_source_boundary_events_discarded, warmup_drops
@@ -900,7 +880,7 @@ def _run_continuous_recording_session(
             event_timestamp_us = session_timestamp_us(event_timestamp_s)
             finalize_open_interval(event_timestamp_s, following_event_index=next_event_index)
             if not timeline.open_event(event_index=next_event_index, event_timestamp_s=event_timestamp_s,
-                                       require_primary=first_edge_us is None,
+                                       require_primary=not has_edge,
                                        frame_cutoff_s=frame_cutoff(event_timestamp_s)):
                 unanchored_drops += 1
                 if unanchored_drops <= 5:
@@ -1038,7 +1018,7 @@ def _run_continuous_recording_session(
                                 break
                             time.sleep(.005)
                 drain_wheel(end)
-                if releases and before is None and first_edge_us is None:
+                if releases and before is None and not has_edge:
                     log(f"圆盘打开前无可用画面 · 首次松开仅更新保持状态，共 {len(releases)} 条")
                     baseline_snapshot = releases[-1]
                     releases.clear()
@@ -1145,8 +1125,7 @@ def _run_continuous_recording_session(
                     capture_is_paused = True
                     pause_us = session_timestamp_us(pause_started_perf)
                     close_capture_span(pause_us, link_next=True)
-                    first_edge_us = None
-                    last_prediction_frame_id = -1
+                    has_edge = False
                     if focus is not None:
                         if getattr(control_action, "data", {}).get("focus_reason"):
                             focus.pauses += 1
@@ -1214,9 +1193,6 @@ def _run_continuous_recording_session(
             "prediction_window_ms": args.prediction_window_ms,
             "mouse_move_interval_ms": args.mouse_move_interval_ms,
             "mouse_motion_coalesced": motion.coalesced,
-            "prediction_candidates": prediction_candidates,
-            "prediction_observations": writer.prediction_observation_count,
-            "prediction_new_images": writer.prediction_new_image_count,
             "writer_queue_capacity": async_writer.queue.maxsize,
             "writer_queue_peak": async_writer.peak_depth,
             "writer_queue_delay_max_ms": max(metrics.writer_queue_delay_max_ms, round(async_writer.max_wait_ms)),
@@ -1347,13 +1323,13 @@ class RecordingLoopMetrics:
 
 
 def _writer_limits(config: ContinuousCaptureConfig, width: int | None, height: int | None):
-    """Limit queued leases so the capture ring still has room for lookback."""
+    """Keep headroom for delayed input callbacks and causal edge selection."""
     frame_bytes = width * height * 3 if width and height else 3840 * 2160 * 3
     frames = min(config.ring_capacity, config.max_buffer_bytes // frame_bytes)
     capacity = max(1, min(64, frames // 3))
-    # 留足预测提前量、消息延迟和采样余量；小缓冲不能直接等满半秒。
+    # 留足消息延迟和采样余量；小缓冲不能直接等满半秒。
     headroom = ((frames - capacity - 3) / config.frames_per_second
-                - (PREDICTION_LEAD_MS + config.callback_lateness_ms) / 1000)
+                - config.callback_lateness_ms / 1000)
     # Never shorten the previous allowance, even when desktop size is unknown.
     return capacity, max(.1, min(headroom, RECORDING_WRITER_QUEUE_RECOVERY_TIMEOUT_SECONDS))
 
@@ -1396,9 +1372,6 @@ class AsyncRecordingStepWriter:
         self.max_wait_ms = self.max_commit_ms = 0.
         self.peak_depth = self.congestion_count = 0
         self._active: tuple[str, float] | None = None
-        # 仅生产线程维护近期已入队的主图编号，不持有像素或 PNG。
-        # 连续鼠标移动时，提前 320 ms 的图往往已作为主图排在 FIFO 前面。
-        self._primary_ids: deque[int] = deque(maxlen=256)
 
         # queue 对录制速度施加背压，磁盘持续落后时不会无限堆积 RGB 帧。
         self.queue: queue.Queue[dict[str, object] | object] = queue.Queue(
@@ -1500,8 +1473,6 @@ class AsyncRecordingStepWriter:
         timestamp_us: int | None = None,
         event_type: str,
         input_snapshot: GuiInputSnapshot,
-        prediction_lease: CapturedFrameLease | None = None,
-        prediction_capture_us: int | None = None,
         context_only: bool = False,
     ) -> None:
         """Queue one input edge even when no captured frame exists."""
@@ -1523,8 +1494,6 @@ class AsyncRecordingStepWriter:
                 "event_type": str(event_type),
                 "context_only": context_only,
                 "input_snapshot": input_snapshot,
-                "frame_lease": prediction_lease,
-                "prediction_capture_us": prediction_capture_us,
             },
             wait_when_full=False,
         )
@@ -1613,17 +1582,12 @@ class AsyncRecordingStepWriter:
                 if work is not None:
                     prepared = work.result()
                 if kind == "event":
-                    prediction = payload.get("frame_lease")
                     self.writer.write_input_event(
                         timestamp_ms=int(payload["timestamp_ms"]),
                         timestamp_us=int(payload["timestamp_us"]),
                         event_type=str(payload["event_type"]),
                         context_only=payload["context_only"],
                         input_snapshot=payload["input_snapshot"],
-                        **({"prediction_frame": prediction.rgb_frame,
-                            "prediction_capture_us": payload["prediction_capture_us"],
-                            "prepared_png": prepared}
-                           if prediction is not None else {}),
                     )
                 elif kind == "step":
                     # RecordingSessionWriter 串行写 PNG、JSONL 并更新内存时间轴摘要。
@@ -1706,10 +1670,8 @@ class AsyncRecordingStepWriter:
         # A single producer can be at most one item ahead of this bounded FIFO.
         work = None
         lease = item.get("frame_lease") if isinstance(item, dict) else None
-        primary = isinstance(lease, CapturedFrameLease) and item["kind"] == "step"
-        if isinstance(lease, CapturedFrameLease) and (primary or lease.frame_id not in self._primary_ids):
-            compression = self.writer.png_compression_level if primary else 2
-            work = self.encoder.submit(prepare_recording_png, lease.rgb_frame, compression)
+        if isinstance(lease, CapturedFrameLease):
+            work = self.encoder.submit(prepare_recording_png, lease.rgb_frame, self.writer.png_compression_level)
             item["png_work"] = work
         started = monotonic()
         deadline = started + self.recovery_timeout
@@ -1740,10 +1702,6 @@ class AsyncRecordingStepWriter:
                 with contextlib.suppress(BaseException):
                     work.result()
             raise
-        # 命中编号只跳过预编码。提交时仍按实际像素去重；未命中则正常编码，
-        # 不会因编号重用、任务切换或编解码失败引用另一张图。
-        if primary:
-            self._primary_ids.append(lease.frame_id)
         if not wait_when_full:
             elapsed = (monotonic()-started)*1000
             self.max_wait_ms = max(self.max_wait_ms, elapsed)
@@ -1865,8 +1823,8 @@ def _validate_args(args: argparse.Namespace) -> None:
         for value in (args.coordinate_reference_width, args.coordinate_reference_height)
     ):
         raise ValueError("coordinate reference width/height must be integers")
-    if args.coordinate_reference_width <= 0 or args.coordinate_reference_height <= 0:
-        raise ValueError("coordinate reference width/height must be positive")
+    if (args.coordinate_reference_width, args.coordinate_reference_height) != (POINTER_SCALE, POINTER_SCALE):
+        raise ValueError("录制指针坐标固定为 1000 × 1000")
 
     # getattr 兼容只构造最小 Namespace 的单元测试。
     png_compression_level = getattr(args, "png_compression_level", 0)
@@ -2174,7 +2132,7 @@ def _sample_next_input_state(
             if loss is not None and snapshot.timestamp_s >= loss[1]:
                 continue
 
-        # Raw Input 位移和键鼠按钮、滚轮一样触发事前选图。
+        # 只有真实边沿、滚轮及按住期间的拖动参与选图。
         if _snapshot_requires_capture(baseline, snapshot):
             latency_ms = _snapshot_interval_ms(baseline, snapshot)
             return (
@@ -2390,8 +2348,13 @@ def _snapshot_requires_capture(
     first: GuiInputSnapshot,
     second: GuiInputSnapshot,
 ) -> bool:
-    """Raw motion can arrive faster than desktop cursor coordinates change."""
-    return _snapshots_differ(first, second) or second.capture_reason in ("mouse_move", "mouse_drag")
+    """A cursor changing during a key edge is not itself a mouse action."""
+    return (_snapshot_has_non_cursor_input_change(first, second)
+            or bool(second.mouse_buttons_down) and (
+                second.capture_reason == "mouse_drag"
+                or (first.cursor_x, first.cursor_y) != (second.cursor_x, second.cursor_y)))
+
+
 
 
 def _snapshot_interval_ms(

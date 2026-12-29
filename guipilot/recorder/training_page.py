@@ -42,10 +42,6 @@ from .loss_chart import (
 from .training_table import EFFECTIVE, ALL, TABLE_SCOPE_LABELS, model_compute_kind, training_table_rows
 from .continue_training_ui import capture_training_form, restore_training_form
 from .processes import terminate_process_tree
-from .review_metadata import (
-    training_action_space_from_session,
-    write_training_action_space,
-)
 from .review_steps import format_ms
 from .training_resources import sample_system_resources
 from .training_ui import (
@@ -799,94 +795,6 @@ class TrainingPageMixin:
         if not self._closing and self.current_page == "training":
             if self.training_page_render_after_id is None:
                 self.training_page_render_after_id = self.root.after_idle(self._render_training_page)
-
-    def render_training_action_space_buttons(self: GuiRecorderDesktopApp) -> None:
-        """按当前动作空间刷新绝对/相对坐标按钮的选中样式。"""
-
-        # ------------------------------- 校验控件构造状态 -------------------------------
-
-        # 标注页尚未完成构造时没有 action-space 按钮。
-        if not hasattr(self, "absolute_action_space_button"):
-            return
-
-        # ------------------------------- 绘制两个模式按钮 -------------------------------
-
-        # 两个元组依次描述动作空间协议值和对应按钮。
-        for value, button in (
-            ("absolute_pointer", self.absolute_action_space_button),
-            ("relative_mouse", self.relative_action_space_button),
-        ):
-            # 当前 session action space 使用实心按钮表示，其余选项保持中性。
-            active = self.training_action_space.get() == value
-
-            # 一次 configure 更新按钮常态、激活态和焦点边框颜色。
-            button.configure(
-                # 选中项使用产品主色，未选中项保持白底。
-                background="#057D86" if active else SURFACE,
-                # 鼠标按下时分别使用深主色和浅灰色。
-                activebackground="#04626B" if active else SUBTLE,
-                # 前景色与背景色保持可读对比。
-                foreground=SURFACE if active else INK,
-                # activeforeground 保持交互状态下文字对比度。
-                activeforeground=SURFACE if active else INK,
-                # 焦点边框同时承担选中态描边。
-                highlightbackground="#057D86" if active else BORDER,
-                # highlightcolor 是按钮获得键盘焦点时的描边色。
-                highlightcolor="#057D86" if active else BORDER,
-            )
-
-    def set_training_action_space(self: GuiRecorderDesktopApp, value: str) -> None:
-        """设置训练动作坐标空间，并同步到当前审核会话元数据。"""
-
-        # ------------------------------- 校验并预览选择 -------------------------------
-
-        # 生产协议只支持绝对指针和相对鼠标两种空间，非法值不能写入 session metadata。
-        if value not in ("absolute_pointer", "relative_mouse"):
-            raise ValueError(f"unsupported action space: {value}")
-
-        # 先更新按钮，让无审核会话时该设置仍可用于后续训练命令。
-        self.training_action_space.set(value)
-        self.render_training_action_space_buttons()
-
-        # 没有载入审核会话时只保留当前界面配置。
-        if self.review_state is None:
-            return
-
-        # ------------------------------- 提交 Session 元数据 -------------------------------
-
-        # action space 只涉及 session metadata，写盘后仅刷新 session.json，不重扫帧和 JSONL。
-        try:
-            # 先把规范协议值写入当前审核会话。
-            write_training_action_space(self.review_state.session_dir, value)
-
-            # 再从磁盘重新载入元数据，保证界面展示的是实际提交结果。
-            self._reload_review_session_metadata()
-        except Exception as exc:
-            # 写入失败时恢复界面选择为磁盘中的现有值。
-            self.training_action_space.set(
-                training_action_space_from_session(self.review_state.session)
-            )
-
-            # 回滚后立即恢复按钮选中样式。
-            self.render_training_action_space_buttons()
-
-            # 模态错误框保留具体文件系统或校验异常。
-            messagebox.showerror("坐标空间保存失败", str(exc), parent=self.root)
-            return
-
-        # ------------------------------- 同步提交结果 -------------------------------
-
-        # 从重载后的 session 读取规范值。
-        self.training_action_space.set(
-            training_action_space_from_session(self.review_state.session)
-        )
-
-        # 刷新按钮和当前动作预览。
-        self.render_training_action_space_buttons()
-        self.render_selected_step()
-
-        # 状态栏确认写入成功。
-        self.status.set("训练坐标空间已保存")
 
     def add_training_session_dir(self: GuiRecorderDesktopApp) -> None:
         """从目录选择器追加一个不重复的训练会话目录。"""

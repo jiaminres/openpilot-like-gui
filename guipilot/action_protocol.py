@@ -52,14 +52,14 @@ def _validate_protocol_text(text: Any) -> str:
         if re.fullmatch(r"</?intention>", tag):  # Only for reading pre-v7 checkpoint receipts.
             continue
         if tag in ("<|gui_action_step_begin|>", "<|gui_action_step_end|>",
-                   "<|gui_mode_abs_pointer|>", "<|gui_mode_rel_mouse|>", "<|gui_mode_wheel|>",
+                   "<|gui_mode_abs_pointer|>", "<|gui_mode_wheel|>",
                    "<|gui_mb_left|>", "<|gui_mb_right|>", "<|gui_mb_middle|>",
                    "<|gui_mb_x1|>", "<|gui_mb_x2|>"):
             continue
-        match = re.fullmatch(r"<\|gui_(key|abs_x|abs_y|dx|dy)_(\d+)\|>", tag)
+        match = re.fullmatch(r"<\|gui_(key|abs_x|abs_y)_(\d+)\|>", tag)
         if match:
             family, digits = match.groups()
-            if len(digits) == (3 if family == "key" else 4) and int(digits) <= (127 if family == "key" else 1023):
+            if len(digits) == (3 if family == "key" else 4) and int(digits) <= (127 if family == "key" else 999):
                 continue
         match = re.fullmatch(r"<\|gui_wheel_[xy]_([+-]\d{2})\|>", tag)
         if match and -32 <= int(match[1]) <= 32 and match[1] != "-00":
@@ -147,11 +147,11 @@ def compose_system_prompt(domain: str, *, protocol: ActionProtocol | Mapping[str
 
 @lru_cache(maxsize=16)
 def _complete_coordinate_table(text: str) -> bool:
-    entries = re.findall(r"<\|gui_(abs_x|abs_y|dx|dy)_(\d{4})\|>=?(-?\d+)(?=<\||\n|$)",text)
+    entries = re.findall(r"<\|gui_(abs_x|abs_y)_(\d{4})\|>=?(-?\d+)(?=<\||\n|$)",text)
     actual = {(family,int(index)):int(value) for family,index,value in entries}
-    return (len(entries)==4096 and len(actual)==4096 and all(
-        actual.get((family,index)) == (index if family.startswith("abs_") else index-512)
-        for family in ("abs_x","abs_y","dx","dy") for index in range(1024)))
+    return (len(entries)==2000 and len(actual)==2000 and all(
+        actual.get((family,index)) == index
+        for family in ("abs_x","abs_y") for index in range(1000)))
 
 
 def has_full_mouse_coordinate_protocol(value: ActionProtocol | Mapping[str, Any] | None) -> bool:
@@ -179,7 +179,7 @@ def validate_coordinate_system_prompt_budget(tokenizer, domain: str,
     if count>max_system_tokens:
         raise ValueError(f"coordinate system prompt exceeds its token budget: {count} > {max_system_tokens}")
     return dict(system_token_count=count,max_system_tokens=max_system_tokens,
-                composed_system_sha256=_sha256(prompt),coordinate_labels=4096)
+                composed_system_sha256=_sha256(prompt),coordinate_labels=2000)
 
 
 def _keyboard_description(keys: Mapping[str, int], key_tokens: tuple[str, ...]) -> str:
@@ -212,8 +212,10 @@ def window_action_protocol_text(window_ms: int) -> str:
     """Canonical window description, also available before Torch is imported."""
     from guipilot.window_actions import window_system_prompt
     from guipilot.window_policy import validate_prediction_window, PREDICTION_LEAD_MS
-    return (ACTION_PROTOCOL_BEGIN + "\n双词元动作流。以首次按下、松开或滚轮为起点，合并其后"
-            f"{validate_prediction_window(window_ms)}毫秒内的密集操作，通常提前{PREDICTION_LEAD_MS}毫秒观察。"
+    return (ACTION_PROTOCOL_BEGIN + "\n动作流。以按下、松开、滚轮或按住鼠标时的拖动为起点，不记录空移。合并其后"
+            f"{validate_prediction_window(window_ms)}毫秒内的密集操作，最多提前{PREDICTION_LEAD_MS}毫秒观察。"
+            f"开录、续录、恢复或新用户指令的首组无预填，合并范围增加{PREDICTION_LEAD_MS}毫秒。"
+            "普通组没有可预填的操作时仍按原范围合并。"
             "这是合并范围，不是定时采样。长按和等待只写一次，末状态维持到下一次操作，可超过合并范围。"
             "历史图后的动作记录到下一观察时刻。当前回复开头的动作由程序预填，"
             "表示已经安排但尚未执行的操作。沿用其结束时的按住状态，从已有短码后续写。"
@@ -245,7 +247,7 @@ def build_action_protocol(*, schema=None, supervision_scope: str | None = None,
     import_module("guipilot.actions")
     from guipilot.executor.keymap import GUI_KEY_WINDOWS_VK
     from guipilot.models.gui_tokens import (
-        ABS_X_TOKENS, ABS_Y_TOKENS, DT_BUCKETS_MS, DT_TOKENS, DX_TOKENS, DY_TOKENS,
+        ABS_X_TOKENS, ABS_Y_TOKENS, DT_BUCKETS_MS, DT_TOKENS,
         KEY_TOKENS, MODE_TOKEN_ITEMS,
         MOUSE_BUTTON_TOKEN_ITEMS, WHEEL_X_TOKENS, WHEEL_Y_TOKENS, GuiTokenSchema,
     )
@@ -284,13 +286,10 @@ def build_action_protocol(*, schema=None, supervision_scope: str | None = None,
         f"3. 鼠标按钮标签逐项含义：\n{mouse}\n拖拽的移动段继续列出同一按钮，松开用后续不列该按钮的段。\n"
         "4. 一段最多一种指针或滚轮模式，有模式时必须给出对应两轴的完整标签：\n"
         f"{tag(modes['absolute_pointer'])}=绝对指针移动，给出横向abs_x和纵向abs_y两轴坐标。\n"
-        f"{tag(modes['relative_mouse'])}=相对鼠标移动，给出横向dx和纵向dy两轴位移。\n"
         f"{tag(modes['wheel'])}=滚轮操作，给出横向wheel_x和纵向wheel_y两轴格数。\n"
         f"绝对坐标如{tag(ABS_X_TOKENS[0])}=最左、{tag(ABS_X_TOKENS[-1])}=最右、"
         f"{tag(ABS_Y_TOKENS[0])}=最上、{tag(ABS_Y_TOKENS[-1])}=最下；"
-        "后缀固定四位0000到1023，除以1023得到归一化坐标；视口左上为原点，X向右、Y向下，映射到当前捕获视口，不是整桌面像素。\n"
-        f"相对位移后缀也是四位0000到1023，实际位移单位=后缀数值减512；{tag(DX_TOKENS[512])}与{tag(DY_TOKENS[512])}表示零位移，"
-        "0513表示正1、0511表示负1。单位由执行器按视口适配，不等同于绝对桌面像素。\n"
+        "后缀固定四位0000到0999，除以1000得到归一化坐标；视口左上为原点，X向右、Y向下，映射到当前捕获视口，不是整桌面像素。\n"
         f"滚轮后缀是带符号两位数-32到+32，如{tag(WHEEL_X_TOKENS[32])}和{tag(WHEEL_Y_TOKENS[33])}；单位为滚轮格，不是像素。\n"
         "上述范围仅说明合法标签族，输出必须选真实完整标签，不输出范围、占位符或未定义/保留标签。"
         "不要复写程序提供的任务、图像或角色包裹；最后一个动作后正常结束回复。\n"
@@ -305,16 +304,14 @@ def build_action_protocol(*, schema=None, supervision_scope: str | None = None,
             "判断角色选择、城镇、地下城战斗、装备、物品及任务界面。只依据可见信息行动，"
             "不虚构画面外信息，不宣称未经确认的任务完成。\n")
         sections = (
-            ("绝对横向X：标签后的数为坐标桶，位置=值/1023；0为视口最左，1023为最右。",ABS_X_TOKENS,False),
-            ("绝对纵向Y：标签后的数为坐标桶，位置=值/1023；0为视口最上，1023为最下。",ABS_Y_TOKENS,False),
-            ("相对横向dx：标签后的数为相对位移单位；负数向左，正数向右，0不动。",DX_TOKENS,True),
-            ("相对纵向dy：标签后的数为相对位移单位；负数向上，正数向下，0不动。",DY_TOKENS,True),
+            ("绝对横向X：标签后的数为坐标桶，位置=值/1000；0为视口最左，999为最右。",ABS_X_TOKENS),
+            ("绝对纵向Y：标签后的数为坐标桶，位置=值/1000；0为视口最上，999为最下。",ABS_Y_TOKENS),
         )
         table = [COORDINATE_TABLE_BEGIN,
             "以下逐项写成‘真实特殊标签＋解释数值’，解释到下一标签前结束；数值对应本节轴与单位，仅为释义，不跟随标签输出。"]
-        for heading,tokens,relative in sections:
+        for heading,tokens in sections:
             table.append(heading)
-            entries = [f"{tag(token)}{index-512 if relative else index}" for index,token in enumerate(tokens)]
+            entries = [f"{tag(token)}{index}" for index,token in enumerate(tokens)]
             table.extend("".join(entries[index:index+16]) for index in range(0,len(entries),16))
         text = ACTION_PROTOCOL_BEGIN+"\n"+domain+body+"\n"+"\n".join(table)+"\n"+ACTION_PROTOCOL_END
     for label in re.findall(r"<\|gui_[^>]+\|>", text):

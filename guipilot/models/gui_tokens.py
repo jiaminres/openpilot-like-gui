@@ -48,8 +48,6 @@ STRUCTURE_TOKENS: tuple[str, ...] = (
 MODE_TOKEN_ITEMS: tuple[tuple[str, str], ...] = (
     # absolute_pointer 后面必须跟 abs_x 和 abs_y token。
     ("absolute_pointer", "<|gui_mode_abs_pointer|>"),
-    # relative_mouse 后面必须跟 dx 和 dy token。
-    ("relative_mouse", "<|gui_mode_rel_mouse|>"),
     # wheel 后面必须跟 wheel_x 和 wheel_y token。
     ("wheel", "<|gui_mode_wheel|>"),
 )
@@ -74,17 +72,17 @@ MOUSE_BUTTON_TOKEN_ITEMS: tuple[tuple[str, str], ...] = (
 # MOUSE_BUTTON_TOKENS 只提取 token 文字，并保持按钮协议顺序。
 MOUSE_BUTTON_TOKENS: tuple[str, ...] = tuple(token for _button, token in MOUSE_BUTTON_TOKEN_ITEMS)
 
-# ABS_X_TOKENS 是归一化屏幕 x 坐标的 1024 个离散桶，后缀范围 0000..1023。
-ABS_X_TOKENS: tuple[str, ...] = tuple(f"<|gui_abs_x_{index:04d}|>" for index in range(1024))
+# ABS_X_TOKENS 是归一化屏幕 x 坐标的 1000 个离散桶，后缀范围 0000..0999。
+ABS_X_TOKENS: tuple[str, ...] = tuple(f"<|gui_abs_x_{index:04d}|>" for index in range(1000))
 
-# ABS_Y_TOKENS 是归一化屏幕 y 坐标的 1024 个离散桶，后缀范围 0000..1023。
-ABS_Y_TOKENS: tuple[str, ...] = tuple(f"<|gui_abs_y_{index:04d}|>" for index in range(1024))
+# ABS_Y_TOKENS 是归一化屏幕 y 坐标的 1000 个离散桶，后缀范围 0000..0999。
+ABS_Y_TOKENS: tuple[str, ...] = tuple(f"<|gui_abs_y_{index:04d}|>" for index in range(1000))
 
-# DX_TOKENS 是相对 x 位移桶；bucket 减去 512 后得到 -512..511 的相对单位。
-DX_TOKENS: tuple[str, ...] = tuple(f"<|gui_dx_{index:04d}|>" for index in range(1024))
+# 旧语义词表的未使用位置只作空槽，绝不重新解释为键盘、滚轮或时间。
+# 生产窗口协议直接使用 Qwen 原生数字，不在模型词表中加入这些标签。
+def _retired(start: int, count: int) -> tuple[str, ...]:
+    return tuple(f"<|gui_retired_{i:04d}|>" for i in range(start, start + count))
 
-# DY_TOKENS 是相对 y 位移桶；bucket 减去 512 后得到 -512..511 的相对单位。
-DY_TOKENS: tuple[str, ...] = tuple(f"<|gui_dy_{index:04d}|>" for index in range(1024))
 
 # range(-32, 33) 是左闭右开区间，实际生成 -32..32 共 65 个滚轮值。
 WHEEL_VALUES: tuple[int, ...] = tuple(range(-32, 33))
@@ -130,16 +128,14 @@ GUI_TOKEN_SEGMENTS: tuple[tuple[str, tuple[str, ...]], ...] = (
     # 固定结构边界最先分配，便于人工识别低 offset token。
     ("structure", STRUCTURE_TOKENS),
     # mode 紧随结构段，供 action parser 快速判断后续参数语义。
-    ("mode", MODE_TOKENS),
+    ("mode", (MODE_TOKENS[0], *_retired(8, 1), MODE_TOKENS[1])),
     # 键盘和鼠标按钮组成离散键鼠保持态段。
     ("keyboard", KEY_TOKENS),
     ("mouse_button", MOUSE_BUTTON_TOKENS),
-    # 绝对坐标 x/y 各占 1024 个连续 token。
     ("abs_x", ABS_X_TOKENS),
+    ("retired_x", _retired(1143, 24)),
     ("abs_y", ABS_Y_TOKENS),
-    # 相对位移 dx/dy 各占 1024 个连续 token。
-    ("dx", DX_TOKENS),
-    ("dy", DY_TOKENS),
+    ("retired_pointer", _retired(2167, 2072)),
     # 水平和垂直滚轮各占 65 个连续 token。
     ("wheel_x", WHEEL_X_TOKENS),
     ("wheel_y", WHEEL_Y_TOKENS),
@@ -253,9 +249,7 @@ class GuiTokenSchema:
 # ------------------------------ 固定 ID 与范围 ------------------------------
 # 当前实际 ID 对照：
 # structure 248320..248326；mode 248327..248329；keyboard 248330..248457；
-# mouse_button 248458..248462；abs_x 248463..249486；abs_y 249487..250510；
-# dx 250511..251534（bucket 0..1023 -> 位移 -512..511）；
-# dy 251535..252558（bucket 0..1023 -> 位移 -512..511）；
+# mouse_button 248458..248462；abs_x 248463..249462；abs_y 249487..250486。
 # wheel_x 252559..252623、wheel_y 252624..252688（数值 -32..32）；
 # dt 252689..252705（8ms..3000ms）；retired 252706..252707；reserved 252708..252907。
 
@@ -283,8 +277,8 @@ GUI_ACTION_STEP_BEGIN = GUI_ACTION_STEP_BEGIN_TOKEN_ID
 # GUI_ACTION_STEP_END 是 parser/decoder/录制器共同使用的 step 结束 ID 简洁别名。
 GUI_ACTION_STEP_END = GUI_ACTION_STEP_END_TOKEN_ID
 
-# 三个 mode ID 严格按照 MODE_TOKENS 的 absolute/relative/wheel 顺序派生。
-ABSOLUTE_POINTER_MODE, RELATIVE_MOUSE_MODE, WHEEL_MODE = tuple(
+# 可执行的模式只有绝对定位和滚轮。
+ABSOLUTE_POINTER_MODE, WHEEL_MODE = tuple(
     GUI_TOKEN_ID_BY_TEXT[token] for token in MODE_TOKENS
 )
 
@@ -319,21 +313,13 @@ MOUSE_BUTTON_TOKEN_ID_BY_NAME: dict[str, int] = {
 KEY_START = GUI_TOKEN_ID_BY_TEXT[KEY_TOKENS[0]]
 KEY_END = GUI_TOKEN_ID_BY_TEXT[KEY_TOKENS[-1]]
 
-# ABS_X_START/ABS_X_END 是绝对 x 坐标 token 的闭区间 [248463, 249486]。
+# ABS_X_START/ABS_X_END 是绝对 x 坐标 token 的闭区间 [248463, 249462]。
 ABS_X_START = GUI_TOKEN_ID_BY_TEXT[ABS_X_TOKENS[0]]
 ABS_X_END = GUI_TOKEN_ID_BY_TEXT[ABS_X_TOKENS[-1]]
 
-# ABS_Y_START/ABS_Y_END 是绝对 y 坐标 token 的闭区间 [249487, 250510]。
+# ABS_Y_START/ABS_Y_END 是绝对 y 坐标 token 的闭区间 [249487, 250486]。
 ABS_Y_START = GUI_TOKEN_ID_BY_TEXT[ABS_Y_TOKENS[0]]
 ABS_Y_END = GUI_TOKEN_ID_BY_TEXT[ABS_Y_TOKENS[-1]]
-
-# DX_START/DX_END 是相对 x 位移 token 的闭区间 [250511, 251534]。
-DX_START = GUI_TOKEN_ID_BY_TEXT[DX_TOKENS[0]]
-DX_END = GUI_TOKEN_ID_BY_TEXT[DX_TOKENS[-1]]
-
-# DY_START/DY_END 是相对 y 位移 token 的闭区间 [251535, 252558]。
-DY_START = GUI_TOKEN_ID_BY_TEXT[DY_TOKENS[0]]
-DY_END = GUI_TOKEN_ID_BY_TEXT[DY_TOKENS[-1]]
 
 # WHEEL_X_START/WHEEL_X_END 是水平滚轮 -32..32 的 65-token 闭区间 [252559, 252623]。
 WHEEL_X_START = GUI_TOKEN_ID_BY_TEXT[WHEEL_X_TOKENS[0]]

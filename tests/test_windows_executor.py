@@ -21,8 +21,8 @@ def test_windows_executor_sends_stateful_keyboard_mouse_events():
 
   executor.execute(
     GuiControl(
-      mouse_dx=1000,
-      mouse_dy=-1000,
+      abs_x_norm=.875,
+      abs_y_norm=.125,
       scroll_y=99,
       keys_down=["gui_key_007"],
       mouse_buttons_down=["left"],
@@ -32,7 +32,7 @@ def test_windows_executor_sends_stateful_keyboard_mouse_events():
   executor.execute(GuiControl(release_all=True))
 
   assert backend.calls == [
-    ("move_relative", 80, -80),
+    ("move_absolute", .875, .125),
     ("wheel", 0, 8),
     ("key_down", GUI_KEY_WINDOWS_VK["gui_key_007"]),
     ("mouse_down", "left"),
@@ -40,7 +40,7 @@ def test_windows_executor_sends_stateful_keyboard_mouse_events():
     ("mouse_up", "left"),
   ]
   assert executor.drain() == [
-    "MOVE dx=80 dy=-80 duration=500ms",
+    "MOVE_ABS x=0.875 y=0.125 duration=500ms",
     "SCROLL x=0 y=8",
     "KEY_DOWN gui_key_007",
     "MOUSE_DOWN left",
@@ -105,9 +105,6 @@ class RecordingInputBackend:
 
   def mouse_button_up(self, button):
     self.calls.append(("mouse_up", button))
-
-  def move_relative(self, dx, dy):
-    self.calls.append(("move_relative", dx, dy))
 
   def move_absolute(self, x_norm, y_norm):
     self.calls.append(("move_absolute", x_norm, y_norm))

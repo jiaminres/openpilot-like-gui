@@ -7,13 +7,13 @@ from guipilot.models.gui_tokens import (
 )
 
 
-def test_constrained_decoder_outputs_valid_relative_mouse_action():
+def test_constrained_decoder_outputs_valid_absolute_pointer_action():
   result = decode_gui_action_logits(
     [
       _scores(4373),  # dt 50ms
-      _scores(8, 999),  # relative mouse, ignores non-GUI token
-      _scores(2191 + 540),
-      _scores(3215 + 490),
+      _scores(7, 999),  # absolute pointer, ignores non-GUI token
+      _scores(143 + 540),
+      _scores(1167 + 490),
       _scores(10 + 7),
       _scores(138),
       _scores(5),
@@ -23,17 +23,17 @@ def test_constrained_decoder_outputs_valid_relative_mouse_action():
   assert result.token_offsets == (
     4,
     4373,
-    8,
-    2191 + 540,
-    3215 + 490,
+    7,
+    143 + 540,
+    1167 + 490,
     10 + 7,
     138,
     5,
   )
   assert len(result.controls) == 1
   control = result.controls[0]
-  assert control.mouse_dx == 28
-  assert control.mouse_dy == -22
+  assert control.abs_x_norm == .54
+  assert control.abs_y_norm == .49
   assert control.keys_down == ["gui_key_007"]
   assert control.mouse_buttons_down == ["left"]
 
@@ -48,8 +48,8 @@ def test_constrained_decoder_can_emit_empty_wait_step():
 
   assert result.token_offsets == (4, 4373, 5)
   control = result.controls[0]
-  assert control.mouse_dx == 0
-  assert control.mouse_dy == 0
+  assert control.abs_x_norm is None
+  assert control.abs_y_norm is None
   assert control.keys_down == []
   assert control.mouse_buttons_down == []
 
@@ -86,9 +86,9 @@ def test_constrained_decoder_can_pull_logits_from_incremental_provider():
   calls = []
   best_by_state = {
     "step_0.dt": 4373,
-    "step_0.item_0": 8,
-    "step_0.dx": 2191 + 512,
-    "step_0.dy": 3215 + 520,
+    "step_0.item_0": 7,
+    "step_0.abs_x": 143 + 512,
+    "step_0.abs_y": 1167 + 520,
     "step_0.item_1": 5,
   }
 
@@ -99,13 +99,13 @@ def test_constrained_decoder_can_pull_logits_from_incremental_provider():
 
   result = decode_gui_action_from_provider(provider)
 
-  assert result.token_offsets == (4, 4373, 8, 2191 + 512, 3215 + 520, 5)
+  assert result.token_offsets == (4, 4373, 7, 143 + 512, 1167 + 520, 5)
   assert [call.state for call in calls] == list(best_by_state)
   assert calls[0].prefix_token_ids == (gui_token_id(4),)
   assert calls[1].prefix_token_ids == (gui_token_id(4), gui_token_id(4373))
-  assert calls[-1].prefix_token_ids[-1] == gui_token_id(3215 + 520)
-  assert {7, 8, 9, 5}.issubset(set(calls[1].allowed_token_offsets))
-  assert result.controls[0].mouse_dy == 8
+  assert calls[-1].prefix_token_ids[-1] == gui_token_id(1167 + 520)
+  assert {7, 9, 5}.issubset(set(calls[1].allowed_token_offsets))
+  assert result.controls[0].abs_y_norm == .52
 
 
 def test_constrained_decoder_keeps_pre_action_prefix_out_of_control_plan():
@@ -136,8 +136,8 @@ def test_constrained_decoder_keeps_pre_action_prefix_out_of_control_plan():
     198,
     gui_token_id(4),
   )
-  assert result.controls[0].mouse_dx == 0
-  assert result.controls[0].mouse_dy == 0
+  assert result.controls[0].abs_x_norm is None
+  assert result.controls[0].abs_y_norm is None
 
 
 def _scores(best_offset: int, *extra_offsets: int) -> dict[int, float]:

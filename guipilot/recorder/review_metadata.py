@@ -728,63 +728,6 @@ def clear_frame_training_override(session_dir: Path, step_index: int) -> None:
     # 原子提交修改后的 metadata。
     write_recording_session_metadata(session_dir, session)
 
-
-def training_action_space_from_session(session: Mapping[str, Any]) -> str:
-    """读取会话训练动作坐标空间，并对损坏旧值使用生产默认值。"""
-
-    # ------------------------------- 读取 Training 配置 -------------------------------
-
-    # training 不是对象时使用当前稳定生产默认值。
-    training = session.get("training", {})
-
-    if not isinstance(training, Mapping):
-        return "absolute_pointer"
-
-    # ------------------------------- 约束动作空间协议 -------------------------------
-
-    # 只接受训练编码器已实现的两种坐标空间；损坏旧值回退绝对坐标。
-    value = str(training.get("action_space", "absolute_pointer"))
-
-    return (
-        value if value in ("absolute_pointer", "relative_mouse") else "absolute_pointer"
-    )
-
-
-def write_training_action_space(session_dir: Path, action_space: str) -> None:
-    """更新会话训练动作坐标空间。"""
-
-    # ------------------------------- 校验动作空间 -------------------------------
-
-    # action_space 必须与训练 action 编码器支持集合一致。
-    if action_space not in ("absolute_pointer", "relative_mouse"):
-        raise ValueError(f"unsupported action space: {action_space}")
-
-    # ------------------------------- 合并最新 Training 配置 -------------------------------
-
-    # 从磁盘读取最新 session，避免覆盖其它标注字段。
-    session = load_recording_session(session_dir)
-
-    # training 不是对象时从空配置开始修复。
-    training = (
-        dict(session.get("training", {}))
-        if isinstance(session.get("training", {}), Mapping)
-        else {}
-    )
-
-    # 当前值已经一致时不重写 session.json。
-    if training.get("action_space", "absolute_pointer") == action_space:
-        return
-
-    # ------------------------------- 原子提交配置 -------------------------------
-
-    # 只替换 action_space，保留 training 对象中的其它配置。
-    training["action_space"] = action_space
-    session["training"] = training
-
-    # 使用目录锁、版本校验和原子 replace 提交。
-    write_recording_session_metadata(session_dir, session)
-
-
 def _renumber_task_ranges(
     ranges: Sequence[Mapping[str, Any]],
     *, keep_ids: bool = False,

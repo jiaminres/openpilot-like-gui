@@ -28,7 +28,7 @@ from guipilot.capture import (
     iter_recording_steps,
     load_recording_session,
 )
-from guipilot.capture.preprocess import qwen_smart_resize, rgb_to_yuv420_6ch
+from guipilot.capture.preprocess import history_rgb, qwen_smart_resize, rgb_to_yuv420_6ch
 from guipilot.capture.session_recording import validate_task_coverage
 from guipilot.data.recording_segments import is_terminal, recording_spans
 from guipilot.recording_segments import action_stop_exclusive_us
@@ -55,12 +55,12 @@ from guipilot.models.gui_tokens import (
     QWEN_IM_END_TOKEN_ID,
     QWEN_IM_START_TOKEN_ID,
     SEQUENCE_MARKER_NAMES,
-    ABS_X_START, ABS_X_END, ABS_Y_START, ABS_Y_END, DX_START, DX_END, DY_START, DY_END,
+    ABS_X_START, ABS_X_END, ABS_Y_START, ABS_Y_END,
 )
 from guipilot.sample_contract import current_sample_contract
-from guipilot.window_policy import validate_prediction_window
+from guipilot.window_policy import LOOKBACK_SEED, validate_prediction_window
 from guipilot.task_hierarchy import session_task_roles
-from guipilot.subtask_text import subtask_prefix, visible_intent
+from guipilot.subtask_text import THINK_OPEN_ID, subtask_prefix, visible_intent
 from guipilot.model_training_mode import ACTION_ONLY, JOINT, history_images_enabled, normalize_training_mode
 from guipilot.action_protocol import (ActionProtocol,build_action_protocol,
     has_full_mouse_coordinate_protocol,validate_action_protocol_for_schema,validate_coordinate_system_prompt_budget)
@@ -173,7 +173,7 @@ class SessionTrainingTurn:
     current_input_state: Mapping[str, Any]
     # target_input_state 是 target_step 的完整键鼠状态，历史 turn 聚合时提供最终状态和当前区间滚轮量。
     target_input_state: Mapping[str, Any]
-    # action_space 决定历史聚合 action 使用绝对指针还是累计相对位移。
+    # 轨迹统一使用截图内的绝对位置。
     action_space: str
     # action_token_ids 是由输入状态差分生成的 GUI action token 序列。
     action_token_ids: tuple[int, ...]
@@ -217,6 +217,7 @@ class SessionTrainingTurn:
     linked_history_index: int | None = None
     # Physical recorder segment, distinct from the user-facing parent task.
     subtask_id: str | None = None
+    supervise_think_open: bool = True
     # 仅推导段是动作示范，不是聊天中的新目标。压缩时沿用前一公开子目标。
     history_subtask_id: str | None = None
 
@@ -340,6 +341,44 @@ def _ignored_start_token_positions(
     return tuple(sorted(ignored))
 
 
+def _ignore_think_open(sample: SessionTrainingSample) -> bool:
+    # 仅屏蔽目标的第一个标签；不碰输入、推导正文、闭标签或随后动作。
+    if sample.turn.supervise_think_open:
+        return False
+    if not sample.target_ids or sample.target_ids[0] != THINK_OPEN_ID:
+        raise ValueError("抑制思考的示范必须以原生 <think> 词元开头")
+    return True
+
+
+def _think_policy(sample, scope):
+    """+1: encourage, -1: teacher + action-only, 0: normal action CE."""
+    if (scope == MOUSE_COORDINATES_ONLY or not sample.turn.loss_enabled
+            or not sample.turn.prediction_window_ms or sample.action_representation != NATIVE_TEXT_V1):
+        return 0
+    if _ignore_think_open(sample):
+        return -1
+    return int(bool(sample.target_ids and sample.target_ids[0] == THINK_OPEN_ID))
+
+
+def _training_branches(samples, scope):
+    """Expand only after deciding the logical batch and its reusable KV root.
+
+    The second row never becomes a new observation, user turn or history item.
+    Even a public intent in the example is absent from the direct action row.
+    """
+    for source, sample in enumerate(samples):
+        policy = _think_policy(sample, scope)
+        yield sample, source, max(0, policy)
+        if policy < 0:
+            target = sample.turn.action_token_ids + (QWEN_IM_END_TOKEN_ID,)
+            if len(target) <= 1 or sample.target_ids[-len(target):] != target:
+                raise ValueError("抑制思考的示范缺少对应的实录动作")
+            yield replace(sample, target_ids=target,
+                          turn=replace(sample.turn, supervise_think_open=True, assistant_intent_text=None),
+                          coordinate_target_positions=sample.turn.window_coordinate_positions,
+                          continuous_suffix_token_count=len(sample.current_suffix_ids)+len(target)), source, -1
+
+
 def session_training_supervised_target_count(
         sample: SessionTrainingSample, *, train_start_tokens: bool = True, supervision_scope: str | None = None,
 ) -> int:
@@ -348,8 +387,13 @@ def session_training_supervised_target_count(
     if not sample.turn.loss_enabled:
         return 0
     if sample.action_representation == NATIVE_TEXT_V1:
-        return (sum(token!=IGNORE_INDEX for token in session_training_target_labels(sample,
-            supervision_scope=scope)) if scope==MOUSE_COORDINATES_ONLY else len(sample.target_ids))
+        if scope == MOUSE_COORDINATES_ONLY:
+            return sum(token != IGNORE_INDEX for token in session_training_target_labels(
+                sample, supervision_scope=scope))
+        if _think_policy(sample, scope) < 0:
+            # Teacher minus first label, plus a second action stream with EOS.
+            return len(sample.target_ids) - 1 + len(sample.turn.action_token_ids) + 1
+        return len(sample.target_ids) - int(_ignore_think_open(sample))
     if scope==MOUSE_COORDINATES_ONLY:
         return sum(token!=IGNORE_INDEX for token in session_training_target_labels(
             sample,train_start_tokens=False,supervision_scope=scope))
@@ -369,6 +413,8 @@ def session_training_target_labels(
         return (ignore_index,) * len(sample.target_ids)
     if sample.action_representation == NATIVE_TEXT_V1:
         if scope != MOUSE_COORDINATES_ONLY:
+            if _ignore_think_open(sample):
+                return (ignore_index, *sample.target_ids[1:])
             return tuple(sample.target_ids)
         positions = set(sample.coordinate_target_positions)
         if (len(positions)!=len(sample.coordinate_target_positions)
@@ -387,7 +433,7 @@ def session_training_target_labels(
         start=end-len(actions)
         if start<0 or tuple(sample.target_ids[start:end])!=actions:
             raise ValueError("coordinate supervision requires exact target/action-fragment alignment")
-        ranges=((ABS_X_START,ABS_X_END),(ABS_Y_START,ABS_Y_END),(DX_START,DX_END),(DY_START,DY_END))
+        ranges = ((ABS_X_START, ABS_X_END), (ABS_Y_START, ABS_Y_END))
         return tuple(int(token) if start<=index<end and any(low<=int(token)<=high for low,high in ranges)
                      else ignore_index for index,token in enumerate(sample.target_ids))
     train_start_tokens=train_start_tokens_for_scope(scope)
@@ -516,7 +562,7 @@ class SessionTrainingBuildConfig:
         if prediction_window_ms is not None:
             validate_prediction_window(prediction_window_ms)
             if representation != NATIVE_TEXT_V1:
-                raise ValueError("双词元动作窗口只支持 Qwen 原生词表")
+                raise ValueError("键鼠动作窗口只支持 Qwen 原生词表")
             from guipilot.action_protocol import build_window_action_protocol
             expected = build_window_action_protocol(prediction_window_ms).to_dict()
             if protocol is not None and protocol != expected:
@@ -586,10 +632,13 @@ class LazySessionTrainingInputPlan(Sequence[SessionTrainingSample]):
     """
 
     def __init__(self, decisions: Sequence[SessionTrainingSample], config: SessionTrainingBuildConfig,
-                 *, tokenizer=None):
+                 *, tokenizer=None, epoch_source=None):
         config.validate()
         self.decisions = tuple(decisions)
         self.config = config
+        # Only plans built from actual recordings can resample. Tuples and
+        # caller-supplied fixtures deliberately keep their static decisions.
+        self.epoch_source = epoch_source
         self.training_mode = config.training_mode
         self.memory = (IntentMemory(tokenizer) if tokenizer is not None and config.prediction_window_ms
                        and config.context_budget_kind == HISTORY_PREFIX_BUDGET else None)
@@ -889,6 +938,11 @@ class SessionTrainingBatchCycler:
     _training_mode_identity: str = field(init=False, repr=False)
     _sample_weight_masses: tuple[float, ...] = field(init=False, repr=False)
     _sample_supervised_counts: tuple[int, ...] = field(init=False, repr=False)
+    _branch_counts: tuple[int, ...] = field(init=False, repr=False)
+    has_think_objective: bool = field(init=False, default=False)
+    _epoch_source: tuple | None = field(init=False, default=None, repr=False)
+    _planned_epoch: int = field(init=False, default=0)
+    stop_sample_cursor: int | None = field(init=False, default=None)
     _loss_policy_identity: tuple[str, bool, str | None, str] = field(init=False, repr=False)
     _action_protocol_identity: str | None = field(init=False, repr=False)
 
@@ -906,7 +960,11 @@ class SessionTrainingBatchCycler:
         if self.training_mode != inferred_mode:
             raise ValueError("cycler training_mode disagrees with its samples")
         self._training_mode_identity = self.training_mode
+        self._epoch_source = getattr(self.samples, "epoch_source", None)
         decisions=self.samples.decisions if isinstance(self.samples,LazySessionTrainingInputPlan) else self.samples
+        policies = tuple(_think_policy(s, self.supervision_scope) for s in decisions)
+        self._branch_counts = tuple(2 if mode < 0 else 1 for mode in policies)
+        self.has_think_objective = any(policies)
         representations={normalize_action_representation(sample.action_representation) for sample in decisions}
         if len(representations)!=1:
             raise ValueError("one cycler cannot mix native-text and added-token action representations")
@@ -940,6 +998,10 @@ class SessionTrainingBatchCycler:
         if self.context_budget_kind not in CONTEXT_BUDGET_KINDS:
             raise ValueError(f'unsupported context budget kind: {self.context_budget_kind}')
 
+        self._plan_segments()
+        self._init_identity_and_loss(policies)
+
+    def _plan_segments(self):
         # 每个连续 segment 单独按 micro_batch_size 分批，禁止 compact/session 边界落入同一 batch。
         # batches 中每个 tuple 保存一批连续样本在 self.samples 中的下标。
         batches: list[tuple[int, ...]] = []
@@ -995,12 +1057,11 @@ class SessionTrainingBatchCycler:
                 )
 
             # 只在当前稳定段内部按 micro_batch_size 切片，段末允许产生短 batch。
-            for batch_start in range(segment_start, segment_end, self.micro_batch_size):
-                # batch_end 不越过稳定段末尾，保持左闭右开范围。
-                batch_end = min(batch_start + self.micro_batch_size, segment_end)
-
-                # range 转为不可变下标 tuple，后续训练 step 直接按该计划取样。
+            batch_start = segment_start
+            while batch_start < segment_end:
+                batch_end = self._batch_end(batch_start, segment_end)
                 batches.append(tuple(range(batch_start, batch_end)))
+                batch_start = batch_end
 
             # 当前稳定段已经全部分批，下次从 segment_end 继续扫描。
             segment_start = segment_end
@@ -1013,15 +1074,18 @@ class SessionTrainingBatchCycler:
         self._epoch_batch_by_start = {indices[0]: indices for indices in self._epoch_batches}
 
         # 真实最大 batch 可能小于配置值，例如所有 segment 都短于 micro_batch_size。
-        self._max_batch_size = max(len(indices) for indices in self._epoch_batches)
+        self._max_batch_size = max(sum(self._branch_counts[i] for i in indices) for indices in self._epoch_batches)
 
         # 单个 epoch 内 segment id 范围为 [0, _segment_stride)，跨 epoch 时用该跨度生成不重复 id。
-        self._segment_stride = max(int(sample.continuous_segment_id) for sample in self.samples) + 1
+        self._segment_stride = (len(self.samples) + 1 if self.samples[0].turn.prediction_window_ms
+                                else max(int(s.continuous_segment_id) for s in self.samples) + 1)
 
         self._max_continuous_suffix_tokens = maximum_suffix
         self._max_logical_input_tokens = maximum_logical
 
-        # fingerprint 覆盖样本内容和 batch 约束，resume 时据此拒绝数据或分批计划发生变化。
+    def _init_identity_and_loss(self, policies):
+        # Fingerprints bind the canonical first epoch, source files and sampling
+        # policy. Later draws are reproducible views, not a replacement dataset.
         _old_dataset_plan, self._context_plan_fingerprint = _session_training_fingerprints(
             # samples 已固定为有序 tuple，指纹必须保留训练消费顺序。
             self.samples,
@@ -1055,7 +1119,9 @@ class SessionTrainingBatchCycler:
         if self.loss_weighting == "uniform":
             if self.token_loss_policy is not None:
                 raise ValueError("uniform loss cannot use an inverse-frequency policy")
-            self._sample_weight_masses = tuple(float(count) for count in self._sample_supervised_counts)
+            self._sample_weight_masses = tuple(
+                float(count + (3 if mode > 0 else 1 if mode < 0 else 0))
+                for count, mode in zip(self._sample_supervised_counts, policies, strict=True))
         else:
             if self.token_loss_policy is None:
                 counts: Counter[int] = Counter()
@@ -1162,6 +1228,7 @@ class SessionTrainingBatchCycler:
         if self.action_representation!=GUI_TOKENS_V1:
             payload["action_representation"]=self.action_representation
         if isinstance(self.samples, LazySessionTrainingInputPlan) and self.samples.memory is not None:
+            payload["lookback_seed"] = LOOKBACK_SEED
             payload.pop("history_context_ratio")
             payload["intent_summary_limit"] = SUMMARY_LIMIT
             payload["training_subtask_retain_tokens"] = TRAINING_SUBTASK_RETAIN_TOKENS
@@ -1204,18 +1271,47 @@ class SessionTrainingBatchCycler:
         """Next sample's local index; zero at an exact epoch boundary."""
         return self.sample_cursor % self.epoch_sample_count
 
+    def _batch_end(self, start: int, segment_end: int) -> int:
+        # A dual-path decision is indivisible, even for configured B=1.
+        end, cost = start+1, self._branch_counts[start]
+        while end < segment_end and cost + self._branch_counts[end] <= self.micro_batch_size:
+            cost += self._branch_counts[end]
+            end += 1
+        return end
+
+    def prepare_epoch(self) -> None:
+        """Rebuild the whole causal chain before reading a new epoch's first batch."""
+        epoch = self.sample_cursor // self.epoch_sample_count
+        if self._epoch_source is None or epoch == self._planned_epoch:
+            return
+        dirs, tokenizer, limit = self._epoch_source
+        LOG.info("为第 %d 轮重建操作前缀与历史（种子 %d）", epoch+1, LOOKBACK_SEED)
+        plan = build_session_training_samples(dirs, tokenizer=tokenizer, config=self.samples.config,
+                                              limit=limit, epoch=epoch)
+        if len(plan) != self.epoch_sample_count:
+            raise RuntimeError("随机回看不能改变监督样本数量")
+        for old, new in zip(self.samples.decisions, plan.decisions, strict=True):
+            if (old.turn.session_id != new.turn.session_id or old.turn.window_id != new.turn.window_id
+                    or old.turn.window_chain != new.turn.window_chain or old.target_ids != new.target_ids
+                    or old.turn.supervise_think_open != new.turn.supervise_think_open):
+                raise RuntimeError("随机回看不能改变实录目标、历史边界或首标签监督")
+        # Compute the new bounds without the previous epoch's generated text.
+        # The checkpoint callback holds the original shared memory object.
+        memory = self.samples.memory
+        self.samples = plan
+        self._plan_segments()
+        plan.clear_cached_input_plan()
+        if memory is not None:
+            memory.prepare_epoch(epoch)
+        plan.memory = memory
+        self._planned_epoch = epoch
+        self._last_batch_segment_id = None
+
     def _indices_for_sample_cursor(self, sample_cursor: int) -> tuple[int, ...]:
         if sample_cursor < 0:
             raise RuntimeError('session training sample cursor cannot be negative')
         start = int(sample_cursor) % len(self.samples)
-        first = self.samples[start]
-        end = start + 1
-        while end < min(start+self.micro_batch_size, len(self.samples)):
-            candidate = self.samples[end]
-            if (candidate.continuous_segment_id != first.continuous_segment_id
-                    or candidate.turn.session_dir != first.turn.session_dir):
-                break
-            end += 1
+        end = self._batch_end(start, self._segment_end_by_sample[start])
         return tuple(range(start, end))
 
     def seek_sample_cursor(self, sample_cursor: int) -> None:
@@ -1227,23 +1323,26 @@ class SessionTrainingBatchCycler:
         self._last_batch_start_sample_cursor = None
         if isinstance(self.samples, LazySessionTrainingInputPlan):
             self.samples.clear_cached_input_plan()
+        self.prepare_epoch()
 
     def remaining_batch_count(self, target_epochs: int) -> int:
-        """Count real future batches from this exact cursor to the epoch target.
+        """Count the current epoch exactly and estimate later epochs.
 
         The first partial segment is regrouped from the next unconsumed sample;
         later session/compact segments and epoch wraps remain hard boundaries.
+        New observations can change future Compact cuts, so the actual stop
+        criterion is the logical sample cursor, not this progress estimate.
         """
         if isinstance(target_epochs, bool) or not isinstance(target_epochs, Integral) or target_epochs < 0:
             raise ValueError('target_epochs must be a nonnegative integer')
         generation, start = divmod(self.sample_cursor, len(self.samples))
         if generation >= int(target_epochs):
             return 0
+        self.prepare_epoch()
         count = 0
         while start < len(self.samples):
-            end = self._segment_end_by_sample[start]
-            count += (end-start+self.micro_batch_size-1)//self.micro_batch_size
-            start = end
+            start = self._batch_end(start, self._segment_end_by_sample[start])
+            count += 1
         return count+(int(target_epochs)-generation-1)*self.epoch_step_count
 
     def next_accumulation_window_size(
@@ -1274,6 +1373,7 @@ class SessionTrainingBatchCycler:
         ):
             raise ValueError("steps_until_save must be a positive integer when provided")
         limit = min(int(max_microbatches), int(remaining_steps))
+        self.prepare_epoch()
         if steps_until_save is not None:
             limit = min(limit, int(steps_until_save))
         if limit == 0:
@@ -1434,7 +1534,8 @@ class SessionTrainingBatchCycler:
             action_protocol=plan_config.action_protocol
             memory = getattr(samples, "memory", None)
             samples = LazySessionTrainingInputPlan(decisions, plan_config,
-                tokenizer=memory.tokenizer if memory is not None else None)
+                tokenizer=memory.tokenizer if memory is not None else None,
+                epoch_source=getattr(samples, "epoch_source", None))
 
         # 返回标准化后的 cycler，内部 samples 固定为 tuple。
         return cls(
@@ -1462,7 +1563,13 @@ class SessionTrainingBatchCycler:
         """
         if not isinstance(self.samples,LazySessionTrainingInputPlan):
             raise ValueError('replanning needs the original uncropped production decision metadata')
-        result = type(self).from_samples(self.samples,
+        canonical = self.samples
+        if self._epoch_source and self._planned_epoch:
+            # Fingerprints are always built on the canonical first draw.
+            dirs, tokenizer, limit = self._epoch_source
+            canonical = build_session_training_samples(dirs, tokenizer=tokenizer,
+                config=self.samples.config, limit=limit, epoch=0)
+        result = type(self).from_samples(canonical,
             max_history_prefix_tokens=self.max_context_tokens if max_history_prefix_tokens is None else max_history_prefix_tokens,
             context_budget_kind=self.context_budget_kind,
             micro_batch_size=self.micro_batch_size if micro_batch_size is None else micro_batch_size,
@@ -1470,6 +1577,7 @@ class SessionTrainingBatchCycler:
             history_context_ratio=history_context_ratio,
             train_start_tokens=self.train_start_tokens,loss_weighting=self.loss_weighting,supervision_scope=self.supervision_scope,
             token_loss_policy=self.token_loss_policy,action_protocol=self.action_protocol)
+        result.stop_sample_cursor = self.stop_sample_cursor
         result.seek_sample_cursor(self.sample_cursor)
         if self.samples.memory is not None and result.samples.memory is not None:
             result.samples.memory.restore(self.samples.memory.checkpoint())
@@ -1499,6 +1607,7 @@ class SessionTrainingBatchCycler:
         return batch
 
     def next_batch_indices(self) -> tuple[int, tuple[int, ...]]:
+        self.prepare_epoch()
         # raw_cursor 是当前持久游标，batch 构造成功后才会提交。
         raw_cursor = int(self._cursor)
 
@@ -1596,12 +1705,19 @@ class SessionTrainingBatchCycler:
         if len(selected_samples) > 1:
             del row_prefix
 
-        # Only the first row needs the full shared history. Replay owns its
-        # exact storage; drop the temporary parent before allocating B tails,
-        # including when cyclic GC is disabled during training.
-        first_row = self.build_batch_for_indices((indices[0],))
-        prefix_replay_batch = build_continuous_prefix_replay_batch(first_row)
-        del first_row
+        if first.turn.prediction_window_ms and first.action_representation == NATIVE_TEXT_V1:
+            # The root never sees a target. Building a full first row here
+            # would decode its current image twice, and for a combat start
+            # would transiently allocate two copies of the entire history.
+            prefix_replay_batch = _build_session_history_replay_view(
+                first, start_tokens=0, start_history=0, segment_id=current_segment_id,
+                weighted=_think_policy(first, self.supervision_scope) > 0)
+            if prefix_replay_batch is None:
+                raise ValueError("continuous prefix replay requires a nonzero prefix")
+        else:
+            first_row = self.build_batch_for_indices((indices[0],))
+            prefix_replay_batch = build_continuous_prefix_replay_batch(first_row)
+            del first_row
 
         # Do not pass these staged offsets through build_batch_for_indices:
         # its committed-cache guard correctly rejects them for a new segment.
@@ -1626,7 +1742,7 @@ class SessionTrainingBatchCycler:
             suffix_batch.labels.masked_fill_(suffix_batch.attention_mask == 0, IGNORE_INDEX)
         suffix_batch = replace(
             suffix_batch,
-            continuous_prefix_history_lengths=tuple(0 for _ in indices),
+            continuous_prefix_history_lengths=(0,) * suffix_batch.input_ids.shape[0],
         )
         self.commit_batch_indices(raw_cursor, indices)
         return prefix_replay_batch, suffix_batch
@@ -1831,6 +1947,11 @@ class SessionTrainingBatchCycler:
         # metrics 保存当前 batch 的进度、训练有效性和 continuous batch 长度信息。
         metrics = {
             "sample_cursor": self.sample_cursor,
+            "logical_batch_size": len(self._last_sample_indices),
+            "direct_action_branches": sum(self._branch_counts[i]-1 for i in self._last_sample_indices),
+            "actual_lead_ms_values": [(self.samples[i].turn.decision_start_us -
+                self.samples[i].turn.source_observation_us)/1000 for i in self._last_sample_indices
+                if self.samples[i].turn.prediction_window_ms],
             "batch_start_sample_cursor": self._last_batch_start_sample_cursor,
             "epoch_sample_count": self.epoch_sample_count,
             "context_budget_kind": self.context_budget_kind,
@@ -2010,7 +2131,7 @@ def _stable_decision_sample_fingerprint(samples: Sequence[SessionTrainingSample]
             action_token_ids=turn.action_token_ids,target_ids=sample.target_ids)
         if turn.prediction_window_ms is not None:
             payload.update(window=turn.window_id,assistant_prefix_ids=turn.assistant_prefix_ids,window_chain=turn.window_chain,
-                           executed_ids=turn.executed_history_ids)
+                           executed_ids=turn.executed_history_ids, supervise_think_open=turn.supervise_think_open)
         images = []
         for relative in (turn.current_frame_path,turn.result_frame_path):
             if not relative:
@@ -2087,7 +2208,7 @@ def _ordered_turn_data_fingerprint(
     for turn, target, emits in zip(turns, targets, selected, strict=True):
         if turn.prediction_window_ms is not None:
             update(dict(window=turn.window_id,assistant_prefix_ids=turn.assistant_prefix_ids,
-                        executed_ids=turn.executed_history_ids))
+                        executed_ids=turn.executed_history_ids, supervise_think_open=turn.supervise_think_open))
         update(dict(session_dir=str(turn.session_dir.resolve(strict=False)), session_id=turn.session_id,
                     session_index=turn.session_index, sequence_index=turn.sequence_index,
                     source_step=turn.source_step, target_step=turn.target_step,
@@ -2244,6 +2365,8 @@ def _session_training_fingerprints(
         # task、可选 intention 和 action token 是当前监督目标的核心内容。
         update_text(turn.task_text)
         update_text(turn.assistant_intent_text)
+        if turn.prediction_window_ms:
+            update_int(int(turn.supervise_think_open))
         update_token_ids(turn.action_token_ids)
 
         # training mode 与 loss/keyframe 标记决定该 turn 是否及为何参与监督。
@@ -2843,7 +2966,7 @@ def build_session_training_cycler(
         limit=limit,
     )
     # 再把样本序列包装成按 step 取 batch 的 cycler。
-    return SessionTrainingBatchCycler.from_samples(
+    cycler = SessionTrainingBatchCycler.from_samples(
         samples,
         max_context_tokens=config.max_context_tokens,
         micro_batch_size=micro_batch_size,
@@ -2854,6 +2977,7 @@ def build_session_training_cycler(
         action_protocol=config.action_protocol,
         training_mode=config.training_mode,
     )
+    return cycler
 
 
 def build_session_training_samples(
@@ -2862,6 +2986,7 @@ def build_session_training_samples(
         tokenizer: PreTrainedTokenizerBase,
         config: SessionTrainingBuildConfig = SessionTrainingBuildConfig(),
         limit: int | None = None,
+        epoch: int = 0,
 ) -> Sequence[SessionTrainingSample]:
     config.validate()
     if config.action_protocol is not None:
@@ -2875,7 +3000,7 @@ def build_session_training_samples(
         from guipilot.window_actions import validate_window_tokenizer
         validate_window_tokenizer(tokenizer)
         turns, _ = load_window_turns(dirs, config.prediction_window_ms, action_protocol=config.action_protocol,
-                                    training_mode=config.training_mode)
+                                    training_mode=config.training_mode, epoch=epoch)
     else:
         turns, _ = load_turns(dirs, action_protocol=config.action_protocol, training_mode=config.training_mode)
     if config.supervision_scope==MOUSE_COORDINATES_ONLY and config.action_representation==GUI_TOKENS_V1:
@@ -2957,7 +3082,8 @@ def build_session_training_samples(
         if all(turn.training_mode.source == "context_only" for turn in turns):
             raise ValueError("所有可用操作组都已静默，没有监督样本。请恢复部分操作组的监督，或接续录制正常操作。")
         raise ValueError("selected sessions contain no effective decision samples")
-    return LazySessionTrainingInputPlan(tuple(samples), config, tokenizer=tokenizer)
+    return LazySessionTrainingInputPlan(tuple(samples), config, tokenizer=tokenizer,
+        epoch_source=(dirs, tokenizer, limit) if config.prediction_window_ms and epoch == 0 else None)
 
 
 def build_session_training_batch(
@@ -2989,6 +3115,11 @@ def build_session_training_batch(
             or token_loss_policy.supervision_scope != scope
             or token_loss_policy.mask_policy != loss_mask_policy_for_scope(scope)):
         raise ValueError("batch token loss policy does not match its loss mask")
+
+    decisions = samples
+    branches = tuple(_training_branches(samples, scope))
+    samples, sources, policies = zip(*branches)
+    dual = -1 in policies
 
     # ------------------------------- 解析 continuous cache 坐标 -------------------------------
     # prefix_len 由生产流 segment 元数据提供，避免在这里逐 token 推导。
@@ -3109,6 +3240,11 @@ def build_session_training_batch(
         loss_weights = torch.tensor([
             [0.0 if token == ignore_index else token_loss_policy.weight_for_token(int(token))
              for token in row] for row in batch_labels], dtype=torch.float32)
+    elif 1 in policies:
+        loss_weights = (tensor_labels != ignore_index).float()
+        for row, mode in enumerate(policies):
+            if mode == 1:
+                loss_weights[row, local_context_lengths[row]] = 4.0
 
     # ------------------------------- 构造历史视觉增量 -------------------------------
     # loaded_history_start 标记整个 batch 从哪个共享历史 slot 开始实际加载视觉张量。
@@ -3122,8 +3258,15 @@ def build_session_training_batch(
 
     # ------------------------------- 构造当前 Qwen 原生视觉输入 -------------------------------
     # pixel_values/image_grid_thw/mm_token_type_ids 描述当前 Qwen native 帧。
-    pixel_values, image_grid_thw, mm_token_type_ids = (
-        build_current_image_batch_tensors(samples, tensor_input_ids))
+    if dual:
+        # Decode a photograph once. The rotary layout is still per physical
+        # row; only the projection inputs are compacted.
+        primary = [i for i, mode in enumerate(policies) if mode >= 0]
+        pixel_values, grid, mm = build_current_image_batch_tensors(decisions, tensor_input_ids[primary])
+        image_grid_thw = grid[list(sources)]
+        mm_token_type_ids = mm[list(sources)]
+    else:
+        pixel_values, image_grid_thw, mm_token_type_ids = build_current_image_batch_tensors(samples, tensor_input_ids)
 
     # ------------------------------- 汇总统一训练 batch -------------------------------
     # 返回完整 GuiTextPairBatch，训练循环会根据 continuous 字段切分 prefix/suffix。
@@ -3134,6 +3277,8 @@ def build_session_training_batch(
         # labels 与 input_ids 对齐，context/pad 位置使用 ignore_index。
         labels=tensor_labels,
         loss_weights=loss_weights,
+        suppress_think_rows=tuple(mode < 0 for mode in policies) if dual else (),
+        vision_sources=sources if dual else (),
         # attention_mask 标记真实 token 和右侧 padding。
         attention_mask=attention_mask,
         # context_lengths 是当前 input_ids 中 target 之前的本地 context 长度。
@@ -3776,7 +3921,7 @@ def _turns_in_recording_span(
 
 
 def load_window_turns(session_dirs: tuple[Path, ...], window_ms: int, *,
-                      action_protocol=None, training_mode: str = JOINT
+                      action_protocol=None, training_mode: str = JOINT, epoch: int = 0
                       ) -> tuple[tuple[SessionTrainingTurn, ...], tuple[SessionBoundary, ...]]:
     """Build one decision per cluster of input edges, never per elapsed tick."""
     from guipilot.window_samples import build_window_samples
@@ -3788,7 +3933,7 @@ def load_window_turns(session_dirs: tuple[Path, ...], window_ms: int, *,
     for session_index, root in enumerate(session_dirs):
         session = load_recording_session(root)
         prompt = resolve_system_prompt(session)
-        rows = build_window_samples(session, root, window_ms=window_ms)
+        rows = build_window_samples(session, root, window_ms=window_ms, epoch=epoch)
         origin = rows[0].observation_us if rows else 0
         stop = rows[-1].target_end_us if rows else origin
         chain = -1
@@ -3827,6 +3972,7 @@ def load_window_turns(session_dirs: tuple[Path, ...], window_ms: int, *,
                 subtask_id=row.task_id if row.parent_task_id is not None else None,
                 history_subtask_id=active_subtask,
                 assistant_intent_text=row.subtask_intent,
+                supervise_think_open=row.supervise_think_open,
                 current_input_state=row.initial_state, target_input_state=row.final_state,
                 action_space=row.action_space, action_token_ids=tuple(row.target_ids[:-1]),
                 training_mode=(TrainingMode("exclude", "context_only", "静默录制") if row.context_only
@@ -4457,10 +4603,7 @@ def load_history_rgb(path: Path, *, height: int = 768, width: int = 1344) -> np.
     # 打开历史帧文件，并统一转换为 RGB。
     with Image.open(path) as image:
         # resized 是固定尺寸 RGB 图像，形状语义为 [height, width, 3]。
-        resized = image.convert("RGB").resize((width, height), resample=Image.Resampling.BICUBIC)
-
-        # frame 是 uint8 numpy 数组，形状 [H, W, 3]。
-        frame = np.asarray(resized, dtype=np.uint8)
+        frame = history_rgb(np.asarray(image.convert("RGB"), dtype=np.uint8), height=height, width=width)
 
     # YUV420 要求高度为偶数。
     if frame.shape[0] % 2:

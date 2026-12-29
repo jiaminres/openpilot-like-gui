@@ -614,8 +614,8 @@ class ReviewPlayerMixin:
             cursor_y = float(cursor.get("y", 0))
 
             # reference_width/reference_height 是录制目标坐标系尺寸。
-            reference_width = float(cursor.get("reference_width", 1500))
-            reference_height = float(cursor.get("reference_height", 1500))
+            reference_width = float(cursor.get("reference_width", 1000))
+            reference_height = float(cursor.get("reference_height", 1000))
         except (TypeError, ValueError):
             return None
 
@@ -627,8 +627,8 @@ class ReviewPlayerMixin:
         if (
             cursor_x < 0
             or cursor_y < 0
-            or cursor_x > reference_width
-            or cursor_y > reference_height
+            or cursor_x >= reference_width
+            or cursor_y >= reference_height
         ):
             return None
 
@@ -841,12 +841,12 @@ class ReviewPlayerMixin:
         cursor = target_state.get("cursor", {})
 
         try:
-            reference_width = max(1, int(cursor.get("reference_width", 1500)))
-            reference_height = max(1, int(cursor.get("reference_height", 1500)))
+            reference_width = max(1, int(cursor.get("reference_width", 1000)))
+            reference_height = max(1, int(cursor.get("reference_height", 1000)))
         except (TypeError, ValueError):
             # 损坏旧值回退录制器历史默认参考尺寸。
-            reference_width = 1500
-            reference_height = 1500
+            reference_width = 1000
+            reference_height = 1000
 
         # ------------------------------- 映射图片局部坐标 -------------------------------
 
@@ -862,8 +862,8 @@ class ReviewPlayerMixin:
         normalized_y = (float(y) - top) * reference_height / image_height
 
         # 审核拖动只生成录制区域内坐标，最终值夹到闭区间。
-        cursor_x = max(0, min(int(round(normalized_x)), reference_width))
-        cursor_y = max(0, min(int(round(normalized_y)), reference_height))
+        cursor_x = max(0, min(int(round(normalized_x)), reference_width - 1))
+        cursor_y = max(0, min(int(round(normalized_y)), reference_height - 1))
 
         # ------------------------------- 返回目标坐标 -------------------------------
 

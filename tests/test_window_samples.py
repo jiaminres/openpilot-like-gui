@@ -42,8 +42,30 @@ def _decode(row):
     return [event for group in groups for event in group.events]
 
 
+@pytest.mark.parametrize("note", ["<think>避开障碍</think>", "<think>目标已经靠近</think> 开始下一步", "", "打开列表"])
+def test_child_boundary_looks_back_across_previous_task_without_replaying_prefix(tmp_path, note):
+    doc = _session((0, 4, 0, 4, 2_300_000))
+    doc["task_segments"] = [
+        dict(start_step=0, end_step=2, task_id="a", user_instruction="长指令", is_parent=True),
+        dict(start_step=2, end_step=4, task_id="b", user_instruction=note)]
+    steps = [_step(i, t) for i, t in enumerate((0, 720_000, 980_000, 1_580_000))]
+    events = [_event(0, 400_000, "KEY_A"), _event(1, 770_000, "KEY_A", x=750),
+              _event(2, 1_000_000, x=750), _event(3, 1_600_000, "KEY_B", x=750)]
+    events[2]["prediction_observation"] = dict(sample_us=680_000, capture_ended_us=674_000,
+                                                frame=dict(path="pred.png", width=16, height=8))
+    a, b, c = build_window_samples(doc, tmp_path, steps=steps, events=events)
+    assert b.observation_us == 770_000 and b.image_path == steps[1]["frame"]["path"] and b.actual_lead_ms == 230
+    assert b.source_step == 1 and b.annotation_step == 2 and b.task_id == "b" and b.parent_task_id == "a"
+    assert b.queued_events == (events[1],) and b.target_events == (events[2],)
+    assert b.subtask_intent == (note or None) and c.subtask_intent is None
+    assert not b.history_break and " [500,0]" in b.prefix_text
+    assert [e.kind for e in _decode(b)] == ["key_up"]
+    closed = decode_window_actions((*a.executed_history_ids, WINDOW_END_ID), initial_state=a.source_state)
+    assert [e.kind for g in closed for e in g.events] == ["key_down"]
+
+
 def test_executed_history_promotes_only_observed_actions_at_microsecond_boundary(tmp_path):
-    # Cold start at 1 ms, later observations at 501 ms and 1001 ms.
+    # Cold start at 1 ms, next actual observation at 501 ms; no edge in the final look-back.
     events = [_event(0, 1000, "KEY_A"), _event(1, 501000),
               _event(2, 820999, "KEY_B"), _event(3, 821000),
               _event(4, 1321000, "KEY_C")]
@@ -52,7 +74,7 @@ def test_executed_history_promotes_only_observed_actions_at_microsecond_boundary
     def archived(prev,cur):
         ids = executed_between_observations(prev,cur)
         groups = decode_window_actions((*ids, WINDOW_END_ID),initial_state=prev.source_state)
-        assert sum(g.duration_ms for g in groups)==500
+        assert sum(g.duration_ms for g in groups)==(cur.observation_us-prev.observation_us)//1000
         assert groups[-1].state == WindowState.from_input(cur.source_state)
         return [(e.kind,e.value) for g in groups for e in g.events]
     assert archived(a,b)==[("key_down","A")]
@@ -69,11 +91,11 @@ def test_assistant_prefill_has_exact_timing_and_no_separator_or_eos(tmp_path):
     first, second = build_window_samples(_session((0, 1, 0, 4, 1100000)), tmp_path,
                                          steps=[_step(0,0)], events=events)
     assert not first.prefix_ids and not first.prefix_text and first.duration_ms == 820
-    assert second.prefix_text == " Hold瞬 Hold柒 space9 Hold快 Hold伍"
+    assert second.prefix_text == " space9 Hold快 Hold伍" and second.actual_lead_ms == 297
     assert WINDOW_END_ID not in second.prefix_ids and 113165 not in second.prefix_ids
     combined = decode_window_actions(second.prefix_ids + second.target_ids, initial_state=second.source_state)
     assert [(e.offset_ms, e.kind, e.value) for g in combined for e in g.events] == [
-        (23, "key_up", "SPACE"), (320, "key_down", "ESC"), (395, "key_up", "ESC")]
+        (0, "key_up", "SPACE"), (297, "key_down", "ESC"), (372, "key_up", "ESC")]
     assert second.target_text.startswith(" Esc3")
 
 
@@ -112,7 +134,7 @@ def test_long_hold_and_short_last_release_are_two_real_examples(tmp_path, ms, ho
     assert first.loss_enabled and first.history_break and last.loss_enabled and not last.history_break
     assert first.source_step == last.source_step and first.window_id != last.window_id
     assert first.window_ms == last.window_ms == ms
-    assert not last.warmup and last.actual_lead_ms == 320 and last.duration_ms == 3
+    assert not last.warmup and last.actual_lead_ms == 0 and not last.prefix_ids and last.duration_ms == 3
     assert [e.kind for e in _decode(first)] == ["key_down"] and [e.kind for e in _decode(last)] == ["key_up"]
     for row in (first, last):
         groups = decode_window_actions(row.target_ids, initial_state=row.initial_state)
@@ -135,7 +157,7 @@ def test_width_changes_merge_threshold_not_a_periodic_sampling_grid(tmp_path):
         assert [r.target_start_us // 1000 for r in rows] == starts
         assert [r.target_end_us // 1000 for r in rows] == [*starts[1:], 2470]
         assert [e["event_index"] for r in rows for e in r.target_events] == list(range(5))
-        assert _decode(rows[-1])[0].kind == "wheel"
+        assert [e.kind for e in _decode(rows[-1])] == ["absolute", "wheel"]
 
 
 def test_last_available_picture_not_future_or_delayed_input_sample(tmp_path):
@@ -144,8 +166,8 @@ def test_last_available_picture_not_future_or_delayed_input_sample(tmp_path):
     events = [_event(0, 1000, wheel=1), _event(1, 821000, "KEY_D"), _event(2, 1321000)]
     cold, *rows = build_window_samples(_session((0, 5, 0, 3, 1821000)), tmp_path, steps=steps, events=events)
     assert cold.source_step == 0 and cold.actual_lead_ms == 0
-    assert [(r.source_step, r.image_age_us) for r in rows] == [(1, 20000), (4, 0)]
-    assert rows[0].image_path == "frames/frame_000001.png"
+    assert [(r.source_step, r.image_age_us) for r in rows] == [(3, 319000), (4, 320000)]
+    assert rows[0].image_path == "frames/frame_000003.png"
 
 
 def test_drag_switch_hides_silent_path_but_keeps_it_as_history(tmp_path):
@@ -159,8 +181,8 @@ def test_drag_switch_hides_silent_path_but_keeps_it_as_history(tmp_path):
     assert [e.kind for e in _decode(drag)] == ["absolute", "absolute"] and drag.context_only
     assert [e.kind for e in _decode(release)] == ["button_up"] and release.loss_enabled
     assert not release.history_break and release.queued_events == tuple(events[:3])
-    assert sum(press.coordinate_mask) == 4 and not any(release.coordinate_mask)
-    assert sum(drag.coordinate_mask) == 8
+    assert sum(press.coordinate_mask) == 5 and not any(release.coordinate_mask)
+    assert sum(drag.coordinate_mask) == 13
 
 
 def test_silent_same_timestamp_never_leaks_and_invalid_picture_still_breaks_history(tmp_path):
@@ -187,26 +209,24 @@ def test_first_unobserved_edge_is_audit_only_and_cannot_absorb_recovery(tmp_path
     assert _decode(next_row)[0].kind == "key_up"
 
 
-@pytest.mark.parametrize("space", ["absolute_pointer", "relative_mouse"])
-def test_drag_continues_after_merge_interval_and_preserves_one_shot_wheel(tmp_path, space):
+def test_drag_continues_after_merge_interval_and_preserves_one_shot_wheel(tmp_path):
     events = [_event(0, 320000, buttons=("MOUSE_LEFT",)),
               _event(1, 330000, x=100, buttons=("MOUSE_LEFT",)),
               _event(2, 345000, x=200, buttons=("MOUSE_LEFT",), wheel=1),
               _event(3, 2100000, x=300, buttons=("MOUSE_LEFT",)),
               _event(4, 2990000, "KEY_A", x=300), _event(5, 2990000, x=300)]
     session = _session((0, 1, 0, 6, 3200000))
-    session["training"] = {"action_space": space}
     row, middle, released = build_window_samples(session, tmp_path, steps=[_step(0, 0)], events=events)
-    move = "absolute" if space == "absolute_pointer" else "relative"
+    move = "absolute"
     decoded = _decode(row) + _decode(middle)
-    assert middle.target_start_us == 2100000 and middle.actual_lead_ms == released.actual_lead_ms == 320
+    assert middle.target_start_us == 2100000 and middle.actual_lead_ms == released.actual_lead_ms == 0
     assert [e.kind for e in decoded if e.kind != move] == ["button_down", "wheel"]
     assert [e.kind for e in _decode(released)] == ["key_down", "button_up", "key_up"]
     assert [e.value for e in decoded if e.kind == move] == (
-        [(0, 0), (68, 0), (136, 0), (205, 0)] if move == "absolute" else [(68, 0), (68, 0), (69, 0)])
-    assert sum(middle.coordinate_mask) == 4 and row.duration_ms + middle.duration_ms == 2670
+        [(0, 0), (67, 0), (133, 0), (200, 0)])
+    assert sum(middle.coordinate_mask) == 7 and row.duration_ms + middle.duration_ms == 2670
     assert not released.final_state["mouse_buttons_down"]
-    assert "205,0" in released.initial_state_text
+    assert "[200,0]" in released.initial_state_text
 
 
 def test_no_event_log_does_not_invent_actions_from_picture_state(tmp_path):
@@ -377,7 +397,7 @@ def test_legacy_annotations_cannot_override_task_text_or_supply_intentions(tmp_p
     assert all(r.loss_enabled and not r.subtask_intent for r in wider)
 
 
-def test_event_prediction_observation_wins_only_when_real_and_newer(tmp_path):
+def test_removed_prediction_assets_do_not_supply_an_observation(tmp_path):
     events = [_event(0, 1000, wheel=1), _event(1, 1820000, "KEY_A"), _event(2, 3000000)]
     events[1]["prediction_observation"] = dict(
         sample_us=1500000, capture_ended_us=1495000, observation_timestamp_us=1495000,
@@ -385,11 +405,9 @@ def test_event_prediction_observation_wins_only_when_real_and_newer(tmp_path):
     steps = [_step(0, 0), _step(1, 1450000), _step(2, 2660000)]
     session = _session((0, 3, 0, 3, 3300000))
     cold, first, second = build_window_samples(session, tmp_path, steps=steps, events=events)
-    assert first.image_path == "predictions/event_00000000.png" and first.image_age_us == 5000
-    assert second.image_path == steps[-1]["frame"]["path"] and second.image_age_us == 20000
-    events[1]["prediction_observation"]["capture_ended_us"] = 1500001
-    with pytest.raises(ValueError, match="未来"):
-        build_window_samples(session, tmp_path, steps=steps, events=events)
+    assert first.image_path == steps[1]["frame"]["path"] and first.observation_us == 1820000
+    assert second.image_path == steps[-1]["frame"]["path"] and second.image_age_us == 340000
+    assert not first.prefix_ids and not second.prefix_ids
 
 
 def test_invalid_order_unknown_keys_and_unrepresentable_trajectory_never_silently_train(tmp_path):
@@ -403,20 +421,18 @@ def test_invalid_order_unknown_keys_and_unrepresentable_trajectory_never_silentl
     row, = build_window_samples(_session((0, 1, 0, 100, 321000)), tmp_path, steps=[step], events=events)
     assert row.loss_enabled and row.merged_pointer_points == 98
     assert len(row.target_events) == 100 and row.target_changes[0].kind == "absolute"
-    assert row.target_changes[0].value == (round(495 * 1023/1500), 0)
+    assert row.target_changes[0].value == (round(495 * 1000/1500), 0)
     # A down/up pair on the same key is still two edges, not a pointer sample.
     events = [_event(0, 320000, "KEY_A"), _event(1, 320000)]
     row, = build_window_samples(_session((0, 1, 0, 2, 321000)), tmp_path, steps=[step], events=events)
     assert not row.loss_enabled and not row.target_ids and "无法完整编码" in row.skip_reason
 
 
-@pytest.mark.parametrize("space", ["absolute_pointer", "relative_mouse"])
-def test_same_tick_motion_keeps_endpoint_button_edge_key_up_and_scroll_in_all_projections(tmp_path, space):
+def test_same_tick_motion_keeps_endpoint_button_edge_key_up_and_scroll_in_all_projections(tmp_path):
     from copy import deepcopy
     from guipilot.recorder.window_replay import WindowReplay
     from guipilot.window_actions import cursor_bins
     session = _session((0, 1, 0, 7, 1700000))
-    session["training"] = {"action_space": space}
     events = [
         _event(0, 10000, "KEY_SPACE", x=100),
         _event(1, 610000, x=110),
@@ -433,15 +449,15 @@ def test_same_tick_motion_keeps_endpoint_button_edge_key_up_and_scroll_in_all_pr
     assert all(r.loss_enabled for r in (a, b, c))
     assert len(b.queued_events) == 4
     replay = WindowReplay(b)
-    assert replay.lead == 320
-    assert replay.at(29).state.keys_down == ("SPACE",)
-    after = replay.at(30)
+    assert replay.lead == 290
+    assert b.source_state["keys_down"] == ["KEY_SPACE"]
+    after = replay.at(0)
     assert after.known and not after.state.keys_down
     assert after.state.mouse_buttons_down == ("left",)
     assert after.cursor == cursor_bins(events[4]["input_state"])
     assert after.wheel == (0, 1)
-    assert not replay.at(320).known and not replay.at(320).state.mouse_buttons_down
-    assert replay.adjacent(320, -1) < 320
+    assert not replay.at(290).known and not replay.at(290).state.mouse_buttons_down
+    assert replay.adjacent(290, -1) < 290
     assert replay.adjacent(0, -1) == 0 and replay.adjacent(replay.duration, 1) == replay.duration
     expected = [(e.kind, e.value) for e in b.queued_changes]
     for ids, source in ((b.prefix_ids, b.source_state), (b.executed_history_ids, b.source_state)):
@@ -461,11 +477,11 @@ def test_right_click_with_one_source_stamp_keeps_supervision_and_history(tmp_pat
     assert all(r.loss_enabled and not r.skip_reason for r in (a, b, c))
     assert [e["timestamp_us"] for e in b.queued_events] == [595000, 595000]
     assert [e.offset_ms for e in _decode(a) if e.kind.startswith("button")] == [585, 586]
-    assert WindowReplay(b).at(85).state.mouse_buttons_down == ("right",)
-    assert WindowReplay(b).at(86).state.mouse_buttons_down == ()
+    assert WindowReplay(b).at(0).state.mouse_buttons_down == ("right",)
+    assert WindowReplay(b).at(1).state.mouse_buttons_down == ()
     for ids in (b.prefix_ids, b.executed_history_ids):
         groups = decode_window_actions(ids + (WINDOW_END_ID,), initial_state=b.source_state)
-        assert [e.offset_ms for g in groups for e in g.events if e.kind.startswith("button")] == [85, 86]
+        assert [e.offset_ms for g in groups for e in g.events if e.kind.startswith("button")] == [0, 1]
 
 
 def test_pointer_reduction_never_crosses_the_prediction_cutoff_or_replaces_a_key_tap(tmp_path):
@@ -474,9 +490,9 @@ def test_pointer_reduction_never_crosses_the_prediction_cutoff_or_replaces_a_key
     first, second = build_window_samples(_session((0, 1, 0, 4, 1100000)), tmp_path,
                                           steps=[_step(0, 0)], events=events)
     assert first.loss_enabled and second.loss_enabled and not second.history_break
-    assert second.queued_changes[-1].value == (round(50 * 1023/1500), 0)
-    assert second.target_changes[0].value == (round(90 * 1023/1500), 0)
-    assert second.queued_changes[-1].offset_ms == 319 and second.target_changes[0].offset_ms == 0
+    assert second.queued_changes[-1].value == (round(50 * 1000/1500), 0)
+    assert second.target_changes[0].value == (round(90 * 1000/1500), 0)
+    assert second.queued_changes[-1].offset_ms == 0 and second.target_changes[0].offset_ms == 0
 
 
 def test_unrepresentable_history_without_true_gap_must_give_a_visible_reason(tmp_path, monkeypatch):

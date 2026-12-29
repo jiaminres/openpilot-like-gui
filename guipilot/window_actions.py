@@ -1,7 +1,7 @@
-"""Native Qwen action pairs. No model/runtime imports and no input dispatch.
+"""Native Qwen action stream. No model/runtime imports and no input dispatch.
 
 One pair is two *IDs*, not a whitespace-delimited word. The first ID has
-a leading space. Only a complete, positive-duration group can be scheduled.
+a leading space. A point is a variable-length decimal [x,y]. Only a complete, positive-duration group can be scheduled.
 """
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from functools import lru_cache
 from itertools import groupby
 from typing import Iterator
 
+from guipilot.pointer import POINTER_SCALE, POINTER_MAX, action_axis
 from guipilot.subtask_text import (
     ACTION_LINE, THINK_CLOSE, THINK_CLOSE_ID, THINK_OPEN, THINK_OPEN_ID, split_subtask, subtask_prefix,
 )
@@ -19,7 +20,7 @@ WINDOW_END_ID = 248046
 _WINDOW_END = "<|im_end|>"
 MIN_DURATION_MS = 1
 TIMING_TOLERANCE_MS = 12
-ACTION_PAIR_COUNT = 7193 + (82 * 2 + 1) * 16
+ACTION_PAIR_COUNT = (82 * 2 + 1) * 34 - 1 + 4 * 32  # edges, non-zero holds and wheel impulses
 
 # Compact fixed Qwen3.8 vocabulary snapshot. Validate every pair with the
 # actual native tokenizer at model load; never add or remap a token.
@@ -69,45 +70,16 @@ def display_key_name(key: str) -> str:
     return key
 
 
-_AXES = ("x", "y", "dx", "dy")
-_GRID = (
-    # x quotient 0..31
-    (
-        ("HA", 39951), ("HB", 38386), ("HC", 44301), ("HD", 11821), ("HE", 11349), ("HF", 48855),
-        ("HG", 67047), ("HH", 23973), ("HI", 32305), ("HK", 40817), ("HL", 50720), ("HM", 43899),
-        ("HN", 201916), ("HO", 29263), ("HP", 11852), ("HQ", 43746), ("HR", 21607), ("HS", 32308),
-        ("HT", 5093), ("HU", 211587), ("HV", 46609), ("HW", 25818), ("HY", 61117), ("Ha", 13697),
-        ("Hd", 62720), ("He", 1216), ("Hi", 20375), ("Hj", 225280), ("Ho", 16765), ("Hp", 84805),
-        ("Hr", 179586), ("Hu", 21122),
-    ),
-    # y quotient 0..31
-    (
-        ("VA", 20263), ("VB", 61295), ("VC", 42057), ("VD", 240947), ("VE", 58837), ("VF", 70415),
-        ("VG", 55878), ("VH", 94641), ("VI", 28699), ("VK", 20899), ("VL", 58191), ("VM", 17261),
-        ("VN", 94144), ("VO", 42206), ("VP", 34817), ("VR", 18588), ("VS", 29649), ("VT", 31858),
-        ("VW", 50432), ("VX", 75499), ("Va", 25763), ("Ve", 21884), ("Vf", 241071), ("Vi", 11073),
-        ("Vk", 31573), ("Vl", 239460), ("Vo", 27169), ("Vr", 208380), ("Vs", 41562), ("Vu", 54707),
-        ("Vy", 91720), ("Vz", 231421),
-    ),
-    # dx quotient 0..31
-    (
-        ("DA", 23768), ("DB", 5767), ("DC", 10603), ("DD", 29891), ("DE", 3276), ("DF", 41942),
-        ("DG", 48588), ("DH", 31701), ("DI", 16048), ("DJ", 20731), ("DK", 53385), ("DL", 31882),
-        ("DM", 19579), ("DN", 58611), ("DO", 9043), ("DP", 30715), ("DR", 13899), ("DS", 19953),
-        ("DT", 24221), ("DU", 45485), ("DV", 49520), ("DW", 36503), ("DX", 29801), ("DY", 92544),
-        ("Da", 13827), ("Db", 11647), ("De", 1526), ("Dh", 41801), ("Di", 7521), ("Dj", 49343),
-        ("Dl", 235503), ("Do", 3054),
-    ),
-    # dy quotient 0..31
-    (
-        ("RA", 27526), ("RB", 27068), ("RC", 20933), ("RD", 36737), ("RE", 3476), ("RF", 21380),
-        ("RG", 48693), ("RH", 54269), ("RI", 45913), ("RJ", 73694), ("RK", 64869), ("RL", 45912),
-        ("RM", 29808), ("RN", 44289), ("RO", 11474), ("RP", 40088), ("RR", 41963), ("RS", 22505),
-        ("RT", 10320), ("RU", 66496), ("RV", 31397), ("RW", 44665), ("RX", 27255), ("Ra", 17931),
-        ("Rc", 78654), ("Rd", 26577), ("Re", 997), ("Rh", 17432), ("Ri", 49988), ("Ro", 11491),
-        ("Rp", 65809), ("Rs", 18635),
-    ),
-)
+# Qwen 的 “ [” 是单个词元。训练只写紧凑格式；推理也接受行首裸 “[” 和逗号后的一个空格。
+_POINT, _BARE_POINT, _COMMA, _SPACE, _CLOSE = 498, 58, 11, 220, 60
+_DIGIT = 15  # "0".."9" are contiguous in the native vocabulary.
+
+
+def _point_ids(x: int, y: int) -> tuple[int, ...]:
+    return (_POINT, *(_DIGIT + int(c) for c in str(x)), _COMMA,
+            *(_DIGIT + int(c) for c in str(y)), _CLOSE)
+
+
 _HOLD = 22041
 _WHEEL = (("WH", 8234), ("wh", 412), ("Scroll", 21694), ("scroll", 8786))
 _DT = {i*25: (str(i), 15+i) for i in range(10)}
@@ -130,11 +102,11 @@ for _name, _symbol, _down, _up in _CONTROLS:
     _EDGES[_kind + "_up", _name] = _up
     _TEXT[_down], _TEXT[_up] = " " + _symbol, " " + _symbol.lower()
 _EDGE_HEADS = {v: k for k, v in _EDGES.items()}
-_AXIS_HEADS = {token: (i, j) for i, axis in enumerate(_GRID) for j, (_, token) in enumerate(axis)}
 _WHEEL_HEADS = {token: i for i, (_, token) in enumerate(_WHEEL)}
-for _table in (*_GRID, _WHEEL):
-    _TEXT.update({token: " " + word for word, token in _table})
-_HEADS = set(_EDGE_HEADS) | set(_AXIS_HEADS) | set(_WHEEL_HEADS) | {_HOLD}
+_TEXT.update({token: " " + word for word, token in _WHEEL})
+_TEXT.update({_POINT: " [", _BARE_POINT: "[", _COMMA: ",", _CLOSE: "]", _SPACE: " "})
+_PAIR_HEADS = set(_EDGE_HEADS) | set(_WHEEL_HEADS) | {_HOLD}
+_HEADS = _PAIR_HEADS | {_POINT, _BARE_POINT}
 
 
 def is_action_head(token: int) -> bool:
@@ -144,10 +116,8 @@ def is_action_head(token: int) -> bool:
 
 def iter_action_pairs() -> Iterator[tuple[str, tuple[int, int]]]:
     """All native pairs. Group and state constraints apply separately."""
-    for head in sorted(_HEADS):
-        if head in _AXIS_HEADS:
-            values = _VALUES[:32]
-        elif head in _WHEEL_HEADS:
+    for head in sorted(_PAIR_HEADS):
+        if head in _WHEEL_HEADS:
             values = _VALUES[1:]
         else:
             values = _MS
@@ -165,6 +135,9 @@ def validate_window_tokenizer(tokenizer) -> int:
     for token, spelling in _TEXT.items():
         if ids(spelling) != (token,) or tokenizer.decode([token], skip_special_tokens=False) != spelling:
             raise ValueError(f"native Qwen token mismatch: {spelling!r} expected {token}")
+    for x, y in ((0, 999), (99, 1), (512, 500)):
+        if ids(f" A1 [{x},{y}] ML4") != (357, 16, *_point_ids(x, y), 19014, 19):
+            raise ValueError("native Qwen coordinate boundaries differ from [x,y]")
     count = 0
     for text, pair in iter_action_pairs():
         if (ids(text) != pair or
@@ -180,49 +153,26 @@ def recording_action_reference() -> str:
     """A window-independent reference for recording, generated from the codec."""
     def names(start, stop):
         return " ".join(code for _, code, *_ in _CONTROLS[start:stop])
-    axes = "\n".join(axis + "：" + " ".join(word for word, _ in table)
-                     for axis, table in zip(_AXES, _GRID, strict=True))
     times = "、".join(f"{code}={ms}" for ms, (code, _) in sorted(_DT.items()) if ms)
     return (
-        "每个短码为两个词元：带一个前导空格的动作名，再接参数。动作行只写短码，不写解释或分隔符。\n"
+        "除坐标外，每个短码为两个词元：带一个前导空格的动作名，再接参数。动作行只写短码，不写解释或分隔符。\n"
         f"按下用原拼写，松开用全小写。字母键 A–Z；主键盘 0–9 依次 {names(26,36)}；"
         f"F1–F12 依次 {names(36,48)}；小键盘 0–9 依次 {names(67,77)}。\n"
         f"其他键：{names(48,67)}。Back 为退格，Prior/Next 为上页/下页，Caps 为大写锁定。\n"
         f"时长码（毫秒）：{times}。按键和按钮的时长 0 只连接同刻的按下或松开，不能用 Hold0。超过十秒可接 Hold 续时。\n"
-        "每次移动用两个短码。绝对坐标 x、y 直接取值，相对位移 dx、dy 先加 512；一条回复只用一种坐标模式。"
-        "每轴除以 32，商从 0 起选取下表对应动作名，余数作参数。0–9 直接写数字，10–31 写带前导空格的 A–V。\n"
-        + axes + "\n"
-        "水平滚轮向右/左用 WH/wh，垂直向上/下用 Scroll/scroll，幅度沿用上述参数，32 写带前导空格的 W。\n"
-        "坐标和滚轮的参数不是时间。“ DR5 RR0 Hold1”向右移 5 格、纵向不动，等待 25 毫秒；"
-        "“ Scroll3 Hold2”向上滚 3 格，等待 50 毫秒。"
-        "例：“ HR0 VS0 ML3 ml7”移动到 (512,512)，按左键 75 毫秒，再松开并等待 175 毫秒。"
+        "绝对位置写成一个空格后接[x,y]，两轴均用0至999的十进制整数，逗号后无空格。"
+        "以截图左上角为原点，各轴像素位置除以截图宽或高，再乘1000四舍五入，最大999。"
+        "水平滚轮向右/左用 WH/wh，垂直向上/下用 Scroll/scroll；幅度1–9用数字，10–32用带前导空格的A–W。"
+        "例：“ [500,500] ML3 ml7”移到画面中心，按左键75毫秒，再松开并等待175毫秒。"
     )
 
 
 def window_system_prompt() -> str:
-    axes = "\n".join(axis + "：" + " ".join(word for word, _ in table)
-                     for axis, table in zip(_AXES, _GRID))
     return (
-        "根据任务、历史、当前画面、按住状态和排队动作，预测排队结束后的下一组操作。"
-        "首组无排队动作，直接输出。移动和拖动都属于操作，保持时长可跨合并间隔。"
-        "通常直接输出新动作；子任务首组可在预填之后给出可选的原生 think 推导块和一行意图正文，"
-        "换行后直接写动作流，最后只写一个回复结束符。推导末行列出本组完整新增短码，只作说明，不执行。未提及的键保持不变。\n"
-        "每单元两个词元：带一个前导空格的动作名，再接参数。按下用首字母大写，松开用全小写；"
-        "只写变化，不重复按住。字母键 A 至 Z，数字键 Zero One Two Three Four Five Six Seven Eight Nine，"
-        "F1至F12依次 FA FB FC FD FE FF FG FH FI FX FK FL，小键盘0至9依次 NA NB NC ND NE NF NG NH NI NJ。"
-        "其他键 Ctrl Alt Shift Enter Esc Tab Space Back(退格) Up Down Left Right Del Ins Home End "
-        "Prior(上页) Next(下页) Caps(大写锁定)。鼠标左、右、中、侧1、侧2依次 ML MR MM MX MY。\n"
-        "键或按钮后是时长，先操作再保持； Hold仅等待。数字1至9分别为25毫秒的1至9倍，"
-        "壹贰叁肆伍陆柒依次1至7毫秒，微8、瞬16、帧33、快67、延300、半500、长750毫秒。"
-        "秒二三四五六七八九十依次为1至10秒。0只用于同刻多键，最后一个给正时长，如“ Ctrl0 A3 a2 ctrl5”。"
-        "末次动作也须写明保持到下一次变化的时长，结束符不补时。长按不反复按下，如“ A三”按A三秒，"
-        "松开另写“ a1”。超过十秒用 Hold续时，如“ A十 Hold五”按A十五秒。\n"
-        "移动须先横后纵，同组只用绝对x/y(0至1023)或相对dx/dy(−512至511，先加512)。"
-        "每轴桶号除以32，商按下表从0选动作名，余数作参数。参数0至9写数字，10至31写带前导空格的A至V。\n"
-        + axes + "\n"
-        "水平正/负滚轮 WH/wh，垂直正/负 Scroll/scroll，参数为1至32的幅度，32写带前导空格的W。"
-        "同刻先移动再滚轮，最后接按键、按钮或 Hold给出时长；位移与滚轮只执行一次。"
-        "例如“ HR0 VS0 ML3 ml7”移到(512,512)按左键75毫秒后松开。"
+        "根据任务、历史、画面和按住状态，续写排队结束后的操作。子任务可在已有前缀后写推导及可选的"
+        "一行公开意图，再换行写动作；不要在推导里重复整组答案。未提及的键保持不变。"
+        "同刻先定位、再滚轮，最后用按键、按钮或 Hold 指明时长。"
+        "末次动作也须写明保持时长，结束符不补时。\n" + recording_action_reference()
     )
 
 
@@ -285,9 +235,9 @@ class WindowEvent:
         if self.kind in ("key_down", "key_up", "button_down", "button_up"):
             object.__setattr__(self, "value", _control(self.value, button=self.kind.startswith("button")))
             return
-        if self.kind not in ("absolute", "relative", "wheel") or not isinstance(self.value, tuple) or len(self.value) != 2:
+        if self.kind not in ("absolute", "wheel") or not isinstance(self.value, tuple) or len(self.value) != 2:
             raise ValueError("expected a pointer/wheel (x,y) pair")
-        lower, upper = {"absolute": (0, 1023), "relative": (-512, 511), "wheel": (-32, 32)}[self.kind]
+        lower, upper = (0, POINTER_MAX) if self.kind == "absolute" else (-32, 32)
         if any(not lower <= _integer(v, self.kind) <= upper for v in self.value):
             raise ValueError(f"{self.kind} outside {lower}..{upper}")
         if self.kind == "wheel" and self.value == (0, 0):
@@ -326,11 +276,8 @@ def cursor_bins(state):
         raise ValueError("cursor must be a mapping")
 
     def axis(name, ref):
-        size = _integer(cursor.get(ref, 1500), ref)
-        if size <= 0:
-            raise ValueError("cursor reference size must be positive")
-        value = _integer(cursor.get(name), name)
-        return round(min(size, max(0, value)) * 1023 / size)
+        size = _integer(cursor.get(ref, POINTER_SCALE), ref)
+        return action_axis(_integer(cursor.get(name), name), size)
 
     return axis("x", "reference_width"), axis("y", "reference_height")
 
@@ -345,7 +292,7 @@ def _chunks(x, y, lower, upper):
 def events_from_state_change(previous: Mapping, current: Mapping, *, offset_ms: int,
                              action_space: str = "absolute_pointer") -> tuple[WindowEvent, ...]:
     """Convert recording snapshots to edges and one-shot impulses, not state replays."""
-    if action_space not in ("absolute_pointer", "relative_mouse"):
+    if action_space != "absolute_pointer":
         raise ValueError(f"unsupported action space: {action_space!r}")
     if not isinstance(previous, Mapping) or not isinstance(current, Mapping):
         raise ValueError("recorded states must be mappings")
@@ -355,13 +302,7 @@ def events_from_state_change(previous: Mapping, current: Mapping, *, offset_ms: 
     start, end = cursor_bins(previous), cursor_bins(current)
     result = []
     if end is not None and start != end:
-        if action_space == "absolute_pointer":
-            result.append(WindowEvent(offset_ms, "absolute", end))
-        else:
-            if start is None:
-                raise ValueError("relative_mouse needs the previous cursor")
-            for move in _chunks(end[0]-start[0], end[1]-start[1], -512, 511):
-                result.append(WindowEvent(offset_ms, "relative", move))
+        result.append(WindowEvent(offset_ms, "absolute", end))
     wheel = current.get("wheel_delta", {})
     if not isinstance(wheel, Mapping):
         raise ValueError("wheel_delta must be a mapping")
@@ -395,8 +336,7 @@ class WindowActionDecoder:
         self.ended = False
         self._failed = False
         self._head = None
-        self._axis = None
-        self._pointer_mode = None
+        self._point: list[str] | None = None
         self._move = None
         self._wheel = [0, 0]
         self._edges = {}
@@ -411,41 +351,46 @@ class WindowActionDecoder:
             self._failed = True
             raise
 
+    @property
+    def reading_point(self) -> bool:
+        return self._point is not None
+
     def _consume(self, token):
         if self.ended:
             raise ValueError("unexpected token after window end")
         if token == WINDOW_END_ID:
-            if self._head is not None or self._axis is not None or self._move or any(self._wheel) or self._edges:
+            if self._head is not None or self._point is not None or self._move or any(self._wheel) or self._edges:
                 raise ValueError("end inside an incomplete action group")
             if not self._groups:
                 raise ValueError("missing explicit action duration")
             self.ended = True
             return None
+        if self._point is not None:
+            # Never submit a partial coordinate. A space is legal only immediately after the comma.
+            parts = self._point
+            if _DIGIT <= token < _DIGIT + 10 and len(parts[-1].strip()) < 3:
+                parts[-1] += str(token - _DIGIT)
+            elif token == _COMMA and len(parts) == 1 and parts[0]:
+                parts.append("")
+            elif token == _SPACE and len(parts) == 2 and parts[1] == "":
+                parts[1] = " "
+            elif token == _CLOSE and len(parts) == 2 and parts[1].strip():
+                self._move = WindowEvent(self.elapsed_ms, "absolute", (int(parts[0]), int(parts[1])))
+                self._point = None
+            else:
+                raise ValueError("expected a complete [x,y] with each axis in 0..999")
+            return None
         if self._head is None:
-            if token not in _HEADS:
+            if token in (_POINT, _BARE_POINT):
+                if self._edges or self._move or any(self._wheel):
+                    raise ValueError("misplaced coordinate")
+                self._point = [""]
+                return None
+            if token not in _PAIR_HEADS:
                 raise ValueError(f"invalid action head: {token}")
             self._head = token
             return None
         head, self._head = self._head, None
-        if head in _AXIS_HEADS:
-            axis, coarse = _AXIS_HEADS[head]
-            if self._edges or self._move or any(self._wheel) or token not in _VALUES[:32]:
-                raise ValueError("misplaced coordinate or invalid fine code")
-            mode = "relative" if axis >= 2 else "absolute"
-            if self._pointer_mode is not None and mode != self._pointer_mode:
-                raise ValueError("mixed absolute and relative coordinates")
-            self._pointer_mode = mode
-            value = coarse*32 + _VALUES.index(token) - (512 if axis >= 2 else 0)
-            if axis % 2 == 0 and self._axis is None:
-                self._axis = value
-            elif axis % 2 == 1 and self._axis is not None:
-                self._move = WindowEvent(self.elapsed_ms, mode, (self._axis, value))
-                self._axis = None
-            else:
-                raise ValueError("coordinates must be horizontal then vertical")
-            return None
-        if self._axis is not None:
-            raise ValueError("missing vertical coordinate")
         if head in _WHEEL_HEADS:
             index = _WHEEL_HEADS[head]
             axis, negative = divmod(index, 2)
@@ -599,10 +544,10 @@ def _event_batches(events, window_ms):
         last_offset = offset
         pending = []
         for event in same_time:
-            if event.kind in ("absolute", "relative"):
+            if event.kind == "absolute":
                 split = bool(pending)
             elif event.kind == "wheel":
-                split = any(e.kind not in ("absolute", "relative") for e in pending)
+                split = any(e.kind != "absolute" for e in pending)
             else:
                 split = any(e.value == event.value for e in pending)
             if split:
@@ -684,11 +629,8 @@ def _fit_gap(goal, limit, leading):
 def _encode_batch(events, duration):
     edges = []
     for event in events:
-        if event.kind in ("absolute", "relative"):
-            relative = event.kind == "relative"
-            for i, value in enumerate(event.value):
-                coarse, fine = divmod(value + (512 if relative else 0), 32)
-                yield _GRID[i + (2 if relative else 0)][coarse][1], _VALUES[fine]
+        if event.kind == "absolute":
+            yield _point_ids(*event.value)
         elif event.kind == "wheel":
             for axis, value in enumerate(event.value):
                 if value:
@@ -725,13 +667,13 @@ def encode_window_actions(events: Iterable[WindowEvent], *, window_ms: int, init
             # Keep the one-millisecond separation in the target, archived
             # history and known prefix alike. Never edit source timestamps.
             exact_offsets = True
-    pairs = []
+    units = []
     elapsed = 0
 
     def emit(batch, durations):
         nonlocal elapsed
         for i, duration in enumerate(durations):
-            pairs.extend(_encode_batch(batch if not i else (), duration))
+            units.extend(_encode_batch(batch if not i else (), duration))
             elapsed += duration
 
     def gap(goal, limit, leading):
@@ -757,8 +699,8 @@ def encode_window_actions(events: Iterable[WindowEvent], *, window_ms: int, init
     else:
         durations = _fit_gap(remaining_ms, remaining_ms + TIMING_TOLERANCE_MS, False)
     emit(batches[-1][1] if batches else (), durations)
-    ids = tuple(token for pair in pairs for token in pair) + (WINDOW_END_ID,)
-    mask = tuple(head in _AXIS_HEADS for head, _ in pairs for _i in range(2)) + (False,)
+    ids = tuple(token for unit in units for token in unit) + (WINDOW_END_ID,)
+    mask = tuple(unit[0] == _POINT for unit in units for _ in unit) + (False,)
     groups = decode_window_actions(ids, initial_state=initial_state)
     return WindowTarget(ids, mask, "".join(_TEXT[token] for token in ids[:-1]), groups)
 
@@ -767,11 +709,7 @@ def describe_action_pair(head: int, value: int) -> dict:
     """Lookup a pair, independent of stream state. Position decides the meaning."""
     _integer(head, "head")
     _integer(value, "value")
-    if head in _AXIS_HEADS and value in _VALUES[:32]:
-        axis, coarse = _AXIS_HEADS[head]
-        bin_id = coarse*32 + _VALUES.index(value)
-        meaning = dict(axis=_AXES[axis], bin=bin_id, value=bin_id - (512 if axis >= 2 else 0))
-    elif head in _WHEEL_HEADS and value in _VALUES[1:]:
+    if head in _WHEEL_HEADS and value in _VALUES[1:]:
         axis, negative = divmod(_WHEEL_HEADS[head], 2)
         meaning = dict(axis=("wheel_x", "wheel_y")[axis], value=_VALUES.index(value)*(-1 if negative else 1))
     elif head in _EDGE_HEADS and value in _MS:

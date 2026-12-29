@@ -570,7 +570,7 @@ class ExecutionPageMixin:
                 raise ValueError("请先选择完整训练产物")
             path = path_value(value)
             if execution_window_metadata(path, mission=True, intention_mode="optional") is None:
-                raise ValueError("会话模式需要双词元窗口模型，请选择当前训练产物")
+                raise ValueError("会话模式需要原生动作窗口模型，请选择当前训练产物")
             self._launch_execution_job(path)
         except Exception as exc:
             self.execution_status.set("加载失败")

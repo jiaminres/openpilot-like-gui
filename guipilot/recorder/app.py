@@ -105,14 +105,12 @@ from .review_data import (
     target_input_state_for_step,
     target_step_index_for_step,
     toggle_target_input_down,
-    training_action_space_from_session,
     training_exclusion_ranges,
     upsert_intent_text_preset,
     upsert_training_segment,
     write_recording_session_metadata,
     write_recording_session_metadata_under_lock,
     write_task_ranges,
-    write_training_action_space,
 )
 from .training_ui import (
     _compact_training_artifact_line,
@@ -227,14 +225,12 @@ __all__ = (
     "target_input_state_for_step",
     "target_step_index_for_step",
     "toggle_target_input_down",
-    "training_action_space_from_session",
     "training_exclusion_ranges",
     "upsert_intent_text_preset",
     "upsert_training_segment",
     "write_recording_session_metadata",
     "write_recording_session_metadata_under_lock",
     "write_task_ranges",
-    "write_training_action_space",
     # ------------------------------- 训练页纯函数 -------------------------------
     "_compact_training_artifact_line",
     "_format_int_field",
@@ -294,7 +290,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--recording-mouse-move-interval-ms", action=RecordingPrefill,
         type=int, default=DEFAULT_MOUSE_MOVE_INTERVAL_MS,
-        help="预填鼠标移动和拖动的采样间隔（毫秒），0 表示原始频率",
+        help="预填按住鼠标时的拖动采样间隔（毫秒），0 表示原始频率；不录自由移动",
     )
     parser.add_argument(
         "--recording-continuous-capture-fps",

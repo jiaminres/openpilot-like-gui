@@ -74,6 +74,31 @@ def test_all_empty_run_still_saves_final_model_without_periodic_empty_saves(env,
     assert env.optimizer.updates==0 and env.runtime.closed
 
 
+def test_logical_epoch_stop_finishes_short_window_and_saves_once(env, monkeypatch, tmp_path):
+    # The budget is a conservative bound, not a promise to train past the
+    # actual last decision of an epoch with a different batch count.
+    c = FastCycler([0]*5, [2]*5)
+    c.stop_sample_cursor = len(c.samples)
+    c.epoch_step_count = 5
+    monkeypatch.setattr(FastCycler, "sample_cursor", property(lambda self: self._cursor), raising=False)
+    env.runtime.close = lambda: None
+    env.runtime.backbone_store = object()
+    env.runtime.frozen_passthrough_store = None
+    env.runtime.resident_parameter_store = object()
+    env.core.QwenLoraResidentTrainingLoopResult = core.QwenLoraResidentTrainingLoopResult
+    monkeypatch.setattr(core, "build_qwen_lora_resident_training_runtime", lambda **kw: env.runtime)
+    saves = []
+    path = tmp_path/"metrics.jsonl"
+    result = core.train_qwen_lora_resident_schedule(
+        model_path="test-source", schedule=env.runtime.schedule, total_steps=10,
+        text_pair_cycler=c, metrics_jsonl_path=path, device="cpu", epoch_steps=5,
+        fixed_save_interval_windows=24, on_fixed_step_complete=lambda *args: saves.append(args[:3]))
+    assert result.steps == 5 and c.sample_cursor == 10
+    assert saves == [(1, 0, 5)]
+    assert env.engine.windows == [0, 4] and env.optimizer.updates == 2
+    assert records(path)[-1]["metrics"]["target_steps"] == 5
+
+
 def test_history_only_real_supervised_zero_loss_counts_even_without_trainable_dependency(env,monkeypatch,tmp_path):
     env.runtime.model=SimpleNamespace(config=SimpleNamespace(training_mode='history_only'))
     def loss_without_gradient(**kwargs):

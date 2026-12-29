@@ -58,5 +58,5 @@ def execution_window_metadata(path: Path, *, mission: bool, intention_mode: str)
     if manifest.get("full_weight_coverage") is not True or representation != NATIVE_TEXT_V1:
         raise ValueError("预测窗口执行需要完整的原生文本模型")
     if intention_mode == "required":
-        raise ValueError("双词元模型不能强制插入意图，请选择由模型决定")
+        raise ValueError("窗口模型不能强制插入意图，请选择由模型决定")
     return {**metadata, "sample_contract": settings}

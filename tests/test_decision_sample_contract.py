@@ -223,12 +223,12 @@ def test_wheel_impulse_is_not_replayed_by_long_post_hold(tmp_path):
     assert plan[0].wheel_y == 1 and all(s.wheel_y == 0 for s in plan[1:])
 
 
-def test_relative_move_occurs_once_while_target_state_is_held():
+def test_absolute_move_occurs_once_while_target_state_is_held():
     before = dict(keys_down=[], mouse_buttons_down=[], cursor=dict(x=0, y=0), wheel_delta=dict(dx=0, dy=0))
     after = {**before, 'keys_down': ['KEY_A'], 'cursor': dict(x=100, y=0)}
     plan = parse_gui_action_tokens(input_state_target_action_token_ids(
-        after, current_input_state=before, dt_ms=7000, action_space='relative_mouse')).steps
-    assert plan[0].dx_units != 0 and all(not s.dx_units and not s.dy_units for s in plan[1:])
+        after, current_input_state=before, dt_ms=7000, action_space='absolute_pointer')).steps
+    assert plan[0].abs_x_bin == 100 and all(s.abs_x_bin is None and s.abs_y_bin is None for s in plan[1:])
     assert all(s.key_down_ids == (0,) for s in plan)
 
 

@@ -5,19 +5,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
+from guipilot.pointer import POINTER_SCALE, action_axis
+
 # GUI action token ID 和数值范围统一由词表协议模块提供。
 from guipilot.models.gui_tokens import (
     ABSOLUTE_POINTER_MODE,
     ABS_X_START,
     ABS_Y_START,
     DT_BUCKETS_MS,
-    DX_START,
-    DY_START,
     GUI_ACTION_STEP_BEGIN,
     GUI_ACTION_STEP_END,
     KEY_START,
     MOUSE_BUTTON_TOKEN_ID_BY_NAME,
-    RELATIVE_MOUSE_MODE,
     WHEEL_MODE,
     WHEEL_X_START,
     WHEEL_Y_START,
@@ -188,6 +187,8 @@ def export_recording_session_gui_action_jsonl(
         include_native_current_image: bool = True,
         max_history_token_count: int = 2048,
 ) -> int:
+    # 在创建或覆盖导出文件之前拒绝不支持的素材坐标协议。
+    load_recording_session(session_dir)
     # output 是目标 JSONL 路径。
     output = Path(output_path)
 
@@ -308,7 +309,7 @@ def input_state_target_action_token_ids(
     if dt_ms <= 0:
         raise ValueError("dt_ms must be positive")
 
-    # action_space 决定导出绝对坐标还是相对位移；这里会把非法值拦截在编码前。
+    # 导出只使用截图内的绝对坐标。
     action_space = validate_action_space(action_space)
 
     # ------------------------------- 拆分超长保持区间 -------------------------------
@@ -354,7 +355,7 @@ def input_state_target_action_token_ids(
     # cursor 描述目标帧鼠标位置；只有需要输出鼠标运动 token 时才强制要求它存在。
     cursor = input_state.get("cursor")
 
-    # current_cursor 是当前帧鼠标位置，用于判断坐标是否变化，以及 relative_mouse 差分计算。
+    # current_cursor 是当前帧鼠标位置，用于判断坐标是否变化，不变时无需重复定位。
     current_cursor = current_input_state.get("cursor") if current_input_state is not None else None
 
     # cursor_changed 表示目标帧坐标相对当前帧发生变化；缺少任一 cursor 时视为没有可判定变化。
@@ -382,57 +383,16 @@ def input_state_target_action_token_ids(
         gui_dt_token_id_for_ms(int(dt_ms)),
     ]
 
-    # 只有坐标变化或鼠标按钮按住时才输出鼠标位置/位移 token。
+    # 只有坐标变化或鼠标按钮按住时才输出鼠标位置 token。
     if emit_pointer_motion:
         if not isinstance(cursor, Mapping):
             # 没有目标 cursor 就无法生成指针坐标 token，直接失败。
             raise ValueError("input_state.cursor must be an object")
 
-        # reference_width/height 是录制时归一化鼠标坐标所用的参考尺寸，默认 1500x1500。
-        reference_width = int(cursor.get("reference_width", 1500))
-        reference_height = int(cursor.get("reference_height", 1500))
-
-        # absolute_pointer 使用目标帧绝对坐标，适合训练“鼠标应移动到屏幕哪里”。
-        if action_space == "absolute_pointer":
-            # mode token 告诉解码器后面跟随的是 abs_x/abs_y 坐标桶。
-            token_ids.append(ABSOLUTE_POINTER_MODE)
-
-            # x/y 先按录制参考尺寸归一化，再落到 1024 个离散桶。
-            abs_x_bin = normalized_axis_to_1024_bin(int(cursor["x"]), reference_width)
-            abs_y_bin = normalized_axis_to_1024_bin(int(cursor["y"]), reference_height)
-
-            # abs_x/abs_y token 使用各自连续 offset 段，bucket 越大表示坐标越靠右/靠下。
-            token_ids.append(ABS_X_START + abs_x_bin)
-            token_ids.append(ABS_Y_START + abs_y_bin)
-        else:
-            # relative_mouse 使用当前位置到目标位置的差分，适合训练相对鼠标移动。
-            token_ids.append(RELATIVE_MOUSE_MODE)
-
-            # relative_mouse 需要当前帧 cursor 作为差分基准。
-            if current_input_state is None:
-                raise ValueError("current_input_state is required for relative_mouse action space")
-
-            if not isinstance(current_cursor, Mapping):
-                # 相对位移没有当前 cursor 就无法计算。
-                raise ValueError("current_input_state.cursor must be an object")
-
-            # current_reference_width/height 是当前帧坐标参考尺寸；缺失时沿用目标帧 reference。
-            current_reference_width = int(current_cursor.get("reference_width", reference_width))
-            current_reference_height = int(current_cursor.get("reference_height", reference_height))
-
-            # 目标和当前坐标先各自映射到 0..1023 绝对网格，再相减得到同尺度相对位移。
-            target_x_bin = normalized_axis_to_1024_bin(int(cursor["x"]), reference_width)
-            target_y_bin = normalized_axis_to_1024_bin(int(cursor["y"]), reference_height)
-            current_x_bin = normalized_axis_to_1024_bin(int(current_cursor["x"]), current_reference_width)
-            current_y_bin = normalized_axis_to_1024_bin(int(current_cursor["y"]), current_reference_height)
-
-            # 目标位置 - 当前位置 = 1024 网格上的相对位移。
-            dx = target_x_bin - current_x_bin
-            dy = target_y_bin - current_y_bin
-
-            # dx/dy 被写入 1024 个离散桶，中间附近表示小位移，两端表示大负/正位移。
-            token_ids.append(DX_START + relative_delta_to_1024_bin(dx))
-            token_ids.append(DY_START + relative_delta_to_1024_bin(dy))
+        token_ids.append(ABSOLUTE_POINTER_MODE)
+        x = action_axis(int(cursor["x"]), int(cursor.get("reference_width", POINTER_SCALE)))
+        y = action_axis(int(cursor["y"]), int(cursor.get("reference_height", POINTER_SCALE)))
+        token_ids.extend((ABS_X_START + x, ABS_Y_START + y))
 
     # 键盘保持态直接追加 token；没有按键时不输出任何 key token。
     token_ids.extend(key_block_tokens(keys_down))
@@ -481,7 +441,7 @@ def input_state_target_action_token_ids(
 
 
 # 当前导出器支持的动作空间。
-ACTION_SPACES = ("absolute_pointer", "relative_mouse")
+ACTION_SPACES = ("absolute_pointer",)
 
 
 def split_wheel_delta(dx: int, dy: int) -> tuple[tuple[int, int], ...]:
@@ -577,23 +537,6 @@ def canonical_key_index(key: str) -> int:
 
     # 未知键名不能静默导出。
     raise ValueError(f"unsupported key name: {key}")
-
-
-def normalized_axis_to_1024_bin(value: int, reference: int) -> int:
-    # reference 是坐标参考宽/高，必须为正。
-    if reference <= 0:
-        raise ValueError("cursor reference size must be positive")
-
-    # 先裁剪到 [0, reference]。
-    clamped = max(0, min(int(reference), int(value)))
-
-    # 再映射到 0..1023 桶。
-    return max(0, min(1023, int(round(clamped * 1023 / reference))))
-
-
-def relative_delta_to_1024_bin(value: int) -> int:
-    # 相对位移中心桶 512 表示 0，最终裁剪到 0..1023。
-    return max(0, min(1023, int(value) + 512))
 
 
 def resolve_action_space(session: Mapping[str, Any]) -> str:

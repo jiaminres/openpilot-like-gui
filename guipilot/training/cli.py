@@ -49,7 +49,7 @@ from guipilot.training.config import DEFAULT_PINNED_FROZEN_PARAMETER_GB, Trainin
 from guipilot.training.continue_errors import ContinueDatasetMismatch, training_request_fingerprint
 from guipilot.training.metrics_recovery import recover_canonical_training_metrics
 from guipilot.training.output_guard import TrainingOutputBusy, output_writer_guard
-from guipilot.training.token_loss_policy import NATIVE_LOSS_FORMULA
+from guipilot.training.token_loss_policy import native_loss_formula, THINK_LOSS_FORMULA
 from guipilot.training.context_budget import validate_planned_model_context
 from guipilot.training.context_resume import (
     HISTORY_PREFIX, TOTAL_CONTEXT, PreparedContextResume, checkpoint_context_budget_kind, make_plan_resume_receipt,
@@ -190,7 +190,7 @@ def _log_training_start_config(config: TrainingRuntimeConfig) -> None:
         ("训练设备", config.device),
         ("训练计算模式", config.frozen_compute),
         ("会话目录", [str(path) for path in config.session_dirs]),
-        ("样本方案", f"双词元动作流 / {config.prediction_window_ms} ms"
+        ("样本方案", f"绝对坐标 [x,y] + 键鼠短码 / {config.prediction_window_ms} ms"
          if config.prediction_window_ms else "关键决策帧 / 操作后保持"),
         *((("历史压缩", f"开启思考重写摘要，正文目标 ≤{SUMMARY_TARGET} 词元，达到 {SUMMARY_LIMIT} 词元重新生成；"
                        f"当前子任务最近 {TRAINING_SUBTASK_RETAIN_TOKENS} 词元完整组，"
@@ -199,7 +199,9 @@ def _log_training_start_config(config: TrainingRuntimeConfig) -> None:
         *(() if config.prediction_window_ms else (("训练起始标签", config.train_start_tokens),)),
         ("监督范围", config.resolved_supervision_scope),
         ("目标词元损失权重", config.loss_weighting),
-        *((("反传损失", "普通交叉熵（有效监督词元等权）"),)
+        *((("反传损失", "动作 CE＋思考首词（鼓励 ×4，抑制双路径＋负项 ×1）"
+            if native_loss_formula(config.prediction_window_ms, config.resolved_supervision_scope) == THINK_LOSS_FORMULA
+            else "普通交叉熵（有效监督词元等权）"),)
           if config.action_representation == NATIVE_TEXT_V1 else ()),
         ("训练阶段", TRAINING_MODE_LABELS[config.training_mode]),
         ("启动方式", config.training_operation),
@@ -1136,10 +1138,12 @@ def run_qwen_production_session_train_locked(config: TrainingRuntimeConfig) -> i
             epoch_steps=epoch_steps, config=replace(config, context_budget_kind=TOTAL_CONTEXT),
         )
 
+    # Restoring a sample cursor can have selected a different epoch plan.
+    epoch_steps = cycler.epoch_step_count
     # 汇总训练数据口径和规模，避免三个机器字段分散刷屏。
     LOG.info(
         "训练数据准备完成 | 样本方案：%s | 样本数：%d | 每轮步数：%d",
-        "双词元动作流 / 子任务记忆" if config.prediction_window_ms else "关键决策帧 / 操作后保持",
+        "绝对坐标 [x,y] + 键鼠短码 / 子任务记忆" if config.prediction_window_ms else "关键决策帧 / 操作后保持",
         len(cycler.samples),
         epoch_steps,
     )
@@ -1183,6 +1187,14 @@ def run_qwen_production_session_train_locked(config: TrainingRuntimeConfig) -> i
 
     # total_steps 是本次进程实际执行步数，受 max_steps 和剩余计划共同限制。
     total_steps = min(config.max_steps, planned_steps) if config.max_steps > 0 else planned_steps
+    step_limit = total_steps
+    if total_steps and getattr(cycler, "_epoch_source", None) is not None:
+        # Compact boundaries move with sampled observations. The loop stops
+        # by *real decisions*, never by extrapolating the first epoch's steps.
+        cycler.stop_sample_cursor = config.target_epochs * cycler.epoch_sample_count
+        step_limit = cycler.stop_sample_cursor - cycler.sample_cursor
+        if config.max_steps > 0:
+            step_limit = min(config.max_steps, step_limit)
 
     if resume_artifact is not None and resume_epoch_step > 0:
         LOG.info(
@@ -1232,7 +1244,7 @@ def run_qwen_production_session_train_locked(config: TrainingRuntimeConfig) -> i
             completed_epochs=epoch,
             current_epoch_step=epoch_step,
             global_step=global_step,
-            epoch_steps=epoch_steps,
+            epoch_steps=cycler.epoch_step_count,
             target_epochs=config.target_epochs,
             model_path=config.model_path,
             backbone_store=backbone_store,
@@ -1379,8 +1391,8 @@ def run_qwen_production_session_train_locked(config: TrainingRuntimeConfig) -> i
         # schedule 保存 resident bucket slot、checkpoint 重算和梯度累积配置。
         schedule=config.schedule,
 
-        # total_steps 是本次进程从恢复位置开始实际执行的训练 step 数。
-        total_steps=total_steps,
+        # 随机提前量可能改变下轮的压缩切分；样本游标决定实际终点。
+        total_steps=step_limit,
 
         # learning_rate 是 resident CPU AdamW 优化器使用的学习率。
         learning_rate=config.learning_rate,
@@ -1441,7 +1453,7 @@ def run_qwen_production_session_train_locked(config: TrainingRuntimeConfig) -> i
     LOG.info(
         "训练数据 | 会话目录：%s | 样本方案：%s | 样本数：%d | 每轮步数：%d",
         [str(path) for path in config.session_dirs],
-        "双词元动作流 / 子任务记忆" if config.prediction_window_ms else "关键决策帧 / 操作后保持",
+        "绝对坐标 [x,y] + 键鼠短码 / 子任务记忆" if config.prediction_window_ms else "关键决策帧 / 操作后保持",
         len(cycler.samples),
         epoch_steps,
     )
@@ -1462,7 +1474,7 @@ def run_qwen_production_session_train_locked(config: TrainingRuntimeConfig) -> i
         "训练计划 | 目标轮数：%d | 本次步数：%d | 保存间隔：%s | LoRA 秩：%d | "
         "缓存：CPU底稿/GPU按层双大池 | [qwen_production_target_epochs=%d]",
         config.target_epochs,
-        total_steps,
+        getattr(result, "steps", total_steps),
         _checkpoint_interval_label(config),
         config.lora_rank,
         config.target_epochs,
@@ -1485,7 +1497,7 @@ def run_qwen_production_session_train_locked(config: TrainingRuntimeConfig) -> i
     # here may a same-output older input Artifact lose its live-source pin;
     # the existing verified/identity/progress/path pruning guards still apply.
     # Exceptions or interruption above deliberately leave the input intact.
-    expected_final_step = resume_global_step + total_steps
+    expected_final_step = resume_global_step + getattr(result, "steps", total_steps)
     if (resume_artifact is not None
             and resume_artifact.artifact_dir.resolve().parent == config.output_dir.resolve()
             and saved_artifacts and saved_artifacts[-1].verified
@@ -1707,7 +1719,7 @@ def save_production_session_artifact(
     if native:
         training.pop('token_schema',None)
         training['native_vocab_size']=export_vocab_size
-        training["loss_formula"] = NATIVE_LOSS_FORMULA
+        training["loss_formula"] = native_loss_formula(config.prediction_window_ms, config.resolved_supervision_scope)
     training["action_protocol"] = action_protocol_payload
     training["loss_weighting"] = config.loss_weighting
     training["supervision_scope"] = config.resolved_supervision_scope
@@ -1792,7 +1804,7 @@ def save_production_session_artifact(
             "train_start_tokens": config.train_start_tokens,
             "supervision_scope": config.resolved_supervision_scope,
             "loss_weighting": config.loss_weighting,
-            **({"loss_formula": NATIVE_LOSS_FORMULA} if native else {}),
+            **({"loss_formula": training["loss_formula"]} if native else {}),
             "loss_objective": loss_objective,
             "loss_mask_policy": loss_mask_policy,
             "gradient_accumulation_steps": int(config.schedule.gradient_accumulation_steps),
@@ -1872,7 +1884,7 @@ def build_training_phase(artifact: ProductionCheckpointMetadata | None, *,
                     loss_objective_checksum=None if loss_objective is None else loss_objective["checksum"])
     if config.action_representation == NATIVE_TEXT_V1:
         settings["action_representation"] = NATIVE_TEXT_V1
-        settings["loss_formula"] = NATIVE_LOSS_FORMULA
+        settings["loss_formula"] = native_loss_formula(config.prediction_window_ms, config.resolved_supervision_scope)
     previous = None if artifact is None else artifact.training_state.get("training_phase")
     previous_settings = previous.get("phase_config") if isinstance(previous, dict) else None
     if isinstance(previous_settings, dict):

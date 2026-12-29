@@ -47,9 +47,9 @@ def test_think_example_preview_shows_the_visible_instruction_and_keeps_the_draft
     text = "<think>根据提示打开菜单。\n本组完整操作： Esc3 esc2</think> 打开菜单"
     d.editor.replace("1.0", "end-1c", text)
     d.window.update()
-    assert "自动拼接" in d.preview_title.cget("text")
+    assert "鼓励思考" in d.preview_title.cget("text")
     assert "打开菜单" in d.preview.cget("text") and "Esc3" not in d.preview.cget("text")
-    assert d._edits()["2"] == (text, False)
+    assert d._edits()["2"] == (text, False, True)
 
 
 def test_note_without_public_goal_is_editable_but_not_a_chat_intention(dialog):
@@ -58,12 +58,62 @@ def test_note_without_public_goal_is_editable_but_not_a_chat_intention(dialog):
     text = "<think>目标已经靠近，A 是里·鬼剑术。\n本组完整操作： A3 a2</think>"
     d.editor.replace("1.0", "end-1c", text)
     d.window.update()
-    _, role, caption, _ = d.tree.item("2", "values")
+    _, role, caption, mode, _ = d.tree.item("2", "values")
+    assert mode == "鼓励思考"
     assert "仅推导" in role and "目标已经靠近" in caption
     assert "A3" not in caption and "未填写意图" not in caption
     assert "不发送聊天意图" in d.preview.cget("text")
-    assert d._edits()["2"] == (text, False)
+    assert d._edits()["2"] == (text, False, True)
     assert task_roles(d.tasks)["2"].public_intent == ""
+    d.think_toggle.invoke()
+    assert d.tree.set("2", "think") == "抑制思考"
+    assert d._edits()["2"] == (text, False, False)
+    assert "首词负监督" in d.preview_title.cget("text")
+    d._select_index(3)
+    d._select_index(2)
+    assert not d.think_supervision.get()
+    d.editor.replace("1.0", "end-1c", "不带推导的子目标")
+    d.window.update()
+    assert not d.think_toggle.winfo_manager()
+    assert d._edits()["2"][2]
+    assert d.tree.set("2", "think") == "—"
+
+
+def test_click_think_cell_selects_and_edits_only_the_clicked_task(dialog, monkeypatch):
+    d = dialog
+    d._select_index(2)
+    d.editor.replace("1.0", "end-1c", "<think>需要转向</think>")
+    d.window.update()
+    d._select_index(3)
+    d.editor.replace("1.0", "end-1c", "<think>打开菜单</think> 整理物品")
+    d.window.update()
+    assert d.tree.heading("think", "text") == "思考策略"
+    assert d.tree.set("2", "think") == d.tree.set("3", "think") == "鼓励思考"
+    assert d.tree.set("1", "think") == d.tree.set("5", "think") == "—"
+    monkeypatch.setattr(d.tree, "identify_region", lambda x, y: "cell")
+    monkeypatch.setattr(d.tree, "identify_column", lambda x: "#4")
+    monkeypatch.setattr(d.tree, "identify_row", lambda y: "2")
+    event = SimpleNamespace(x=0, y=0)
+    assert d._click_supervision(event) == "break"
+    assert d._double_click(event) == "break"
+    assert d.selected == 2 and d.tree.set("2", "think") == "抑制思考"
+    assert not d.think_supervision.get() and d.tree.set("3", "think") == "鼓励思考"
+    assert d._edits()["3"][0].endswith("整理物品")
+    assert "supervise_think_open" not in d.originals[2]
+    d._toggle_selected()
+    assert d.tree.set("2", "think") == "鼓励思考"
+    d.doc.read_only = True
+    d._click_supervision(event)
+    assert d.tree.set("2", "think") == "鼓励思考"
+    d.doc.read_only = False
+    d._select_index(1)
+    d._toggle_selected()
+    assert "1" not in d._edits()
+    d._select_index(5)
+    d.editor.replace("1.0", "end-1c", "<think>静默</think>")
+    d.window.update()
+    d._toggle_selected()
+    assert d.tree.set("5", "think") == "—" and d._edits()["5"][2]
 
 
 def test_user_goal_assistant_output_and_empty_task_are_distinct(dialog):
@@ -131,7 +181,7 @@ def test_live_preview_reassigns_only_until_next_start_and_saves_exact_text(dialo
     assert d.editor.get("1.0", "end-1c") == text
     assert d.doc.session["task_segments"][3]["user_instruction"] == ""
     d.apply()
-    d.on_apply.assert_called_once_with(d, {"3": (text, False)}, 4)
+    d.on_apply.assert_called_once_with(d, {"3": (text, False, True)}, 4)
 
 
 def test_missing_long_goal_points_to_problem_before_saving_and_cancel_is_reversible(dialog):

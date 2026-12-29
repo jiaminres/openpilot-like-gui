@@ -8,7 +8,7 @@ from tkinter import font, messagebox, ttk
 from PIL import ImageTk
 
 from guipilot.task_hierarchy import task_history_starts, task_parent_indices, task_roles
-from guipilot.subtask_text import ASSEMBLED_ACTIONS, split_subtask
+from guipilot.subtask_text import split_subtask
 from .aurora import silk
 from .desktop_geometry import desktop_monitor_rectangles
 from .desktop_widgets import RoundedButton, RoundedDropdown
@@ -42,7 +42,8 @@ def _geometry(root):
 
 
 class TaskPlanDialog:
-    def __init__(self, app, doc: WindowReview, current: int | None, on_apply, *, pages=(), page=None):
+    def __init__(self, app, doc: WindowReview, current: int | None, on_apply, *, pages=(), page=None,
+                 draft=None):
         self.doc = doc
         self.on_apply = on_apply
         self.originals = doc.session["task_segments"]
@@ -61,6 +62,14 @@ class TaskPlanDialog:
         self._page_for = {i: pos for pos, group in enumerate(self._groups) for i in group}
         self._last_selected = {}
         key = doc.rows[current].task_id if current is not None and doc.rows else None
+        if draft and not doc.read_only:
+            key, text, supervise = draft
+            task = self.tasks[doc.task_numbers[key] - 1]
+            task["user_instruction"] = text
+            if supervise:
+                task.pop("supervise_think_open", None)
+            else:
+                task["supervise_think_open"] = False
         selected_step = getattr(app, "selected_step", 0)
         initial = next((i for i, t in enumerate(self.tasks) if t["task_id"] == key), None)
         if initial is None:
@@ -184,16 +193,17 @@ class TaskPlanDialog:
         style.map("TaskPlan.Treeview.Heading", background=[("active", SUBTLE)])
         style.map("TaskPlan.Treeview", background=[("selected", "#DDE6FF")],
                   foreground=[("selected", "#213F93")])
-        self.tree = ttk.Treeview(parent, columns=("n", "role", "text", "group"), show="headings",
+        self.tree = ttk.Treeview(parent, columns=("n", "role", "text", "think", "group"), show="headings",
                                  style="TaskPlan.Treeview", selectmode="browse", yscrollcommand=scrollbar.set)
         scrollbar.configure(command=self.tree.yview)
         self._text_font = font.Font(root=self.tree, family=FONT, size=-14)
         self._bold_font = font.Font(root=self.tree, family=FONT, size=-14, weight="bold")
-        role_width = max(136, self._text_font.measure(f"   ↳ 仅动作 · 第 {len(self.tasks)} 段")+10)
+        role_width = max(132, self._text_font.measure(f"↳ 推导＋意图 · 第 {len(self.tasks)} 段")+6)
+        # 从可用的最小宽度伸展文字列。初始总宽度太大时 Treeview 会把最右列裁掉。
         for col, name, size in (("n", "段号", max(48, self._text_font.measure(str(len(self.tasks)))+22)),
-                                ("role", "文字用途", role_width), ("text", "任务文字", 156),
-                                ("group", "首个监督组", 102)):
-            anchor = "center" if col in ("n", "group") else "w"
+                                ("role", "文字用途", role_width), ("text", "任务文字", 48),
+                                ("think", "思考策略", 82), ("group", "首个监督组", 88)):
+            anchor = "center" if col in ("n", "think", "group") else "w"
             self.tree.heading(col, text=name, anchor=anchor)
             self.tree.column(col, width=size, minwidth=45, anchor=anchor, stretch=col == "text")
         self.tree.tag_configure("parent", foreground=_PURPLE, background="#F1F0FF", font=(FONT, -14, "bold"))
@@ -202,7 +212,10 @@ class TaskPlanDialog:
         self.tree.tag_configure("missing", foreground=_WARNING, background=_PEACH)
         self.tree.tag_configure("even", background="#F8FAFF")
         self.tree.pack(side="left", fill="both", expand=True)
+        self._caption_width = self.tree.column("text", "width")
         self.tree.bind("<<TreeviewSelect>>", self.select)
+        self.tree.bind("<Button-1>", self._click_supervision)
+        self.tree.bind("<space>", self._toggle_selected)
         self.tree.bind("<Double-Button-1>", self._double_click)
         self.tree.bind("<Configure>", self._resize_list)
         self.tree.bind("<ButtonRelease-1>", self._resize_list, add="+")
@@ -256,6 +269,9 @@ class TaskPlanDialog:
         self.field_title.pack(side="left")
         self.counter = _label(bar, size=12, fg=MUTED)
         self.counter.pack(side="right")
+        self.think_supervision = tk.BooleanVar(master=parent, value=True)
+        from .think_choice import ThinkChoice
+        self.think_toggle = ThinkChoice(parent, self.think_supervision, self._change_supervision)
         self.field = TaskTextField(parent, "", self.apply, changed=self._typing)
         self.field.pack(fill="both", expand=True)
         self.editor = self.field.text
@@ -269,11 +285,14 @@ class TaskPlanDialog:
             self._explain()
 
     def _resize_list(self, _event):
+        if self.tree.column("text", "width") == self._caption_width:
+            return
         if self._refresh_id is None:
-            self._refresh_id = self.tree.after_idle(self._redraw_rows)
+            self._refresh_id = self.tree.after(80, self._redraw_rows)
 
     def _redraw_rows(self):
         self._refresh_id = None
+        self._caption_width = self.tree.column("text", "width")
         for i in self.visible:
             self._update_row(i)
 
@@ -308,6 +327,35 @@ class TaskPlanDialog:
             value = self.field.value()
             if task.get("user_instruction", "").strip() != value:
                 task["user_instruction"] = value
+                if not value.startswith("<think>"):
+                    task.pop("supervise_think_open", None)
+
+    def _click_supervision(self, event):
+        if (self.tree.identify_region(event.x, event.y) != "cell"
+                or self.tree.identify_column(event.x) != "#4"):
+            return
+        row = self.tree.identify_row(event.y)
+        if not row or self.busy:
+            return "break"
+        self.tree.focus_set()
+        self._select_index(int(row))
+        return self._toggle_selected()
+
+    def _toggle_selected(self, _event=None):
+        if (not self.doc.read_only and not self.busy and self.selected is not None
+                and self.think_toggle.winfo_manager()):
+            self.think_toggle.invoke()
+        return "break"
+
+    def _change_supervision(self):
+        if self._changing or self.busy or self.doc.read_only or self.selected is None:
+            return
+        task = self.tasks[self.selected]
+        if self.think_supervision.get():
+            task.pop("supervise_think_open", None)
+        else:
+            task["supervise_think_open"] = False
+        self._typing()
 
     def _typing(self):
         if self._changing or self.busy or self.doc.read_only or self.selected is None:
@@ -329,7 +377,7 @@ class TaskPlanDialog:
             kind = "意图" if text else "仅动作"
             if group is None:
                 kind = "子任务"
-            label = f"   ↳ {kind} · 第 {i+1} 段"
+            label = f"↳ {kind} · 第 {i+1} 段"
             tag = "child" if text and group is not None else "blank"
         else:
             label, tag = "独立用户指令", "" if text else "blank"
@@ -341,16 +389,19 @@ class TaskPlanDialog:
             note, visible = split_subtask(text)
         except ValueError:
             note, visible = "", text  # The draft may be halfway through a tag.
-        caption = fit(visible or note.partition(ASSEMBLED_ACTIONS)[0] or empty, metric,
-                      max(24, self.tree.column("text", "width")-8))
-        if note and group is not None:
+        # 第一次填表时窗口还未映射，列宽仅是避免水平溢出的最小占位宽度。
+        width = self.tree.column("text", "width") if self.tree.winfo_width() > 1 else 156
+        caption = fit(visible or note or empty, metric, max(24, width-8))
+        supervision = "—"
+        if note and group is not None and parent is not None and parent != i:
             kind = "推导＋意图" if visible else "仅推导"
-            label = f"   ↳ {kind} · 第 {i+1} 段"
+            label = f"↳ {kind} · 第 {i+1} 段"
+            supervision = "鼓励思考" if task.get("supervise_think_open", True) else "抑制思考"
         tags = [tag] if tag else []
         if i % 2 and tag not in ("parent", "missing"):
             tags.append("even")
         number = f"{i+1:02}" + (" •" if task != self.originals[i] else "")
-        self.tree.item(str(i), values=(number, label, caption, where), tags=tags)
+        self.tree.item(str(i), values=(number, label, caption, supervision, where), tags=tags)
 
     def _summary(self):
         pending = sum(t.get("is_parent", False) and not t.get("user_instruction", "").strip() for t in self.tasks)
@@ -373,8 +424,8 @@ class TaskPlanDialog:
         else:
             status = "选中任务段后，可定位到它的首个监督组"
         self.notice.configure(text=status, fg=_WARNING if pending else TEAL if changes else MUTED)
-        self._hint.configure(text="◆  长任务起点      ↳  子任务      •  未保存的修改" if not self.doc.read_only
-                             else "◆  长任务起点      ↳  子任务")
+        self._hint.configure(text="单击「思考策略」或按空格切换  ·  — 不适用  ·  • 未保存" if not self.doc.read_only
+                             else "只读  ·  思考策略仅用于带推导的子任务  ·  — 不适用")
 
     def _explain(self):
         i = self.selected
@@ -387,6 +438,7 @@ class TaskPlanDialog:
         marked = parent == i
         available = max(260, self.form.winfo_width()-4)
         intention = False
+        note = ""
         if parent is None:
             color, bg = ACCENT, TINT
             role, label = "user  ·  用户输入", "独立用户指令"
@@ -428,7 +480,8 @@ class TaskPlanDialog:
                             role = "assistant  ·  仅推导"
                             body = "推导后直接接本组动作，不发送聊天意图。"
                         if note:
-                            title = f"第 {group+1} 组 · 推导末尾自动拼接本组短码"
+                            mode = "鼓励思考 · 首词正监督 ×4" if task.get("supervise_think_open", True) else "抑制思考 · 示范＋直接动作，首词负监督"
+                            title = f"第 {group+1} 组 · {mode}"
                     except ValueError as exc:
                         body = str(exc)
                         color, bg = _WARNING, _PEACH
@@ -439,6 +492,13 @@ class TaskPlanDialog:
                     body = "留空只生成动作。只写 <think>推导</think> 时不会产生聊天意图；需要公开子目标时再写正文。"
         if group is None and (parent is None or marked):
             body = "本段无监督组。" + body
+        if note:
+            self.think_supervision.set(task.get("supervise_think_open", True))
+            self.think_toggle.set_enabled(not (self.busy or self.doc.read_only or group is None))
+            if not self.think_toggle.winfo_manager():
+                self.think_toggle.pack(before=self.field, fill="x", pady=(0, 5))
+        else:
+            self.think_toggle.pack_forget()
         self.role.configure(text=role, bg=bg, fg=color)
         self.range.configure(text=span, fg=color)
         self.description.configure(text=fit(help_text, self._preview_font, available, 2))
@@ -476,6 +536,7 @@ class TaskPlanDialog:
         index = int(self.tree.selection()[0])
         if index == self.selected:
             return
+        new_page = self.selected is None
         self._stash()
         self.selected = index
         self._changing = True
@@ -487,10 +548,18 @@ class TaskPlanDialog:
         self.editor.edit_reset()
         self.editor.edit_modified(False)
         self._changing = False
-        self._refresh()
+        if new_page:
+            self._refresh()
+        else:
+            # 选中行变化不改变任何父子关系，无需重排数百段文本。
+            self._explain()
+            if self.doc.read_only:
+                self.editor.configure(state="disabled")
 
     def _double_click(self, event):
         row = self.tree.identify_row(event.y)
+        if row and self.tree.identify_column(event.x) == "#4":
+            return "break"  # 双击只切换一次，不要撤销首次单击。
         if row and self.tree.identify_column(event.x) == "#2" and not self.busy and not self.doc.read_only:
             self._select_index(int(row))
             self.toggle_parent()
@@ -510,7 +579,8 @@ class TaskPlanDialog:
             self.editor.focus_set()
 
     def _edits(self):
-        return {t["task_id"]: (t.get("user_instruction", ""), t.get("is_parent", False))
+        return {t["task_id"]: (t.get("user_instruction", ""), t.get("is_parent", False),
+                               t.get("supervise_think_open", True))
                 for t, orig in zip(self.tasks, self.originals, strict=True) if t != orig}
 
     def close(self):

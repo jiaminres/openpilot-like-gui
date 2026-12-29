@@ -20,7 +20,7 @@ from guipilot.config_defaults import (
     TRAINING_DEFAULTS, resolve_gui_path, resolved_form_value,
 )
 from guipilot.recorder import training_ui
-from guipilot.sample_contract import current_sample_contract, validate_sample_contract
+from guipilot.sample_contract import current_sample_contract, validate_resume_contract
 from guipilot.recorder.training_ui import (
     build_production_training_command,
     build_training_launch_preflight_command,
@@ -66,7 +66,7 @@ def page_method(name, **extra):
         Path=Path, TRAINING_DEFAULTS=TRAINING_DEFAULTS,
         resolved_form_value=resolved_form_value, resolve_gui_path=resolve_gui_path,
         build_production_training_command=build_production_training_command,
-        validate_sample_contract=validate_sample_contract,
+        validate_resume_contract=validate_resume_contract,
         build_training_launch_preflight_command=build_training_launch_preflight_command,
         training_launch_preflight_environment=training_launch_preflight_environment,
         training_start_new_data_phase_for_action=training_start_new_data_phase_for_action,

@@ -8,7 +8,7 @@ class ActionMode(IntEnum):
   # NOOP 表示本步不执行指针或滚轮动作。
   NOOP = 0
 
-  # POINT 表示本步包含绝对指针、相对鼠标或滚轮动作。
+  # POINT 表示本步包含绝对指针或滚轮动作。
   POINT = 1
 
   # CLICK 和 HOTKEY 保留给执行层的一次性动作描述。
@@ -21,10 +21,6 @@ class GuiControl:
   # abs_x_norm/abs_y_norm 是归一化绝对坐标；None 表示保持当前轴位置。
   abs_x_norm: float | None = None
   abs_y_norm: float | None = None
-
-  # mouse_dx/mouse_dy 是相对指针位移。
-  mouse_dx: int = 0
-  mouse_dy: int = 0
 
   # scroll_x/scroll_y 是水平和垂直滚轮增量。
   scroll_x: int = 0
@@ -68,7 +64,7 @@ class GuiControl:
     # 返回包含执行协议核心字段的稳定日志文本。
     return (
       f"mode={self.mode.name} abs=({self.abs_x_norm},{self.abs_y_norm}) "
-      f"move=({self.mouse_dx},{self.mouse_dy}) scroll=({self.scroll_x},{self.scroll_y}) "
+      f"scroll=({self.scroll_x},{self.scroll_y}) "
       f"clicks={clicks or '-'} keys={self.keys or '-'} keys_down={self.keys_down or '-'} "
       f"mouse_down={self.mouse_buttons_down or '-'} release_all={self.release_all} "
       f"duration={self.duration_ms}ms stop={self.safety_stop} reason={self.reason}"

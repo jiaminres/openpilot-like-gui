@@ -35,10 +35,6 @@ class DryRunKeyboardMouseExecutor:
         f"duration={control.duration_ms}ms"
       )
 
-    # mouse_dx/mouse_dy 表示相对鼠标移动。
-    if control.mouse_dx or control.mouse_dy:
-      self.events.append(f"MOVE dx={control.mouse_dx} dy={control.mouse_dy} duration={control.duration_ms}ms")
-
     # scroll_x/scroll_y 表示滚轮增量。
     if control.scroll_x or control.scroll_y:
       self.events.append(f"SCROLL x={control.scroll_x} y={control.scroll_y}")

@@ -369,7 +369,7 @@ class RecordingPageMixin:
         timing = tk.Frame(rail_content, background=SURFACE)
         timing.pack(fill="x", pady=(7 if compact else 10, 1))
         timing.grid_columnconfigure((0, 1), uniform="timing", weight=1)
-        for column, text in enumerate(("密集操作合并 · ms", "鼠标移动间隔 · ms")):
+        for column, text in enumerate(("密集操作合并 · ms", "拖动采样间隔 · ms")):
             tk.Label(timing, text=text, font=(FONT, -14 if wide else 10),
                      foreground=TEXT, background=SURFACE, padx=0, pady=0).grid(
                          row=0, column=column, sticky="w", padx=(14 if column else 0, 0), pady=(0, 5))
@@ -381,7 +381,7 @@ class RecordingPageMixin:
         self.recording_move_entry = self._record_entry(timing, self.recording_mouse_move_interval_ms)
         self.recording_move_entry.configure(width=90)
         self.recording_move_entry.grid(row=1, column=1, sticky="ew", padx=(14, 0))
-        tk.Label(timing, text="移动和拖动采样，0 不限；点击即时记录",
+        tk.Label(timing, text="只采样按住拖动，0 不限；点击即时记录",
                  font=(FONT, -12), foreground=MUTED, background=SURFACE, padx=0, pady=0).grid(
                      row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
 

@@ -57,15 +57,17 @@ class StubWindowModel:
             [(0, "absolute", (658, 403)), (0, "button_down", "left"), (125, "button_up", "left")],
             [(0, "key_down", "A"), (125, "key_up", "A"), (250, "key_down", "B"), (375, "key_up", "B")],
         )
-        self.text = {ids: spelling for spelling, ids in iter_action_pairs()}
+        from guipilot.window_actions import _TEXT
+        self.text = _TEXT
         self.current = None
         self.turn = 0
 
     def decode(self, ids, **_kwargs):
-        return "".join(self.text[a, b] for a, b in zip(ids[::2], ids[1::2]))
+        return "".join(self.text[i] for i in ids)
 
     def __call__(self, **kwargs):
-        if self.current is None:
+        # A fresh observation can terminate the last generation before EOS.
+        if self.current is None or kwargs['input_ids'].shape[-1] > 1 and kwargs.get('past_key_values') is None:
             plan = self.plans[self.turn % len(self.plans)]
             self.current = iter(encode_window_actions(
                 [WindowEvent(*item) for item in plan], window_ms=500, exact_offsets=True).token_ids)

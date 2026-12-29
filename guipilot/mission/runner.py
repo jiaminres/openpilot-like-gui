@@ -22,10 +22,11 @@ from guipilot.mission.dialogue import parse_reply
 from guipilot.mission.timeline import PlanClock, describe_group
 from guipilot.models.gui_tokens import GUI_ACTION_STEP_BEGIN
 from guipilot.window_actions import (
-    WINDOW_END_ID, WindowReplyDecoder, display_key_name, is_action_head,
+    WINDOW_END_ID, WindowReplyDecoder, display_key_name, is_action_head, decode_window_actions,
 )
 from guipilot.mission.policy import STOP_HOTKEY
-from guipilot.subtask_text import THINK_OPEN_ID
+from guipilot.subtask_text import THINK_OPEN_ID, THINK_CLOSE_ID, split_think
+from guipilot.window_policy import PREDICTION_LEAD_MS, validate_prediction_window
 
 
 class Stuck(Exception):
@@ -59,8 +60,6 @@ def describe_control(control):
     if control.abs_x_norm is not None or control.abs_y_norm is not None:
         pos = ["—" if v is None else f"{v:.1%}" for v in (control.abs_x_norm, control.abs_y_norm)]
         parts.append("定位 " + ", ".join(pos))
-    if control.mouse_dx or control.mouse_dy:
-        parts.append(f"移动 ({control.mouse_dx}, {control.mouse_dy})")
     if control.scroll_x or control.scroll_y:
         parts.append(f"滚轮 ({control.scroll_x}, {control.scroll_y})")
     held = [display_key_name(k) for k in control.keys_down] + list(control.mouse_buttons_down)
@@ -110,8 +109,44 @@ class Telemetry:
                   decode_tps=round((n-1)/elapsed, 2) if n > 1 and elapsed > 0 else None, **data)
 
 
+def _unspaced_line(tokenizer, raw, state, thinking):
+    """Repair only a complete standalone action line, never search prose.
+
+    No event is submitted before EOS and a strict parse of the WHOLE line.
+    A single optional note may precede the line. Tools, captions, markdown
+    and malformed or redundant edges must not turn into partial actions.
+    """
+    if not raw or not hasattr(tokenizer, "encode"):
+        return ()
+    ids = raw
+    if ids[0] == THINK_OPEN_ID:
+        if not thinking or ids.count(THINK_CLOSE_ID) != 1:
+            return ()
+        end = ids.index(THINK_CLOSE_ID) + 1
+        try:
+            split_think(tokenizer.decode(ids[:end], skip_special_tokens=False), allow_note_only=True)
+        except ValueError:
+            return ()
+        ids = ids[end:]
+    line = tokenizer.decode(ids, skip_special_tokens=False)
+    if raw[0] == THINK_OPEN_ID:
+        if not line.startswith("\n"):
+            return ()
+        line = line[1:]
+    if not re.fullmatch(r"[A-Za-z][^\r\n<>`]*", line) or line != line.strip():
+        return ()
+    candidate = " " + line
+    tokens = tuple(tokenizer.encode(candidate, add_special_tokens=False))
+    if not tokens or not is_action_head(tokens[0]) or tokenizer.decode(tokens, skip_special_tokens=False) != candidate:
+        return ()
+    try:
+        return decode_window_actions((*tokens, WINDOW_END_ID), initial_state=state)
+    except ValueError:
+        return ()
+
+
 def decode_pairs(provider, tokenizer, cut, config, *, check, telemetry,
-                 dispatch=None, allow_dialogue=False, text_only=False):
+                 dispatch=None, allow_dialogue=False, text_only=False, window_ms=None, cold_start=False):
     """One immutable reply branch: text/tool OR intent + complete action groups.
 
     A prose response containing example key pairs must never cause input.
@@ -122,6 +157,21 @@ def decode_pairs(provider, tokenizer, cut, config, *, check, telemetry,
     decoder = WindowReplyDecoder(tokenizer, initial_state=cut.state, skip_redundant_edges=True,
                                  allow_thinking=thinking)
     raw, groups = [], []
+    horizon = (validate_prediction_window(window_ms) + (PREDICTION_LEAD_MS if cold_start else 0)
+               if window_ms is not None else None)
+
+    def accept(group):
+        if len(groups) >= config.decode_config.max_steps:
+            raise InvalidReply("模型输出动作过多，拒绝截断")
+        groups.append(group)
+        if dispatch is not None:
+            check()
+            dispatch(group)
+        telemetry.emit("plan", step=telemetry.step, action=describe_group(group))
+        # Clock starts AFTER the known queue. Stop only between closed groups.
+        # A final held state may extend beyond W (including a multi-second Hold).
+        return horizon is not None and group.offset_ms + group.duration_ms >= horizon
+
     spaces = 0
     for _ in range(config.max_native_new_tokens):
         check()
@@ -142,6 +192,15 @@ def decode_pairs(provider, tokenizer, cut, config, *, check, telemetry,
             return (), None
         if text_only and len(raw) == 1 and is_action_head(token):
             raise InvalidReply("规则确认只能返回规则工具调用，未发送键鼠")
+        if not text_only and token == WINDOW_END_ID and not decoder.in_actions:
+            repaired = _unspaced_line(tokenizer, raw[:-1], cut.state, thinking)
+            if repaired:
+                accepted = [g for g in repaired if horizon is None or g.offset_ms < horizon]
+                if len(accepted) > config.decode_config.max_steps:
+                    raise InvalidReply("模型输出动作过多，拒绝截断")
+                for item in accepted:
+                    accept(item)
+                return tuple(groups), ""
         if text_only or (allow_dialogue and token == WINDOW_END_ID and not decoder.in_actions):
             if token == WINDOW_END_ID:
                 try:
@@ -154,7 +213,7 @@ def decode_pairs(provider, tokenizer, cut, config, *, check, telemetry,
             continue
         # 当前原生 Qwen 词表的 220 是单独的 ASCII 空格。只在已经识别
         # 为动作后忽略，保留模型的原始 KV 和前缀，不改意图、对话或工具参数。
-        if token == 220 and decoder.in_actions:
+        if token == 220 and decoder.in_actions and not decoder.actions.reading_point:
             spaces += 1
             if spaces > 4:
                 raise InvalidReply("动作中出现连续多余空格，没有可执行的参数")
@@ -168,13 +227,10 @@ def decode_pairs(provider, tokenizer, cut, config, *, check, telemetry,
             telemetry.intention_ids = tuple(decoder.intention_ids)
             telemetry.emit("intent", step=telemetry.step, text=decoder.intention_text)
         if group is not None:
-            groups.append(group)
-            if len(groups) > config.decode_config.max_steps:
-                raise ValueError("模型输出动作过多，拒绝截断")
-            if dispatch is not None:
-                check()
-                dispatch(group)
-            telemetry.emit("plan", step=telemetry.step, action=describe_group(group))
+            if accept(group):
+                # A normal horizon is not a stall: observe at queue_end-320,
+                # without draining the accepted tail or appending another EOS.
+                return tuple(groups), tokenizer.decode(raw, skip_special_tokens=False).partition("</think>")[-1]
             # 真实选角测试出现过 65 次 Hold瞬，十几秒都在解同一张旧图。
             # 只在完整且空闲的短等待连续重复时换图，不丢掉已排入队列的时长。
             if (allow_dialogue and dispatch is not None and len(groups) >= 8
@@ -299,7 +355,8 @@ class Mission:
         provider = self.history.provider(self.model, self.frame, cut,
                                          local_qwen=local.model if local is not None else None)
         groups, text = decode_pairs(provider, self.config.tokenizer, cut, self.config,
-                                    check=self._check, telemetry=self.metrics)
+                                    check=self._check, telemetry=self.metrics,
+                                    window_ms=self.window_ms, cold_start=self.step == 1)
         del provider
         self.emit("raw", step=self.step, text=text[:300])
         descriptions = tuple(describe_group(g) for g in groups)

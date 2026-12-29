@@ -92,6 +92,10 @@ def test_historical_lengths_are_not_silently_rounded_or_coerced(bad):
 
 
 class Cycler:
+    def prepare_epoch(self):
+        # Synthetic rows have no recording timeline to resample.
+        pass
+
     next_accumulation_window_size = SessionTrainingBatchCycler.next_accumulation_window_size
     next_batch_indices = SessionTrainingBatchCycler.next_batch_indices
     commit_batch_indices = SessionTrainingBatchCycler.commit_batch_indices
@@ -357,6 +361,53 @@ def environment(monkeypatch):
 
 def records(path):
     return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def test_native_two_epoch_mixed_thought_stream_advances_by_decision(environment, tmp_path, monkeypatch):
+    """Real loader, grouping, visual packing, cache slicing and planner; stub only the model."""
+    from guipilot.recorder.window_review import save_task_plan
+    from guipilot.subtask_text import THINK_CLOSE_ID, THINK_OPEN_ID
+    from tests.test_window_training_integration import _task_material, _build, DeterministicTextTokenizer
+    doc = _task_material(tmp_path)
+    parent, attack, npc, *_ = doc.session["task_segments"]
+    save_task_plan(doc, {
+        parent["task_id"]: ("完成任务", True),
+        attack["task_id"]: ("<think>战斗</think>", False, False),
+        npc["task_id"]: ("<think>对话</think> 接任务", False, True),
+    })
+    encode = DeterministicTextTokenizer.encode
+    def tokens(self, value, **kw):
+        if value.startswith("<think>"):
+            return [THINK_OPEN_ID, 991, THINK_CLOSE_ID, 198]
+        return encode(self, value, **kw)
+    monkeypatch.setattr(DeterministicTextTokenizer, "encode", tokens)
+    plan = _build(tmp_path, 500, monkeypatch)
+    c = SessionTrainingBatchCycler.from_samples(plan, max_history_prefix_tokens=32768, micro_batch_size=4)
+    c.stop_sample_cursor = 2 * len(plan)
+    for name in ("select_qwen_continuous_safe_commit_boundary",
+                 "build_qwen_safe_commit_delta_replay_batch", "batch_omitted_prefix_token_count"):
+        setattr(environment.core, name, getattr(real_core, name))
+    original = environment.core.qwen_train_step_once
+    def model(**kwargs):
+        b = kwargs["batch"]
+        kwargs["batch"] = SimpleNamespace(labels=b.labels, input_ids=b.input_ids, item=0)
+        result = original(**kwargs)
+        result.batch_size = len(b.context_lengths)
+        return result
+    environment.core.qwen_train_step_once = model
+    path = tmp_path / "mixed.jsonl"
+    result = loop.run_streaming_training_loop(
+        runtime=environment.runtime, steps=c.stop_sample_cursor, text_pair_cycler=c,
+        metrics_jsonl_path=path, metrics_epoch_steps=c.epoch_step_count, metrics_target_steps=42,
+        metrics_phase={"data_phase_id":"teacher"})
+    metrics = [r["metrics"] for r in records(path)]
+    assert metrics[-1]["target_steps"] == result.steps == len(metrics)
+    assert metrics[-1]["completed_epochs"] == 2
+    assert sum(m["direct_action_branches"] for m in metrics) == 2
+    assert sum(m["logical_batch_size"] for m in metrics) == c.sample_cursor == 2 * len(plan)
+    assert sum(m["batch_size"] for m in metrics) == c.sample_cursor + 2
+    assert sum(m["supervised_weight_mass"]-m["supervised_token_count"] for m in metrics) == 8
+    assert c._planned_epoch == 1 and environment.engine.bank.total_bytes == 0
 
 
 def test_four_microsteps_append_only_safe_history_then_one_flush_and_update(environment, tmp_path):

@@ -358,8 +358,8 @@ def test_recording_session_writer_saves_png_steps_and_annotations(tmp_path):
   assert "recording_viewport" not in session["session"]["capture"]
   assert session["session"]["capture"]["coordinate_space"] == {
     "name": RECORDING_CURSOR_COORDINATE,
-    "reference_width": 1500,
-    "reference_height": 1500,
+    "reference_width": 1000,
+    "reference_height": 1000,
     "origin": "top_left",
     "unit": "normalized_integer",
   }
@@ -383,11 +383,11 @@ def test_recording_session_writer_saves_png_steps_and_annotations(tmp_path):
   assert steps[1]["input_state"]["mouse_buttons_down"] == ["MOUSE_LEFT"]
   assert steps[1]["input_state"]["cursor"] == {
     "mode": "absolute_pointer",
-    "x": 375,
-    "y": 188,
+    "x": 250,
+    "y": 125,
     "coordinate": RECORDING_CURSOR_COORDINATE,
-    "reference_width": 1500,
-    "reference_height": 1500,
+    "reference_width": 1000,
+    "reference_height": 1000,
   }
   assert output_dir / first.frame.path == output_dir / "frames" / "frame_000000.png"
   assert second.step_index == 1
@@ -1187,11 +1187,11 @@ def test_recording_session_writer_allows_capture_region_change_during_append(tmp
   assert (steps[0]["frame"]["width"], steps[0]["frame"]["height"]) == (16, 8)
   assert (steps[1]["frame"]["width"], steps[1]["frame"]["height"]) == (20, 10)
 
-  # 两轮窗口位置和尺寸不同，但窗口中心都归一化成同一个 1500 × 1500 坐标。
-  assert steps[0]["input_state"]["cursor"]["x"] == 750
-  assert steps[0]["input_state"]["cursor"]["y"] == 750
-  assert steps[1]["input_state"]["cursor"]["x"] == 750
-  assert steps[1]["input_state"]["cursor"]["y"] == 750
+  # 两轮窗口位置和尺寸不同，但窗口中心都归一化成同一个 1000 × 1000 坐标。
+  assert steps[0]["input_state"]["cursor"]["x"] == 500
+  assert steps[0]["input_state"]["cursor"]["y"] == 500
+  assert steps[1]["input_state"]["cursor"]["x"] == 500
+  assert steps[1]["input_state"]["cursor"]["y"] == 500
 
 
 def test_sealed_ranges_exclude_interrupted_or_unsealed_rows_and_preserve_clocks(tmp_path, monkeypatch):
@@ -1465,8 +1465,7 @@ def test_sealed_pause_drops_no_extra_rows_and_never_bridges_input_states(tmp_pat
     clock[0] += 90
     with pytest.raises(RuntimeError, match="paused"):
       writer.write_input_event(timestamp_ms=90000, event_type="key_release",
-                               input_snapshot=GuiInputSnapshot(90., 0, 0),
-                               prediction_frame=frame, prediction_capture_us=89000000)
+                               input_snapshot=GuiInputSnapshot(90., 0, 0))
     assert writer.event_count == 1 and not tuple((root / "predictions").glob("*.png"))
     if after_pause != "close":
       assert writer.resume()["duration_ms"] == 90000
@@ -1538,8 +1537,8 @@ def test_normalize_recording_input_state_preserves_cursor_outside_reference_spac
         "x": x,
         "y": y,
         "coordinate": RECORDING_CURSOR_COORDINATE,
-        "reference_width": 1500,
-        "reference_height": 1500,
+        "reference_width": 1000,
+        "reference_height": 1000,
       },
     }
   )
@@ -1697,19 +1696,19 @@ def test_input_state_from_snapshot_uses_normalized_capture_region_coordinates():
 
   assert state["cursor"] == {
     "mode": "absolute_pointer",
-    "x": 750,
-    "y": 750,
+    "x": 500,
+    "y": 500,
     "coordinate": RECORDING_CURSOR_COORDINATE,
-    "reference_width": 1500,
-    "reference_height": 1500,
+    "reference_width": 1000,
+    "reference_height": 1000,
   }
 
 
 @pytest.mark.parametrize(
   ("cursor_x", "cursor_y", "expected_x", "expected_y"),
   (
-    (2, 12, -750, -1500),
-    (34, 36, 2250, 3000),
+    (2, 12, -500, -1000),
+    (34, 36, 1500, 2000),
   ),
 )
 def test_input_state_from_snapshot_preserves_cursor_outside_capture_region(

@@ -4,13 +4,13 @@ from guipilot.model_training_mode import ACTION_ONLY, history_images_enabled, no
 from guipilot.window_policy import PREDICTION_LEAD_MS, validate_prediction_window
 
 SAMPLE_CONTRACT_VERSION = 3
-WINDOW_CONTRACT_VERSION = 7  # Optional native think block and unwrapped intent on its own line.
+WINDOW_CONTRACT_VERSION = 9  # Event-clock labels, sampled edge look-back, dual supervision.
 
 
 def uses_legacy_window_wrappers(version: int | None) -> bool:
     if version is None:
         return False
-    if type(version) is not int or version not in (4, 5, 6, WINDOW_CONTRACT_VERSION):
+    if type(version) is not int or version not in (4, 5, 6, 7, 8, WINDOW_CONTRACT_VERSION):
         raise ValueError("unsupported prediction-window history version")
     return version in (4, 5)
 
@@ -31,11 +31,11 @@ def current_sample_contract(training_mode: str = ACTION_ONLY, prediction_window_
         contract.update(version=WINDOW_CONTRACT_VERSION, sample_selection="edge_anchored_groups",
                         compact_policy="parent_subtask_intent_v1",
                         long_hold_policy="explicit_until_next_edge",
-                        action_codec="qwen_pair_edges", prediction_lead_ms=PREDICTION_LEAD_MS,
+                        action_codec="qwen_edges_absolute_1000", prediction_lead_ms=PREDICTION_LEAD_MS,
                         prediction_window_ms=validate_prediction_window(prediction_window_ms),
                         history_visual_alignment="past_observation_and_executed_interval",
                         history_action_policy="executed_before_observation",
-                        pending_action_encoding="assistant_pair_prefix")
+                        pending_action_encoding="assistant_queue_across_children")
     return contract
 
 
@@ -50,10 +50,13 @@ def validate_sample_contract(value: object, training_mode: str | None = None) ->
     # Keep the saved descriptor exact. V4 also used the older compact policy;
     # V5 differs from V6 only in the serialized history. V7 also changes targets.
     if expected["version"] == WINDOW_CONTRACT_VERSION:
+        if value.get("version") == 8:
+            expected.update(version=8)
+        if value.get("version") in (4, 5, 6, 7):
+            expected.update(version=value["version"], action_codec="qwen_pair_edges",
+                            pending_action_encoding="assistant_pair_prefix")
         if value.get("version") == 4:
             expected.update(version=4, compact_policy="recent_contiguous")
-        elif value.get("version") in (5, 6):
-            expected.update(version=value["version"])
     if (not isinstance(value, Mapping) or set(value) != set(expected)
             or any(type(value[name]) is not type(item) or value[name] != item
                    for name, item in expected.items())):

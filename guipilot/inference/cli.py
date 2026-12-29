@@ -44,7 +44,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
   parser.add_argument("--max-history-prefix-tokens", type=int, default=32768)
   parser.add_argument("--task", default="")
   parser.add_argument("--system-prompt", default=DEFAULT_GUI_AGENT_SYSTEM_PROMPT)
-  parser.add_argument("--max-mouse-delta", type=int, default=4)
   parser.add_argument("--model", choices=("gui-vla",), default="gui-vla")
   parser.add_argument("--model-path", type=Path, default=DEFAULT_QWEN36_LOCAL_PATH)
   parser.add_argument("--qwen-resident-chunk-layers", type=int, default=6)
@@ -81,7 +80,7 @@ def main(argv: list[str] | None = None) -> int:
   if not configure_windows_dpi_awareness():
     raise RuntimeError("Unable to establish physical DPI coordinates; native input remains disabled")
   # Cheap configuration/window checks happen before a large model is loaded.
-  controller = GuiActionTokenController(limits=SafetyLimits(max_mouse_delta=args.max_mouse_delta))
+  controller = GuiActionTokenController(limits=SafetyLimits())
   region = _region_from_args(args)
   viewport = ExecutionViewport(
     left=region.left, top=region.top, width=region.width, height=region.height)
@@ -374,7 +373,8 @@ def _capture_observation(source, *, now):
 
 
 def build_frame_source(args):
-  return PillowScreenSource(region=_region_from_args(args), target_size=(args.width, args.height))
+  native = getattr(args, "mission", False) and getattr(args, "mission_metadata", None)
+  return PillowScreenSource(region=_region_from_args(args), target_size=None if native else (args.width, args.height))
 
 
 def _validate_args(args) -> None:
@@ -404,7 +404,7 @@ def _validate_args(args) -> None:
     raise ValueError("max-native-new-tokens must be in [1,16384]")
   if args.qwen_resident_chunk_layers <= 0:
     raise ValueError("qwen-resident-chunk-layers must be positive")
-  SafetyLimits(max_mouse_delta=args.max_mouse_delta).validate()
+  SafetyLimits().validate()
   limit = MAX_SECONDS if args.mission else 1800
   if not isfinite(args.max_wall_seconds) or not 0 < args.max_wall_seconds <= limit:
     raise ValueError(f"max-wall-seconds must be in (0, {limit}]")

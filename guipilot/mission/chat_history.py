@@ -6,7 +6,6 @@ from concurrent.futures import Future
 
 import torch
 
-from guipilot.capture.preprocess import rgb_to_yuv420_6ch
 from guipilot.data.intent_memory import IntentRequest, memory_ids, summary_reservation
 from guipilot.data.session_training import TRAINING_SUBTASK_RETAIN_TOKENS, TRAINING_SUBTASK_OLDER_FRAMES
 from guipilot.inference.conversation import (
@@ -106,8 +105,8 @@ class ChatHistory(History):
         # 已提交的 Turn 仍然只持有原来的 uint8 C6，不能保留 Future 或整张 RGB。
         clip = None
         if self.visual:
-            clip = (rgb_to_yuv420_6ch(frame) if encoder is None
-                    else encoder.submit(rgb_to_yuv420_6ch, frame.copy()))
+            clip = (self._history_clip(frame) if encoder is None
+                    else encoder.submit(self._history_clip, frame.copy()))
         self.previous = self.sequence, clip
         self.sequence += 1
 

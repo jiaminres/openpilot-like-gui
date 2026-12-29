@@ -56,7 +56,7 @@ def test_split_at_observation_does_not_replay_or_lose_edges():
 def test_drag_cut_includes_pending_edge_at_exact_boundary():
     ledger = Ledger()
     ledger.observe(600)
-    ledger.append(600, plan(WindowEvent(0, "absolute", (0, 1023)), WindowEvent(0, "button_down", "left"),
+    ledger.append(600, plan(WindowEvent(0, "absolute", (0, 999)), WindowEvent(0, "button_down", "left"),
                             WindowEvent(125, "absolute", (765, 432)), WindowEvent(125, "button_up", "left")), 1)
     ledger.commit(600)
     cut = ledger.observe(725)
@@ -68,7 +68,7 @@ def test_drag_cut_includes_pending_edge_at_exact_boundary():
     assert queued[0].events[1].kind == "button_up"
     assert not queued[0].state.mouse_buttons_down
     control = group_control(past[0], SafetyLimits(), GuiActionDecodeConfig())
-    assert (control.abs_x_norm, control.abs_y_norm) == (0, 1)
+    assert (control.abs_x_norm, control.abs_y_norm) == (0, .999)
     assert "左键" in describe_group(past[0])
 
 

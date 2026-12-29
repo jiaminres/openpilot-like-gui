@@ -313,8 +313,8 @@ def test_record_session_run_with_fake_dependencies_writes_raw_timeline(tmp_path)
     assert (
         steps[0]["input_state"]["cursor"]["coordinate"] == "capture_region_normalized"
     )
-    assert steps[0]["input_state"]["cursor"]["reference_width"] == 1500
-    assert steps[0]["input_state"]["cursor"]["reference_height"] == 1500
+    assert steps[0]["input_state"]["cursor"]["reference_width"] == 1000
+    assert steps[0]["input_state"]["cursor"]["reference_height"] == 1000
     assert (output_dir / "frames" / "frame_000000.png").exists()
     assert (output_dir / "steps.jsonl").exists()
 
@@ -835,14 +835,14 @@ def test_record_session_capture_region_defines_normalized_coordinate_space(tmp_p
         "height": 8,
     }
     assert "recording_viewport" not in session["session"]["capture"]
-    assert session["session"]["capture"]["coordinate_space"]["reference_width"] == 1500
+    assert session["session"]["capture"]["coordinate_space"]["reference_width"] == 1000
     assert steps[0]["input_state"]["cursor"] == {
         "mode": "absolute_pointer",
         "x": 0,
         "y": 0,
         "coordinate": "capture_region_normalized",
-        "reference_width": 1500,
-        "reference_height": 1500,
+        "reference_width": 1000,
+        "reference_height": 1000,
     }
 
 
@@ -1146,7 +1146,7 @@ def test_record_session_preserves_and_consumes_only_current_control_generation(
     )
 
 
-def test_sample_next_input_state_returns_hover_motion_before_later_button_edge():
+def test_sample_next_input_state_discards_hover_and_retains_button_location():
     baseline = GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0)
     poller = SequenceInputPoller(
         [
@@ -1170,19 +1170,12 @@ def test_sample_next_input_state_returns_hover_motion_before_later_button_edge()
     )
 
     assert control_action is None
-    assert snapshot.cursor_x == 10
-    assert snapshot.timestamp_s == .001
-    assert snapshot.mouse_buttons_down == ()
-    assert observation["strategy"] == "input_event"
-    assert observation["changed"] is True
-    pressed, _observation, action = recorder._sample_next_input_state(
-        poller, baseline=snapshot, args=args, frame_step=3, frame_timestamp_ms=30)
-    assert action is None
-    assert pressed.timestamp_s == .002 and pressed.cursor_x == 20
-    assert pressed.mouse_buttons_down == ("MOUSE_LEFT",)
+    assert snapshot.cursor_x == 20 and snapshot.timestamp_s == .002
+    assert snapshot.mouse_buttons_down == ("MOUSE_LEFT",)
+    assert observation["strategy"] == "input_event" and observation["changed"]
 
 
-def test_cursor_only_motion_without_held_button_requires_capture():
+def test_cursor_only_motion_without_held_button_is_ignored():
     baseline = GuiInputSnapshot(timestamp_s=0.0, cursor_x=0, cursor_y=0)
     moved = GuiInputSnapshot(
         timestamp_s=0.003,
@@ -1190,7 +1183,7 @@ def test_cursor_only_motion_without_held_button_requires_capture():
         cursor_y=0,
     )
 
-    assert recorder._snapshot_requires_capture(baseline, moved) is True
+    assert recorder._snapshot_requires_capture(baseline, moved) is False
 
 
 def test_mouse_drag_middle_points_also_open_visual_decisions():
@@ -1770,8 +1763,8 @@ def _args(
         top=top,
         capture_width=capture_width,
         capture_height=capture_height,
-        coordinate_reference_width=1500,
-        coordinate_reference_height=1500,
+        coordinate_reference_width=1000,
+        coordinate_reference_height=1000,
         title="",
         description="",
         system_prompt=system_prompt,

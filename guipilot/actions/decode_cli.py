@@ -20,7 +20,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
   parser.add_argument("--max-steps", type=int, default=1)
   parser.add_argument("--max-keys-per-step", type=int, default=4)
   parser.add_argument("--max-mouse-buttons-per-step", type=int, default=2)
-  parser.add_argument("--max-mouse-delta", type=int, default=80)
   parser.add_argument("--max-scroll", type=int, default=8)
   parser.add_argument("--min-duration-ms", type=int, default=8)
   parser.add_argument("--max-duration-ms", type=int, default=3000)
@@ -39,7 +38,6 @@ def main(argv: list[str] | None = None) -> int:
   logits = _read_logits(args.logits_json, scores_are_offsets=args.scores_are_offsets)
   controller = GuiActionTokenController(
     limits=SafetyLimits(
-      max_mouse_delta=args.max_mouse_delta,
       max_scroll=args.max_scroll,
       min_duration_ms=args.min_duration_ms,
       max_duration_ms=args.max_duration_ms,
@@ -121,8 +119,6 @@ def _control_to_dict(control) -> dict[str, Any]:
   return {
     "abs_x_norm": control.abs_x_norm,
     "abs_y_norm": control.abs_y_norm,
-    "mouse_dx": control.mouse_dx,
-    "mouse_dy": control.mouse_dy,
     "scroll_x": control.scroll_x,
     "scroll_y": control.scroll_y,
     "duration_ms": control.duration_ms,

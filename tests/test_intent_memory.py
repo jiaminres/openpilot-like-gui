@@ -358,16 +358,20 @@ def test_prior_goal_pinned_intent_rolls_forward_once_and_survives_resume(tmp_pat
 def test_window_contract_preserves_read_only_legacy_descriptor_without_silent_upgrade():
     from guipilot.sample_contract import validate_resume_contract
     current = current_sample_contract("joint",500)
-    assert current["version"] == 7
+    assert current["version"] == 9
+    v8 = dict(current, version=8)
+    assert validate_sample_contract(v8) == v8
+    with pytest.raises(ValueError, match="新素材阶段"):
+        validate_resume_contract(v8)
     assert validate_resume_contract(current) == current
-    for version in (5, 6):
+    for version in (4, 5, 6, 7):
+        legacy = dict(current, version=version, action_codec="qwen_pair_edges",
+                      pending_action_encoding="assistant_pair_prefix")
+        if version == 4:
+            legacy["compact_policy"] = "recent_contiguous"
+        assert validate_sample_contract(legacy) == legacy != current
         with pytest.raises(ValueError, match="新素材阶段"):
-            validate_resume_contract(dict(current, version=version))
-    assert validate_sample_contract(dict(current, version=6)) != current
-    wrapped = dict(current, version=5)
-    assert validate_sample_contract(wrapped) == wrapped != current
-    legacy = dict(current,version=4,compact_policy="recent_contiguous")
-    assert validate_sample_contract(legacy) == legacy != current
+            validate_resume_contract(legacy)
     with pytest.raises(ValueError):
         validate_sample_contract(dict(current,compact_policy="recent_contiguous"))
 
@@ -384,10 +388,11 @@ def test_original_evidence_keeps_equal_parent_switches_and_each_delta_exactly_on
     assert first.source_tasks() == ([], ("进入甲",))
 
 
-def test_obsolete_freeform_memory_is_never_reused_even_with_a_matching_key():
+@pytest.mark.parametrize("old_policy", ["rewrite_v1", "thinking_timeline_v3"])
+def test_obsolete_memory_is_never_reused_even_with_a_matching_key(old_policy):
     mem = IntentMemory(Tokens())
     first = IntentRequest.create("a", "任务", ["进城"], None, 1, SUMMARY_LIMIT)
-    mem.restore(dict(epoch=0, summary_policy="rewrite_v1", records={first.key: "错误的旧地点"}), request=first)
+    mem.restore(dict(epoch=0, summary_policy=old_policy, records={first.key: "错误的旧地点"}), request=first)
     assert not mem.records and not mem.messages
 
 
@@ -415,6 +420,23 @@ def test_summary_prompt_dates_the_previous_draft_and_prioritizes_active_observat
     assert tok.payload["当前用户指令"] == req.parent
     assert "<think>" not in req.source_content(tok, "<think>")  # text cannot change the role template
     assert req.prompt(Tokens())[-8:] == tuple(map(ord, "<think>\n"))
+
+
+@pytest.mark.parametrize("body", ["已返回城镇。", "已返回城镇。\n\n当前角色的流心绑定 S。\n上次入场因名望不足失败。"])
+def test_summary_length_follows_evidence_and_preserves_paragraphs(body):
+    tok = Tokens()
+    req = IntentRequest.create("p", "继续主线", ["已返回城镇，流心绑定 S，上次入场因名望不足失败。"],
+                               None, 1, SUMMARY_LIMIT)
+    prompt = tok.decode(req.prompt(tok))
+    assert "有效信息量" in prompt and "技能与键位" in prompt and "不设最低字数" in prompt
+    assert all(rule not in prompt for rule in ("优先两三句", "只输出一段中文", "不写按键"))
+    memory = IntentMemory(tok)
+    assert memory.resolve(req, 0, lambda *_: body) == 1
+    restored = IntentMemory(tok)
+    restored.restore(memory.checkpoint(), request=req)
+    assert restored.records[req.key] == body
+    assert restored.resolve(req, 0, lambda *_: pytest.fail("unexpected re-generation")) == 0
+    assert body in tok.decode(restored.messages[req.key])
 
 
 def test_rebuild_keeps_latest_evidence_when_old_summary_or_history_does_not_fit(monkeypatch):

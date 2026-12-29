@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Literal, Mapping, cast
 
 from guipilot.config_defaults import DEFAULT_CONTINUOUS_CAPTURE_FPS
+from guipilot.pointer import POINTER_SCALE
 from guipilot.window_policy import (
     DEFAULT_MOUSE_MOVE_INTERVAL_MS, DEFAULT_PREDICTION_WINDOW_MS,
     validate_mouse_move_interval, validate_prediction_window,
@@ -179,12 +180,12 @@ def build_record_session_argv(
         str(capture_region["height"]),
         # 训练坐标参考宽度参数名。
         "--coordinate-reference-width",
-        # 录制鼠标坐标统一映射到 1500 宽参考系。
-        "1500",
+        # 录制鼠标坐标统一映射到 1000 宽参考系。
+        str(POINTER_SCALE),
         # 训练坐标参考高度参数名。
         "--coordinate-reference-height",
-        # 录制鼠标坐标统一映射到 1500 高参考系。
-        "1500",
+        # 录制鼠标坐标统一映射到 1000 高参考系。
+        str(POINTER_SCALE),
     ]
 
     # ------------------------------- 可选录制参数 -------------------------------

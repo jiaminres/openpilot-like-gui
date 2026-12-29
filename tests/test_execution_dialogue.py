@@ -202,7 +202,7 @@ def test_live_stray_space_in_action_does_not_change_duration_or_complete_partial
     assert run()=="waiting"
     assert [v["action"] for k,v in events if k=="action"]==["保持 · 25 ms"]
     assert not out.mouse_buttons_down
-    for body in ([357,220], [357]+[220]*5+[16], [39951,220,15]):
+    for body in ([357,220], [357]+[220]*5+[16], [498,220,15]):
         _,_,out,_,_,run=job([*body,WINDOW_END_ID])
         with pytest.raises(InvalidReply):
             run()
@@ -285,7 +285,7 @@ def test_dispatches_complete_chord_before_eos_never_replays_or_flashes_partial()
     assert not out.keys_down and not live.history.previous
 
 
-@pytest.mark.parametrize("ids", [[357,WINDOW_END_ID],[39951,15,WINDOW_END_ID],[357,15,WINDOW_END_ID]])
+@pytest.mark.parametrize("ids", [[357,WINDOW_END_ID],[498,15,WINDOW_END_ID],[357,15,WINDOW_END_ID]])
 def test_no_incomplete_coordinate_pair_or_chord_reaches_dispatch(ids):
     _,_,out,_,_,run = job(ids)
     with pytest.raises(InvalidReply):

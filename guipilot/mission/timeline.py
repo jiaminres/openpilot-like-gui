@@ -15,6 +15,7 @@ import time
 from guipilot.actions.control import GuiControl
 from guipilot.executor.plan import ActionPlanCancelled
 from guipilot.mission.policy import STOP_HOTKEY
+from guipilot.pointer import POINTER_SCALE
 from guipilot.window_actions import (
     WindowEvent, WindowGroup, WindowState, encode_window_actions, executor_key_name,
 )
@@ -44,11 +45,7 @@ def group_control(group: WindowGroup, limits, decode) -> GuiControl:
                          mouse_buttons_down=list(buttons), duration_ms=group.duration_ms)
     for event in group.events:
         if event.kind == "absolute":
-            control.abs_x_norm, control.abs_y_norm = (v / 1023 for v in event.value)
-        elif event.kind == "relative":
-            if max(map(abs, event.value)) > limits.max_mouse_delta:
-                raise ValueError("相对鼠标位移超出执行安全限制")
-            control.mouse_dx, control.mouse_dy = event.value
+            control.abs_x_norm, control.abs_y_norm = (v / POINTER_SCALE for v in event.value)
         elif event.kind == "wheel":
             if max(map(abs, event.value)) > limits.max_scroll:
                 raise ValueError("滚轮超出执行安全限制")
@@ -60,9 +57,10 @@ def describe_group(group):
     edges = []
     for event in group.events:
         kind, value = event.kind, event.value
-        if kind in ("relative", "absolute", "wheel"):
-            label = {"relative": "移动", "absolute": "定位", "wheel": "滚轮"}[kind]
-            edges.append(f"{label} ({value[0]}, {value[1]})")
+        if kind == "absolute":
+            edges.append(f"定位 [{value[0]},{value[1]}]")
+        elif kind == "wheel":
+            edges.append(f"滚轮 ({value[0]}, {value[1]})")
         else:
             if kind.startswith("button"):
                 value = {"left": "左键", "right": "右键", "middle": "中键",

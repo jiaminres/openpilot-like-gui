@@ -4,14 +4,14 @@ from guipilot.actions import GuiActionParseError, parse_gui_action_tokens
 from guipilot.models.gui_tokens import gui_token_id
 
 
-def test_parse_committed_relative_mouse_step():
+def test_parse_committed_absolute_pointer_step():
   parsed = parse_gui_action_tokens(
     [
       gui_token_id(4),
       gui_token_id(4373),
-      gui_token_id(8),
-      gui_token_id(2191 + 540),
-      gui_token_id(3215 + 490),
+      gui_token_id(7),
+      gui_token_id(143 + 540),
+      gui_token_id(1167 + 490),
       gui_token_id(10 + 26),
       gui_token_id(10 + 7),
       gui_token_id(138),
@@ -22,13 +22,13 @@ def test_parse_committed_relative_mouse_step():
   assert len(parsed.steps) == 1
   step = parsed.steps[0]
   assert step.dt_ms == 50
-  assert step.mode == "relative_mouse"
+  assert step.mode == "absolute_pointer"
   assert step.key_down_ids == (7, 26)
   assert step.mouse_buttons_down == ("left",)
-  assert step.dx_bin == 540
-  assert step.dy_bin == 490
-  assert step.dx_units == 28
-  assert step.dy_units == -22
+  assert step.abs_x_bin == 540
+  assert step.abs_y_bin == 490
+  assert step.abs_x_norm == .54
+  assert step.abs_y_norm == .49
 
 
 def test_strict_parser_accepts_direct_key_token():
@@ -39,7 +39,7 @@ def test_strict_parser_accepts_direct_key_token():
 
 def test_strict_parser_rejects_motion_without_mode():
   with pytest.raises(GuiActionParseError):
-    parse_gui_action_tokens([gui_token_id(4), gui_token_id(2191 + 512), gui_token_id(3215 + 512), gui_token_id(5)])
+    parse_gui_action_tokens([gui_token_id(4), gui_token_id(143 + 512), gui_token_id(1167 + 512), gui_token_id(5)])
 
 
 def test_nonstrict_parser_records_warning():

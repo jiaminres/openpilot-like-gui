@@ -22,12 +22,12 @@ def test_visual_memory_buffer_pads_until_full():
 
 
 def test_gui_agent_runtime_runs_two_online_steps_and_updates_action_history():
-  model = ScriptedRuntimeModel([4373, 8, 2191 + 520, 3215 + 512, 5] * 2)
+  model = ScriptedRuntimeModel([4373, 7, 143 + 520, 1167 + 512, 5] * 2)
   executor = DryRunKeyboardMouseExecutor()
   runtime = GuiAgentRuntime(
     model=model,
     executor=executor,
-    controller=GuiActionTokenController(limits=SafetyLimits(max_mouse_delta=4)),
+    controller=GuiActionTokenController(limits=SafetyLimits()),
     config=GuiAgentRuntimeConfig.from_sequences(task_token_ids=[101, 102], visual_memory_slots=2, device="cpu"),
   )
 
@@ -43,8 +43,8 @@ def test_gui_agent_runtime_runs_two_online_steps_and_updates_action_history():
   assert second.action_history_token_count_before == 6
   assert second.action_history_token_count_after == 12
   assert first.action_result.token_ids[0] == gui_token_id(4)
-  assert first.events == ("MOVE dx=4 dy=0 duration=50ms",)
-  assert second.events == ("MOVE dx=4 dy=0 duration=50ms",)
+  assert first.events == ("MOVE_ABS x=0.52 y=0.512 duration=50ms",)
+  assert second.events == ("MOVE_ABS x=0.52 y=0.512 duration=50ms",)
   assert model.last_history_shape == [1, 2, 6, 4, 8]
   assert model.last_frame_indices == [[0, 1]]
 

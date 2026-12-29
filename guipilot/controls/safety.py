@@ -11,9 +11,6 @@ if TYPE_CHECKING:
 
 @dataclass(slots=True)
 class SafetyLimits:
-  # max_mouse_delta 限制单步相对鼠标移动像素。
-  max_mouse_delta: int = 80
-
   # max_scroll 限制单步滚轮格数。
   max_scroll: int = 8
 
@@ -23,12 +20,10 @@ class SafetyLimits:
   max_duration_ms: int = 3000
 
   def validate(self) -> None:
-    for name in ("max_mouse_delta", "max_scroll", "min_duration_ms", "max_duration_ms"):
+    for name in ("max_scroll", "min_duration_ms", "max_duration_ms"):
       value = getattr(self, name)
       if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(f"{name} must be an integer")
-    if self.max_mouse_delta < 0:
-      raise ValueError("max_mouse_delta cannot be negative")
     if self.max_scroll < 0:
       raise ValueError("max_scroll cannot be negative")
     if self.min_duration_ms < 0:
@@ -47,17 +42,6 @@ class ActionGuard:
       value = getattr(control, name)
       if value is not None and not isfinite(float(value)):
         raise ValueError(f"{name} must be finite")
-    # 相对指针、滚轮和持续时间统一裁剪到配置边界。
-    control.mouse_dx = _clamp(
-      control.mouse_dx,
-      -self.limits.max_mouse_delta,
-      self.limits.max_mouse_delta,
-    )
-    control.mouse_dy = _clamp(
-      control.mouse_dy,
-      -self.limits.max_mouse_delta,
-      self.limits.max_mouse_delta,
-    )
     control.scroll_x = _clamp(
       control.scroll_x,
       -self.limits.max_scroll,

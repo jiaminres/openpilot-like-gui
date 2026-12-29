@@ -473,19 +473,6 @@ class ContinuousFrameTimeline:
             record = self._find_latest_before_locked(timestamp)
             return CapturedFrameLease(record) if record is not None else None
 
-    def acquire_observation(self, sample_s: float, *, since_s: float) -> CapturedFrameLease | None:
-        """Newest complete pixels on this clock segment; not an input-state sample."""
-        if not math.isfinite(sample_s) or not math.isfinite(since_s) or since_s > sample_s:
-            raise ValueError("observation interval must be finite and ordered")
-        with self._condition:
-            self._raise_if_unavailable_locked()
-            record = max(
-                (r for r in self._records.values()
-                 if r.capture_started_s >= since_s and r.capture_ended_s <= sample_s),
-                key=lambda r: r.capture_ended_s, default=None,
-            )
-            return CapturedFrameLease(record) if record is not None else None
-
     def acquire_earliest_frame(
         self,
         *,

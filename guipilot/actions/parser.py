@@ -9,10 +9,6 @@ from guipilot.models.gui_tokens import (
   ABS_Y_END,
   ABS_Y_START,
   DT_MS_BY_ID,
-  DX_END,
-  DX_START,
-  DY_END,
-  DY_START,
   GUI_ACTION_STEP_BEGIN,
   GUI_ACTION_STEP_END,
   GUI_BASE_TOKEN_ID,
@@ -38,7 +34,7 @@ class GuiActionStep:
   # dt_ms 是应用本 step 目标状态后保持的时间；None 表示 token 未显式给出。
   dt_ms: int | None = None
 
-  # mode 是动作空间语义，例如 absolute_pointer、relative_mouse 或 wheel。
+  # mode 是动作空间语义，例如 absolute_pointer 或 wheel。
   mode: str | None = None
 
   # key_down_ids 保存当前 step 中处于按下状态的键位编号。
@@ -47,13 +43,9 @@ class GuiActionStep:
   # mouse_buttons_down 保存当前 step 中处于按下状态的鼠标按钮名。
   mouse_buttons_down: tuple[str, ...] = ()
 
-  # abs_x_bin/abs_y_bin 是 1024 桶绝对坐标。
+  # abs_x_bin/abs_y_bin 是 1000 桶绝对坐标。
   abs_x_bin: int | None = None
   abs_y_bin: int | None = None
-
-  # dx_bin/dy_bin 是 1024 桶相对位移，中心 512 表示 0。
-  dx_bin: int | None = None
-  dy_bin: int | None = None
 
   # wheel_x/wheel_y 是离散滚轮值，范围通常是 -32..32。
   wheel_x: int = 0
@@ -62,22 +54,12 @@ class GuiActionStep:
   @property
   def abs_x_norm(self) -> float | None:
     # 绝对 x 桶归一化到 [0, 1]，供执行层映射到屏幕像素。
-    return None if self.abs_x_bin is None else self.abs_x_bin / 1023.0
+    return None if self.abs_x_bin is None else self.abs_x_bin / 1000.0
 
   @property
   def abs_y_norm(self) -> float | None:
     # 绝对 y 桶归一化到 [0, 1]。
-    return None if self.abs_y_bin is None else self.abs_y_bin / 1023.0
-
-  @property
-  def dx_units(self) -> int | None:
-    # 相对 dx 桶还原为以 0 为中心的整数位移。
-    return None if self.dx_bin is None else self.dx_bin - 512
-
-  @property
-  def dy_units(self) -> int | None:
-    # 相对 dy 桶还原为以 0 为中心的整数位移。
-    return None if self.dy_bin is None else self.dy_bin - 512
+    return None if self.abs_y_bin is None else self.abs_y_bin / 1000.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,8 +84,6 @@ class _StepBuilder:
   # 以下字段与 GuiActionStep 一一对应。
   abs_x_bin: int | None = None
   abs_y_bin: int | None = None
-  dx_bin: int | None = None
-  dy_bin: int | None = None
   wheel_x: int | None = None
   wheel_y: int | None = None
 
@@ -116,8 +96,6 @@ class _StepBuilder:
       mouse_buttons_down=tuple(dict.fromkeys(self.mouse_buttons_down or ())),
       abs_x_bin=self.abs_x_bin,
       abs_y_bin=self.abs_y_bin,
-      dx_bin=self.dx_bin,
-      dy_bin=self.dy_bin,
       wheel_x=0 if self.wheel_x is None else self.wheel_x,
       wheel_y=0 if self.wheel_y is None else self.wheel_y,
     )
@@ -189,10 +167,6 @@ def _parse_step(token_ids: list[int], *, strict: bool, warnings: list[str]) -> G
       builder.abs_x_bin = _set_once(builder.abs_x_bin, token_id - ABS_X_START, "abs_x", strict, warnings)
     elif ABS_Y_START <= token_id <= ABS_Y_END:
       builder.abs_y_bin = _set_once(builder.abs_y_bin, token_id - ABS_Y_START, "abs_y", strict, warnings)
-    elif DX_START <= token_id <= DX_END:
-      builder.dx_bin = _set_once(builder.dx_bin, token_id - DX_START, "dx", strict, warnings)
-    elif DY_START <= token_id <= DY_END:
-      builder.dy_bin = _set_once(builder.dy_bin, token_id - DY_START, "dy", strict, warnings)
     elif WHEEL_X_START <= token_id <= WHEEL_X_END:
       builder.wheel_x = _set_once(builder.wheel_x, token_id - WHEEL_X_START - 32, "wheel_x", strict, warnings)
     elif WHEEL_Y_START <= token_id <= WHEEL_Y_END:
@@ -211,28 +185,22 @@ def _parse_step(token_ids: list[int], *, strict: bool, warnings: list[str]) -> G
 def _validate_motion_fields(builder: _StepBuilder, *, strict: bool, warnings: list[str]) -> None:
   # 坐标或滚轮 token 出现时，必须显式给出对应 mode，避免执行层猜测语义。
   has_abs = builder.abs_x_bin is not None or builder.abs_y_bin is not None
-  has_rel = builder.dx_bin is not None or builder.dy_bin is not None
   has_wheel = builder.wheel_x is not None or builder.wheel_y is not None
 
   if builder.mode is None:
-    if has_abs or has_rel or has_wheel:
+    if has_abs or has_wheel:
       _handle_problem(strict, warnings, "Motion tokens require an explicit mode token")
     return
 
   if builder.mode == "absolute_pointer":
     if builder.abs_x_bin is None or builder.abs_y_bin is None:
       _handle_problem(strict, warnings, "absolute_pointer step requires abs_x and abs_y")
-    if has_rel or has_wheel:
-      _handle_problem(strict, warnings, "absolute_pointer step cannot contain relative or wheel tokens")
-  elif builder.mode == "relative_mouse":
-    if builder.dx_bin is None or builder.dy_bin is None:
-      _handle_problem(strict, warnings, "relative_mouse step requires dx and dy")
-    if has_abs or has_wheel:
-      _handle_problem(strict, warnings, "relative_mouse step cannot contain absolute or wheel tokens")
+    if has_wheel:
+      _handle_problem(strict, warnings, "absolute_pointer step cannot contain wheel tokens")
   elif builder.mode == "wheel":
     if builder.wheel_x is None or builder.wheel_y is None:
       _handle_problem(strict, warnings, "wheel step requires wheel_x and wheel_y")
-    if has_abs or has_rel:
+    if has_abs:
       _handle_problem(strict, warnings, "wheel step cannot contain pointer motion tokens")
 
 

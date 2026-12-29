@@ -145,7 +145,7 @@ def execute_turn(request, live, handle, tokenizer, schema, emit):
         raise ValueError("只有新的用户消息才能启动执行")
     guard = WindowGuard.bind(v["hwnd"])
     identity = validate_target(v, guard)
-    controller = GuiActionTokenController(limits=SafetyLimits(max_mouse_delta=4))
+    controller = GuiActionTokenController(limits=SafetyLimits())
     cfg = GuiAgentRuntimeConfig.from_text(
         tokenizer=tokenizer, system_prompt=chat.system(), task_text=chat.last.content(active=True),
         max_history_prefix_tokens=v["prefix"], device=handle.device, token_schema=schema,
@@ -180,8 +180,9 @@ def execute_turn(request, live, handle, tokenizer, schema, emit):
             "native", allow_real_input=True, arming_phrase=REAL_INPUT_ARMING_PHRASE,
             safety_limits=controller.limits, viewport=viewport, window_guard=guard)
         stack.callback(executor.close)
-        source = PillowScreenSource(region=ScreenCaptureRegion(*v["region"]),
-                                    target_size=(handle.expected_rgb_width, handle.expected_rgb_height))
+        # Feed original pixels to Smart Resize; only the independent history
+        # branch uses the checkpoint's fixed C6 grid.
+        source = PillowScreenSource(region=ScreenCaptureRegion(*v["region"]))
 
         def violation():
             request.interrupt("focus_lost")
@@ -228,7 +229,7 @@ def serve(box, handle, tokenizer, schema, publish):
 
         def emit(kind, **fields):
             # One state per simultaneous group. Do not expose raw action
-            # tokens, relative motion, coordinates or planned events to Tk.
+            # tokens, coordinates or planned events to Tk.
             if kind == "action":
                 publish("keys", id=ident, keys=fields["keys"], buttons=fields["buttons"], wheel=fields["wheel"])
             elif kind in ("intent", "message", "focus", "running", "blocked", "compacted", "metrics", "context"):
@@ -261,7 +262,7 @@ def main():
         check_training_owner(args.model_path)
         metadata = execution_window_metadata(args.model_path, mission=True, intention_mode="optional")
         if metadata is None:
-            raise ValueError("会话模式需要双词元窗口模型，请选用当前训练产物")
+            raise ValueError("会话模式需要原生动作窗口模型，请选用当前训练产物")
         from guipilot.capture import configure_windows_dpi_awareness
         if not configure_windows_dpi_awareness():
             raise RuntimeError("无法建立物理像素坐标")

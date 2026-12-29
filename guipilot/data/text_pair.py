@@ -140,6 +140,11 @@ class GuiTextPairBatch:
     # Explicit history-anchor ownership; a literal reserved ID in ordinary
     # prose is not a history image. Native current-image pads are independent.
     history_memory_mask: torch.BoolTensor | None = None
+    # One flag per physical row, not per occurrence of a token. The position
+    # is always the first new action after context_lengths (also after slicing).
+    suppress_think_rows: tuple[bool, ...] = ()
+    # Physical suffix row -> unique decision row, for sharing vision features.
+    vision_sources: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -521,6 +526,8 @@ def build_continuous_suffix_batch(batch: GuiTextPairBatch) -> GuiTextPairBatch:
         # labels 与 input_ids 使用相同切片；上下文和 Padding 位置仍为 IGNORE_INDEX。
         labels=suffix_label_ids,
         loss_weights=None if batch.loss_weights is None else torch.stack(suffix_weights, dim=0).contiguous(),
+        suppress_think_rows=batch.suppress_think_rows,
+        vision_sources=batch.vision_sources,
 
         # attention_mask 中真实 Suffix Token 为 1，右侧 Padding 为 0。
         attention_mask=suffix_attention_mask,

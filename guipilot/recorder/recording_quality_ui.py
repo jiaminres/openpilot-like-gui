@@ -147,7 +147,7 @@ class RecordingQualityPanel:
             from .window_review import window_clock
             pos = panel.card_position()
             origin = panel.timeline.cards[pos].origin if pos is not None else ""
-            kind = f"{origin}图 · 训练图" if origin else "训练图"
+            kind = f"{origin}图 · 首轮训练图" if origin else "首轮训练图"
             text = f"{kind} · {window_clock(panel.display_time(panel.current.image_timestamp_us))}  ·  第 {panel.index+1:,} 组"
         elif text != "截图提前 —":
             text = "原始帧 · " + text

@@ -45,9 +45,6 @@ class FakeBackend:
   def mouse_button_up(self, button):
     self.calls.append(("mouse_up", button))
 
-  def move_relative(self, dx, dy):
-    self.calls.append(("move_relative", dx, dy))
-
   def move_absolute(self, x_norm, y_norm):
     self.calls.append(("move_absolute", x_norm, y_norm))
 
@@ -155,7 +152,7 @@ def test_unknown_key_fails_entire_plan_before_mouse_side_effect():
   with pytest.raises(ValueError, match="No Windows VK mapping"):
     scheduler.execute_plan(
       executor,
-      (GuiControl(mouse_dx=7, keys_down=["gui_key_077"]),),
+      (GuiControl(abs_x_norm=.7, keys_down=["gui_key_077"]),),
       observation_started_at=0.0,
     )
 
@@ -184,7 +181,7 @@ def test_viewport_maps_local_coordinates_into_virtual_desktop():
 
   _, x_norm, y_norm = backend.calls[-1]
   assert x_norm == pytest.approx(((-1920 + 959) - (-1920)) / 3839)
-  assert y_norm == pytest.approx((100 + 0.5 * 539) / 1079)
+  assert y_norm == pytest.approx((100 + 270) / 1079)
 
 
 def test_logical_viewport_applies_dpi_scale_before_virtual_mapping():
@@ -199,14 +196,36 @@ def test_logical_viewport_applies_dpi_scale_before_virtual_mapping():
   assert viewport.physical_bbox == (20.0, 40.0, 200.0, 100.0)
 
 
-def test_relative_pointer_grid_is_scaled_to_viewport_pixels():
+def test_absolute_grid_is_scaled_to_viewport_pixels():
   viewport = ExecutionViewport(left=0, top=0, width=1024, height=512)
   backend = FakeBackend()
   executor = WindowsKeyboardMouseExecutor(armed_config(viewport=viewport), backend=backend)
 
-  executor.execute(GuiControl(mouse_dx=50, mouse_dy=-50))
+  executor.execute(GuiControl(abs_x_norm=.05, abs_y_norm=.95))
 
-  assert backend.calls[-1] == ("move_relative", 50, -25)
+  assert backend.calls[-1][0] == "move_absolute"
+  assert backend.calls[-1][1:] == pytest.approx(((1920 + 51) / 3839, 486 / 1079))
+
+
+def test_decimal_grid_roundtrips_viewport_without_desktop_offset_or_edge_overflow():
+  from guipilot.pointer import rescale_axis
+  from guipilot.window_actions import decode_window_actions, WINDOW_END_ID
+  from guipilot.mission.timeline import group_control
+  from guipilot.actions import GuiActionDecodeConfig
+  from guipilot.controls.safety import SafetyLimits
+  viewport = ExecutionViewport(left=539, top=259, width=1296, height=729)
+  desktop = (-1920, 0, 4480, 1440)
+  point = (498, 20, 15, 15, 11, 20, 15, 15, 60)
+  group, = decode_window_actions((*point, 22041, 19, WINDOW_END_ID))
+  control = group_control(group, SafetyLimits(), GuiActionDecodeConfig())
+  x, y = viewport.to_virtual_norm(control.abs_x_norm, control.abs_y_norm, virtual_desktop=desktop)
+  assert (round(x * 4479) - 1920, round(y * 1439)) == (539 + 648, 259 + 364)
+  for px in range(1296):
+    py = px % 729
+    x, y = viewport.to_virtual_norm(rescale_axis(px, 1296)/1000, rescale_axis(py, 729)/1000, virtual_desktop=desktop)
+    ux, uy = round(x * 4479) - 1920 - 539, round(y * 1439) - 259
+    assert 0 <= ux < 1296 and 0 <= uy < 729
+    assert abs(ux - px) <= 1 and uy == py
 
 
 def test_cancelled_plan_releases_preexisting_held_state():

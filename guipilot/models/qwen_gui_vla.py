@@ -442,6 +442,7 @@ class GuiVLAModel(nn.Module):
             history_clips: torch.Tensor | None = None,
             frame_indices: torch.LongTensor | None = None,
             history_memory_mask: torch.Tensor | None = None,
+            vision_sources: tuple[int, ...] = (),
     ) -> torch.Tensor:
         # ------------------------------- 构造文本 Token Embedding -------------------------------
 
@@ -461,6 +462,11 @@ class GuiVLAModel(nn.Module):
             raise RuntimeError("Historical image mode requires an encoder and bridge")
 
         # history_clips 通常为 [B, M, C, H, W]；memory_encoder 输出 [B, M, D_mem] 或 [B, D_mem]。
+        if vision_sources:
+            primary = [i for i, src in enumerate(vision_sources) if not i or src != vision_sources[i-1]]
+            history_clips = history_clips[primary]
+            if frame_indices is not None:
+                frame_indices = frame_indices[primary]
         visual_memory_raw = self.memory_encoder(history_clips)
 
         # 单 memory 输出 [B, D_mem] 时补出 M=1 维度，统一后续 bridge 输入形状。
@@ -476,6 +482,8 @@ class GuiVLAModel(nn.Module):
         # visual_memory_tokens: [B, M, D_qwen]；frame_indices 只关联录制来源。
         # 历史 token 的位置仍由它在主干真实输入序列中的位置决定。
         visual_memory_tokens = self.memory_bridge(visual_memory_raw, frame_indices=frame_indices)
+        if vision_sources:
+            visual_memory_tokens = visual_memory_tokens[list(vision_sources)]
 
         # 把文本序列中的 GUI_FRAME_MEMORY_PAD_ID 位置替换成对应历史视觉 token。
         return self._inject_visual_memory_tokens(input_ids, inputs_embeds, visual_memory_tokens,history_memory_mask)
@@ -745,12 +753,17 @@ def prepare_gui_vla_inputs_embeds(
         video_grid_thw: torch.LongTensor | None = None,
         mm_token_type_ids: torch.IntTensor | None = None,
         position_offset: int | None = None,
+        vision_sources: tuple[int, ...] = (),
 ) -> tuple[torch.Tensor, torch.LongTensor | None]:
     """融合文本、历史视觉和当前原生视觉输入，并生成 Qwen 主干使用的位置坐标。"""
 
     # ------------------------------- 构造文本与历史视觉 Embedding -------------------------------
 
     # input_ids: [B, T]；model.prepare_inputs_embeds 合并 token embedding 与 openpilot_like 历史视觉 memory。
+    if vision_sources:
+        if (len(vision_sources) != input_ids.shape[0] or vision_sources[0] != 0
+                or any(b not in (a, a+1) for a, b in zip(vision_sources, vision_sources[1:]))):
+            raise ValueError("invalid shared visual branch map")
     inputs_embeds = model.prepare_inputs_embeds(
         # input_ids 保存文本、协议 token 和历史视觉占位，形状 [B, T]。
         input_ids=input_ids,
@@ -761,6 +774,7 @@ def prepare_gui_vla_inputs_embeds(
         # frame_indices 形状 [B, M]，与历史视觉 slot 一一对应。
         frame_indices=frame_indices,
         **({'history_memory_mask':history_memory_mask} if history_memory_mask is not None else {}),
+        **({'vision_sources':vision_sources} if vision_sources else {}),
     )
 
     # qwen_model 是 Qwen wrapper 内部模型，提供 placeholder mask 和 3D position。
@@ -772,12 +786,21 @@ def prepare_gui_vla_inputs_embeds(
     # pixel_values 存在时，需要编码 Qwen native 当前图像。
     if pixel_values is not None:
         # image_embeds: native 视觉塔输出 [N_image_tokens, D_qwen]。
+        grid = image_grid_thw
+        if vision_sources:
+            primary = [i for i, src in enumerate(vision_sources) if not i or src != vision_sources[i-1]]
+            grid = image_grid_thw[primary]
         image_embeds = qwen_native_image_embeds(
             qwen,
             pixel_values,
-            image_grid_thw,
+            grid,
             inputs_embeds,
         )
+        if vision_sources:
+            # Both suffix losses backpropagate to the same visual encoding.
+            sizes = (grid.prod(dim=1) // 4).tolist()
+            features = image_embeds.split(sizes)
+            image_embeds = torch.cat([features[i] for i in vision_sources], dim=0)
 
         # image_mask 从图像占位 [B, T] 沿 Hidden 维广播而来，形状 [B, T, D_qwen]。
         image_mask, _ = qwen_placeholder_mask(

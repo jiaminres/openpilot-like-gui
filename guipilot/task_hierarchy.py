@@ -17,6 +17,7 @@ class TaskRole:
     instruction: str
     # 在校验任务树时只拆一次，避免时间轴每次重绘都解析所有推导与短码。
     public_intent: str = ""
+    supervise_think_open: bool = True
 
     @property
     def is_parent(self) -> bool:
@@ -89,10 +90,14 @@ def task_roles(segments: Sequence[Mapping[str, Any]], *,
                 raise ValueError("只有子任务意图能加推导标签，用户指令不能带推导")
         except ValueError as exc:
             raise ValueError(f"第 {i+1} 段：{exc}") from exc
+        supervise = segment.get("supervise_think_open", True)
+        if type(supervise) is not bool or (not supervise and not note):
+            raise ValueError(f"第 {i+1} 段：只有带推导的子任务才可设置抑制思考")
         parent = segments[parent_index] if parent_index is not None else None
         roles[task_id] = TaskRole(task_id, text, parent["task_id"] if parent else None,
                                   parent["user_instruction"].strip() if parent else text,
-                                  public_intent=public if parent is not None and parent_index != i else "")
+                                  public_intent=public if parent is not None and parent_index != i else "",
+                                  supervise_think_open=supervise)
     return roles
 
 

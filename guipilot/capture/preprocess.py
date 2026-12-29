@@ -28,6 +28,13 @@ class QwenNativeImageFeatures:
         return int(np.prod(self.image_grid_thw) // (2 * 2))
 
 
+def history_rgb(frame: np.ndarray, *, height: int, width: int) -> np.ndarray:
+    """Resize once, directly from capture pixels, independently of Qwen's grid."""
+    if height % 2 or width % 2 or min(height, width) <= 0:
+        raise ValueError("history RGB requires positive even dimensions")
+    return _resize_rgb_frame(_validate_rgb_frame(frame), height, width)
+
+
 def rgb_to_yuv420_6ch(frame: np.ndarray) -> np.ndarray:
     """将 RGB 帧转换为 openpilot 风格的 6 通道 YUV420 布局。
 

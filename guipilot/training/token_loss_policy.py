@@ -14,6 +14,14 @@ from guipilot.supervision_scope import (
 
 LOSS_MASK_POLICY = "program_provided_positions_v2"
 NATIVE_LOSS_FORMULA = "cross_entropy_v1"
+THINK_LOSS_FORMULA = "ce_think_open_pos4_neg1_dual_v1"
+
+
+def native_loss_formula(window_ms, scope):
+    return (THINK_LOSS_FORMULA if window_ms and scope != MOUSE_COORDINATES_ONLY
+            else NATIVE_LOSS_FORMULA)
+
+
 # Only for interpreting historical charts. New runs never add a Top-1 penalty.
 LEGACY_TOP1_LOSS_FORMULA = "ce_wrong_top1_unlikelihood_v1"
 LOSS_WEIGHTINGS = ("uniform", "inverse_frequency")

@@ -11,6 +11,7 @@ from guipilot.mission.chat_history import ChatHistory, local_summary
 from guipilot.mission.dialogue import Message
 from guipilot.mission.runner import Progress, Stuck, Telemetry, decode_pairs
 from guipilot.mission.timeline import Cut, PlanClock, describe_group
+from guipilot.window_policy import DEFAULT_PREDICTION_WINDOW_MS
 
 
 class _SingleGroupComplete(Exception):
@@ -65,6 +66,8 @@ class LiveConversation:
         check = timer.check
         h = self.prepare(chat, config, target, check)
         stats, progress = Telemetry(emit), Progress()
+        contract = getattr(self.model, "sample_contract", None) or {}
+        window_ms = contract.get("prediction_window_ms", DEFAULT_PREDICTION_WINDOW_MS)
         empty_replies = 0
         local = getattr(getattr(self.model, "model", None), "qwen", None)
         reply = None
@@ -117,6 +120,7 @@ class LiveConversation:
                     try:
                         groups, result = decode_pairs(
                             provider, config.tokenizer, cut, config, check=check, telemetry=stats,
+                            window_ms=window_ms, cold_start=step == 1,
                             dispatch=accept, allow_dialogue=True, text_only=chat.last.kind == "grant")
                     except _SingleGroupComplete:
                         timer.finish()

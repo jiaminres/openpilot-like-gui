@@ -34,13 +34,14 @@ class WindowReview:
     root: Path
     window_ms: int
     session: dict
-    rows: tuple[WindowSample, ...]  # Base rows before capture ranges and task roles.
+    rows: tuple[WindowSample, ...]  # Event-clock groups before intent projection.
     versions: dict
     read_only: bool
     history_starts: tuple[int, ...] = field(init=False)
     history_links: tuple[int, ...] = field(init=False)
     _effective: tuple[WindowSample, ...] = field(init=False, repr=False)
     task_numbers: dict[str, int] = field(init=False, repr=False)
+    first_supervised: dict[str, int] = field(init=False, repr=False)
     roles: dict[str, TaskRole] = field(init=False, repr=False)
     starts: tuple[int, ...] = field(init=False, repr=False)
     samples: tuple[int | None, ...] = field(init=False, repr=False)
@@ -56,9 +57,12 @@ class WindowReview:
         object.__setattr__(self, "starts", tuple(r.target_start_us for r in self.rows))
         object.__setattr__(self, "positions", {r.window_id: i for i, r in enumerate(self.rows)})
         samples, sources = [], []
+        first_supervised = {}
         number = 0
         parent = active = None
-        for row in self._effective:
+        for index, row in enumerate(self._effective):
+            if row.loss_enabled:
+                first_supervised.setdefault(row.task_id, index)
             number += int(row.loss_enabled)
             samples.append(number if row.loss_enabled else None)
             # 和训练历史一样，公开意图从实际发出它的首个监督组生效。
@@ -70,6 +74,7 @@ class WindowReview:
                 active = row.task_id
             sources.append(active)
         object.__setattr__(self, "samples", tuple(samples))
+        object.__setattr__(self, "first_supervised", first_supervised)
         object.__setattr__(self, "_intent_sources", tuple(sources))
         object.__setattr__(self, "_annotation_steps", tuple(row.annotation_step for row in self.rows))
         object.__setattr__(self, "silent_indices", tuple(i for i, row in enumerate(self._effective)
@@ -137,7 +142,7 @@ def load_window_review(root: Path, window_ms: int, *, state=None, progress=None)
     if state is not None and (state.session_dir != root or (state.source_versions is not None and
             {name: list(version) for name, version in before.items()} != state.source_versions)):
         raise RuntimeError("素材或标注已变化，请重新载入后再分组")
-    rows = build_window_samples(session, root, window_ms=window_ms, apply_annotations=False,
+    rows = build_window_samples(session, root, window_ms=window_ms, epoch=0, apply_annotations=False,
                                 steps=state.steps if state is not None else None,
                                 events=state.input_events if state is not None else None, progress=progress)
     if _versions(root, session) != before or load_recording_session(root) != session:
@@ -146,8 +151,8 @@ def load_window_review(root: Path, window_ms: int, *, state=None, progress=None)
                         bool(state and state.read_only) or review_source_is_locked(root))
 
 
-def save_supervision_ranges(review: WindowReview, spans, mode: str) -> WindowReview:
-    """Paint one or more selections in one metadata transaction, without regrouping."""
+def save_supervision_ranges(review: WindowReview, spans, mode: str, *, state=None) -> WindowReview:
+    """Change the event clock, never the sampled observation clock."""
     if review.read_only:
         raise RuntimeError("当前会话只读，请在录制或训练结束后重新载入")
     spans = tuple(spans)
@@ -159,20 +164,34 @@ def save_supervision_ranges(review: WindowReview, spans, mode: str) -> WindowRev
         if _versions(review.root, review.session) != review.versions:
             raise RuntimeError("素材或标注已变化，请重新载入后再保存")
         return review
-    return _save_metadata(review, review.rows, supervision_ranges_us=updated)
+    session = _changed_session(review, supervision_ranges_us=updated)
+    # A selection may start in the middle of an existing group. Recompute
+    # boundaries so an excluded edge can never be learnt via its neighbour.
+    rows = build_window_samples(session, review.root, window_ms=review.window_ms, epoch=0,
+                                apply_annotations=False, steps=state.steps if state is not None else None,
+                                events=state.input_events if state is not None else None)
+    return _save_metadata(review, rows, supervision_ranges_us=updated)
 
 
-def save_task_plan(review: WindowReview, edits: dict[str, tuple[str, bool]]) -> WindowReview:
+def save_task_plan(review: WindowReview, edits: dict[str, tuple[str, bool] | tuple[str, bool, bool]]) -> WindowReview:
     """Edit text and long-task starts atomically. A plan never moves an event or a boundary."""
     tasks = []
     for old in review.session["task_segments"]:
         if old["task_id"] not in edits:
             tasks.append(old)
             continue
-        text, start = edits[old["task_id"]]
+        edit = edits[old["task_id"]]
+        text, start = edit[:2]
+        supervise = edit[2] if len(edit) == 3 else old.get("supervise_think_open", True)
+        if len(edit) not in (2, 3) or type(supervise) is not bool:
+            raise ValueError("推导监督标记无效")
         if not isinstance(text, str) or type(start) is not bool:
             raise ValueError("任务文字或长任务起点标记无效")
         task = {**old, "user_instruction": text.strip()}
+        if not supervise and not start and text.strip().startswith("<think>"):
+            task["supervise_think_open"] = False
+        else:
+            task.pop("supervise_think_open", None)
         if start:
             task["is_parent"] = True
         else:
@@ -181,8 +200,13 @@ def save_task_plan(review: WindowReview, edits: dict[str, tuple[str, bool]]) -> 
     roles = session_task_roles({**review.session, "task_segments": tasks})
     if edits.keys() - roles.keys():
         raise ValueError("任务段已变化，请重新载入")
-    rows = tuple(replace(row, task_text=roles[row.task_id].text) if row.task_id in edits else row
-                 for row in review.rows)
+    if any(r.is_child != review.roles[k].is_child for k, r in roles.items()):
+        # 新用户轮次从零队列开始，不能保留旧子段的截图或预测范围。
+        rows = build_window_samples({**review.session, "task_segments": tasks}, review.root,
+                                    window_ms=review.window_ms, epoch=0, apply_annotations=False)
+    else:
+        rows = tuple(replace(row, task_text=roles[row.task_id].text) if row.task_id in edits else row
+                     for row in review.rows)
     return _save_metadata(review, rows, task_segments=tasks)
 
 
@@ -243,7 +267,7 @@ def describe_actions(row: WindowSample) -> str:
         return row.skip_reason or "没有可解码的目标"
     groups = decode_window_actions(row.target_ids, initial_state=row.initial_state)
     names = {"key_down": "按下", "key_up": "松开", "button_down": "按下", "button_up": "松开",
-             "absolute": "移至", "relative": "相移", "wheel": "滚轮"}
+             "absolute": "移至", "wheel": "滚轮"}
     buttons = {"left": "鼠标左键", "right": "鼠标右键", "middle": "鼠标中键",
                "x1": "鼠标侧键 1", "x2": "鼠标侧键 2"}
     descriptions = []
@@ -251,6 +275,8 @@ def describe_actions(row: WindowSample) -> str:
         actions = []
         for event in group.events:
             value = buttons.get(event.value, event.value)
+            if event.kind == "absolute":
+                value = f"[{value[0]},{value[1]}]"
             actions.append(f"{names[event.kind]} {value}")
         label = "、".join(actions) if actions else "保持"
         descriptions.append(f"+{group.offset_ms} ms    {label} · {group.duration_ms} ms")

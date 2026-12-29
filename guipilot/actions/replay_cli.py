@@ -20,7 +20,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
   parser.add_argument("--token-offset", type=int, action="append", default=[])
   parser.add_argument("--token-file", type=Path, default=None)
   parser.add_argument("--nonstrict", action="store_true")
-  parser.add_argument("--max-mouse-delta", type=int, default=80)
   parser.add_argument("--max-scroll", type=int, default=8)
   parser.add_argument("--min-duration-ms", type=int, default=8)
   parser.add_argument("--max-duration-ms", type=int, default=3000)
@@ -44,7 +43,6 @@ def main(argv: list[str] | None = None) -> int:
 
   controller = GuiActionTokenController(
     limits=SafetyLimits(
-      max_mouse_delta=args.max_mouse_delta,
       max_scroll=args.max_scroll,
       min_duration_ms=args.min_duration_ms,
       max_duration_ms=args.max_duration_ms,
@@ -131,8 +129,6 @@ def _control_to_dict(control) -> dict[str, Any]:
   return {
     "abs_x_norm": control.abs_x_norm,
     "abs_y_norm": control.abs_y_norm,
-    "mouse_dx": control.mouse_dx,
-    "mouse_dy": control.mouse_dy,
     "scroll_x": control.scroll_x,
     "scroll_y": control.scroll_y,
     "duration_ms": control.duration_ms,

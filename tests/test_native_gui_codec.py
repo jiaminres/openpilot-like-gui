@@ -12,7 +12,7 @@ from guipilot.data.text_pair import IGNORE_INDEX, build_continuous_prefix_replay
 from guipilot.inference import conversation
 from guipilot.model_training_mode import ACTION_ONLY, JOINT
 from guipilot.models.gui_tokens import (
-    ABS_X_START, ABS_Y_START, DT_TOKEN_ID_BY_MS, DX_START, DY_START, GUI_ACTION_STEP_BEGIN,
+    ABS_X_START, ABS_Y_START, DT_TOKEN_ID_BY_MS, GUI_ACTION_STEP_BEGIN,
     GUI_ACTION_STEP_END, GUI_BASE_TOKEN_ID, GuiTokenSchema, KEY_START, QWEN_IM_END_TOKEN_ID,
 )
 from guipilot.native_gui_codec import (
@@ -95,13 +95,13 @@ def test_fragment_cache_does_not_enumerate_the_native_vocabulary():
     assert tokenizer.calls == 2
 
 
-def test_relative_axis_labels_preserve_all_native_pieces_too():
+def test_absolute_axis_labels_preserve_all_native_pieces_too():
     schema=GuiTokenSchema()
-    actions=(GUI_ACTION_STEP_BEGIN,DT_TOKEN_ID_BY_MS[100],schema.token_ids["<|gui_mode_rel_mouse|>"],
-        DX_START+513,DY_START+511,GUI_ACTION_STEP_END)
+    actions=(GUI_ACTION_STEP_BEGIN,DT_TOKEN_ID_BY_MS[100],schema.token_ids["<|gui_mode_abs_pointer|>"],
+        ABS_X_START+513,ABS_Y_START+511,GUI_ACTION_STEP_END)
     encoded=encode_assistant_target(CharNativeTokenizer(),action_token_ids=actions)
-    assert [span.text for span in encoded.spans if span.is_coordinate]==["<|gui_dx_0513|>","<|gui_dy_0511|>"]
-    assert parse_native_action_text(CharNativeTokenizer().decode(encoded.token_ids)).steps[0].dx_units==1
+    assert [span.text for span in encoded.spans if span.is_coordinate]==["<|gui_abs_x_0513|>","<|gui_abs_y_0511|>"]
+    assert parse_native_action_text(CharNativeTokenizer().decode(encoded.token_ids)).steps[0].abs_x_norm==0.513
 
 
 def test_custom_schema_still_returns_canonical_control_ids_not_model_ids():

@@ -75,8 +75,6 @@ def control_from_action_step(step: GuiActionStep) -> GuiControl:
   return GuiControl(
     abs_x_norm=step.abs_x_norm,
     abs_y_norm=step.abs_y_norm,
-    mouse_dx=step.dx_units or 0,
-    mouse_dy=step.dy_units or 0,
     scroll_x=step.wheel_x,
     scroll_y=step.wheel_y,
     duration_ms=duration_ms,
@@ -88,8 +86,8 @@ def control_from_action_step(step: GuiActionStep) -> GuiControl:
 
 
 def _control_mode(step: GuiActionStep) -> ActionMode:
-  # 当前指针、相对鼠标和滚轮都归为 POINT 执行动作。
-  if step.mode in ("absolute_pointer", "relative_mouse", "wheel"):
+  # 绝对指针和滚轮都归为 POINT 执行动作。
+  if step.mode in ("absolute_pointer", "wheel"):
     return ActionMode.POINT
 
   # 缺失 mode 表示没有坐标/滚轮变化，但仍可能携带键鼠保持态。

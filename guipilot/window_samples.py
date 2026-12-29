@@ -28,9 +28,9 @@ from guipilot.recording_segments import (
 from guipilot.window_actions import (
     WindowEvent, WindowState, cursor_bins, encode_window_actions, events_from_state_change,
 )
-from guipilot.subtask_text import subtask_prefix, with_assembled_actions
+from guipilot.subtask_text import subtask_prefix
 from guipilot.window_policy import (
-    DEFAULT_PREDICTION_WINDOW_MS, PREDICTION_LEAD_MS, validate_prediction_window,
+    DEFAULT_PREDICTION_WINDOW_MS, PREDICTION_LEAD_MS, LOOKBACK_SEED, draw_lookback_ms, validate_prediction_window,
 )
 
 Row = Mapping[str, Any]
@@ -83,8 +83,10 @@ class WindowSample:
     # A long instruction can cover many such segments without new user turns.
     parent_task_id: str | None = None
     subtask_intent: str | None = None
+    supervise_think_open: bool = True
     history_reason: str = ""
     merged_pointer_points: int = 0
+    cold_start: bool = False
 
     @property
     def response_text(self) -> str:
@@ -122,13 +124,13 @@ def _persistent(state: Row) -> dict:
 def render_initial_state(state: Row) -> str:
     held = WindowState.from_input(state)
     cursor = cursor_bins(state)
-    position = f"({cursor[0]},{cursor[1]})" if cursor is not None else "未知"
+    position = f"[{cursor[0]},{cursor[1]}]" if cursor is not None else "未知"
     return (f"键盘={'+'.join(held.keys_down) or '无'}；鼠标按键={'+'.join(held.mouse_buttons_down) or '无'}；"
             f"指针={position}")
 
 
 _ACTION_NAMES = {"key_down": "按下", "key_up": "松开", "button_down": "按下鼠标",
-                 "button_up": "松开鼠标", "absolute": "移至", "relative": "相移", "wheel": "滚轮"}
+                 "button_up": "松开鼠标", "absolute": "移至", "wheel": "滚轮"}
 
 
 def render_queued_events(changes: Sequence[WindowEvent], *, offsets_us: Sequence[int] | None = None) -> str:
@@ -141,7 +143,7 @@ def render_queued_events(changes: Sequence[WindowEvent], *, offsets_us: Sequence
         when = f"{ms}.{remainder:03d}".rstrip("0") if remainder else str(ms)
         value = change.value
         if isinstance(value, tuple):
-            value = f"({value[0]},{value[1]})"
+            value = f"[{value[0]},{value[1]}]" if change.kind == "absolute" else f"({value[0]},{value[1]})"
         parts.append(f"+{when}ms {_ACTION_NAMES[change.kind]}{value}")
     return "；".join(parts) or "无"
 
@@ -168,7 +170,12 @@ def _changes(events: Sequence[Row], before: Row, start_us: int, action_space: st
             # Input snapshots contain persistent button/key state. Do not
             # discard a tap or scroll impulse when simplifying pointer motion.
             for change in events_from_state_change(before, state, offset_ms=ms, action_space=action_space):
-                if change.kind in ("absolute", "relative"):
+                if change.kind == "absolute":
+                    # Keyboard snapshots include a measured cursor, but an
+                    # unheld mouse may have drifted since the preceding edge.
+                    if (event.get("event_type") in ("key_press", "key_release", "key_down", "key_up")
+                            and not state.get("mouse_buttons_down") and not before.get("mouse_buttons_down")):
+                        continue
                     moved = True
                     pointer_offset = offset
                 elif change.kind == "wheel":
@@ -179,24 +186,23 @@ def _changes(events: Sequence[Row], before: Row, start_us: int, action_space: st
                     edge_offsets.append(offset)
             moves += int(moved)
             before = state
-        # One absolute endpoint or the net relative displacement for this tick.
+        # One absolute endpoint for this tick.
         # A pointer pair precedes any simultaneous keyboard/button edges.
         emitted = False
         if moves:
             for move in events_from_state_change(origin, before, offset_ms=ms, action_space=action_space):
-                if move.kind in ("absolute", "relative"):
+                if move.kind == "absolute":
                     changes.append(move)
                     offsets.append(pointer_offset)
                     emitted = True
             merged += moves - int(emitted)
         # A cold-start photo can already show the cursor at the click.
         # The click still has a target even if that coordinate did not change.
-        if (action_space == "absolute_pointer" and not emitted
-                and any(e.kind == "button_down" for e in edges)):
+        if not emitted and (wheels or any(e.kind == "button_down" for e in edges)):
             location = cursor_bins(before)
             if location is not None:
                 changes.append(WindowEvent(ms, "absolute", location))
-                offsets.append(edge_offsets[0])
+                offsets.append(wheel_offsets[0] if wheels else edge_offsets[0])
         # One physical tick is serialized as position, wheel, then edges.
         # Keep edge order and individual impulses; never cancel an up/down pair.
         changes.extend(wheels)
@@ -238,27 +244,25 @@ def executed_between_observations(previous: WindowSample, current: WindowSample)
 class _Policy:
     task_id: str
     task_text: str
+    user_id: str
     supervision: str | None
     focus: Row
 
 
-def _policy(session: Row, step: Row) -> _Policy:
+def _policy(session: Row, step: Row, role) -> _Policy:
     key = int(step["step_index"])
 
     def contains(segment):
         end = segment.get("end_step")
         return segment["start_step"] <= key and (end is None or key < end)
 
-    task = next((seg for seg in session["task_segments"] if contains(seg)), None)
-    if task is None or not task.get("task_id"):
-        raise ValueError(f"帧 {key} 缺少任务段")
     override = session.get("frame_training_overrides", {}).get(str(key))
     if override is None:
         override = next((seg for seg in reversed(session.get("training_segments", ())) if contains(seg)), {})
     mode = override.get("mode")
     if mode not in (None, "include", "exclude"):
         raise ValueError(f"帧 {key} 训练标注无效")
-    return _Policy(str(task["task_id"]), str(task.get("user_instruction", "")).strip(),
+    return _Policy(role.task_id, role.text, role.parent_id or role.task_id,
                    mode, step["input_state"].get("focus", {}))
 
 
@@ -279,12 +283,11 @@ def project_window_annotations(rows: Sequence[WindowSample], session: Row) -> tu
     projected = []
     for row in rows:
         role = roles[row.task_id]
-        # The action anchor, planned observation and actual image can be
-        # hundreds of milliseconds apart. Only the last one is annotated.
-        mode = supervision.at(row.image_timestamp_us)
+        # The event anchor is independent of the epoch's sampled image.
+        mode = supervision.at(row.target_start_us)
         if mode is None and row.window_id in annotations:
             # Preserve previous explicit exclusions, never per-window task
-            # or intent text. New edits only use the capture clock.
+            # or intent text. New edits only use the input-event clock.
             mode = annotations[row.window_id].get("mode")
         if mode is not None and row.keep_in_context and row.loss_enabled != (mode == "include"):
             row = replace(row, loss_enabled=mode == "include", context_only=mode == "exclude")
@@ -293,15 +296,28 @@ def project_window_annotations(rows: Sequence[WindowSample], session: Row) -> tu
             # start, nor may a wholly silent task leak into the following task.
             intent = role.take_intention(emitted, supervised=row.loss_enabled)
             row = replace(row, parent_task_id=role.parent_id, task_text=role.instruction,
-                          subtask_intent=with_assembled_actions(intent, row.target_text))
+                          subtask_intent=intent, supervise_think_open=role.supervise_think_open if intent else True)
         projected.append(row)
     return tuple(projected)
 
 
-def _edge_rows(steps, events, event_times, policies, times, stop, width, lead):
+def _real_edge(event, previous):
+    """A repeated state is not an observation anchor, even if a packet was recorded."""
+    state = event["input_state"]
+    wheel = state.get("wheel_delta", {})
+    if (WindowState.from_input(previous) != WindowState.from_input(state)
+            or wheel.get("dx", 0) or wheel.get("dy", 0)):
+        return True
+    return (event.get("event_type") == "mouse_drag"
+            or state.get("cursor") != previous.get("cursor")
+            and (bool(state.get("mouse_buttons_down")) or event.get("event_type") not in
+                 ("key_press", "key_release", "key_down", "key_up")))
+
+
+def _edge_rows(steps, events, event_times, policies, times, stop, width, supervision):
     """Split prediction targets on task/mode; only a focus loss cuts history.
 
-    Both free motion and dragging can start the next group; key repeat cannot.
+    Old explicit mouse moves remain in the source; new recordings only capture drags.
     A change in task or supervision splits targets without splitting history.
     """
     cuts = {stop}
@@ -316,31 +332,26 @@ def _edge_rows(steps, events, event_times, policies, times, stop, width, lead):
         state = event["input_state"]
         if previous.get("focus", {}) != state.get("focus", {}):
             cuts.add(timestamp)
-        wheel = state.get("wheel_delta", {})
         # A queued action may precede the picture for its next task. Classify
         # by the last real frame *before this event*, not by the look-back.
         p = policies[max(0, bisect_left(times, timestamp)-1)]
-        silent = event.get("context_only", False) if p.supervision is None else p.supervision == "exclude"
-        group = (p.task_id, p.task_text, silent)
-        motion = (state.get("cursor") != previous.get("cursor")
-                  or event.get("event_type") in ("mouse_move", "mouse_drag"))
-        changed = candidates and group != candidates[-1][2]
-        if (WindowState.from_input(previous) != WindowState.from_input(state)
-                or motion or wheel.get("dx", 0) or wheel.get("dy", 0) or changed):
+        mode = supervision.at(timestamp) or p.supervision
+        silent = event.get("context_only", False) if mode is None else mode == "exclude"
+        group = (p.task_id, p.user_id, silent)
+        if _real_edge(event, previous) or event.get("event_type") == "mouse_move":
             candidates.append((timestamp, i, group))
         previous = state
     cuts = sorted(cut for cut in cuts if cut <= stop)
     anchor = None
-    # The same flag controls both the merge horizon and the observation.
-    # Use the physical task ID, before child tasks are mapped to their parent.
-    task_first = True
+    # 切子段只切预测目标；只有新用户轮次、开录或恢复时才没有已排队的前缀。
+    cold_start = True
     for s, event_index, group in candidates:
         cut_index = bisect_right(cuts, s)
         left = cuts[cut_index - 1] if cut_index else None
         right = cuts[cut_index]
         # A missing initial picture, or a lead strip that would cross a cut,
         # must not consume the first usable edge of the new segment.
-        eligible = s > times[0] and (left is None or s - lead >= left)
+        eligible = s > times[0] and (left is None or times[bisect_left(times, s)-1] >= left)
         if anchor is not None:
             old_start, old_index, old_left, old_right, old_eligible, old_group = anchor
             # A supervision change splits targets but does not start a task.
@@ -348,22 +359,23 @@ def _edge_rows(steps, events, event_times, policies, times, stop, width, lead):
                 if group[-1] and not old_group[-1]:
                     anchor = (*anchor[:-1], group)
                 continue
-            horizon = width + lead if task_first else width
+            horizon = width + PREDICTION_LEAD_MS * 1000 if cold_start else width
             if group == old_group and s < old_right and s < old_start + horizon and (old_eligible or not eligible):
                 continue
-            yield old_start, min(s, old_right), old_index, old_left, old_group[-1], task_first
-            task_first = group[0] != old_group[0] or (task_first and not old_eligible)
+            yield old_start, min(s, old_right), old_index, old_left, old_group[-1], cold_start
+            cold_start = group[1] != old_group[1] or (cold_start and not old_eligible)
         anchor = s, event_index, left, right, eligible, group
     if anchor is not None:
         s, event_index, left, right, _, group = anchor
-        yield s, right, event_index, left, group[-1], task_first
+        yield s, right, event_index, left, group[-1], cold_start
 
 
-def _windows(session, steps, events, segment_index, stop_us, window_ms, lead_ms):
+def _windows(session, steps, events, segment_index, stop_us, window_ms, lead_ms, role_for_step,
+             *, epoch, seed):
     if not steps:
         return
     action_space = session.get("training", {}).get("action_space", "absolute_pointer")
-    if action_space not in ("absolute_pointer", "relative_mouse"):
+    if action_space != "absolute_pointer":
         raise ValueError("不支持的鼠标动作空间")
     times = tuple(recording_observation_available_timestamp_us(step) for step in steps)
     if any(a > b for a, b in zip(times, times[1:])):
@@ -376,70 +388,94 @@ def _windows(session, steps, events, segment_index, stop_us, window_ms, lead_ms)
         # This slice contains only events committed to this physical span.
         # The same exclusive end drives candidate selection, labels and replay.
         stop_us = action_stop_exclusive_us(stop_us, event_times[-1])
-    policies = tuple(_policy(session, step) for step in steps)
-    task_start = {}
-    for timestamp, policy in zip(times, policies, strict=True):
-        task_start.setdefault(policy.task_id, timestamp)
-    width, lead = window_ms * 1000, lead_ms * 1000
-    predictions = tuple(event["prediction_observation"] for event in events if event.get("prediction_observation"))
-    sample_times = tuple(item["sample_us"] for item in predictions)
-    if any(a > b for a, b in zip(sample_times, sample_times[1:])):
-        raise ValueError("预测截图时间倒序")
+    policies = tuple(_policy(session, step, role_for_step(step["step_index"])) for step in steps)
+    # Split targets *before* choosing pictures. W is a label boundary, not
+    # a maximum duration of the final hold, nor a function of the draw.
     previous = None
-    groups = _edge_rows(steps, events, event_times, policies, times, stop_us, width, lead)
-    for start, end, index, cut, silent, task_first in groups:
+    floor_us = times[0]
+    session_id = str(session.get("session", {}).get("session_id", ""))
+    groups = _edge_rows(steps, events, event_times, policies, times, stop_us, window_ms * 1000,
+                        CaptureSupervision(session))
+    for start, end, index, cut, silent, cold_start in groups:
         event_id = events[index]["event_index"]
-        key = f"edge-w{window_ms}-l{lead_ms}-s{segment_index}-e{event_id}-t{start}"
-        # A task starts with an empty queue, not an empty history. Archive
-        # the previous task through this edge; only the new task owns it.
+        key = f"edge-w{window_ms}-l{PREDICTION_LEAD_MS}-s{segment_index}-e{event_id}-t{start}"
+        # 以首个新增操作决定所属段，不能用提前 320 ms 的图反推任务。
+        # 前缀允许跨子段，归档只到 t，不重复记录上一组末尾的排队动作。
         pre_edge = bisect_left(times, start) - 1
         annotator = max(0, pre_edge)
         policy = policies[annotator]
-        t = start if task_first else max(start - lead, task_start[policy.task_id])
-        if previous is not None and previous.keep_in_context:
-            # A supervision change can split a first group before its
-            # queue fills. Never rewind into the preceding observation.
-            t = max(t, previous.observation_us)
-        i = bisect_right(times, min(start - 1, t)) - 1
+        # Local coordinates survive the removal of a different recording page.
+        anchor = f"{window_ms}:{policy.task_id}:{index}:{start-event_times[0]}"
+        maximum = (0 if cold_start else lead_ms if epoch is None
+                   else min(lead_ms, draw_lookback_ms(session_id, anchor, epoch, seed)))
+        if cold_start:
+            floor_us = start
+        elif previous is not None:
+            floor_us = max(floor_us, previous.observation_us)
+        if cut is not None:
+            floor_us = max(floor_us, cut)
+
+        # Anchor the label on s before doing any random sampling. A draw
+        # must never change the target's initial state or whether it trains.
+        mid = bisect_left(event_times, start)
+        hi = bisect_left(event_times, end, mid)
+        target = events[mid:hi]
+        initial_snapshot = steps[0]["input_state"] if pre_edge >= 0 else {}
+        initial, final = (_persistent(events[pos-1]["input_state"] if pos else initial_snapshot)
+                          for pos in (mid, hi))
+        # Snap the requested upper bound to the *first real edge* in [s-L,s).
+        # Its own pre-event photo may be a few ms earlier. Never invent a
+        # leading Hold for a sparse interval, nor use an image from the future.
+        t, i, lo, before = start, pre_edge, mid, initial
+        queued, pending, offsets, merged_known, prefix = (), (), (), 0, None
+        if maximum and pre_edge >= 0:
+            lower = bisect_left(event_times, max(floor_us, start-maximum*1000), hi=index)
+            for candidate in range(lower, index):
+                edge = event_times[candidate]
+                if edge >= start or events[candidate].get("event_type") == "mouse_move":
+                    continue
+                prior = events[candidate-1]["input_state"] if candidate else steps[0]["input_state"]
+                if not _real_edge(events[candidate], prior):
+                    continue
+                picture_index = bisect_left(times, edge) - 1
+                if picture_index < 0 or is_terminal(steps[picture_index]):
+                    continue
+                if cut is not None and recording_observation_timestamp_us(steps[picture_index]) < cut:
+                    continue
+                left = bisect_left(event_times, edge, hi=candidate)
+                source = _persistent(events[left-1]["input_state"] if left else initial_snapshot)
+                known = events[left:mid]
+                changes, raw_offsets, merged = _changes(known, source, edge, action_space)
+                if not changes or changes[0].offset_ms:
+                    continue  # e.g. a drag wholly inside one coordinate bin
+                try:
+                    prefill = encode_window_actions(changes, window_ms=(start-edge+999)//1000,
+                                                    initial_state=source, exact_offsets=True)
+                except ValueError:
+                    # Two keyboard edges in the same millisecond cannot be
+                    # timed exactly as a prefill. Keep them in history instead;
+                    # never drop either edge or invalidate a good new label.
+                    break
+                if prefill.groups[-1].state != WindowState.from_input(initial):
+                    raise ValueError("已知动作前缀不能还原预测起始状态")
+                t, i, lo, before = edge, picture_index, left, source
+                queued, pending, offsets, merged_known, prefix = known, changes, raw_offsets, merged, prefill
+                break
         picture, captured = None, None
         if i >= 0 and not is_terminal(steps[i]):
             picture = steps[i]["frame"]
             captured = recording_observation_timestamp_us(steps[i])
-            j = bisect_right(sample_times, t) - 1
-            if not task_first and j >= 0:
-                prediction = predictions[j]
-                if prediction["capture_ended_us"] > prediction["sample_us"]:
-                    raise ValueError(f"{key} 预测截图来自未来")
-                if prediction["capture_ended_us"] >= captured:
-                    picture, captured = prediction["frame"], prediction["capture_ended_us"]
-            if captured > t:
-                raise ValueError(f"{key} 画面来自未来")
-        lo = bisect_left(event_times, max(t, cut) if cut is not None else t)
-        mid = bisect_left(event_times, start, lo)
-        hi = bisect_left(event_times, end, mid)
-        queued, target = events[lo:mid], events[mid:hi]
-
-        # Never initialize an early, unobserved edge from the state sampled
-        # *after* it. A disabled audit row may have no known starting state.
-        initial_snapshot = steps[0]["input_state"] if i >= 0 else {}
-        before, initial, final = (
-            _persistent(events[pos-1]["input_state"] if pos else initial_snapshot) for pos in (lo, mid, hi))
+            if captured >= t:
+                raise ValueError(f"{key} 预测截图不早于操作")
         if picture is None:
             reason = "缺少早于操作的真实画面，无法预热"
         elif cut is not None and (t < cut or captured < cut):
             reason = "提前量或截图跨越焦点边界"
         else:
             reason = _reason(policies[i:bisect_left(times, end)], before, events[lo:hi])
-        pending, offsets, merged_known = _changes(queued, before, t, action_space)
         changes, _, merged_new = _changes(target, initial, start, action_space) if i >= 0 else ((), (), 0)
         duration_ms = (end - start + 999) // 1000
-        prefix = None
         try:
-            if i >= 0 and start > t:
-                prefix = encode_window_actions(pending, window_ms=(start - t + 999)//1000,
-                                               initial_state=before, exact_offsets=True)
-                if prefix.groups[-1].state != WindowState.from_input(initial):
-                    raise ValueError("已知动作前缀不能还原预测起始状态")
             encoded = (encode_window_actions(changes, window_ms=duration_ms, initial_state=initial)
                        if i >= 0 else None)
         except ValueError as error:
@@ -461,7 +497,7 @@ def _windows(session, steps, events, segment_index, stop_us, window_ms, lead_ms)
         context_only = not reason and silent
         row = WindowSample(
             window_id=key, source_step=steps[max(0, i)]["step_index"], annotation_step=steps[annotator]["step_index"],
-            recording_segment_index=segment_index, window_ms=window_ms, lead_ms=lead_ms,
+            recording_segment_index=segment_index, window_ms=window_ms, lead_ms=maximum, cold_start=cold_start,
             image_path=picture["path"] if picture else "", image_width=picture["width"] if picture else 0,
             image_height=picture["height"] if picture else 0, observation_us=t, image_timestamp_us=captured,
             image_age_us=t-captured if captured is not None else None, target_start_us=start, target_end_us=end,
@@ -481,19 +517,32 @@ def _windows(session, steps, events, segment_index, stop_us, window_ms, lead_ms)
 def build_window_samples(session: Row, root: str | Path, *, window_ms: int = DEFAULT_PREDICTION_WINDOW_MS,
                          lead_ms: int = PREDICTION_LEAD_MS, steps: Sequence[Row] | None = None,
                          events: Sequence[Row] | None = None,
-                         apply_annotations: bool = True, progress=None) -> tuple[WindowSample, ...]:
+                         apply_annotations: bool = True, progress=None, epoch: int | None = None,
+                         seed: int = LOOKBACK_SEED) -> tuple[WindowSample, ...]:
     """Project edge-driven groups, including explicitly disabled review rows.
 
-    Span and task starts have an empty queue and merge W+lead of new
+    Capture spans and user turns start with an empty queue and merge W+320 ms of new
     actions from the first edge. Later groups prefill [t,s) and merge W.
+    epoch=None uses the maximum eligible look-back (e.g. for inspection);
+    the production training plan and the review page use zero-based epochs.
     Never fabricate observations or pad the final hold.
     """
     validate_prediction_window(window_ms)
-    if type(lead_ms) is not int or lead_ms < 0:
+    if epoch is not None and (type(epoch) is not int or epoch < 0 or type(seed) is not int):
+        raise ValueError("回看轮次或随机种子无效")
+    if type(lead_ms) is not int or not 0 <= lead_ms <= PREDICTION_LEAD_MS:
         raise ValueError("预测提前量必须是非负整数毫秒")
     root = Path(root)
     steps = tuple(iter_recording_steps(root, recording_session=session) if steps is None else steps)
     validate_task_coverage(session["task_segments"], len(steps))
+    roles = session_task_roles(session)
+    tasks = session["task_segments"]
+    starts = tuple(task["start_step"] for task in tasks)
+
+    def role_for_step(index):
+        task = tasks[bisect_right(starts, index) - 1]
+        return roles[task["task_id"]]
+
     if events is None:
         events = tuple(iter_recording_input_events(root, recording_session=session))
     events = tuple(events)
@@ -514,7 +563,7 @@ def build_window_samples(session: Row, root: str | Path, *, window_ms: int = DEF
         first = True
         for row in _windows(session, steps[span.start_step:span.end_step],
                             events[span.start_event:span.end_event], index, span.end_us,
-                            window_ms, lead_ms):
+                            window_ms, lead_ms, role_for_step, epoch=epoch, seed=seed):
             if first and row.keep_in_context:
                 if break_reason is None:
                     row = replace(row, history_break=False, continued_history=True)

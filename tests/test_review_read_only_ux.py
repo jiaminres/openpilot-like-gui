@@ -211,7 +211,7 @@ def test_gallery_drag_can_inspect_any_session_without_writing_or_seeking(read_on
 
 
 @pytest.mark.parametrize("n", [25, 62056])
-def test_header_pan_uses_card_spacing_not_recording_duration_and_preserves_range(n):
+def test_header_pan_moves_only_viewport_without_snapping_or_changing_current_frame(n):
     app = ReviewGalleryMixin()
     app.review_state = SimpleNamespace(steps=range(n))
     app.gallery_keyframes = range(n)
@@ -219,6 +219,7 @@ def test_header_pan_uses_card_spacing_not_recording_duration_and_preserves_range
     app.selected_step, app.current_page = 9, "review"
     app.playing = app._closing = False
     app.root, app.render_gallery, app._seek_gallery_progress = Mock(), Mock(), Mock()
+    app._render_gallery_cards = Mock()
     app.select_step = Mock(side_effect=lambda i, **options: setattr(app, "selected_step", i))
     canvas = app.gallery_canvas = Mock()
     canvas.winfo_width.return_value = 800
@@ -238,18 +239,22 @@ def test_header_pan_uses_card_spacing_not_recording_duration_and_preserves_range
     assert left[0] == 910
     app.root.after.assert_called_once()
     app._render_gallery_pan()
-    app.select_step.assert_called_once_with(11, redraw_gallery=False, clear_gallery_selection=False)
+    app._render_gallery_cards.assert_called_once_with(panning=True)
+    app.render_gallery.assert_not_called()
+    app.select_step.assert_not_called()
     app.on_gallery_drag(event(640, 87))
-    app.on_gallery_release(event(630, 127))
-    assert left[0] == 520 and app.selected_step == 8 and app.gallery_selection == {3, 4, 5}
+    app.on_gallery_release(event(633, 127))
+    assert left[0] == 517 and app.selected_step == 9 and app.gallery_selection == {3, 4, 5}
     app.root.after_cancel.assert_called_once()
     assert app.gallery_scroll_after_id is None and app.gallery_drag_mode is None
     app.on_gallery_press(event(400))
     app.on_gallery_release(event(400-130*n))
-    assert app.selected_step == n-1 and left[0] == n*130 + 20 - 800
+    assert app.selected_step == 9 and left[0] == n*130 + 20 - 800
     app.on_gallery_press(event(400))
     app.on_gallery_release(event(400+130*n))
-    assert app.selected_step == 0 and left[0] == 0
+    assert app.selected_step == 9 and left[0] == 0
+    assert app.gallery_selection == {3, 4, 5}
+    app.select_step.assert_not_called()
     app._seek_gallery_progress.assert_not_called()
 
 
@@ -307,7 +312,7 @@ def test_inspector_keeps_mouse_warnings_and_key_states_without_a_text_preview():
     app.render_keyboard.assert_called_once_with({"KEY_A"})
     app.render_mouse.assert_called_once_with({"MOUSE_LEFT"})
     assert "窗口外" in app.mouse_warning_text
-    assert "-1, 0" in app.mouse_label.configure.call_args.kwargs["text"]
+    assert "[-1,0]" in app.mouse_label.configure.call_args.kwargs["text"]
     app.review_state = None
     ReviewGalleryMixin.render_inspector(app)
     app.render_keyboard.assert_called_with(set())

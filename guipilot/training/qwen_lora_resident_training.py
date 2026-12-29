@@ -2907,7 +2907,9 @@ def train_qwen_lora_resident_schedule(
                 and current_run_completed_steps % fixed_step_save_interval_steps == 0
         ) or pending_window_checkpoint_step == absolute_completed_step
         # 训练终点也必须在 metrics 写入前保存，防止最终保存失败后 JSONL 进度领先于可恢复状态。
-        reached_current_run_end = current_run_completed_steps == total_steps
+        stop_cursor = getattr(text_pair_cycler, "stop_sample_cursor", None)
+        reached_current_run_end = (current_run_completed_steps == total_steps
+            or (stop_cursor is not None and text_pair_cycler.sample_cursor == stop_cursor))
 
         if (reached_fixed_save_boundary or reached_current_run_end) and on_fixed_step_complete is not None:
             # 固定边界和最终短窗口都必须已经完成参数更新，才能保存可恢复状态。
@@ -3003,7 +3005,9 @@ def train_qwen_lora_resident_schedule(
 
         # --------------------------- 校验逐 Step 回调完整性 ---------------------------
 
-        if step_callback is not None and current_run_completed_steps != total_steps:
+        stopped_at_target = (getattr(text_pair_cycler, "stop_sample_cursor", None) is not None
+                             and text_pair_cycler.sample_cursor == text_pair_cycler.stop_sample_cursor)
+        if step_callback is not None and current_run_completed_steps != total_steps and not stopped_at_target:
             # callback 漏步会让 epoch 和 checkpoint 元数据落后于真实参数状态。
             raise RuntimeError(
                 "training loop did not report every completed step: "
@@ -7014,6 +7018,26 @@ def qwen_train_step_once(
         supervised_weight_mass = float(active_weights.sum(dtype=torch.float64).item())
         if gradient_accumulation_weight_mass is None:
             raise ValueError("weighted batches require the complete accumulation-window weight mass")
+    negative_rows = None
+    branches = getattr(batch, "suppress_think_rows", ())
+    if branches:
+        if len(branches) != batch_labels.shape[0] or any(type(x) is not bool for x in branches):
+            raise ValueError("invalid branch metadata")
+        # Indices are in the compact, causal-shifted supervised matrix,
+        # not the full padded suffix. The first label must be a real action.
+        from guipilot.window_actions import is_action_head
+        offsets = (shifted_batch_labels != IGNORE_INDEX).sum(dim=1).cumsum(0)
+        rows = []
+        for i, direct in enumerate(branches):
+            if direct:
+                pos = batch.context_lengths[i]
+                if (not 0 < pos < batch.labels.shape[1] or not is_action_head(int(batch.labels[i, pos]))
+                        or bool((batch.labels[i, :pos] != IGNORE_INDEX).any())):
+                    raise ValueError("direct branch requires a supervised first action")
+                rows.append(int(offsets[i-1]) if i else 0)
+        if rows:
+            negative_rows = torch.tensor(rows, dtype=torch.long, device=device)
+            supervised_weight_mass += len(rows)
     accumulation_weight_mass = (float(accumulation_supervised_tokens) if gradient_accumulation_weight_mass is None
                                 else float(gradient_accumulation_weight_mass))
     if not math.isfinite(accumulation_weight_mass) or accumulation_weight_mass < 0:
@@ -7131,6 +7155,8 @@ def qwen_train_step_once(
             # fused CE 只抽取 labels 有效的位置，避免构造完整 [B, T, vocab] logits。
             loss_kwargs = dict(require_fused=device.type == "cuda",
                                prevalidated_supervised_token_count=supervised_token_count)
+            if negative_rows is not None:
+                loss_kwargs["negative_rows"] = negative_rows
             if batch_loss_weights is None and output_head_training_kind(model) != "native_frozen":
                 loss = masked_causal_lm_loss_from_hidden(hidden_states, model.qwen.lm_head, labels, **loss_kwargs)
                 unweighted_loss_tensor = loss.detach()
@@ -7329,6 +7355,7 @@ def prepare_qwen_training_inputs(
         frame_indices=frame_indices,
         **({'history_memory_mask':batch.history_memory_mask.to(device=device)}
            if getattr(batch,'history_memory_mask',None) is not None else {}),
+        **({'vision_sources':batch.vision_sources} if getattr(batch, 'vision_sources', ()) else {}),
 
         # Qwen 当前原生图像/视频特征已经搬到训练设备并转换为模型输入精度。
         pixel_values=pixel_values,
@@ -8041,6 +8068,7 @@ def masked_causal_lm_loss_from_hidden(
         prevalidated_supervised_token_count: int | None = None,
         token_weights: torch.Tensor | None = None,
         return_unweighted_loss: bool = False,
+        negative_rows: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     # ------------------------------- 校验 Hidden 与 Label 布局 -------------------------------
 
@@ -8115,9 +8143,13 @@ def masked_causal_lm_loss_from_hidden(
     # .weight snapshot. Never send a partitioned head to base-only fused CE.
     if getattr(lm_head,'native_frozen_vocab',False):
         from guipilot.training.frozen_head_loss import chunked_frozen_linear_cross_entropy
+        from guipilot.subtask_text import THINK_OPEN_ID
         return chunked_frozen_linear_cross_entropy(
             weight, supervised_hidden, supervised_labels,
+            negative_rows=negative_rows, negative_token=THINK_OPEN_ID,
             token_weights=supervised_weights, return_unweighted_loss=return_unweighted_loss)
+    if negative_rows is not None:
+        raise ValueError("think suppression requires the native frozen head")
     partitioned_components = getattr(lm_head, "partitioned_loss_components", None)
     if callable(partitioned_components):
         from guipilot.training.partitioned_head_loss import chunked_partitioned_linear_cross_entropy

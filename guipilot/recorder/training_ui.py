@@ -18,7 +18,7 @@ from guipilot.config_defaults import (
     training_runtime_environment,
 )
 from guipilot.sample_contract import current_sample_contract
-from guipilot.training.token_loss_policy import LEGACY_TOP1_LOSS_FORMULA
+from guipilot.training.token_loss_policy import LEGACY_TOP1_LOSS_FORMULA, THINK_LOSS_FORMULA
 from guipilot.supervision_scope import (
     EXCLUDE_START_TOKENS, INCLUDE_START_TOKENS, MOUSE_COORDINATES_ONLY,
     normalize_supervision_scope, resolve_supervision_scope, saved_supervision_scope,
@@ -544,16 +544,24 @@ def training_execution_progress_lines(metrics: Mapping[str, Any], *, step: Any) 
     )
 
 
-def uses_top1_loss(metrics: Mapping[str, Any]) -> bool:
+def _loss_formula(metrics: Mapping[str, Any]):
     settings = metrics.get("phase_config")
     formula = metrics.get("loss_formula")
     if formula is None and isinstance(settings, Mapping):
         formula = settings.get("loss_formula")
-    return formula == LEGACY_TOP1_LOSS_FORMULA
+    return formula
+
+
+def uses_top1_loss(metrics: Mapping[str, Any]) -> bool:
+    return _loss_formula(metrics) == LEGACY_TOP1_LOSS_FORMULA
+
+
+def uses_think_loss(metrics: Mapping[str, Any]) -> bool:
+    return _loss_formula(metrics) == THINK_LOSS_FORMULA
 
 
 def training_window_loss_status_line(metrics: Mapping[str, Any]) -> str:
-    if uses_top1_loss(metrics):
+    if uses_top1_loss(metrics) or uses_think_loss(metrics):
         tokens = _metric_integer(metrics.get("window_supervised_token_count"))
         objective = _finite_metric(metrics.get("window_loss"))
         raw = _finite_metric(metrics.get("window_unweighted_loss"))
@@ -618,7 +626,7 @@ def training_loss_definition(metrics: Mapping[str, Any]) -> tuple[object, ...]:
     # Legacy records need no synthetic phase break when the old bool alone
     # already describes the same include/exclude policy.
     return (training_loss_policy(metrics), weighting, checksum, mask, phase, mode,
-            scope == MOUSE_COORDINATES_ONLY, uses_top1_loss(metrics))
+            scope == MOUSE_COORDINATES_ONLY, uses_top1_loss(metrics), uses_think_loss(metrics))
 
 
 def training_objective_status_lines(metrics: Mapping[str, Any], *, loss: Any) -> tuple[str, ...]:
@@ -629,6 +637,9 @@ def training_objective_status_lines(metrics: Mapping[str, Any], *, loss: Any) ->
     label = "加权目标" if weighting == "inverse_frequency" else "普通CE目标"
     objective = "-" if value is None else f"{value:.4f}"
     raw_text = "-" if raw is None else f"{raw:.4f}"
+    if uses_think_loss(metrics):
+        return (f"训练损失（CE＋思考）：{objective}；普通CE：{raw_text}",
+                "首词：鼓励 ×4 · 抑制双路径＋负项 ×1 · 正文、动作和结束符 ×1")
     if uses_top1_loss(metrics):
         penalty = _finite_metric(metrics.get("wrong_top1_penalty"))
         term = "-" if penalty is None else f"{penalty:.4f}"
@@ -690,7 +701,7 @@ class TokenLossEma:
             value = _finite_metric(metrics["unweighted_loss"])
             if value is not None:
                 value *= count
-        elif metrics.get("loss_weighting") in (None, "uniform") and not uses_top1_loss(metrics):
+        elif metrics.get("loss_weighting") in (None, "uniform") and not (uses_top1_loss(metrics) or uses_think_loss(metrics)):
             value = _finite_metric(loss)
             if value is not None:
                 value *= count
@@ -757,6 +768,8 @@ def training_phase_markers(
                 label += " · 起始开" if policy else " · 起始关"
             if uses_top1_loss(metrics):
                 label += " · CE+惩罚"
+            elif uses_think_loss(metrics):
+                label += " · CE+思考"
             elif metrics.get("loss_weighting") in LOSS_WEIGHTING_LABELS.values():
                 label += " · 逆频率" if metrics["loss_weighting"] == "inverse_frequency" else " · CE"
             markers.append((marker_step, label))
@@ -1161,7 +1174,7 @@ def build_production_training_command(
             loss_weighting != "uniform" or training_mode != "joint"
             or resolve_supervision_scope(supervision_scope, train_start_tokens=train_start_tokens)
             not in NATIVE_SUPERVISION_LABELS):
-        raise ValueError("原生分词只支持联合训练与等权损失，监督范围请选择全样本或仅训练坐标")
+        raise ValueError("原生分词只支持联合训练，不使用逆词频加权；监督范围请选择全样本或仅训练坐标")
     if full_save_interval_steps is not None and full_save_interval_windows is not None:
         raise ValueError("窗口保存间隔不能与旧微步保存间隔同时指定")
     if type(train_start_tokens) is not bool:

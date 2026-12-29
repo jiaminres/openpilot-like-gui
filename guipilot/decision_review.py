@@ -14,7 +14,7 @@ from pathlib import Path, PurePosixPath
 import tempfile
 from typing import Any
 
-DECISION_REVIEW_RECIPE = "canonical_decision_review_v4"
+DECISION_REVIEW_RECIPE = "canonical_decision_review_v5"
 
 
 def _integer(value: Any, name: str, *, minimum: int = 0) -> int:
@@ -40,8 +40,6 @@ class DecisionReviewActionSegment:
     mouse_buttons: tuple[str, ...]
     abs_x_bin: int | None
     abs_y_bin: int | None
-    dx_units: int | None
-    dy_units: int | None
     wheel_x: int
     wheel_y: int
     human_summary: str
@@ -178,7 +176,7 @@ def _load_decision_review(path: str | Path) -> DecisionReviewProjection:
             segment = DecisionReviewActionSegment(**{**raw, "target_keys": tuple(raw["target_keys"]),
                 "mouse_buttons": tuple(raw["mouse_buttons"])})
             _integer(segment.dt_ms,"dt_ms",minimum=1)
-            if segment.mode not in (None,"absolute_pointer","relative_mouse","wheel"):
+            if segment.mode not in (None,"absolute_pointer","wheel"):
                 raise ValueError("unsupported review action mode")
             segments.append(segment)
         decision = DecisionReviewDecision(**{**item,"action_segments": tuple(segments),
@@ -258,14 +256,12 @@ def _action_segment(step, keyboard) -> DecisionReviewActionSegment:
     names = {"left":"左键","right":"右键","middle":"中键","x1":"侧键1","x2":"侧键2"}
     parts.append("鼠标："+("、".join(names[name] for name in buttons) if buttons else "无按下"))
     if step.mode=="absolute_pointer":
-        parts.append(f"指针位置({step.abs_x_bin/1023:.1%}, {step.abs_y_bin/1023:.1%})")
-    elif step.mode=="relative_mouse":
-        parts.append(f"鼠标相对移动({step.dx_units}, {step.dy_units})")
+        parts.append(f"指针位置[{step.abs_x_bin},{step.abs_y_bin}]")
     elif step.mode=="wheel":
         parts.append(f"滚轮(横向{step.wheel_x}, 纵向{step.wheel_y})")
     parts.append(f"保持{step.dt_ms}毫秒")
     return DecisionReviewActionSegment(step.dt_ms,step.mode,keys,buttons,step.abs_x_bin,step.abs_y_bin,
-        step.dx_units,step.dy_units,step.wheel_x,step.wheel_y,"；".join(parts))
+        step.wheel_x,step.wheel_y,"；".join(parts))
 
 
 def build_decision_review(session_dir: str | Path, *, turns=None, steps=None, session=None,

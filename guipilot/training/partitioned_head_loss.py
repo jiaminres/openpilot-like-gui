@@ -24,12 +24,19 @@ def _weight_rows(weight, new_rows, boundary, start, end, dtype):
 
 class _PartitionedCrossEntropy(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, weight, new_rows, hidden, labels, boundary, chunk, row_weights, mass):
+    def forward(ctx, weight, new_rows, hidden, labels, boundary, chunk, row_weights, mass,
+                negative_rows=None, negative_token=None):
         dtype = torch.float64 if hidden.dtype == torch.float64 else torch.float32
         h = hidden.to(dtype=dtype)
         row_max = torch.full((h.shape[0],), -torch.inf, device=h.device, dtype=dtype)
         row_sum = torch.zeros_like(row_max)
         targets = torch.empty_like(row_max)
+        # BCE(y=0) = logsumexp(all) - logsumexp(all except <think>).
+        # Only direct combat starts need this second partition. Computing
+        # -log(1-softmax) directly would overflow for confident mistakes.
+        if negative_rows is not None:
+            rest = h.new_full((negative_rows.numel(),), -torch.inf)
+            opening = h.new_empty(rest.shape)
         for start, end in _chunks(boundary, weight.shape[0], chunk):
             logits = h @ _weight_rows(weight, new_rows, boundary, start, end, dtype).T
             next_max = torch.maximum(row_max, logits.amax(dim=-1))
@@ -38,19 +45,32 @@ class _PartitionedCrossEntropy(torch.autograd.Function):
             row_max = next_max
             selected = ((labels >= start) & (labels < end)).nonzero(as_tuple=False).flatten()
             targets[selected] = logits[selected, labels.index_select(0, selected)-start]
+            if negative_rows is not None:
+                sub = logits.index_select(0, negative_rows)
+                if start <= negative_token < end:
+                    opening.copy_(sub[:, negative_token-start])
+                    sub[:, negative_token-start] = -torch.inf
+                rest = torch.logaddexp(rest, torch.logsumexp(sub, dim=-1))
         lse = row_max + torch.log(row_sum)
         losses = lse-targets
         weights = (torch.ones_like(losses) if row_weights is None else row_weights.to(dtype=dtype))
-        loss = (weights*losses).sum()/mass
+        objective = (weights*losses).sum()
+        if negative_rows is not None:
+            objective = objective + torch.nn.functional.softplus(opening-rest).sum()
+            ctx.save_for_backward(weight, new_rows, hidden, labels, lse, weights, negative_rows,
+                                  rest, torch.sigmoid(opening-rest))
+        else:
+            ctx.save_for_backward(weight, new_rows, hidden, labels, lse, weights)
+        loss = objective/mass
         diagnostic = losses.mean().detach()
         ctx.mark_non_differentiable(diagnostic)
-        ctx.save_for_backward(weight, new_rows, hidden, labels, lse, weights)
+        ctx.negative_token = negative_token
         ctx.boundary, ctx.chunk, ctx.mass, ctx.dtype = boundary, chunk, mass, dtype
         return loss, diagnostic
 
     @staticmethod
     def backward(ctx, upstream, _diagnostic_upstream):
-        weight, new_rows, hidden, labels, lse, weights = ctx.saved_tensors
+        weight, new_rows, hidden, labels, lse, weights, *negative = ctx.saved_tensors
         h = hidden.to(dtype=ctx.dtype)
         scale = upstream.to(dtype=ctx.dtype)*weights/ctx.mass
         grad_hidden = torch.zeros_like(h)
@@ -61,11 +81,22 @@ class _PartitionedCrossEntropy(torch.autograd.Function):
             grad_logits = torch.exp(logits-lse[:, None])*scale[:, None]
             selected = ((labels >= start) & (labels < end)).nonzero(as_tuple=False).flatten()
             grad_logits[selected, labels.index_select(0, selected)-start] -= scale.index_select(0, selected)
+            if negative:
+                rows, rest, prob = negative
+                sub = logits.index_select(0, rows)
+                inside = start <= ctx.negative_token < end
+                if inside:
+                    sub[:, ctx.negative_token-start] = -torch.inf
+                # dL/dz = p(think) * (one_hot(think) - softmax(non-think)).
+                extra = -torch.exp(sub-rest[:, None])
+                if inside:
+                    extra[:, ctx.negative_token-start] = 1
+                grad_logits.index_add_(0, rows, extra * (prob * upstream / ctx.mass)[:, None])
             grad_hidden.add_(grad_logits @ w)
             if start >= ctx.boundary:
                 grad_rows[start-ctx.boundary:end-ctx.boundary].copy_(grad_logits.T @ h)
         return (None, grad_rows.to(dtype=new_rows.dtype), grad_hidden.to(dtype=hidden.dtype),
-                None, None, None, None, None)
+                *([None] * (len(ctx.needs_input_grad)-3)))
 
 
 def chunked_partitioned_linear_cross_entropy(

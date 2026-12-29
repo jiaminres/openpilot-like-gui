@@ -38,7 +38,6 @@ class TimedBackend:
   def key_up(self, vk): self._record("key_up", vk)
   def mouse_button_down(self, button): self._record("mouse_down", button)
   def mouse_button_up(self, button): self._record("mouse_up", button)
-  def move_relative(self, dx, dy): self._record("move_relative", dx, dy)
   def move_absolute(self, x_norm, y_norm): self._record("move_absolute", x_norm, y_norm)
   def wheel(self, x_units, y_units): self._record("wheel", x_units, y_units)
   def current_x_norm(self): return 0.0
@@ -137,7 +136,9 @@ def test_canonical_observation_events_parse_and_execute_post_action_holds(tmp_pa
   assert clock.value == pytest.approx(0.024)
   assert executor.keys_down == set()
 
-  expected_x = (100 + controls[0].abs_x_norm * 1023) / 1919
-  expected_y = (200 + controls[0].abs_y_norm * 511) / 1079
+  assert (controls[0].abs_x_norm, controls[0].abs_y_norm) == (.5, .5)
+  # Compare with the original desktop position, not an implementation formula.
+  expected_x = 612 / 1919
+  expected_y = 456 / 1079
   assert absolute[1] == pytest.approx(expected_x)
   assert absolute[2] == pytest.approx(expected_y)

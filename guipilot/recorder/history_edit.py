@@ -265,7 +265,7 @@ def _verify(stage, page, original, shift, count, events, report):
 
     report(63, "重建训练样本", f"合并窗口 {original.window_ms} ms")
     rows = build_window_samples(session, stage, steps=st, events=ev, window_ms=original.window_ms,
-                                progress=groups)
+                                progress=groups, epoch=0)
     expected = (r for r in original.effective
                 if not page.first_span <= r.recording_segment_index < page.end_span)
     for prior, current in _counted(zip(expected, rows, strict=True), len(rows), report, 75, 78,
@@ -279,6 +279,7 @@ def _verify(stage, page, original, shift, count, events, report):
                 or prior.executed_history_ids != current.executed_history_ids
                 or prior.task_id != current.task_id or prior.task_text != current.task_text
                 or prior.subtask_intent != current.subtask_intent
+                or prior.supervise_think_open != current.supervise_think_open
                 or prior.loss_enabled != current.loss_enabled or prior.context_only != current.context_only
                 or prior.history_break != current.history_break or prior.skip_reason != current.skip_reason):
             raise ValueError("重建后其他历史段的训练目标或意图发生变化，已取消删除")

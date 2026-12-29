@@ -49,12 +49,11 @@ class FakeInputBackend:
   def mouse_button_down(self, button): self.calls.append(("mouse_down", button))
   def mouse_button_up(self, button): self.calls.append(("mouse_up", button))
 
-  def move_relative(self, dx, dy):
-    self.calls.append(("move_relative", dx, dy))
+  def move_absolute(self, dx, dy):
+    self.calls.append(("move_absolute", dx, dy))
     if self.on_move is not None:
       self.on_move()
 
-  def move_absolute(self, x, y): self.calls.append(("move_absolute", x, y))
   def wheel(self, x, y): self.calls.append(("wheel", x, y))
   def current_x_norm(self): return 0.5
   def current_y_norm(self): return 0.5
@@ -114,14 +113,14 @@ def test_focus_loss_during_post_action_hold_releases_state_before_next_control()
   with pytest.raises(WindowGuardViolation, match="lost foreground"):
     scheduler.execute_plan(
       executor,
-      (GuiControl(duration_ms=200, mouse_dx=4, keys_down=["gui_key_000"]),
-       GuiControl(duration_ms=200, mouse_dx=9, keys_down=["gui_key_000"])),
+      (GuiControl(duration_ms=200, abs_x_norm=.4, keys_down=["gui_key_000"]),
+       GuiControl(duration_ms=200, abs_x_norm=.9, keys_down=["gui_key_000"])),
       observation_started_at=0.0,
     )
 
   assert executor.keys_down == set()
   assert input_backend.calls[-1][0] == "key_up"
-  assert [call for call in input_backend.calls if call[0] == "move_relative"] == [("move_relative", 4, 0)]
+  assert [call for call in input_backend.calls if call[0] == "move_absolute"] == [("move_absolute", .4, .5)]
 
 
 def test_focus_is_rechecked_between_move_and_key_down():
@@ -130,9 +129,9 @@ def test_focus_is_rechecked_between_move_and_key_down():
   executor = make_executor(windows, input_backend)
 
   with pytest.raises(WindowGuardViolation, match="lost foreground"):
-    executor.execute(GuiControl(mouse_dx=3, keys_down=["gui_key_000"]))
+    executor.execute(GuiControl(abs_x_norm=.3, keys_down=["gui_key_000"]))
 
-  assert input_backend.calls == [("move_relative", 3, 0)]
+  assert input_backend.calls == [("move_absolute", .3, .5)]
   assert executor.keys_down == set()
 
 

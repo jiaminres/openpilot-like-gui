@@ -213,7 +213,7 @@ def test_execution_shares_scene_templates_but_not_recording_or_chat_drafts(clien
     _, scene = split_recording_prompt(full)
     assert "<intention>" not in full.lower() and "</intention>" not in full.lower()
     assert full.count("<think>") == full.count("</think>") == 1
-    assert "本组完整操作：" in full and "不给正文加标签" in full
+    assert "本组完整操作：" not in full and "不给正文加标签" in full
     picker = app.execution_prompt_templates
     editor = app.execution_system_text
     assert picker._choices == app.record_prompt_templates._choices == tuple(RECORDING_PROMPT_TEMPLATES)
@@ -266,13 +266,13 @@ def test_choose_leveling_template_edit_record_and_reload(client, tmp_path):
     value = COMMON_OPERATIONS + "\n\n" + scene
     assert value == RECORDING_PROMPT_TEMPLATES[name] == app._record_values()["system_prompt"]
     assert "<intention>" not in value.lower() and "</intention>" not in value.lower()
-    assert "本组完整操作：" in value and "0–1023" in value
+    assert "本组完整操作：" not in value and "0至999" in value and "[x,y]" in value
     assert all(term in value for term in ("通用操作", "正式服", "主线", "格兰之森", "重力之泉"))
     assert "确定不穿戴且无需保留后，直接出售给 NPC 商店" in scene
     assert "来源或用途不明的物品不卖" in scene and "玩家交易、拍卖行交易" in scene
     assert "NPC 商店" not in COMMON_OPERATIONS
     assert "键盘：" in value and "时长码" in value and "滚轮" in value
-    assert "新任务首组都没有预填" in value and "默认合并 820 毫秒" in value
+    assert "切换子任务或仅写推导时" in value and "默认合并 820 毫秒" in value
     preview = app._show_recording_prompt()
     assert preview.cget("state") == "disabled" and preview.tag_ranges("locked")
     preview.delete("1.0", "end")

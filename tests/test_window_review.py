@@ -40,18 +40,18 @@ def test_edit_matches_training_and_does_not_edit_raw_data(recording):
     assert "按下 A" in describe_actions(review.row(0))
     assert "+75 ms" in describe_actions(review.row(0))
     assert window_clock(125678912) == "02:05.678"
-    edited = save_supervision_ranges(review, [(0, 1)], "exclude")
+    edited = save_supervision_ranges(review, [(320000, 1900000)], "exclude")
     assert "supervision_ranges_us" not in review.session
-    assert edited.session["supervision_ranges_us"] == [{"start_us": 0, "end_us": 1, "mode": "exclude"}]
+    assert edited.session["supervision_ranges_us"] == [{"start_us": 320000, "end_us": 1900000, "mode": "exclude"}]
     assert all(row.context_only for row in edited.effective)
     assert edited.row(1).task_text == review.row(1).task_text
-    rows = build_window_samples(load_recording_session(recording), recording)
+    rows = build_window_samples(load_recording_session(recording), recording, epoch=0)
     assert rows[0] == edited.row(0) and rows[0].context_only and not rows[1].history_break
     assert rows[1] == edited.row(1)
     assert all(row.context_only for row in load_window_review(recording, 750).effective)
     with pytest.raises(RuntimeError, match="变化"):
         save_supervision_ranges(review, [(0, 1)], "include")
-    restored = save_supervision_ranges(edited, [(0, 1)], "include")
+    restored = save_supervision_ranges(edited, [(320000, 1900000)], "include")
     assert restored.row(0) == review.row(0)
     assert all(p.read_bytes() == content for p, content in files.items())
 
@@ -59,8 +59,8 @@ def test_edit_matches_training_and_does_not_edit_raw_data(recording):
 def test_raw_image_follows_action_not_next_groups_known_prefix(recording):
     doc = load_window_review(recording, 500)
     first, second = doc.effective[:2]
-    assert first.target_start_us < second.observation_us < first.target_end_us == second.target_start_us
-    decision = SimpleNamespace(decision_start_us=second.observation_us)
+    assert second.observation_us == first.target_end_us == second.target_start_us
+    decision = SimpleNamespace(decision_start_us=second.observation_us-1)
     state = SimpleNamespace(decision_by_source={0: decision})
     assert doc.for_source(state, 0) == 0
     decision.decision_start_us = second.target_start_us
@@ -105,12 +105,12 @@ def test_public_goal_continues_through_examples_without_copying_the_label(tmp_pa
     WindowReviewPanel._task_context(panel, ids[7])
     assert panel.intention.configure.call_args.kwargs["text"] == "—"
     assert panel.intent_heading.configure.call_args.kwargs["text"] == "当前任务意图"
-    at = doc.row(4).image_timestamp_us
-    quiet = save_supervision_ranges(doc, [(at, at + 1)], "exclude")
+    at = doc.row(4).target_start_us
+    quiet = save_supervision_ranges(doc, [(at, doc.row(4).target_end_us)], "exclude")
     assert sources(quiet)[4:6] == ["查看任务", "查看任务"]
     edited = save_task_plan(quiet, {ids[1]: ("确认任务要求", False)})
     assert sources(edited)[1:6] == ["确认任务要求"] * 5
-    resumed = save_supervision_ranges(edited, [(at, at + 1)], "include")
+    resumed = save_supervision_ranges(edited, [(at, doc.row(4).target_end_us)], "include")
     assert sources(resumed)[4:6] == ["进入副本", "进入副本"]
 
 
@@ -122,10 +122,10 @@ def test_training_quality_uses_actual_supervised_windows(recording):
     first = training_pictures(rows, 500)
     assert first.review_id == worst.window_id and first.used == 3
     assert first.maximum_us == worst.observation_us - worst.image_timestamp_us
-    updated = save_supervision_ranges(review, [(worst.image_timestamp_us, worst.image_timestamp_us+1)], "exclude")
+    updated = save_supervision_ranges(review, [(worst.target_start_us, worst.target_end_us)], "exclude")
     result = training_pictures(build_window_samples(updated.session, recording), 500)
-    assert result.review_id != worst.window_id and (result.used, result.context_only, result.skipped) == (0, 3, 0)
-    assert result.maximum_us is None
+    assert result.review_id != worst.window_id and (result.used, result.context_only, result.skipped) == (2, 1, 0)
+    assert result.maximum_us < first.maximum_us
 
 
 def test_locked_and_read_only_sessions_never_replace_metadata(recording):
@@ -232,15 +232,15 @@ def test_unified_review_uses_shared_image_and_real_group_and_keeps_raw_controls(
             wait()
             assert panel.doc.read_only
             gallery = app.gallery_canvas
-            # A short recording fits in the viewport. Dragging the header must
-            # still advance the picture, even when crossing the seek/selection lanes.
+            # This short recording fits on screen. Panning never changes the
+            # active picture, even when released over the seek/selection lanes.
             assert gallery.find_withtag("pan_hint")
             assert panel.card_position() == 0
             gallery.event_generate("<ButtonPress-1>", x=520, y=14)
             gallery.event_generate("<B1-Motion>", x=380, y=40)
             gallery.event_generate("<ButtonRelease-1>", x=390, y=90)
             root.update()
-            assert panel.card_position() == 1 and not app.gallery_selection
+            assert panel.card_position() == 0 and not app.gallery_selection
             assert app.gallery_drag_mode is None and app.gallery_scroll_after_id is None
             gallery.event_generate("<ButtonPress-1>", x=420, y=14)
             gallery.event_generate("<ButtonRelease-1>", x=565, y=14)
@@ -377,17 +377,59 @@ def test_unified_review_uses_shared_image_and_real_group_and_keeps_raw_controls(
         assert panel.index == 1 and panel.training_image
         root.update()
         assert panel.codes.winfo_ismapped() and panel.prefix.text == panel.current.prefix_text
+        # Grow only the gallery, not the fixture's recordings. Panning must
+        # keep the exact group even when it shares a decision image.
+        gallery = app.gallery_canvas
+        original_cards = panel.timeline.cards[:]
+        panel.timeline.cards.extend([original_cards[-1]] * 35)
+        app.gallery_selection = {0, 1}
+        app.render_gallery()
+        root.update()
+        pinned = (app.selected_step, panel.card_position(), panel.index,
+                  panel.training_image, panel.target.text, panel.prefix.text)
+        app.review_task_field.text.insert("end-1c", "未保存")
+        root.update()
+        assert app.review_task_field.dirty
+        app._schedule_gallery_render(300, sync_to_selected=True)
+        gallery.event_generate("<ButtonPress-1>", x=660, y=14)
+        header = gallery.find_withtag("pan_hint")[0]
+        anchor = gallery.coords(header)[0] - gallery.canvasx(0)
+        gallery.event_generate("<B1-Motion>", x=270, y=40)
+        root.update()
+        assert gallery.canvasx(0) == 390
+        assert gallery.coords(header)[0] - gallery.canvasx(0) == anchor
+        # Cross the progress track and release over a different thumbnail.
+        gallery.event_generate("<B1-Motion>", x=332, y=84)
+        gallery.event_generate("<ButtonRelease-1>", x=345, y=108)
+        app._schedule_gallery_render(0)  # e.g. the thumbnail worker just completed
+        root.update()
+        assert gallery.canvasx(0) == 315
+        assert not gallery.find_withtag("gallery_0")
+        assert gallery.find_withtag("gallery_4")
+        assert (app.selected_step, panel.card_position(), panel.index,
+                panel.training_image, panel.target.text, panel.prefix.text) == pinned
+        assert app.gallery_selection == {0, 1} and app.review_task_field.value().endswith("未保存")
+        gallery.event_generate("<ButtonPress-1>", x=280, y=13)
+        gallery.event_generate("<ButtonRelease-1>", x=595, y=94)
+        root.update()
+        assert gallery.canvasx(0) == 0 and gallery.find_withtag("gallery_0")
+        assert panel.index == 1 and panel.training_image == pinned[3]
+        app.review_task_field.text.delete("end-4c", "end-1c")
+        panel.timeline.cards[:] = original_cards
+        app.gallery_selection.clear()
+        app.render_gallery()
+        root.update()
         duration = panel.replay.duration
-        assert panel.replay.lead == 320 and panel.track.find_withtag("split")
+        assert panel.replay.lead == 0 and not panel.track.find_withtag("split")
         assert panel.play_clock.cget("text") == f"播放 0 / {duration} ms"
-        for ms in (0, 319, 320, duration):
+        for ms in (0, 100, duration):
             panel._jump_time(ms)
             root.update()
-            assert panel.phase.cget("text") == "已知前缀 320 ms"
-            assert panel.new_duration.cget("text") == f"新增 {duration-320} ms"
+            assert panel.phase.cget("text") == "已知前缀 0 ms"
+            assert panel.new_duration.cget("text") == f"新增 {duration} ms"
             assert panel.play_clock.cget("text") == f"播放 {ms} / {duration} ms"
             assert panel.phase.winfo_ismapped() and panel.now.winfo_ismapped()
-            assert panel._last_state.known == (ms < 320)
+            assert not panel._last_state.known
         root.geometry("1180x760+0+0")
         root.update()
         for label in (panel.phase, panel.new_duration):

@@ -1,7 +1,7 @@
-"""Gallery coordinates are capture times, not the actions predicted from them."""
+"""Display photographs in capture order; edit the associated input events."""
 from __future__ import annotations
 
-from bisect import bisect_left, bisect_right
+from bisect import bisect_left
 from dataclasses import dataclass
 
 from guipilot.recording_segments import recording_observation_timestamp_us
@@ -119,28 +119,50 @@ class ReviewTimeline:
                 self.cards.append(GalleryCard(*key, step, indices, origin))
                 indices = ()
         self.times = tuple(card.time_us for card in self.cards)
-        # Different files may share one timestamp. Range writes affect every
-        # group at that instant, not only the representative on the thumbnail.
-        self.group_times = tuple(sorted((time, i) for (time, _), indices in groups.items() for i in indices))
+        self.group_times = tuple(sorted((r.target_start_us, i) for i, r in enumerate(rows)
+                                        if i in self.by_group))
+        self._group_end = {i: rows[i].target_end_us for _, i in self.group_times}
+        self._spans = []
+        for card in self.cards:
+            if card.groups:
+                # A decision picture can precede all of its targets. Paint
+                # those target events, never its already-known queue.
+                spans = [(rows[i].target_start_us, rows[i].target_end_us) for i in card.groups]
+            else:
+                step = state.steps[card.raw_step]
+                obs = step.get("input_observation") or {}
+                at = obs.get("event_timestamp_us")
+                if at is None:
+                    decision = (getattr(state, "decision_by_source", None) or {}).get(card.raw_step)
+                    at = decision.decision_start_us if decision else None
+                spans = [(at, at+1)] if at is not None else []
+            self._spans.append(tuple(spans))
+
+    def action_time(self, index):
+        return self._spans[index][0][0] if 0 <= index < len(self._spans) and self._spans[index] else None
 
     def groups_in_spans(self, spans):
+        seen = set()
         for start, end in spans:
-            left = bisect_left(self.group_times, (start,))
+            left = max(0, bisect_left(self.group_times, (start,))-1)
             right = bisect_left(self.group_times, (end,), lo=left)
             for pos in range(left, right):
-                yield self.group_times[pos][1]
+                index = self.group_times[pos][1]
+                if index not in seen and self._group_end[index] > start:
+                    seen.add(index)
+                    yield index
 
     def selected_spans(self, selection) -> list[tuple[int, int]]:
-        """A selected picture covers the time up to the next distinct capture."""
-        spans = []
+        """One or more disjoint original-event intervals, even for shared photos."""
+        intervals = []
         for i in sorted(selection):
             if not 0 <= i < len(self.times):
                 raise ValueError("画廊已变化，请重新选择时间范围")
-            start = self.times[i]
-            j = bisect_right(self.times, start, lo=i + 1)
-            end = self.times[j] if j < len(self.times) else start + 1
+            intervals.extend(self._spans[i])
+        spans = []
+        for start, end in sorted(intervals):
             if spans and start <= spans[-1][1]:
-                spans[-1] = (spans[-1][0], end)
+                spans[-1] = (spans[-1][0], max(end, spans[-1][1]))
             else:
                 spans.append((start, end))
         return spans

@@ -272,16 +272,9 @@ def derived_events_for_step(
     *,
     input_events: Sequence[Mapping[str, Any]] = (),
 ) -> tuple[str, ...]:
-    """按审核页默认相对鼠标动作空间生成当前步骤摘要。"""
-
-    # ------------------------------- 委托动作预览 -------------------------------
-
-    # 审核页的“派生事件”默认采用相对鼠标语义，便于直接查看 current->target 位移。
+    """按会话截图中的绝对位置生成当前步骤摘要。"""
     return action_preview_for_step(
-        steps,
-        index,
-        action_space="relative_mouse",
-        input_events=input_events,
+        steps, index, action_space="absolute_pointer", input_events=input_events,
     )
 
 
@@ -349,18 +342,9 @@ def raw_event_action_preview_for_step(
             or int(previous_cursor["y"]) != int(event_cursor["y"])
         )
         if cursor_changed or event_state.get("mouse_buttons_down", ()):
-            if action_space == "absolute_pointer":
-                event_lines.append(
-                    f"绝对鼠标 x={int(event_cursor['x'])} y={int(event_cursor['y'])}"
-                )
-            elif action_space == "relative_mouse":
-                event_lines.append(
-                    "相对鼠标 "
-                    f"dx={int(event_cursor['x']) - int(previous_cursor['x'])} "
-                    f"dy={int(event_cursor['y']) - int(previous_cursor['y'])}"
-                )
-            else:
+            if action_space != "absolute_pointer":
                 raise ValueError(f"unsupported action space: {action_space}")
+            event_lines.append(f"绝对鼠标 x={int(event_cursor['x'])} y={int(event_cursor['y'])}")
 
         wheel = event_state.get("wheel_delta", {"dx": 0, "dy": 0})
         if int(wheel.get("dx", 0)) or int(wheel.get("dy", 0)):
@@ -524,8 +508,8 @@ def set_target_cursor_for_step(
     # ------------------------------- 写入裁剪后的坐标 -------------------------------
 
     # 人工拖动发生在当前帧图像内部，因此编辑值裁剪到合法绝对坐标范围。
-    cursor["x"] = max(0, min(int(round(cursor_x)), reference_width))
-    cursor["y"] = max(0, min(int(round(cursor_y)), reference_height))
+    cursor["x"] = max(0, min(int(round(cursor_x)), reference_width - 1))
+    cursor["y"] = max(0, min(int(round(cursor_y)), reference_height - 1))
 
     # 把新 cursor 对象写回目标 input_state。
     input_state["cursor"] = cursor

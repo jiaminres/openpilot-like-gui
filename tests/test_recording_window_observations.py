@@ -77,7 +77,7 @@ def _record(root, *, window_ms=500, stamps, controls, events=(), overwrite=False
     assert timelines[0].live_frame_bytes == 0
     raw = tuple(iter_recording_input_events(root))
     observations = _pictures(raw[result["recording_metrics"]["run_start_event"]:])
-    assert result["recording_metrics"]["prediction_observations"] == len(observations)
+    assert not observations and "prediction_observations" not in result["recording_metrics"]
     assert not (root / "observations").exists()
     return result["recording_metrics"], raw
 
@@ -88,11 +88,11 @@ def _pictures(raw):
 
 @pytest.mark.parametrize("move_ms,spacing", [(None, 100), (50, 50), (0, 1)])
 def test_pointer_sampling_binds_only_kept_events_to_real_pictures(tmp_path, move_ms, spacing):
-    events = [GuiInputSnapshot(ms / 1000, i % 15 + 1, i % 7, capture_reason="mouse_move")
+    events = [GuiInputSnapshot(ms / 1000, i % 15 + 1, i % 7, mouse_buttons_down=("MOUSE_LEFT",), capture_reason="mouse_drag")
               for i, ms in enumerate(range(100, 1771))]
     metrics, raw = _record(tmp_path, stamps=range(3, 1830, 8), controls=[("finish", 1800)],
                            events=events, move_ms=move_ms)
-    expected = sorted(set(range(100, 1771, spacing)) | {1770})
+    expected = sorted(set(range(101, 1771, spacing)) | {100, 1770})
     assert [e["timestamp_us"] for e in raw] == [t*1000 for t in expected]
     assert metrics["mouse_motion_coalesced"] == len(events) - len(expected)
     assert metrics["mouse_move_interval_ms"] == (100 if move_ms is None else move_ms)
@@ -106,9 +106,10 @@ def test_pointer_sampling_binds_only_kept_events_to_real_pictures(tmp_path, move
         assert [e["event_index"] for r in rows for e in r.target_events] == list(range(len(raw)))
         assert all(r.loss_enabled and not r.skip_reason for r in rows)
         assert [r.history_break for r in rows] == [True] + [False] * (len(rows)-1)
-        assert all(r.actual_lead_ms == 320 for r in rows[1:])
+        assert all(0 < r.actual_lead_ms <= 320 for r in rows[1:])
         if move_ms is None:
-            assert sum(len(r.target_ids) for r in rows) <= 8 * len(raw)
+            # 每个点最多 9 个坐标词元，另加按键/保持和结束符。
+            assert sum(len(r.target_ids) for r in rows) <= 13 * len(raw)
 
 
 def test_immediate_edges_keep_own_time_position_and_wheel_between_samples(tmp_path):
@@ -126,23 +127,23 @@ def test_immediate_edges_keep_own_time_position_and_wheel_between_samples(tmp_pa
               GuiInputSnapshot(.032, 11, 1, mouse_buttons_down=held, capture_reason="mouse_press"),
               GuiInputSnapshot(.032, 11, 1, capture_reason="mouse_release")]
     _, raw = _record(tmp_path, stamps=range(1, 62, 2), controls=[("finish", 60)], events=events)
-    wanted = [events[i] for i in (0, 2, 3, 5, 6, 7, 9, 10, 11)]
+    wanted = [events[i] for i in (2, 3, 5, 6, 7, 9, 10, 11)]
     assert [(e["timestamp_us"], e["event_type"], e["input_state"]["cursor"]["x"]) for e in raw] == [
-        (round(s.timestamp_s*1e6), s.capture_reason, round(s.cursor_x*1500/16)) for s in wanted]
-    assert raw[3]["input_state"]["wheel_delta"]["dy"] == -1
-    assert raw[4]["input_state"]["keys_down"] == ["KEY_A"]
+        (round(s.timestamp_s*1e6), s.capture_reason, round(s.cursor_x*1000/16)) for s in wanted]
+    assert raw[2]["input_state"]["wheel_delta"]["dy"] == -1
+    assert raw[3]["input_state"]["keys_down"] == ["KEY_A"]
     assert raw[-1]["input_state"]["mouse_buttons_down"] == []
 
 
 def test_slow_motion_with_short_stroke_idle_and_boundary_keeps_last_real_point(tmp_path):
-    events = [GuiInputSnapshot(t/1000, i, 0, capture_reason="mouse_move")
+    events = [GuiInputSnapshot(t/1000, i, 0, mouse_buttons_down=("MOUSE_LEFT",), capture_reason="mouse_drag")
               for i, t in enumerate((20, 25, 30, 190, 196, 205, 210, 220), 1)]
     controls = [(None, 20), (None, 25), (None, 30), (None, 150), ("set_context_only", 200, True),
                 ("finish", 250)]
     metrics, raw = _record(tmp_path, stamps=range(5, 260, 5), controls=controls, events=events)
-    assert [e["timestamp_us"] for e in raw] == [20000, 30000, 190000, 196000, 205000, 220000]
-    assert [e.get("context_only", False) for e in raw] == [False]*4 + [True]*2
-    assert metrics["mouse_motion_coalesced"] == 2
+    assert [e["timestamp_us"] for e in raw] == [20000, 25000, 30000, 190000, 196000, 205000, 220000]
+    assert [e.get("context_only", False) for e in raw] == [False]*5 + [True]*2
+    assert metrics["mouse_motion_coalesced"] == 1
 
 
 @pytest.mark.parametrize("value", [-1, True, 0.1, "bad", ""])
@@ -168,7 +169,7 @@ def test_delayed_commit_at_start_or_mid_recording_keeps_pixels_events_and_append
 
     monkeypatch.setattr(recorder.RecordingSessionWriter, "write_input_event", slow)
     monkeypatch.setattr(recorder, "_writer_limits", lambda *args: (6, .5))
-    events = [GuiInputSnapshot((50+i*8)/1000, i%16, i%8, capture_reason="mouse_move")
+    events = [GuiInputSnapshot((50+i*8)/1000, i%16, i%8, wheel_delta_y=1, capture_reason="wheel")
               for i in range(145)]
     options = dict(stamps=list(range(1, 1250, 8)), controls=[("finish", 1230)], events=events, move_ms=0)
     metrics, first = _record(tmp_path, **options)
@@ -197,7 +198,7 @@ def test_long_stall_keeps_only_the_committed_prefix_and_reports_congestion(tmp_p
 
     monkeypatch.setattr(recorder.RecordingSessionWriter, "write_input_event", slow)
     monkeypatch.setattr(recorder, "_writer_limits", lambda *args: (2, .08))
-    events = [GuiInputSnapshot(t/1000, n, 0, capture_reason="mouse_move")
+    events = [GuiInputSnapshot(t/1000, n, 0, wheel_delta_y=1, capture_reason="wheel")
               for n, t in enumerate(range(15, 145, 10), 1)]
     with pytest.raises(RuntimeError, match="queue is full.*队列=.*峰值="):
         _record(tmp_path, stamps=range(10, 161, 10), controls=[("finish", 150)], events=events, move_ms=0)
@@ -238,7 +239,7 @@ def test_recovery_log_failure_does_not_reject_an_accepted_item(tmp_path, monkeyp
         assert len(calls) == 1 and "写入恢复" in calls[0]
 
 
-def test_reused_primary_needs_no_second_png_but_distinct_lookback_is_saved(tmp_path, monkeypatch):
+def test_recording_only_encodes_primary_edge_png_without_extra_lookback(tmp_path, monkeypatch):
     calls = []
     original = recorder.prepare_recording_png
 
@@ -247,17 +248,13 @@ def test_reused_primary_needs_no_second_png_but_distinct_lookback_is_saved(tmp_p
         return original(frame, level)
 
     monkeypatch.setattr(recorder, "prepare_recording_png", counted)
-    # 335-320=15 → 第 1 帧也是第一个事件的主图；355-320=35 → 第 2 帧仅供回看。
     _, raw = _record(tmp_path, stamps=[10, 30, 330, 350, 360], controls=[("finish", 359)],
-                     events=[GuiInputSnapshot(t/1000, x, 0, capture_reason="mouse_move")
+                     events=[GuiInputSnapshot(t/1000, x, 0, wheel_delta_y=1, capture_reason="wheel")
                              for x, t in enumerate((15, 335, 355), 1)])
     main = list(iter_recording_steps(tmp_path))
-    assert sorted(calls) == [1, 2, 3, 4]
-    assert raw[1]["prediction_observation"]["frame"]["path"] == main[0]["frame"]["path"]
-    fresh = raw[2]["prediction_observation"]["frame"]["path"]
-    assert fresh not in {s["frame"]["path"] for s in main}
-    with Image.open(tmp_path / fresh) as im:
-        assert im.getpixel((0, 0)) == (2, 2, 2)
+    assert sorted(calls) == [1, 3, 4]
+    assert len(main) == len(raw) == 3 and not _pictures(raw)
+    assert not (tmp_path / "predictions").exists()
 
 
 def test_out_of_order_png_completion_is_published_in_order(tmp_path, monkeypatch):
@@ -272,7 +269,7 @@ def test_out_of_order_png_completion_is_published_in_order(tmp_path, monkeypatch
         return result
     monkeypatch.setattr(recorder, "prepare_recording_png", shuffled)
     _record(tmp_path, stamps=[10, 20, 30, 40], controls=[("finish", 39)], move_ms=0,
-            events=[GuiInputSnapshot(t/1000, t, 0, capture_reason="mouse_move") for t in (15,25,35)])
+            events=[GuiInputSnapshot(t/1000, t, 0, wheel_delta_y=1, capture_reason="wheel") for t in (15,25,35)])
     frames = tuple(iter_recording_steps(tmp_path))
     assert len(frames) == 3
     for i, step in enumerate(frames):
@@ -289,7 +286,7 @@ def test_png_worker_error_surfaces_and_does_not_publish_later_frames(tmp_path, m
     monkeypatch.setattr(recorder, "prepare_recording_png", broken)
     with pytest.raises(RuntimeError, match="background recording writer failed") as error:
         _record(tmp_path, stamps=[10, 20, 30, 40], controls=[("finish", 39)], move_ms=0,
-                events=[GuiInputSnapshot(t/1000, t, 0, capture_reason="mouse_move") for t in (15,25,35)])
+                events=[GuiInputSnapshot(t/1000, t, 0, wheel_delta_y=1, capture_reason="wheel") for t in (15,25,35)])
     assert isinstance(error.value.__cause__, OSError)
     assert [s["step_index"] for s in iter_recording_steps(tmp_path)] == [0]
     assert not list(tmp_path.rglob("*.tmp"))
@@ -309,6 +306,9 @@ def test_high_rate_pointer_edges_share_latest_eligible_picture_and_split_targets
               for i in range(1671)]
     metrics, raw = _record(tmp_path, stamps=stamps, controls=[("finish", 1800)], events=events, move_ms=0)
     pics = list(iter_recording_steps(tmp_path))
+    if not drag:
+        assert not raw and not pics
+        return
     assert len(raw) == len(events)
     assert [e["event_index"] for e in raw] == list(range(len(events)))
     expected = [max(t for t in stamps if t < 100+i) for i in range(len(events))]
@@ -316,7 +316,7 @@ def test_high_rate_pointer_edges_share_latest_eligible_picture_and_split_targets
     assert all(s["input_observation"]["capture_ended_us"] < s["input_observation"]["event_timestamp_us"]
                for s in pics)
     assert not raw[0].get("prediction_observation")
-    assert 0 < metrics["prediction_observations"] < metrics["prediction_candidates"]
+    assert not _pictures(raw)
     for ms, starts in ((500, [100, 920, 1420]), (750, [100, 1170]), (1000, [100, 1420])):
         rows = build_window_samples(load_recording_session(tmp_path), tmp_path, window_ms=ms)
         assert [r.target_start_us//1000 for r in rows] == starts
@@ -337,7 +337,7 @@ def test_high_rate_pointer_edges_share_latest_eligible_picture_and_split_targets
 
 
 @pytest.mark.parametrize("motion", [False, True])
-def test_idle_saves_nothing_and_each_raw_move_requests_a_picture(tmp_path, motion):
+def test_idle_and_unheld_motion_save_nothing(tmp_path, motion):
     events = ([GuiInputSnapshot(i + .05, i, 0, capture_reason="mouse_move") for i in range(1, 6)]
               if motion else [])
     metrics, raw = _record(
@@ -346,16 +346,8 @@ def test_idle_saves_nothing_and_each_raw_move_requests_a_picture(tmp_path, motio
         events=events,
     )
     steps = list(iter_recording_steps(tmp_path))
-    assert len(raw) == len(steps) == len(events)
-    assert all(step["input_observation"]["strategy"] == "event_primary" for step in steps)
-    assert [step["input_observation"]["event_index"] for step in steps] == list(range(len(events)))
-    assert metrics["prediction_candidates"] == (4 if motion else 0)
-    assert len(_pictures(raw)) == metrics["prediction_candidates"]
-    rows = build_window_samples(load_recording_session(tmp_path), tmp_path)
-    assert len(rows) == len(events) and all(row.loss_enabled for row in rows)
-    if motion:
-        assert not rows[0].prefix_ids and rows[0].image_timestamp_us == 1_000_000
-        assert all(r.actual_lead_ms == 320 for r in rows[1:])
+    assert not raw and not steps and not _pictures(raw)
+    assert not build_window_samples(load_recording_session(tmp_path), tmp_path)
 
 
 @pytest.mark.parametrize("period", [500, 750, 1000])
@@ -377,15 +369,12 @@ def test_group_is_anchored_at_first_edge_and_right_boundary_is_exclusive(tmp_pat
             GuiInputSnapshot(cut/1000, 10, 0, wheel_delta_y=1, capture_reason="wheel"),
         ],
     )
-    assert len(raw) == 6 and metrics["prediction_candidates"] == 2
-    pics = _pictures(raw)
-    assert list(pics) == [4]  # Both look-backs select the same physical capture.
-    assert pics[4]["sample_us"] == pics[4]["capture_ended_us"] == (cut-321)*1000
+    assert len(raw) == 6 and not _pictures(raw)
     rows = build_window_samples(load_recording_session(tmp_path), tmp_path, window_ms=period)
     assert [[e["event_index"] for e in row.target_events] for row in rows] == [[0, 1, 2, 3, 4], [5]]
     assert rows[0].image_path == "frames/frame_000000.png" and not rows[0].prefix_ids
-    assert rows[1].image_path == pics[4]["frame"]["path"] and rows[1].actual_lead_ms == 320
-    assert [r.image_age_us for r in rows] == [5000, 1000]
+    assert rows[1].image_timestamp_us == (cut-5)*1000 and rows[1].actual_lead_ms == 1
+    assert [r.image_age_us for r in rows] == [5000, 4000]
     with Image.open(tmp_path / rows[0].image_path) as img:
         assert img.getpixel((0, 0)) == (4, 4, 4)
 
@@ -425,23 +414,22 @@ def test_long_hold_has_just_press_and_release_direct_start_and_no_periodic_pictu
         events=[GuiInputSnapshot(.100, 0, 0, keys_down=("KEY_A",), capture_reason="key_press"),
                 GuiInputSnapshot(5.100, 0, 0, capture_reason="key_release")],
     )
-    assert len(raw) == 2 and list(_pictures(raw)) == [1]
-    assert metrics["prediction_new_images"] == 1
+    assert len(raw) == 2 and not _pictures(raw)
     assert len(tuple(iter_recording_steps(tmp_path))) == 2
     first, last = build_window_samples(load_recording_session(tmp_path), tmp_path)
     assert not first.prefix_ids and first.observation_us == 100000 and first.image_timestamp_us == 95000
     assert first.target_end_us - first.target_start_us == 5_000_000
-    assert last.image_timestamp_us == 4_780_000
+    assert not last.prefix_ids and last.image_timestamp_us == 5_095_000
 
 
 @pytest.mark.parametrize("append", [False, True])
 def test_arm_only_after_pixels_and_input_sample_even_on_append(tmp_path, append):
     if append:
         _record(tmp_path, stamps=[5, 55, 105], controls=[("finish", 100)],
-                events=[GuiInputSnapshot(.06, 1, 0, capture_reason="mouse_move")])
+                events=[GuiInputSnapshot(.06, 1, 0, wheel_delta_y=1, capture_reason="wheel")])
     metrics, events = _record(
         tmp_path, stamps=[100, 120, 140], initial_lag_us=5000, controls=[("finish", 130)],
-        events=[GuiInputSnapshot(t, i+1, 0, capture_reason="mouse_move")
+        events=[GuiInputSnapshot(t, i+1, 0, wheel_delta_y=1, capture_reason="wheel")
                 for i, t in enumerate((.099, .101, .105, .1050001, .105001, .125))])
     assert metrics["capture_warmup_events_discarded"] == 4
     recent = events[int(append):]
@@ -456,7 +444,7 @@ def test_arm_only_after_pixels_and_input_sample_even_on_append(tmp_path, append)
 
 def test_submicrosecond_gap_selects_a_strictly_earlier_stored_picture(tmp_path):
     _, events = _record(tmp_path, stamps=[5, 99.9999, 110], controls=[("finish", 110)],
-                        events=[GuiInputSnapshot(.100, 1, 0, capture_reason="mouse_move")])
+                        events=[GuiInputSnapshot(.100, 1, 0, wheel_delta_y=1, capture_reason="wheel")])
     step, = iter_recording_steps(tmp_path)
     assert step["input_observation"]["capture_ended_us"] == 5000
     assert events[0]["timestamp_us"] == 100000
@@ -465,7 +453,7 @@ def test_submicrosecond_gap_selects_a_strictly_earlier_stored_picture(tmp_path):
 def test_wheel_close_does_not_record_unobservable_movements(tmp_path):
     metrics, raw = _record(tmp_path, stamps=[5, 295, 504, 1200, 1305, 1395, 1505],
         controls=[("wheel_open", 310, 300), ("wheel_close", 1300, 1300), ("finish", 1500)],
-        events=[GuiInputSnapshot(t, 1, 0, capture_reason="mouse_move") for t in (1.301, 1.305, 1.4)])
+        events=[GuiInputSnapshot(t, 1, 0, wheel_delta_y=1, capture_reason="wheel") for t in (1.301, 1.305, 1.4)])
     assert [e["timestamp_us"] for e in raw] == [400000]
     assert metrics["capture_warmup_events_discarded"] == 2
     assert len(list(iter_recording_steps(tmp_path))) == 1
@@ -479,10 +467,11 @@ def test_wheel_freeze_rebases_lookback_without_using_covered_pixels(tmp_path):
                 GuiInputSnapshot(1.825, 0, 0, keys_down=("KEY_A",), capture_reason="key_press")],
     )
     assert raw[1]["timestamp_us"] == 825_000
-    image = raw[1]["prediction_observation"]
-    assert image["sample_us"] == 505_000 and image["capture_ended_us"] == 504_000
-    with Image.open(tmp_path / image["frame"]["path"]) as img:
-        assert img.getpixel((0, 0)) == (7, 7, 7)  # post-close 1504, not covered 504
+    assert not _pictures(raw)
+    second = list(iter_recording_steps(tmp_path))[1]
+    assert second["input_observation"]["capture_ended_us"] == 820000
+    with Image.open(tmp_path / second["frame"]["path"]) as img:
+        assert img.getpixel((0, 0)) == (9, 9, 9)
 
 
 def _record_silent_middle(root):
@@ -534,15 +523,14 @@ def test_replanning_a_shorter_merge_can_use_every_eligible_edge_lookback(tmp_pat
         events=[GuiInputSnapshot(.500, 0, 0, keys_down=("KEY_A",), capture_reason="key_press"),
                 GuiInputSnapshot(1.4, 0, 0, capture_reason="key_release")],
     )
-    assert list(_pictures(raw)) == [1]
+    assert not _pictures(raw)
     session = load_recording_session(tmp_path)
     assert len(build_window_samples(session, tmp_path, window_ms=1000)) == 1
     first, second = build_window_samples(session, tmp_path, window_ms=500)
     assert first.image_timestamp_us == 495000
-    # Even though the original width merged the release, its look-back was saved.
-    assert second.observation_us == 1080000
-    assert second.image_timestamp_us == 1078000 and second.image_age_us == 2000
-    assert len(tuple((tmp_path / "predictions").glob("*.png"))) == 1
+    assert second.observation_us == 1400000 and not second.prefix_ids
+    assert second.image_timestamp_us == 1395000 and second.image_age_us == 5000
+    assert not (tmp_path / "predictions").exists()
 
 
 def test_first_edge_after_wheel_uses_nearest_visible_not_overlay_picture(tmp_path):
@@ -551,7 +539,7 @@ def test_first_edge_after_wheel_uses_nearest_visible_not_overlay_picture(tmp_pat
         controls=[("wheel_open", 310, 300), ("wheel_close", 1300, 1300), ("finish", 1500)],
         events=[GuiInputSnapshot(1.400, 0, 0, keys_down=("KEY_A",), capture_reason="key_press")],
     )
-    assert not _pictures(raw) and metrics["prediction_new_images"] == 0
+    assert not _pictures(raw)
     row, = build_window_samples(load_recording_session(tmp_path), tmp_path)
     assert row.target_start_us == row.observation_us == 400000 and not row.prefix_ids
     assert row.image_timestamp_us == 395000 and row.image_age_us == 5000
@@ -563,11 +551,10 @@ def test_identical_frames_reuse_existing_keyframe_only_within_segment(tmp_path):
                         GuiInputSnapshot(1., 0, 0, capture_reason="key_release")],
                 colors=[1, 1, 2, 2, 3, 4])
     metrics, raw = _record(tmp_path, **opts)
-    assert metrics["prediction_new_images"] == 0 and not (tmp_path / "predictions").exists()
-    assert {p["frame"]["path"] for p in _pictures(raw).values()} == {"frames/frame_000000.png"}
-    assert [p["capture_ended_us"] for p in _pictures(raw).values()] == [679000]
+    assert not (tmp_path / "predictions").exists() and not _pictures(raw)
     _, second = _record(tmp_path, **opts)
-    assert {p["frame"]["path"] for p in _pictures(second[2:]).values()} == {"frames/frame_000002.png"}
+    assert len(second) == 4 and not _pictures(second)
+    assert len(list(iter_recording_steps(tmp_path))) == 4
 
 
 def test_explicit_overwrite_and_append_keep_segment_ownership_and_restore_width(tmp_path):
@@ -577,13 +564,14 @@ def test_explicit_overwrite_and_append_keep_segment_ownership_and_restore_width(
     _, raw = _record(tmp_path, **opts)
     _, more = _record(tmp_path, window_ms=750, **opts)
     assert more[:2] == raw and "prediction_observation" not in more[2]
-    assert more[3]["prediction_observation"]["capture_ended_us"] == 1_551_000
+    assert not _pictures(more)
     parser = recorder.build_arg_parser()
     for extra, expected in (([], 750), (["--prediction-window-ms", "500"], 500)):
         args = parser.parse_args(["--output-dir", str(tmp_path), "--system-prompt", "demo", *extra])
         recorder._restore_cli_capture_options(args)
         assert args.prediction_window_ms == expected
     unrelated = tmp_path / "predictions" / "user.txt"
+    unrelated.parent.mkdir()
     unrelated.touch()
     _record(tmp_path, overwrite=True, stamps=[5, 10], controls=[("finish", 9)])
     assert unrelated.exists() and not list(unrelated.parent.glob("event_*.png"))
@@ -599,7 +587,9 @@ def test_bad_observation_and_annotations_are_rejected(tmp_path):
     session["window_annotations"]["row1"]["mode"] = "typo"
     with pytest.raises(ValueError, match="window_annotations"):
         validate_session_payload(session)
-    picture = raw[1]["prediction_observation"]
+    picture = dict(sample_us=180000, capture_ended_us=179000, observation_timestamp_us=179000,
+                   frame={"path":"unused", "width":16,"height":8})
+    raw[1]["prediction_observation"] = picture
     picture["frame"]["path"] = "../wrong.png"
     (tmp_path/"events.jsonl").write_text("".join(json.dumps(e)+"\n" for e in raw), encoding="utf-8")
     with pytest.raises(ValueError, match="reference"):

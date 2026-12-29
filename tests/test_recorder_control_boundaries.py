@@ -195,7 +195,8 @@ def test_missing_terminal_uses_real_timeout_not_a_frozen_frame_clock(tmp_path):
     # The next run starts after the stop, not the earlier last saved frame/event.
     run_test_recording_session(
         _args(root), frame_source=FakeFrameSource(width=16, height=8),
-        input_poller=SequenceInputPoller([GuiInputSnapshot(0., 0, 0),GuiInputSnapshot(.05, 1, 0)]))
+        input_poller=SequenceInputPoller([GuiInputSnapshot(0., 0, 0),
+                                          GuiInputSnapshot(.05, 1, 0, keys_down=("KEY_A",))]))
     first, second = load_recording_session(root)["session"]["recorder"]["recording_segments"]
     assert first == previous and second["start_step"] == 1 and second["start_event"] == 1
     initial = tuple(iter_recording_steps(root))[1]["input_observation"]

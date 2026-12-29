@@ -8,7 +8,6 @@ import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from hashlib import sha256
 from numbers import Integral
 from pathlib import Path
 from typing import Any
@@ -19,6 +18,7 @@ from guipilot.capture.continuous import ContinuousCaptureConfig
 from guipilot.capture.input_state import GuiInputSnapshot
 from guipilot.capture.history_transaction import JOURNAL
 from guipilot.config_defaults import DEFAULT_CONTINUOUS_CAPTURE_FPS
+from guipilot.pointer import POINTER_SCALE, rescale_axis
 from guipilot.task_hierarchy import session_task_roles
 from guipilot.window_policy import PREDICTION_LEAD_MS, validate_mouse_move_interval, validate_prediction_window
 
@@ -44,37 +44,31 @@ TASK_PRESET_COUNT = 4
 # 意图文本来源用于区分人工、自动、模型或导入标注。
 INTENT_SOURCES = frozenset({"human", "auto", "model", "imported"})
 
-# 录制鼠标坐标统一写入捕获区域的 1500x1500 参考坐标系，避免和原始窗口大小强绑定。
+# 录制鼠标坐标统一写入捕获区域的 1000x1000 参考坐标系，避免和原始窗口大小强绑定。
 RECORDING_CURSOR_COORDINATE = "capture_region_normalized"
-DEFAULT_COORDINATE_REFERENCE_WIDTH = 1500
-DEFAULT_COORDINATE_REFERENCE_HEIGHT = 1500
+DEFAULT_COORDINATE_REFERENCE_WIDTH = POINTER_SCALE
+DEFAULT_COORDINATE_REFERENCE_HEIGHT = POINTER_SCALE
 
 # 滚轮增量归属于“上一帧到当前帧”区间；训练读取 target snapshot 时据此生成当前 transition。
 WHEEL_DELTA_INTERVAL = "previous_step_to_current_step"
 
 
-def _pixel_key(frame: np.ndarray) -> tuple:
-    """Exact RGB identity for this recording segment, without retaining pixels."""
-    return (*frame.shape, sha256(np.ascontiguousarray(frame)).digest())
-
-
 @dataclass(frozen=True, slots=True)
 class PreparedRecordingPNG:
-    """Immutable PNG bytes and deduplication key, never a published file."""
+    """Immutable PNG bytes for a leased primary frame, never a published file."""
     pixels: np.ndarray
-    key: tuple
     data: bytes
 
 
 def prepare_recording_png(frame: np.ndarray, compress_level: int) -> PreparedRecordingPNG:
-    # Workers read leased RGB only. Names, de-duplication, writes and rollback
+    # Workers read leased RGB only. Names, writes and rollback
     # stay with the single FIFO commit thread.
     from PIL import Image
 
     frame = validate_rgb_frame(frame)
     with Image.fromarray(frame) as image, io.BytesIO() as stream:
         image.save(stream, format="PNG", compress_level=compress_level)
-        return PreparedRecordingPNG(frame, _pixel_key(frame), stream.getvalue())
+        return PreparedRecordingPNG(frame, stream.getvalue())
 
 
 def normalize_task_presets(values: Sequence[str]) -> tuple[str, ...]:
@@ -137,7 +131,6 @@ class RecordingInputEvent:
     event_type: str
     input_state: dict[str, Any]
     timestamp_source: str | None = None
-    prediction_observation: dict[str, Any] | None = None
     # 录制者的学习/探索操作。只用作后续历史，不是模型的监督目标。
     context_only: bool = False
 
@@ -326,7 +319,7 @@ class RecordingSessionWriter:
         # capture_region 同时定义实际屏幕捕获区域和鼠标坐标归一化区域。
         requested_capture_region = normalize_capture_region(capture_region)
 
-        # coordinate_space 记录鼠标坐标参考系，默认 1500x1500。
+        # coordinate_space 记录鼠标坐标参考系，默认 1000x1000。
         requested_coordinate_space = normalize_coordinate_space(
             {
                 "reference_width": coordinate_reference_width,
@@ -500,7 +493,7 @@ class RecordingSessionWriter:
                     "start a new session or use --overwrite"
                 )
 
-            # 坐标参考系仍沿用会话首次创建时固定的 1500 × 1500 协议。
+            # 坐标参考系仍沿用会话首次创建时固定的参考尺度。
             self.coordinate_space = existing_coordinate_space
 
             # ------------------------------- 恢复既有帧输出配置 -------------------------------
@@ -544,9 +537,6 @@ class RecordingSessionWriter:
         # after a crash must never claim earlier unsealed rows as its own.
         self._segment_start_step = self._valid_step_count
         self._segment_start_event = self._valid_event_count
-        self._prediction_images: dict[tuple, dict[str, Any]] = {}
-        self.prediction_observation_count = 0
-        self.prediction_new_image_count = 0
         closed = self._session_payload["session"]["recorder"].get("recording_segments", ())
         # Never infer continuity for unsealed/crashed material. In-session
         # pauses seal the input timeline but keep completed history.
@@ -698,7 +688,6 @@ class RecordingSessionWriter:
             raise
         self._segment_start_step, self._segment_start_event = self.step_count, self.event_count
         self._continue_history = link_next
-        self._prediction_images.clear()
 
     @property
     def session_payload(self) -> dict[str, Any]:
@@ -838,9 +827,6 @@ class RecordingSessionWriter:
         # 只有事务完整提交后才推进内存进度。
         self._valid_step_count += 1
         self._last_timestamp_ms = resolved_timestamp_ms
-        if "prediction_window_ms" in self.continuous_capture:
-            self._prediction_images.setdefault(prepared_png.key if prepared_png else _pixel_key(frame), dict(
-                path=frame_ref.path, width=frame_ref.width, height=frame_ref.height))
 
         # 时间轴摘要只保存首尾 payload 和 transition dt 标量，内存不会随录制时长增长。
         step_payload = step_to_dict(
@@ -874,9 +860,6 @@ class RecordingSessionWriter:
             event_type: str,
             input_snapshot: GuiInputSnapshot | None = None,
             input_state: Mapping[str, Any] | None = None,
-            prediction_frame: np.ndarray | None = None,
-            prediction_capture_us: int | None = None,
-            prepared_png: PreparedRecordingPNG | None = None,
             context_only: bool = False,
     ) -> RecordingInputEvent:
         """Append one input edge independently from captured frames."""
@@ -884,8 +867,6 @@ class RecordingSessionWriter:
         self.ensure_open()
         if type(context_only) is not bool:
             raise ValueError("context_only must be a boolean")
-        # Like write_step(), reject paused writes before allocating a prediction
-        # PNG or reopening the just-sealed recording span with a stray event.
         if self._pause_started_wall_time is not None:
             raise RuntimeError("cannot write input events while recording is paused")
         if (input_snapshot is None) == (input_state is None):
@@ -957,30 +938,6 @@ class RecordingSessionWriter:
                 app=self.app,
             )
 
-        prediction = new_path = None
-        if prediction_frame is not None:
-            # An optional, event-triggered look-back is earlier than the
-            # near-edge review frame. Linking it to a Step would reorder Steps.
-            target_us = resolved_timestamp_us - PREDICTION_LEAD_MS * 1000
-            if type(prediction_capture_us) is not int or not 0 <= prediction_capture_us <= target_us:
-                raise ValueError("prediction image must be available by the prediction cutoff")
-            pixels = validate_rgb_frame(prediction_frame)
-            if prepared_png is not None and prepared_png.pixels is not pixels:
-                raise ValueError("prepared prediction does not belong to this frame")
-            key = prepared_png.key if prepared_png else _pixel_key(pixels)
-            ref = self._prediction_images.get(key)
-            if ref is None:
-                self.predictions_dir.mkdir(exist_ok=True)
-                new_path = self.predictions_dir / f"event_{self._valid_event_count:08d}.png"
-                if new_path.exists():
-                    raise FileExistsError(f"prediction image already exists: {new_path}")
-                save_png_atomically(new_path, pixels, compress_level=2, prepared_png=prepared_png)
-                ref = dict(path=relative_posix(new_path, self.output_dir),
-                           width=int(pixels.shape[1]), height=int(pixels.shape[0]))
-            prediction = dict(sample_us=target_us, capture_ended_us=prediction_capture_us,
-                              observation_timestamp_us=prediction_capture_us, frame=dict(ref))
-        elif prediction_capture_us is not None or prepared_png is not None:
-            raise ValueError("prediction capture time requires an image")
         event = RecordingInputEvent(
             event_index=self._valid_event_count,
             timestamp_ms=resolved_timestamp_ms,
@@ -988,26 +945,15 @@ class RecordingSessionWriter:
             event_type=event_type.strip(),
             input_state=state,
             timestamp_source=input_snapshot.timestamp_source if input_snapshot is not None else None,
-            prediction_observation=prediction,
             context_only=context_only,
         )
         assert self._events_handle is not None
-        try:
-            append_jsonl_payload_transactionally(
-                self._events_handle,
-                input_event_to_dict(event),
-                description=f"recording input event {event.event_index}",
-                after_flush=self._commit_append_metadata,
-            )
-        except RecordingStepCommitError as exc:
-            if exc.rollback_succeeded and new_path is not None:
-                new_path.unlink(missing_ok=True)
-            raise
-        if prediction is not None:
-            self.prediction_observation_count += 1
-            if new_path is not None:
-                self._prediction_images[key] = ref
-                self.prediction_new_image_count += 1
+        append_jsonl_payload_transactionally(
+            self._events_handle,
+            input_event_to_dict(event),
+            description=f"recording input event {event.event_index}",
+            after_flush=self._commit_append_metadata,
+        )
         self._valid_event_count += 1
         self._last_event_timestamp_ms = resolved_timestamp_ms
         self._last_event_timestamp_us = resolved_timestamp_us
@@ -1978,7 +1924,7 @@ def input_state_from_snapshot(
         }
     )
 
-    # 根据 snapshot 的屏幕坐标和捕获区域转换到稳定的 1500x1500 参考坐标。
+    # 根据 snapshot 的屏幕坐标和捕获区域转换到稳定的 1000x1000 参考坐标。
     cursor = cursor_from_snapshot(
         snapshot,
         frame_width=frame_width,
@@ -2445,8 +2391,8 @@ def cursor_from_snapshot(
     local_y = int(snapshot.cursor_y) - top
 
     # 再映射到 reference_width/reference_height 的整数坐标。
-    x = int(round(local_x * reference_width / region_width))
-    y = int(round(local_y * reference_height / region_height))
+    x = rescale_axis(local_x, region_width, reference_width)
+    y = rescale_axis(local_y, region_height, reference_height)
 
     # 返回 absolute_pointer 坐标对象。
     return {
@@ -2570,7 +2516,7 @@ def normalize_capture_region(value: Mapping[str, int] | None) -> dict[str, int] 
 
 
 def normalize_coordinate_space(value: Mapping[str, Any] | None) -> dict[str, Any]:
-    # coordinate_space 缺省时使用默认 1500x1500。
+    # coordinate_space 缺省时使用默认 1000x1000。
     if value is None:
         value = {}
     elif not isinstance(value, Mapping):
@@ -2642,8 +2588,6 @@ def step_to_dict(
 def input_event_to_dict(event: RecordingInputEvent) -> dict[str, Any]:
     return {
         **({"context_only": True} if event.context_only else {}),
-        **({"prediction_observation": event.prediction_observation}
-           if event.prediction_observation is not None else {}),
         **({"timestamp_source": event.timestamp_source} if event.timestamp_source is not None else {}),
         "event_index": event.event_index,
         "timestamp_ms": event.timestamp_ms,
@@ -3264,8 +3208,8 @@ def validate_session_payload(payload: Mapping[str, Any]) -> None:
     if not isinstance(training, Mapping):
         raise ValueError("recording training must be an object")
     action_space = training.get("action_space", "absolute_pointer")
-    if action_space not in {"absolute_pointer", "relative_mouse"}:
-        raise ValueError("recording training.action_space must be absolute_pointer or relative_mouse")
+    if action_space != "absolute_pointer":
+        raise ValueError("recording training.action_space must be absolute_pointer")
 
 
 def _task_segment(task_id: str, start: int, *,

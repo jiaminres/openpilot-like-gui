@@ -863,7 +863,7 @@ class WindowReviewPanel:
         self.pause()
         self._shown = None
         self._pin_group(index)
-        self._show_action_hint = from_gallery and self.app.gallery_drag_mode != "pan"
+        self._show_action_hint = from_gallery
         self._selecting = True
         try:
             self.app.select_step(self._pin[0], sync_gallery_view=not from_gallery,
@@ -889,6 +889,10 @@ class WindowReviewPanel:
         if not doc or not doc.session["task_segments"] or not self._same_source() or self.busy:
             return
         self._stop_both()
+        field = getattr(self.app, "review_task_field", None)
+        draft = None
+        if field and not doc.read_only and field.task_id in doc.roles and field.dirty:
+            draft = (field.task_id, field.value(), field.supervise_think_open)
 
         def apply(dialog, edits, index):
             if self.doc is not doc or not self._same_source():
@@ -897,12 +901,20 @@ class WindowReviewPanel:
             def saved(result):
                 destination = dialog.page
                 dialog.window.destroy()
+                if draft:
+                    field.reload_after_plan()
                 if edits:
                     self._publish_edits(doc, result, "已保存任务编排", tasks=True)
+                elif draft:
+                    self.app.update_current_task_field()
                 if self.page and destination and self.page != destination:
                     self.choose_page(destination)
-                if index is not None:
-                    self._select(index)
+                task_id = dialog.tasks[dialog.selected]["task_id"]
+                first = result.first_supervised.get(task_id)
+                if first is None and index is not None:
+                    first = next((j for j, row in enumerate(result.rows) if row.task_id == task_id), None)
+                if first is not None:
+                    self._select(first)
                 else:
                     step = dialog.tasks[dialog.selected]["start_step"]
                     self.app.select_step(step, sync_gallery_view=True, clear_gallery_selection=True)
@@ -912,7 +924,7 @@ class WindowReviewPanel:
                 return
             self._submit("_saving", lambda: save_task_plan(doc, edits), saved, failed=dialog.failed)
 
-        return TaskPlanDialog(self.app, doc, self.index, apply, pages=self.pages, page=self.page)
+        return TaskPlanDialog(self.app, doc, self.index, apply, pages=self.pages, page=self.page, draft=draft)
 
     def _reload_after_save(self, result):
         if result.root != resolve_gui_path(self.app.session_dir.get()):
@@ -924,7 +936,7 @@ class WindowReviewPanel:
         return self._saving or self._loading or self.app.review_load_pending_dir
 
     def _publish_edits(self, doc, result, message, *, tasks=False):
-        """Labels cannot change image identity, grouping, selection or replay position."""
+        """Changing a user boundary regroups actions; label-only edits keep the current view."""
         if self.doc is not doc or not self._same_source():
             self._reload_after_save(result)
             return
@@ -936,6 +948,17 @@ class WindowReviewPanel:
             return
         state = replace(state, session=result.session, window_review=result,
                         source_versions={name: list(v) for name, v in result.versions.items()})
+        regrouped = (doc.starts != result.starts or
+                     any((a.source_step, a.observation_us) != (b.source_step, b.observation_us)
+                         for a, b in zip(doc.rows, result.rows)))
+        if regrouped or (tasks and any(r.is_child != doc.roles[k].is_child for k, r in result.roles.items())):
+            self.app.gallery_selection.clear()
+            self.attach(state)
+            self.app.update_current_task_field()
+            self.app.render_progress()
+            self.app.render_gallery()
+            self.app.status.set(message)
+            return
         self._clear_audit()
         self.doc = result
         self._publish_state(state)
@@ -949,8 +972,8 @@ class WindowReviewPanel:
             # 原图没有关联操作组时，静默范围的变化也可能改变此前生效的意图。
             task = self.app._task_for_step(self.app.selected_step)
             self._task_context(task.get("task_id"))
-        if tasks:
-            self.app.update_current_task_field()
+        # 范围监督也会改变本段是否存在可用的首监督组。
+        self.app.update_current_task_field()
         self.app.render_progress()
         self.app.render_gallery()
         self._controls()
@@ -962,12 +985,11 @@ class WindowReviewPanel:
         if not doc or not self._same_source() or doc.read_only or self.busy:
             return
         self._stop_both()
+        state = self.app.review_state
         def saved(result):
-            changed = sum(a.loss_enabled != b.loss_enabled
-                          for a, b in zip(doc.effective, result.effective, strict=True))
             label = "参与监督" if mode == "include" else "设为静默"
-            self._publish_edits(doc, result, f"{label} · 已保存 {len(spans)} 段时间范围 · 当前窗口 {changed} 组变化")
-        self._submit("_saving", lambda: save_supervision_ranges(doc, spans, mode), saved)
+            self._publish_edits(doc, result, f"{label} · 已保存 {len(spans)} 段操作时间范围 · 现有 {len(result.rows)} 组")
+        self._submit("_saving", lambda: save_supervision_ranges(doc, spans, mode, state=state), saved)
 
     def save_boundaries(self, ranges, status):
         doc = self.doc
@@ -985,9 +1007,9 @@ class WindowReviewPanel:
         if not doc or not self._same_source() or doc.read_only or self.busy:
             return
         self._stop_both()
-        edits = {task["task_id"]: (text, bool(task.get("is_parent")))}
+        edits = {task["task_id"]: (text, bool(task.get("is_parent")), task.get("supervise_think_open", True))}
         self._submit("_saving", lambda: save_task_plan(doc, edits),
-                     lambda result: self._publish_edits(doc, result, "当前任务说明已保存", tasks=True))
+                     lambda result: self._publish_edits(doc, result, "当前任务已保存", tasks=True))
 
     def _controls(self):
         ready = self.can_navigate
@@ -1147,6 +1169,8 @@ class WindowReviewPanel:
             color, bg = _WARN, _WARN_BG
         else:
             status = ("坐标监督" if coords else "参与监督") + f"  ·  样本 {order:,}"
+            if not coords and (row.subtask_intent or "").lstrip().startswith("<think>"):
+                status += "  ·  鼓励思考" if row.supervise_think_open else "  ·  抑制思考"
         self.status.configure(text=f"组 {n+1:,}  ·  {status}", fg=color, bg=bg)
         self._task_context(row.task_id)
         self._hint_visibility()
@@ -1365,7 +1389,7 @@ class WindowReviewPanel:
             app.render_mouse({"MOUSE_"+btn.upper() for btn in m.state.mouse_buttons_down})
         if force or not last or m.cursor != last.cursor or m.state.mouse_buttons_down != last.state.mouse_buttons_down:
             self.paint_cursor()
-        cursor = "未知" if m.cursor is None else f"{m.cursor[0]}, {m.cursor[1]} / 1023"
+        cursor = "未知" if m.cursor is None else f"[{m.cursor[0]},{m.cursor[1]}] / 1000"
         wheel = f" · 滚轮 {m.wheel}" if any(m.wheel) else ""
         app.mouse_label.configure(text="训练坐标  " + cursor + wheel, foreground=_KNOWN, background=_KNOWN_BG)
         app.mouse_warning_text = ""
@@ -1382,7 +1406,7 @@ class WindowReviewPanel:
         app.player_canvas.delete("cursor_marker")
         app.player_cursor_marker = None
         if m.cursor:
-            raw = dict(x=m.cursor[0], y=m.cursor[1], reference_width=1023, reference_height=1023)
+            raw = dict(x=m.cursor[0], y=m.cursor[1], reference_width=1000, reference_height=1000)
             app.player_cursor_marker = app._draw_player_cursor_marker(
                 app.player_canvas, dict(cursor=raw, mouse_buttons_down=m.state.mouse_buttons_down),
                 app.player_image_bounds)

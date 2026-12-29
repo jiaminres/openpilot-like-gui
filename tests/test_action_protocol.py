@@ -25,8 +25,8 @@ def test_current_protocol_is_deterministic_domain_independent_and_frozen(protoco
     assert build_action_protocol() == protocol
     assert len(protocol.text) < 6500 and "DNF" not in protocol.text
     assert "动作段结束标签本身不松开按键" in protocol.text
-    assert "实际位移单位=后缀数值减512" in protocol.text
-    assert "除以1023" in protocol.text and "视口左上为原点" in protocol.text
+    assert "实际位移单位" not in protocol.text
+    assert "除以1000" in protocol.text and "视口左上为原点" in protocol.text
     assert "完成后正常结束本轮回复" in protocol.text
     assert "一个DT，然后可选的模式及成对两轴，再列完整键鼠按下集合" in protocol.text
     assert "不带模式则不移动鼠标也不滚动" in protocol.text
@@ -165,9 +165,9 @@ def test_dt_mouse_and_mode_definitions_are_complete_actual_tags(protocol):
     modes=re.findall(r"^(<\|gui_mode_[^>]+\|>)=",protocol.text,re.MULTILINE)
     assert dt==list(DT_TOKENS) and len(dt)==17
     assert mouse==[token for _,token in MOUSE_BUTTON_TOKEN_ITEMS] and len(mouse)==5
-    assert modes==[token for _,token in MODE_TOKEN_ITEMS] and len(modes)==3
+    assert modes==[token for _,token in MODE_TOKEN_ITEMS] and len(modes)==2
     assert '<|gui_mode_abs_pointer|>=绝对指针移动，给出横向abs_x和纵向abs_y两轴坐标。' in protocol.text
-    assert '<|gui_mode_rel_mouse|>=相对鼠标移动，给出横向dx和纵向dy两轴位移。' in protocol.text
+    assert 'gui_mode_rel_mouse' not in protocol.text
     assert '<|gui_mode_wheel|>=滚轮操作，给出横向wheel_x和纵向wheel_y两轴格数。' in protocol.text
 
 

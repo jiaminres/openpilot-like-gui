@@ -34,7 +34,7 @@ def test_snapshot_metadata_without_events_cannot_manufacture_action_edges():
         {"step_index": 1, "timestamp_ms": 100, "input_state": {"keys_down": ["KEY_A"], "mouse_buttons_down": []}},
     ]
     assert review_steps.input_down_step_indices(steps, input_events=()) == ()
-    assert review_steps.action_preview_for_step(steps, 0, action_space="relative_mouse", input_events=()) == (
+    assert review_steps.action_preview_for_step(steps, 0, action_space="absolute_pointer", input_events=()) == (
         "记录事件：0 个（无输入观察）",
     )
 

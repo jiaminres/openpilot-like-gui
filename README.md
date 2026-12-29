@@ -41,7 +41,7 @@ PRL 两组使用本地合成任务，未连接矿池或提交证明。数据只�
 ·A|5|·a|5|·B|5|·b|5|EOS
 ```
 
-`|` 标出词元边界，`·` 表示前导空格，两者都不是额外词元。每次变化用 2 个词元，4 次变化加 1 个结束符，共 **9 个词元**。每秒两轮就是 8 次变化，即 4 次完整按键。坐标、拖拽和更复杂的组合会占用更多词元。
+`|` 标出词元边界，`·` 表示前导空格，两者都不是额外词元。每次变化用 2 个词元，4 次变化加 1 个结束符，共 **9 个词元**。每秒两轮就是 8 次变化，即 4 次完整按键。鼠标位置使用截图内 0–999 的绝对坐标，写作 ` [x,y]`（前导空格、英文逗号、内部无空格），一个位置占 5–9 个词元。拖拽和更复杂的组合会占用更多词元。
 
 这里测的是生成速度，未在游戏中实际发送按键。工作台执行页已支持[每个动作组完整后立即校验入队、到点执行](docs/execution-missions.md#按动作流式执行)，不等整条回复结束。该能力不代表实际游戏帧率或通关效果。
 
@@ -59,19 +59,19 @@ PRL 两组使用本地合成任务，未连接矿池或提交证明。数据只�
 
 1. **录制与标注**：默认以 120 FPS 为目标采集画面到有界缓冲，按事件保留关键截图和拖拽轨迹。按 F8 打开任务圆盘，Esc 退出。标注页可以复查操作、补充任务、排除错误片段。录制帧率不等于模型看图频率。
 2. **构建样本**：按真实键鼠变化分组。一次观察可以对应多个动作；连续按住方向键 5 秒，也不会每隔半秒生成一份重复样本。
-3. **训练**：当前画面走 Qwen 原生视觉塔，历史截图由独立编码器逐张压缩，再由桥接器送入主干。原生输入和输出词表冻结，训练主干与视觉塔的 LoRA、历史编码器和桥接器。可监督全部新动作或仅监督坐标，参与损失的词元等权。
+3. **训练**：当前画面走 Qwen 原生视觉塔，历史截图由独立编码器逐张压缩，再由桥接器送入主干。原生输入和输出词表冻结，训练主干与视觉塔的 LoRA、历史编码器和桥接器。可监督全部新动作或仅监督坐标。带推导的子任务可[鼓励或抑制思考](docs/training.md#首标签监督)。
 4. **执行**：等训练退出后，选最近检查点并加载模型。选择目标窗口，按需取框，核对场景提示词，发送指令即开始操作。**F10** 暂停；发送新消息才会继续。会话只保存文字和规则，不保存截图或动作流。[执行页说明](docs/execution-missions.md)
 
 ### 单卡怎样兼顾动作预测和长历史学习？
 
 相邻样本往往只有当前画面和最近几步操作不同。如果每个样本都把数万个历史词元重新前向、反向一遍，单卡就会反复计算几乎相同的内容。这里有两项互补的优化：**一张图教多个动作，多个样本共用一段历史。**
 
-**一张图教多个动作。** 以截图为 0 ms，按默认提前量和合并窗口，上面 A、B 两次按键可以放进同一个样本：
+**一张图教多个动作。** 普通组每轮在 0–320 ms 内按输入边缘取图。以观察时刻为 0 ms，假设刚好选到 320 ms 前缀，按默认合并窗口，上面 A、B 两次按键可以放进同一个样本：
 
 - **0–320 ms（不含 320 ms）**：上一轮已安排、尚未执行的操作。程序把短码预填在回复开头，模型能看到，但不需要再预测，这些位置不计损失。
 - **320–820 ms（不含 820 ms）**：在 320、445、570、695 ms 依次按下 A、松开 A、按下 B、松开 B。全动作训练只需用这一张图监督 4 次变化和 1 个结束符，共 9 个词元。
 
-500 ms 限制的是哪些新动作合为一组，不截断最后一个动作的保持时间。例如，若最后一次变化发生在 700 ms，此后保持 2 秒，直到 2700 ms 才有新动作，第一条样本就学习完整的 2 秒。下一条样本在 2380 ms 观察，最后 320 ms 作为已知输入。[样本时序与长按规则](docs/prediction-windows.md)
+500 ms 限制的是哪些新动作合为一组，不截断最后一个动作的保持时间。例如，若最后一次变化发生在 700 ms，此后保持 2 秒，直到 2700 ms 才有新动作，第一条样本就学习完整的 2 秒。由于最后 320 ms 没有输入边缘，训练时下一条用 2700 ms 动作前的最近图片，已知前缀为零。[样本时序与长按规则](docs/prediction-windows.md)
 
 **多个样本共用一段历史。** 仅靠梯度累积不会省掉重复的历史计算。关键是窗口内权重不变，可以复用历史缓存，把共享历史的反向传播留到窗口末尾。以同一录制段里连续 6 个有监督的微批、每批 4 个样本为例：
 
@@ -128,7 +128,7 @@ For example, press A, release A, press B, then release B. Each change advances t
 ·A|5|·a|5|·B|5|·b|5|EOS
 ```
 
-The bars mark token boundaries and the dots show leading spaces. Four state changes at two tokens each, plus one end token, cost **nine tokens per observation**. Two such observations cover four press–release pairs. Pointer coordinates and drag paths cost more tokens.
+The bars mark token boundaries and the dots show leading spaces. Four state changes at two tokens each, plus one end token, cost **nine tokens per observation**. Two such observations cover four press–release pairs. Pointer locations use screen-region coordinates from 0 to 999, written as ` [x,y]` with a leading space and no internal spaces. A point takes 5–9 tokens, plus the button or hold action.
 
 This measures generation capacity, not successful live gameplay. The desktop chat worker validates and queues each complete action group as it arrives, without waiting for the entire reply.
 
@@ -146,19 +146,19 @@ This measures generation capacity, not successful live gameplay. The desktop cha
 
 1. **Record and annotate.** A bounded screen buffer targets 120 FPS. The recorder saves decision frames and preserves drag paths without a screenshot for every movement. Press F8 to label a task and Esc to return. Review actions, edit labels and exclude mistakes.
 2. **Build samples.** Group actual input changes. One observation can teach several actions, and a five-second hold does not create a duplicate sample every half second.
-3. **Train.** Qwen processes the current screenshot. A separate encoder compresses past frames individually and a bridge maps them into the backbone. Train text and vision LoRA adapters, the history encoder and the bridge, leaving both vocabulary matrices frozen. Supervise all new actions or just coordinates with equal weight per supervised token.
+3. **Train.** Qwen processes the current screenshot. A separate encoder compresses past frames individually and a bridge maps them into the backbone. Train text and vision LoRA adapters, the history encoder and the bridge, leaving both vocabulary matrices frozen. Supervise all new actions or just coordinates. Annotated examples can [encourage or discourage a thought opening](docs/training.md#首标签监督).
 4. **Run.** Once training exits, load a complete checkpoint, select the target window and adjust the capture area if needed. Review the prompt and send a message to start live control. Press **F10** to pause; send a new instruction to resume. Local chats persist text and rules, not screenshots or action streams.
 
 ### How one GPU learns both actions and long-range dependencies
 
 Consecutive samples often differ only in the latest screenshot and a few actions. Running a full forward and backward pass over tens of thousands of shared tokens for every sample would repeat most of the work. Two optimizations work together: **one screenshot teaches several actions, and several samples share one history.**
 
-**One screenshot, several actions.** Set the observation time to 0 ms. With the default lookahead and grouping window, the A and B keystrokes above fit into one sample:
+**One screenshot, several actions.** Training samples a look-back of up to 320 ms per group and epoch, aligned to real events. Set observation time to 0 ms. With a full 320 ms prefix and the default grouping window, the A and B keystrokes above fit into one sample:
 
 - **0–320 ms (end exclusive):** Actions already queued by the previous prediction are supplied at the start of the reply. The model sees these tokens as context; they are excluded from the loss.
 - **320–820 ms (end exclusive):** Press A, release A, press B and release B at 320, 445, 570 and 695 ms. With full action supervision, one screenshot provides four state changes plus one end token, nine target tokens in total.
 
-The 500 ms window groups new actions without cutting the final hold short. If the last change occurs at 700 ms and the next action starts at 2700 ms, the first sample teaches the full two-second hold. The next observation is at 2380 ms, with the remaining 320 ms supplied as known input. [Timing and hold rules](docs/prediction-windows.md)
+The 500 ms window groups new actions without cutting the final hold short. If the last change occurs at 700 ms and the next action starts at 2700 ms, the first sample teaches the full two-second hold. With no input edge in the last 320 ms, the next training sample uses the last real image before the 2700 ms event and an empty prefix. [Timing and hold rules](docs/prediction-windows.md)
 
 **Several samples, one history.** Gradient accumulation alone does not eliminate repeated prefix computation. Because weights stay fixed within a window, the trainer can reuse the prefix cache and defer backpropagation through shared history. Consider six consecutive microbatches of four supervised samples each from one recording segment:
 

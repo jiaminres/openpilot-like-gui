@@ -53,7 +53,7 @@ def test_invalid_time_ranges_are_rejected(bad):
 
 
 @pytest.mark.parametrize("width", [500, 750, 1000])
-def test_range_uses_actual_image_not_action_source_or_planned_cutoff(tmp_path, width):
+def test_range_uses_event_not_image_or_planned_cutoff(tmp_path, width):
     events = [_event(0, 50000, wheel=1), _event(1, 1820000, "KEY_A"), _event(2, 3000000)]
     events[1]["prediction_observation"] = dict(
         sample_us=1500000, capture_ended_us=1495000, observation_timestamp_us=1495000,
@@ -64,12 +64,11 @@ def test_range_uses_actual_image_not_action_source_or_planned_cutoff(tmp_path, w
     session["supervision_ranges_us"] = [{"start_us": 1495000, "end_us": 1495001, "mode": "exclude"}]
     cold, a, b = build_window_samples(session, tmp_path, steps=steps, events=events, window_ms=width)
     assert cold.loss_enabled and not cold.prefix_ids
-    assert a.context_only and a.image_timestamp_us == 1495000 and not a.subtask_intent
+    assert a.loss_enabled and a.image_timestamp_us == 1450000 and not a.subtask_intent
     assert b.loss_enabled and not b.history_break and a.executed_history_ids
-    session["supervision_ranges_us"] = [{"start_us": 1, "end_us": 1495000, "mode": "exclude"},
-                                         {"start_us": 1495001, "end_us": 2660000, "mode": "exclude"}]
-    assert all(row.loss_enabled for row in build_window_samples(
-        session, tmp_path, steps=steps, events=events, window_ms=width))
+    session["supervision_ranges_us"] = [{"start_us": 1820000, "end_us": 1820001, "mode": "exclude"}]
+    assert [row.context_only for row in build_window_samples(
+        session, tmp_path, steps=steps, events=events, window_ms=width)] == [False, True, False]
     invalid = replace(a, context_only=False, loss_enabled=False, skip_reason="缺少画面")
     session["supervision_ranges_us"] = [{"start_us": 0, "end_us": 2000000, "mode": "include"}]
     assert project_window_annotations((invalid,), session) == (invalid,)
@@ -78,12 +77,14 @@ def test_range_uses_actual_image_not_action_source_or_planned_cutoff(tmp_path, w
 def test_selection_includes_in_between_timestamps_but_not_future_appends():
     state = SimpleNamespace(steps=[_step(0, 10), _step(1, 200), _step(2, 400)], decision_projection=None)
     def picture(t, path):
-        return SimpleNamespace(image_timestamp_us=t, image_path=path)
+        return SimpleNamespace(image_timestamp_us=t, image_path=path, target_start_us=(t or 0)+1000, target_end_us=(t or 0)+1001)
     rows = [picture(10, state.steps[0]["frame"]["path"]), picture(40, "p"), picture(40, "p"),
             picture(99, "p"), picture(None, "")]
+    for s in state.steps:
+        s["input_observation"]["event_timestamp_us"] = s["input_observation"]["capture_ended_us"]+1000
     gallery = ReviewTimeline(state, rows)
     assert gallery.times == (10, 40, 99, 200, 400)
     assert gallery.by_group == {0: 0, 1: 1, 2: 1, 3: 2}
     assert gallery.cards[1].raw_step is None and gallery.cards[1].groups == (1, 2)
-    assert gallery.selected_spans({1, 2, 4}) == [(40, 200), (400, 401)]
-    assert gallery.selected_spans({0, 1, 2, 3, 4}) == [(10, 401)]
+    assert gallery.selected_spans({1, 2, 4}) == [(1040, 1041), (1099, 1100), (1400, 1401)]
+    assert gallery.selected_spans({0, 1, 2, 3, 4}) == [(1010, 1011), (1040, 1041), (1099, 1100), (1200, 1201), (1400, 1401)]

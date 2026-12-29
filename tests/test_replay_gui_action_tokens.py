@@ -12,18 +12,16 @@ def test_replay_gui_action_tokens_from_offsets_json(capsys):
   result = replay.main(
     [
       "--json",
-      "--max-mouse-delta",
-      "20",
       "--token-offset",
       "4",
       "--token-offset",
       "4373",
       "--token-offset",
-      "8",
+      "7",
       "--token-offset",
-      str(2191 + 540),
+      str(143 + 540),
       "--token-offset",
-      str(3215 + 512),
+      str(1167 + 512),
       "--token-offset",
       str(10 + 7),
       "--token-offset",
@@ -37,10 +35,10 @@ def test_replay_gui_action_tokens_from_offsets_json(capsys):
   assert result == 0
   assert payload["ok"] is True
   assert payload["control_count"] == 1
-  assert payload["controls"][0]["mouse_dx"] == 20
+  assert payload["controls"][0]["abs_x_norm"] == .54
   assert payload["controls"][0]["keys_down"] == ["gui_key_007"]
   assert payload["events"] == [
-    "MOVE dx=20 dy=0 duration=50ms",
+    "MOVE_ABS x=0.54 y=0.512 duration=50ms",
     "KEY_DOWN gui_key_007",
     "MOUSE_DOWN left",
     "KEY_UP gui_key_007",

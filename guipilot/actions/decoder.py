@@ -13,10 +13,6 @@ from guipilot.models.gui_tokens import (
   ABS_Y_END,
   ABS_Y_START,
   DT_MS_BY_ID,
-  DX_END,
-  DX_START,
-  DY_END,
-  DY_START,
   GUI_ACTION_STEP_BEGIN,
   GUI_ACTION_STEP_END,
   KEY_END,
@@ -369,10 +365,6 @@ def _decode_motion(
   if mode == "absolute_pointer":
     _append_pick(cursor, token_ids, traces, f"step_{step_index}.abs_x", range(ABS_X_START, ABS_X_END + 1))
     _append_pick(cursor, token_ids, traces, f"step_{step_index}.abs_y", range(ABS_Y_START, ABS_Y_END + 1))
-  # relative_mouse 需要 dx/dy 两个相对位移桶。
-  elif mode == "relative_mouse":
-    _append_pick(cursor, token_ids, traces, f"step_{step_index}.dx", range(DX_START, DX_END + 1))
-    _append_pick(cursor, token_ids, traces, f"step_{step_index}.dy", range(DY_START, DY_END + 1))
   # wheel 需要 x/y 两个滚轮值。
   elif mode == "wheel":
     _append_pick(cursor, token_ids, traces, f"step_{step_index}.wheel_x", range(WHEEL_X_START, WHEEL_X_END + 1))

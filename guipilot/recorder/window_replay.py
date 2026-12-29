@@ -21,9 +21,7 @@ class Moment:
 def _describe(event):
     kind, value = event.kind, event.value
     if kind == "absolute":
-        return f"移至 ({value[0]}, {value[1]})"
-    if kind == "relative":
-        return f"相移 ({value[0]:+d}, {value[1]:+d})"
+        return f"移至 [{value[0]},{value[1]}]"
     if kind == "wheel":
         return f"滚轮 ({value[0]:+d}, {value[1]:+d})"
     if kind.startswith("button"):
@@ -55,8 +53,6 @@ class WindowReplay:
                 for event in group.events:
                     if event.kind == "absolute":
                         cursor = event.value
-                    elif event.kind == "relative" and cursor is not None:
-                        cursor = tuple(a + b for a, b in zip(cursor, event.value, strict=True))
                     elif event.kind == "wheel":
                         wheel = event.value
                 state = group.state

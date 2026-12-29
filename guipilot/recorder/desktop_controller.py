@@ -456,8 +456,6 @@ class GuiRecorderDesktopApp(
 
         # ------------------------------- 训练页面 Tk 状态 -------------------------------
 
-        # training_action_space 决定训练动作使用绝对指针坐标还是相对鼠标位移。
-        self.training_action_space = tk.StringVar(value="absolute_pointer")
 
         # training_session_dirs 保存一个或多个待构建训练样本的录制会话目录。
         self.training_session_dirs = tk.StringVar(

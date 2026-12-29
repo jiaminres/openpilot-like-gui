@@ -344,14 +344,14 @@ def test_invalid_gui_numeric_config_is_deferred_to_async_preflight(tmp_path):
 
 
 def test_training_dialogs_bind_parent_to_client_root(tmp_path, monkeypatch):
-    # All seven paths must remain explicitly owned by the client, including
+    # All six paths must remain explicitly owned by the client, including
     # rare stop/log-reader failures that must not produce desktop-owned modals.
     tree = ast.parse(inspect.getsource(TrainingPageMixin))
     dialogs = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
                and isinstance(node.func, ast.Attribute)
                and isinstance(node.func.value, ast.Name) and node.func.value.id == 'messagebox'
                and node.func.attr in ('showerror', 'showwarning')]
-    assert len(dialogs) == 7
+    assert len(dialogs) == 6
     for dialog in dialogs:
         parent = next(keyword.value for keyword in dialog.keywords if keyword.arg == 'parent')
         assert isinstance(parent, ast.Attribute) and parent.attr == 'root'

@@ -291,20 +291,12 @@ class ReviewGalleryMixin:
 
         # ------------------------------- 计算卡片与视口几何 -------------------------------
 
-        # y 是卡片顶边。
-        y = 60
-
-        # item_w/item_h 是单张缩略图卡片尺寸。
-        item_w = _CARD_WIDTH
-        item_h = 74
-        item_stride = _CARD_STRIDE
-
         # count 是真实录制 Step 总数，用于当前位置映射。
         start, end = step_bounds(self.review_state)
         count = end - start
 
         # scrollregion 至少覆盖当前视口，并为每个关键帧保留固定步长。
-        content_width = max(width, 20 + _gallery_count(self) * item_stride)
+        content_width = max(width, 20 + _gallery_count(self) * _CARD_STRIDE)
 
         # 高度固定为标题、进度轨、卡片和时间标签所需空间。
         canvas.configure(scrollregion=(0, 0, content_width, 162))
@@ -323,7 +315,7 @@ class ReviewGalleryMixin:
             x1 = (111 + silent_bar.winfo_reqwidth() if silent_bar and silent_bar.winfo_manager() else 106)
             x2 = width - (252 if cache_building and not selection_count else 125)
             if x2 - x1 >= 152:
-                canvas.create_text(viewport_left + (x1+x2)//2, 16, text="↔  左右拖动逐帧浏览",
+                canvas.create_text(viewport_left + (x1+x2)//2, 16, text="↔  拖动画廊 · 单击选帧",
                                    fill=MUTED, font=("Microsoft YaHei UI", -12), tags="pan_hint")
         if selection_count or (not cache_building and cache_done >= cache_total):
             status = f"已选 {selection_count} 帧" if selection_count else f"共 {_gallery_count(self)} 帧"
@@ -416,8 +408,15 @@ class ReviewGalleryMixin:
 
         # 平移只移动卡片，标题和全局进度轨在补绘下一批缩略图之前也应保持固定。
         canvas.addtag_all("gallery_header")
+        self._render_gallery_cards()
 
-        # ------------------------------- 虚拟化可见关键帧卡片 -------------------------------
+    def _render_gallery_cards(self, *, panning=False):
+        """平移时保留标题和整条任务轨；只有移入新的缩略图时才重绘可见卡片。"""
+        canvas = self.gallery_canvas
+        y, item_w, item_h, item_stride = 60, _CARD_WIDTH, 74, _CARD_STRIDE
+        width = max(1, canvas.winfo_width())
+        viewport_left = int(canvas.canvasx(0))
+        viewport_right = viewport_left + width
 
         # Canvas scrollregion 保留完整时间轴宽度，但只为视口及左右一个缓冲卡片创建对象和 PhotoImage。
         first_visible_index = max(0, (viewport_left - 10) // item_stride - 1)
@@ -427,6 +426,13 @@ class ReviewGalleryMixin:
             _gallery_count(self),
             max(first_visible_index + 1, (viewport_right - 10) // item_stride + 2),
         )
+        span = (first_visible_index, last_visible_index)
+        if panning:
+            if span == getattr(self, "_gallery_drawn_span", None):
+                return
+            canvas.delete("!gallery_header")
+            self.gallery_photos = []
+        self._gallery_drawn_span = span
 
         # 只复制当前视口及缓冲区会访问的少量路径，render 成本与可见卡片数而不是总帧数相关。
         panel = getattr(self, "window_review", None)
@@ -455,7 +461,7 @@ class ReviewGalleryMixin:
             card = timeline.cards[index] if timeline else None
             group = panel.gallery_group(card) if card else None
             silent = sum(panel.doc.row(i).context_only for i in card.groups) if card else 0
-            marked = bool(card and not card.groups and panel.doc.capture_modes.at(card.time_us) == "exclude")
+            marked = bool(card and not card.groups and panel.doc.capture_modes.at(timeline.action_time(index)) == "exclude")
             step_index = card.raw_step if card else self.gallery_keyframes[index]
             task = self._task_for_step(panel.doc.row(group).annotation_step if group is not None else step_index)
 
@@ -647,10 +653,6 @@ class ReviewGalleryMixin:
                 tags=(f"gallery_{index}",),
             )
 
-        # ------------------------------- 保持完整滚动范围 -------------------------------
-
-        # scrollregion 始终表示全部关键帧，不受当前可见卡片数量影响。
-        canvas.configure(scrollregion=(0, 0, content_width, 162))
         if missing:
             panel.load_thumbnails(missing)
 
@@ -775,11 +777,7 @@ class ReviewGalleryMixin:
             panel = getattr(self, "window_review", None)
             if _gallery_count(self) < 2 or (panel and not panel.can_navigate):
                 return
-            current = _current_card(self)
-            if current is None:
-                return
             self.gallery_drag_mode = "pan"
-            self.gallery_drag_start = current
             self._pan_origin_x = event.x
             self._pan_origin_left = int(self.gallery_canvas.canvasx(0))
             self._gallery_pan_cursor(event)
@@ -856,51 +854,38 @@ class ReviewGalleryMixin:
             self.gallery_scroll_after_id = self.root.after(240, self._scroll_gallery_drag)
 
     def _pan_gallery(self, x, *, finish=False):
-        """手指与缩略图按像素同步，播放器只跟随跨过的卡片。"""
+        """只平移缩略图。焦点跟着原卡片移动，松手不换帧也不吸附到整格。"""
         delta = self._pan_origin_x - x
+        canvas = self.gallery_canvas
+        width = canvas.winfo_width()
+        total = max(width, 20 + _gallery_count(self) * _CARD_STRIDE)
+        left = max(0, min(total - width, self._pan_origin_left + delta))
         if self.gallery_drag_end is None:
-            if abs(delta) < 4:
+            if abs(delta) < 4 or left == self._pan_origin_left:
                 return  # 标题行轻点不定位、不暂停、不清空选区。
             if self.playing:
                 self.pause_playback()
             if getattr(self, "window_review", None):
                 self.window_review.pause()
             self.gallery_render_sync_to_selected = False
-        canvas = self.gallery_canvas
-        count = _gallery_count(self)
-        first = self.gallery_drag_start
-        offset = (abs(delta) + _CARD_STRIDE // 2) // _CARD_STRIDE
-        target = max(0, min(count - 1, first + (offset if delta > 0 else -offset)))
-        if finish:
-            delta = (target - first) * _CARD_STRIDE
-        width = canvas.winfo_width()
-        total = max(width, 20 + count * _CARD_STRIDE)
-        left = max(0, min(total - width, self._pan_origin_left + delta))
         previous = int(canvas.canvasx(0))
         if left != previous:
             canvas.xview_moveto(left / total)
             canvas.move("gallery_header", int(canvas.canvasx(0)) - previous, 0)
-        # 合并高频 Motion，仅渲染最新一张；即使事件被合并，松手也要精确落帧。
-        self.gallery_drag_end = target
+        # 平移的终点是像素偏移，不是目标帧。即便当前焦点在视口外也要补绘新卡片。
+        self.gallery_drag_end = left
         if finish:
             if self.gallery_scroll_after_id is not None:
                 self.root.after_cancel(self.gallery_scroll_after_id)
             self._render_gallery_pan()
-        elif self.gallery_scroll_after_id is None and target != _current_card(self):
+        elif self.gallery_scroll_after_id is None and left != previous:
             self.gallery_scroll_after_id = self.root.after(16, self._render_gallery_pan)
 
     def _render_gallery_pan(self):
         self.gallery_scroll_after_id = None
         if self.gallery_drag_mode != "pan" or self._closing or self.current_page != "review":
             return
-        target = self.gallery_drag_end
-        if target is not None and target != _current_card(self):
-            panel = getattr(self, "window_review", None)
-            if getattr(panel, "timeline", None):
-                panel.select_card(target, from_gallery=True)
-            else:
-                self.select_step(self.gallery_keyframes[target], redraw_gallery=False, clear_gallery_selection=False)
-            self.render_gallery()
+        self._render_gallery_cards(panning=True)
 
     def _extend_gallery_selection(self, x):
         # 拖出画布时只能选到可见边缘，不能越过未展示的卡片。
@@ -1084,15 +1069,15 @@ class ReviewGalleryMixin:
         cursor_y = int(cursor["y"])
 
         # reference_width/reference_height 是录制目标坐标系尺寸。
-        reference_width = int(cursor.get("reference_width", 1500))
-        reference_height = int(cursor.get("reference_height", 1500))
+        reference_width = int(cursor.get("reference_width", 1000))
+        reference_height = int(cursor.get("reference_height", 1000))
 
         # outside 标记光标是否落在合法闭区间之外。
         outside = (
             cursor_x < 0
             or cursor_y < 0
-            or cursor_x > reference_width
-            or cursor_y > reference_height
+            or cursor_x >= reference_width
+            or cursor_y >= reference_height
         )
 
         # 越界说明同时解释原始数据和训练端 clamp 口径。
@@ -1109,7 +1094,7 @@ class ReviewGalleryMixin:
 
         # 鼠标位置标签同时用红色提示越界状态。
         self.mouse_label.configure(
-            text=f"鼠标位置：{cursor_x}, {cursor_y} / {reference_width} × {reference_height}",
+            text=f"鼠标位置：[{cursor_x},{cursor_y}] / {reference_width} × {reference_height}",
             foreground="#B23C31" if outside else _JADE,
             background="#FFF0EC" if outside else "#ECF9F7",
         )

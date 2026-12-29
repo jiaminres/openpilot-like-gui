@@ -54,8 +54,10 @@ class ExecutionViewport:
     virtual_left, virtual_top, virtual_width, virtual_height = virtual_desktop
     if virtual_width <= 0 or virtual_height <= 0:
       raise ValueError("virtual desktop width and height must be positive")
-    x_screen = left + _clamp_norm(x_norm) * max(width - 1.0, 0.0)
-    y_screen = top + _clamp_norm(y_norm) * max(height - 1.0, 0.0)
+    # 录制按像素位置 / 宽高归一化。先沿同一尺度还原，再限制到视口最后一像素；
+    # 不能先把宽高减一再缩放，否则越靠右下越容易提前落到前一个像素。
+    x_screen = left + min(round(_clamp_norm(x_norm) * width), max(width - 1.0, 0.0))
+    y_screen = top + min(round(_clamp_norm(y_norm) * height), max(height - 1.0, 0.0))
     x_virtual = (x_screen - virtual_left) / max(float(virtual_width - 1), 1.0)
     y_virtual = (y_screen - virtual_top) / max(float(virtual_height - 1), 1.0)
     if not (0.0 <= x_virtual <= 1.0 and 0.0 <= y_virtual <= 1.0):
@@ -145,7 +147,7 @@ class ControlPlanScheduler:
 
 
 def validate_control(control: GuiControl) -> None:
-  for name in ("mouse_dx", "mouse_dy", "scroll_x", "scroll_y", "duration_ms"):
+  for name in ("scroll_x", "scroll_y", "duration_ms"):
     value = getattr(control, name)
     if isinstance(value, bool) or not isinstance(value, int):
       raise ValueError(f"{name} must be an integer")

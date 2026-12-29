@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import math
 from typing import Any, Mapping, Sequence
 
-from .training_ui import training_display_step, training_loss_definition, uses_top1_loss
+from .training_ui import training_display_step, training_loss_definition, uses_top1_loss, uses_think_loss
 
 RECENT_LOSS_STEPS = 500
 RECENT_LOSS_LABEL = f"最近 {RECENT_LOSS_STEPS} 个有效步"
@@ -81,12 +81,12 @@ class LossChartView:
         previous = None
         for row in selected:
             m = row.metrics
-            modes.add("top1" if uses_top1_loss(m) else m.get("loss_weighting"))
+            modes.add("top1" if uses_top1_loss(m) else "think" if uses_think_loss(m) else m.get("loss_weighting"))
             key = (m.get("configured_micro_batch_size"), m.get("gradient_accumulation_steps"), row.segment)
             if key != previous:
                 markers.append(row)
                 previous = key
-        labels = {"top1": "CE+惩罚", "uniform": "普通CE", "inverse_frequency": "加权目标", None: "损失"}
+        labels = {"top1": "CE+惩罚", "think": "CE+思考", "uniform": "普通CE", "inverse_frequency": "加权目标", None: "损失"}
         label = labels.get(next(iter(modes))) if len(modes) == 1 else None
         return cls(selected, green, {p[0]: p[1] for p in green},
                    label or "训练损失（分段）", tuple(markers))

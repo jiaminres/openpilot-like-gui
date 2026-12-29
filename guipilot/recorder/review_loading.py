@@ -20,7 +20,6 @@ from guipilot.config_defaults import resolve_gui_path
 if TYPE_CHECKING:
     from .desktop_controller import GuiRecorderDesktopApp
 
-from .review_metadata import training_action_space_from_session
 from .recording_quality import check_alignment
 from .decision_review_loader import load_canonical_review, review_cache_root
 from guipilot.decision_review import decision_review_source_versions
@@ -613,21 +612,6 @@ class ReviewLoadingMixin:
 
             # 清除句柄，允许新会话重新登记。
             self.player_preload_after_id = None
-
-        # ------------------------------- 同步动作空间 -------------------------------
-
-        # session.json 中的动作空间覆盖训练页暂存选择。
-        self.training_action_space.set(
-            training_action_space_from_session(state.session)
-        )
-
-        # 刷新绝对/相对动作空间按钮样式。
-        self.render_training_action_space_buttons()
-        if state.decision_projection is not None:
-            for name in ("absolute_action_space_button", "relative_action_space_button"):
-                button = getattr(self, name, None)
-                if button is not None:
-                    button.configure(state="disabled")
 
         # ------------------------------- 只渲染当前可见标注页 -------------------------------
         if windows is not None:

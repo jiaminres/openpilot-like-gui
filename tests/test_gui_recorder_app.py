@@ -198,21 +198,18 @@ def test_derived_events_for_step_uses_state_differences(tmp_path):
 
     assert any("键盘 A 按下" in event for event in events)
     assert any("鼠标左键按下" in event for event in events)
-    assert any("相对鼠标 dx=750 dy=750" in event for event in events)
+    assert any("绝对鼠标 x=500 y=500" in event for event in events)
 
 
-def test_action_preview_switches_between_absolute_and_relative(tmp_path):
+def test_action_preview_only_supports_absolute_positions(tmp_path):
     state = app.load_desktop_review_state(_write_session(tmp_path))
 
     absolute = _preview_fixture(
         state.steps, 0, action_space="absolute_pointer"
     )
-    relative = _preview_fixture(
-        state.steps, 0, action_space="relative_mouse"
-    )
-
-    assert any("绝对鼠标 x=750 y=750" in event for event in absolute)
-    assert any("相对鼠标 dx=750 dy=750" in event for event in relative)
+    assert any("绝对鼠标 x=500 y=500" in event for event in absolute)
+    with pytest.raises(ValueError, match="unsupported action space"):
+        _preview_fixture(state.steps, 0, action_space="unsupported")
 
 
 def test_action_preview_absolute_uses_raw_cursor_values():
@@ -312,7 +309,7 @@ def test_action_preview_reads_wheel_delta_from_target_snapshot():
         },
     ]
 
-    assert any("滚轮 x=-1 y=2" in event for event in _preview_fixture(steps, 0, action_space="relative_mouse"))
+    assert any("滚轮 x=-1 y=2" in event for event in _preview_fixture(steps, 0, action_space="absolute_pointer"))
 
 
 def test_v3_action_preview_expands_unframed_fast_down_up_edges():
@@ -360,7 +357,7 @@ def test_v3_action_preview_expands_unframed_fast_down_up_edges():
     preview = _preview_fixture(
         steps,
         0,
-        action_space="relative_mouse",
+        action_space="absolute_pointer",
         input_events=input_events,
     )
     assert preview[0] == "记录事件：2 个"
@@ -608,7 +605,7 @@ def test_set_target_cursor_for_step_updates_next_input_state():
 
     assert target_index == 1
     assert steps[0]["input_state"]["cursor"]["x"] == 10
-    assert steps[1]["input_state"]["cursor"]["x"] == 1500
+    assert steps[1]["input_state"]["cursor"]["x"] == 1499
     assert steps[1]["input_state"]["cursor"]["y"] == 0
 
 
@@ -865,8 +862,8 @@ def test_build_record_session_argv_uses_only_production_recording_parameters(tmp
     assert _arg_value(argv, "--viewport-top") == "22"
     assert _arg_value(argv, "--viewport-width") == "333"
     assert _arg_value(argv, "--viewport-height") == "222"
-    assert _arg_value(argv, "--coordinate-reference-width") == "1500"
-    assert _arg_value(argv, "--coordinate-reference-height") == "1500"
+    assert _arg_value(argv, "--coordinate-reference-width") == "1000"
+    assert _arg_value(argv, "--coordinate-reference-height") == "1000"
     assert _arg_value(argv, "--control-file") == str(
         tmp_path / "session" / "recorder_control.json"
     )
@@ -1409,19 +1406,9 @@ def test_intent_text_presets_roundtrip_and_deduplicate(tmp_path):
     assert app.intent_text_presets_from_session(session) == ["整理技能栏"]
 
 
-def test_training_action_space_roundtrip(tmp_path):
-    session_dir = _write_session(tmp_path)
-
-    assert (
-        app.training_action_space_from_session(load_recording_session(session_dir))
-        == "absolute_pointer"
-    )
-
-    app.write_training_action_space(session_dir, "relative_mouse")
-
-    session = load_recording_session(session_dir)
-    assert session["training"]["action_space"] == "relative_mouse"
-    assert app.training_action_space_from_session(session) == "relative_mouse"
+def test_no_action_space_selector():
+    assert not hasattr(app, "write_training_action_space")
+    assert not hasattr(app, "training_action_space_from_session")
 
 
 def test_training_status_from_output_lines_tracks_artifact_export():

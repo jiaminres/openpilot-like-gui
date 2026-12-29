@@ -105,14 +105,6 @@ class WindowsKeyboardMouseExecutor:
       self.backend.move_absolute(x_norm, y_norm)
       self.events.append(f"MOVE_ABS x={x_norm} y={y_norm} duration={control.duration_ms}ms")
 
-    # 相对移动直接发送 dx/dy。
-    if control.mouse_dx or control.mouse_dy:
-      self.assert_safe_target()
-      move_dx, move_dy = self._relative_physical_delta(control.mouse_dx, control.mouse_dy)
-      self._check_pointer(move_dx, move_dy)
-      self.backend.move_relative(move_dx, move_dy)
-      self.events.append(f"MOVE dx={move_dx} dy={move_dy} duration={control.duration_ms}ms")
-
     # 滚轮动作按单位格发送。
     if control.scroll_x or control.scroll_y:
       self.assert_safe_target()
@@ -206,23 +198,13 @@ class WindowsKeyboardMouseExecutor:
       mapped_y if control.abs_y_norm is not None else current_y,
     )
 
-  def _relative_physical_delta(self, dx_units: int, dy_units: int) -> tuple[int, int]:
-    if self.config.viewport is None:
-      return int(dx_units), int(dy_units)
-    _left, _top, width, height = self.config.viewport.physical_bbox
-    # Relative action tokens use the same 0..1023 normalized grid as absolute pointer bins.
-    return (
-      int(round(int(dx_units) * max(width - 1.0, 1.0) / 1023.0)),
-      int(round(int(dy_units) * max(height - 1.0, 1.0) / 1023.0)),
-    )
-
-  def _check_pointer(self, dx=0, dy=0):
+  def _check_pointer(self):
     viewport, guard = self.config.viewport, self.config.window_guard
     if viewport is None or guard is None or not isinstance(self.backend, WindowsSendInputBackend):
       return
     x, y = self.backend._cursor_pos()
     left, top, width, height = viewport.physical_bbox
-    check_pointer_target((x+dx, y+dy), (left, top, width, height), guard.identity.hwnd,
+    check_pointer_target((x, y), (left, top, width, height), guard.identity.hwnd,
                          self.backend.pointer_window)
 
   def _sync_keys(self, desired_keys: list[str]) -> None:
@@ -372,10 +354,6 @@ class WindowsSendInputBackend:
     # 按钮名先转 Win32 mouse flag 和 mouseData。
     flags, data = self._button_event(button, down=False)
     self._send_mouse(0, 0, flags, data)
-
-  def move_relative(self, dx: int, dy: int) -> None:
-    # 相对移动只需要 MOUSEEVENTF_MOVE。
-    self._send_mouse(dx, dy, self.MOUSEEVENTF_MOVE, 0)
 
   def move_absolute(self, x_norm: float, y_norm: float) -> None:
     # Win32 绝对坐标使用 0..65535 范围，先把归一化坐标裁剪再转换。

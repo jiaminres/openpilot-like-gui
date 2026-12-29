@@ -118,7 +118,7 @@ def semantic_gui_text(token_id: int, *, schema=None) -> str:
 
 
 def _coordinate_text(text: str) -> bool:
-    return re.fullmatch(r"<\|gui_(?:abs_x|abs_y|dx|dy)_\d{4}\|>", text) is not None
+    return re.fullmatch(r"<\|gui_(?:abs_x|abs_y)_\d{4}\|>", text) is not None
 
 
 def encode_semantic_gui_ids(tokenizer, token_ids: Sequence[int], *, schema=None) -> NativeGuiEncoding:

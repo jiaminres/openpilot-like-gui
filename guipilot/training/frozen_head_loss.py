@@ -10,12 +10,13 @@ from guipilot.training.partitioned_head_loss import _PartitionedCrossEntropy
 
 
 def chunked_frozen_linear_cross_entropy(weight, hidden, labels, *, token_weights=None,
-        chunk_size=None, return_unweighted_loss=False, negative_rows=None, negative_token=None):
+        chunk_size=None, return_unweighted_loss=False, negative_rows=None, negative_token=None,
+        workspace=None):
     if weight.requires_grad or weight.ndim!=2 or hidden.ndim!=2 or hidden.shape[1]!=weight.shape[1]:
         raise ValueError('Native output requires a frozen [V,H] matrix and matching [N,H] inputs')
     if labels.ndim!=1 or labels.shape[0]!=hidden.shape[0] or labels.numel()==0 or labels.dtype!=torch.long:
         raise ValueError('Native output requires one nonempty long target per hidden row')
-    if len({weight.device,hidden.device,labels.device})!=1:
+    if hidden.device != labels.device or (weight.device != hidden.device and workspace is None):
         raise ValueError('Native output weight, hidden and targets must share a device')
     if int(labels.amin())<0 or int(labels.amax())>=weight.shape[0]:
         raise ValueError('Native output target lies outside the original vocabulary')
@@ -46,5 +47,5 @@ def chunked_frozen_linear_cross_entropy(weight, hidden, labels, *, token_weights
             raise ValueError("invalid direct-action negative supervision")
         mass += negative_rows.numel()
     loss,raw=_PartitionedCrossEntropy.apply(weight,empty_rows,hidden,labels,int(weight.shape[0]),chunk,weights,mass,
-                                            negative_rows,negative_token)
+                                            negative_rows,negative_token,workspace)
     return (loss,raw) if return_unweighted_loss else loss

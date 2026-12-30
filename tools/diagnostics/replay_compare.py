@@ -49,8 +49,8 @@ def summarize(folder):
         raise ValueError("Incomplete process, device or host sampling")
     capture = details["captures"][0]
     steps = [row["step_seconds"] for row in rows]
-    wall = sum(steps) - capture["io_seconds"]
-    samples = sum(row["batch_size"] for row in rows)
+    wall = sum(steps) - capture["io_seconds"] - sum(run.get("gradient_check_seconds", ()))
+    samples = sum(row.get("logical_batch_size", row["batch_size"]) for row in rows)
     work = last["frozen_projection_mac"]
     full = last.get("training_flops")
     counts = last["projection_counts"]
@@ -101,14 +101,17 @@ def _arrays(folder, capture):
     if path.parent != folder or path.resolve().parent != folder.resolve():
         raise ValueError("Gradient path outside experiment")
     expected = 0
+    dtype = None
     for spec in capture["tensors"].values():
-        if (spec["dtype"] != "torch.bfloat16" or spec["offset"] != expected
+        kind = {"torch.bfloat16": torch.bfloat16, "torch.float32": torch.float32}.get(spec["dtype"])
+        if (kind is None or dtype not in (None, kind) or spec["offset"] != expected
                 or not all(type(d) is int and d > 0 for d in spec["shape"])):
             raise ValueError("Unexpected gradient layout")
-        expected += math.prod(spec["shape"]) * 2
+        dtype = kind
+        expected += math.prod(spec["shape"]) * dtype.itemsize
     if not expected or expected != path.stat().st_size:
         raise ValueError("Missing or truncated gradient buffer")
-    return torch.from_file(str(path), shared=False, size=expected//2, dtype=torch.bfloat16)
+    return torch.from_file(str(path), shared=False, size=expected//dtype.itemsize, dtype=dtype)
 
 
 def compare(reference, variant):
@@ -122,13 +125,15 @@ def compare(reference, variant):
     if len(a["captures"]) != 1 or len(b["captures"]) != 1:
         raise ValueError("Expected one update")
     a, b = a["captures"][0], b["captures"][0]
-    if a["before_sha256"] != b["before_sha256"] or a["tensors"] != b["tensors"]:
+    if (a["before_sha256"] != b["before_sha256"]
+            or {n:t["shape"] for n,t in a["tensors"].items()} != {n:t["shape"] for n,t in b["tensors"].items()}):
         raise ValueError("Different initialization or trainable parameter set")
     x, y = _arrays(reference, a), _arrays(variant, b)
     sums = defaultdict(lambda: [0., 0., 0., 0., 0, 0, 0, 0])
     for name, spec in a["tensors"].items():
-        offset, n = spec["offset"]//2, math.prod(spec["shape"])
-        u, v = x[offset:offset+n].double(), y[offset:offset+n].double()
+        offset, n = spec["offset"]//x.element_size(), math.prod(spec["shape"])
+        other = b["tensors"][name]["offset"]//y.element_size()
+        u, v = x[offset:offset+n].double(), y[other:other+n].double()
         d = u - v
         # Products of two BF16 numbers are safe in float64, even for
         # subnormals. Exclude inactive LoRA rows and exact zeros from signs.

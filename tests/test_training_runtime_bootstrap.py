@@ -38,7 +38,9 @@ def test_windows_training_environment_is_pure_and_reuses_kernel_cache_paths():
     before = dict(source)
     configured = training_runtime_environment(source, platform="win32")
     expected = runtime_cache_environment(source)
-    expected.update(MIMALLOC_PURGE_DELAY="0", MIMALLOC_PURGE_DECOMMITS="1")
+    threads = str(min(4, os.cpu_count() or 1))
+    expected.update(MIMALLOC_PURGE_DELAY="0", MIMALLOC_PURGE_DECOMMITS="1",
+                    MKL_NUM_THREADS=threads, OMP_NUM_THREADS=threads, TRITON_CACHE_AUTOTUNING="1")
     assert configured == expected
     assert source == before and configured is not source
     assert "MIMALLOC_VERBOSE" not in configured and "MIMALLOC_SHOW_STATS" not in configured
@@ -47,8 +49,15 @@ def test_windows_training_environment_is_pure_and_reuses_kernel_cache_paths():
 @pytest.mark.parametrize("delay,decommit", [("17", "0"), ("-1", "1"), ("", "")])
 def test_explicit_user_allocator_options_are_not_overwritten(delay, decommit):
     original = dict(MIMALLOC_PURGE_DELAY=delay, MIMALLOC_PURGE_DECOMMITS=decommit,
-                    MIMALLOC_VERBOSE="user-value", TRITON_CACHE_DIR="cache", TORCH_EXTENSIONS_DIR="extensions")
+                    MIMALLOC_VERBOSE="user-value", TRITON_CACHE_DIR="cache", TORCH_EXTENSIONS_DIR="extensions",
+                    OMP_NUM_THREADS="8", TRITON_CACHE_AUTOTUNING="0")
     assert training_runtime_environment(original, platform="win32") == original
+
+
+@pytest.mark.parametrize("key", ["MKL_NUM_THREADS", "OMP_NUM_THREADS"])
+def test_single_thread_override_does_not_get_shadowed(key):
+    env = training_runtime_environment({key: "2"}, platform="win32")
+    assert {k:v for k,v in env.items() if k.endswith("_NUM_THREADS")} == {key:"2"}
 
 
 @pytest.mark.parametrize("platform", ["linux", "darwin", "freebsd"])

@@ -152,11 +152,37 @@ class FrozenHostRegistrationOwner:
                 raise
             return owner
 
+    @classmethod
+    def from_buffer(cls, buffer, *, device, budget):
+        """Register one fixed transfer buffer, with no rounded pinned copy."""
+        if (buffer.device.type != 'cpu' or buffer.dtype != torch.uint8 or buffer.ndim != 1
+                or not buffer.is_contiguous() or buffer.storage_offset() != 0
+                or buffer._base is not None or buffer.untyped_storage().nbytes() != buffer.numel()):
+            raise ValueError('expected a complete owned CPU byte buffer')
+        start, size = buffer.data_ptr(), buffer.numel()
+        region = _Region(0, buffer, (), start, size, start // _PAGE_SIZE * _PAGE_SIZE,
+                         (start + size + _PAGE_SIZE - 1) // _PAGE_SIZE * _PAGE_SIZE)
+        if not size or region.page_end - region.page_start > budget or torch.device(device).type != 'cuda':
+            return None
+        with _REGISTRATION_LOCK:
+            if any(_overlap(region, r) for o in _ACTIVE_HOST_REGISTRATIONS.values() for r in o._regions):
+                return None
+            if buffer.is_pinned():
+                return None
+            owner = cls(None, (region,), device=torch.device(device), api=None, synchronize=None)
+            owner._ensure_api()
+            try:
+                owner._register()
+            except BaseException:
+                owner.close()
+                raise
+            return owner
+
     def __init__(self, store, regions, *, device, api, synchronize):
         # Retain only selected A roots, not an entire unselected frozen model
         # through a strong store reference after a failed runtime teardown.
-        self._store_ref = weakref.ref(store)
-        self._metadata_family = store._pin_metadata_family
+        self._store_ref = weakref.ref(store) if store is not None else lambda: None
+        self._metadata_family = store._pin_metadata_family if store is not None else ()
         self._regions = tuple(regions)
         self._registered: list[_Region] = []
         self._metadata_names = tuple(name for region in regions for name in region.names)

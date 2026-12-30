@@ -116,6 +116,26 @@ def test_independent_roots_protect_saved_versions_across_fields_homes_and_grad_z
     arena.close()
 
 
+@pytest.mark.parametrize("accumulate", [True, False])
+def test_new_cpu_output_is_fully_written_including_unused_cotangents(monkeypatch, accumulate):
+    arena = LayerCacheArena(layout(), device="cpu")
+    lease = load(arena)
+    lease.values["full_key"].sum().backward()
+    empty = torch.empty_like
+    calls = []
+    def poisoned(*a, **kw):
+        calls.append(1)
+        return empty(*a, **kw).fill_(float("nan"))
+    with monkeypatch.context() as m:
+        m.setattr(torch, "empty_like", poisoned)
+        grads = arena.offload_gradients(lease, accumulate=accumulate, require_all=False).wait()
+    assert len(calls) == 2
+    assert torch.all(grads["full_key"] == 1)
+    assert torch.all(grads["full_value"] == 0)
+    arena.release(lease)
+    arena.close()
+
+
 def test_preallocated_zero_grad_does_not_hide_a_missing_cutset_gradient():
     arena = LayerCacheArena(layout(), device="cpu")
     lease = load(arena)

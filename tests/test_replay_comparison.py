@@ -16,7 +16,7 @@ class _Optimizer:
         return params
 
 
-def _make(folder, value, monkeypatch):
+def _make(folder, value, monkeypatch, dtype=torch.bfloat16):
     from contextlib import nullcontext
     from tools.diagnostics import replay_measure
     # Substitute a minimal monitor without importing NVML.
@@ -26,13 +26,21 @@ def _make(folder, value, monkeypatch):
     folder.mkdir()
     with measure(folder, _Optimizer, start=4, seed=17, input_key="x"):
         _Optimizer().copy_gradients_to_cpu_buffers({
-            "memory_encoder.weight": torch.tensor(value[:2], dtype=torch.bfloat16),
-            "qwen.visual.lora_B": torch.tensor(value[2:], dtype=torch.bfloat16),
+            "memory_encoder.weight": torch.tensor(value[:2], dtype=dtype),
+            "qwen.visual.lora_B": torch.tensor(value[2:], dtype=dtype),
         })
     data = dict(batch_size=2, history_prefix_tokens_values=[3, 6], logical_input_tokens_values=[5, 8],
                 supervised_token_count=4, gradient_accumulation_steps=1)
     (folder / "metrics.jsonl").write_text(json.dumps(dict(metrics=data)), encoding="utf-8")
     return folder
+
+
+def test_mixed_storage_gradients_are_compared_without_rounding_fp32(tmp_path, monkeypatch):
+    a = _make(tmp_path/"a", [1., 0., 2.], monkeypatch)
+    b = _make(tmp_path/"b", [1.0001, 0., 2.], monkeypatch, torch.float32)
+    result = compare(a, b)
+    assert result["all"]["relative_error"] == pytest.approx(1e-4 / 5**.5, rel=.001)
+    assert result["vision_lora"]["relative_error"] == 0.
 
 
 def test_pre_adam_norm_includes_all_coordinates_and_modules(tmp_path, monkeypatch):

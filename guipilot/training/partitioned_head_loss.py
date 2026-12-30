@@ -22,10 +22,19 @@ def _weight_rows(weight, new_rows, boundary, start, end, dtype):
     return rows.to(dtype=dtype)
 
 
+def _tiles(weight, new_rows, boundary, chunk, dtype, workspace):
+    if workspace is not None:
+        yield from workspace.head_tiles(weight, chunk, dtype)
+        return
+    for start, end in _chunks(boundary, weight.shape[0], chunk):
+        yield start, end, _weight_rows(weight, new_rows, boundary, start, end, dtype)
+
+
 class _PartitionedCrossEntropy(torch.autograd.Function):
     @staticmethod
     def forward(ctx, weight, new_rows, hidden, labels, boundary, chunk, row_weights, mass,
-                negative_rows=None, negative_token=None):
+                negative_rows=None, negative_token=None, workspace=None):
+        ctx.workspace = workspace
         dtype = torch.float64 if hidden.dtype == torch.float64 else torch.float32
         h = hidden.to(dtype=dtype)
         row_max = torch.full((h.shape[0],), -torch.inf, device=h.device, dtype=dtype)
@@ -37,8 +46,8 @@ class _PartitionedCrossEntropy(torch.autograd.Function):
         if negative_rows is not None:
             rest = h.new_full((negative_rows.numel(),), -torch.inf)
             opening = h.new_empty(rest.shape)
-        for start, end in _chunks(boundary, weight.shape[0], chunk):
-            logits = h @ _weight_rows(weight, new_rows, boundary, start, end, dtype).T
+        for start, end, tile in _tiles(weight, new_rows, boundary, chunk, dtype, workspace):
+            logits = h @ tile.T
             next_max = torch.maximum(row_max, logits.amax(dim=-1))
             row_sum = (row_sum * torch.exp(row_max-next_max)
                        + torch.exp(logits-next_max[:, None]).sum(dim=-1))
@@ -75,8 +84,7 @@ class _PartitionedCrossEntropy(torch.autograd.Function):
         scale = upstream.to(dtype=ctx.dtype)*weights/ctx.mass
         grad_hidden = torch.zeros_like(h)
         grad_rows = torch.empty_like(new_rows, dtype=ctx.dtype)
-        for start, end in _chunks(ctx.boundary, weight.shape[0], ctx.chunk):
-            w = _weight_rows(weight, new_rows, ctx.boundary, start, end, ctx.dtype)
+        for start, end, w in _tiles(weight, new_rows, ctx.boundary, ctx.chunk, ctx.dtype, ctx.workspace):
             logits = h @ w.T
             grad_logits = torch.exp(logits-lse[:, None])*scale[:, None]
             selected = ((labels >= start) & (labels < end)).nonzero(as_tuple=False).flatten()

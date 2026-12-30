@@ -7,7 +7,7 @@ hook. Full feedback is accumulated in canonical token coordinates.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import os
 from typing import Any
 
@@ -82,6 +82,13 @@ class _HistoryInput:
 
 def _segment_vjp(call, saved, state, hidden_gradient, seed_gradient):
     """Run exactly one gradient-enabled segment; no value-only pass here."""
+    workspace = getattr(call.engine, "workspace", None)
+    with (workspace.bind("text", layers=call.segment.layer_indices, backward=True)
+          if workspace is not None else nullcontext()):
+        return _bound_segment_vjp(call, saved, state, hidden_gradient, seed_gradient)
+
+
+def _bound_segment_vjp(call, saved, state, hidden_gradient, seed_gradient):
     hidden = saved.detach().requires_grad_(True)
     cache = None
     try:
@@ -427,6 +434,13 @@ class _SegmentCall:
     shared_suffix_lengths: torch.Tensor | None = None
 
     def compute(self, hidden, *, grad):
+        workspace = getattr(self.engine, "workspace", None)
+        if not grad and workspace is not None:
+            with workspace.bind("text", layers=self.segment.layer_indices):
+                return self._bound_compute(hidden, grad=False)
+        return self._bound_compute(hidden, grad=grad)
+
+    def _bound_compute(self, hidden, *, grad):
         core = _core()
         cache = _SegmentCache(self, int(hidden.shape[0]), grad)
         try:
@@ -505,7 +519,7 @@ def _shared_suffix_lengths(mask, batch, suffix, prefix, device):
 
 class StreamingCacheRuntime:
     def __init__(self, model, manager, schedule, layout, *, max_tokens, device,
-                 shared_prefix_attention_enabled=None, packed_kv=False):
+                 shared_prefix_attention_enabled=None, packed_kv=False, defer_storage=False):
         self.model, self.manager, self.schedule = model, manager, schedule
         self.layer_types = tuple(schedule.layer_types)
         self.device = torch.device(device)
@@ -521,7 +535,7 @@ class StreamingCacheRuntime:
         self.packed_kv = packed_kv
         if packed_kv and not self.shared_prefix_attention_enabled:
             raise ValueError("MXFP8 training requires shared-prefix attention")
-        self.arena = LayerCacheArena(layout, device=self.device, packed_kv=packed_kv)
+        self.arena = LayerCacheArena(layout, device=self.device, packed_kv=packed_kv, defer_storage=defer_storage)
         specs = []
         for index, layer in layout.layers.items():
             tensors = {item.spec.name: item.spec for item in layer.tensors}
@@ -542,6 +556,7 @@ class StreamingCacheRuntime:
         self.checkpoint_activation_storage = "cpu"
         self.activation_depot = None
         self.vision_residency = None
+        self.workspace = None
         self.frozen_compute = None
         self._history_inputs = {}
         self._embedding_states = {}
@@ -553,7 +568,7 @@ class StreamingCacheRuntime:
 
     @classmethod
     def for_runtime(cls, model, manager, schedule, parameter_layout, *, max_tokens, device, dtype,
-                    packed_kv=False):
+                    packed_kv=False, defer_storage=False):
         home_by_layer = {layer: parameter_layout.bucket_home_slots[bucket]
                          for layer, bucket in parameter_layout.layer_to_bucket.items()}
         layout = plan_qwen_layer_cache_layout(
@@ -561,7 +576,7 @@ class StreamingCacheRuntime:
             home_by_layer, dtype=dtype,
         )
         return cls(model, manager, schedule, layout, max_tokens=max_tokens, device=device,
-                   packed_kv=packed_kv)
+                   packed_kv=packed_kv, defer_storage=defer_storage)
 
     def begin_window(self, parameter_version):
         self.bank.release_window()
@@ -594,6 +609,9 @@ class StreamingCacheRuntime:
         selected = hidden[row:row+1, :count].detach()
         if self.activation_depot is None:
             packed = selected.to("cpu", copy=True, memory_format=torch.contiguous_format)
+        elif getattr(self.activation_depot, "history", ()):
+            packed = self.activation_depot.pack_history(
+                len(self._history_inputs.get(transaction.identity, ())), transaction.start, selected)
         else:
             # CUDA pack does the D2H copy. An already-host view needs its own
             # storage too, otherwise it keeps all private rows alive.
@@ -605,6 +623,7 @@ class StreamingCacheRuntime:
             self.history_stats[key] += count
         history.append(saved)
         self.history_stats["saved_bytes"] += selected.numel() * selected.element_size()
+        return packed
 
     def _trim_root_replay_scratch(self, stage):
         """Retire only idle CUDA blocks at complete-root segment boundaries.
@@ -711,7 +730,18 @@ class StreamingCacheRuntime:
         if checkpointed and not hidden.requires_grad:
             hidden = hidden + hidden.new_zeros((), requires_grad=True)
         scalar = hidden.new_zeros(())
-        checkpoint_hooks = (self.activation_depot.decoder_hooks()
+        lengths = None
+        if (self.workspace is not None and checkpointed and attention_mask is not None
+                and attention_mask.shape == hidden.shape[:2] and hidden.shape[0] > 1
+                and os.environ.get("GUIPILOT_PACK_RIGHT_PADDING", "1") == "1"):
+            # Only compact proven right padding in private causal training.
+            # Reject interior/left holes, all-masked rows and unusual mask types.
+            keep = attention_mask.detach().cpu()
+            sizes = keep.long().sum(1)
+            if (int(sizes.min()) > 0 and int(sizes.sum()) < keep.numel() * .95
+                    and torch.equal(keep, torch.arange(keep.shape[1])[None, :] < sizes[:, None])):
+                lengths = tuple(sizes.tolist())
+        checkpoint_hooks = (self.activation_depot.decoder_hooks(lengths)
                             if checkpointed and self.activation_depot is not None else None)
         for index, segment in enumerate(segments):
             previous = segments[index-1].layer_indices if index else ()
@@ -725,14 +755,18 @@ class StreamingCacheRuntime:
                 shared_suffix_lengths_ready=shared_lengths_ready,
                 shared_suffix_lengths=shared_lengths,
             )
+            shared = None
             if transaction is not None:
-                self._save_history_input(transaction, commit_row, hidden, segment)
+                packed = self._save_history_input(transaction, commit_row, hidden, segment)
+                if getattr(self.activation_depot, "history", ()):
+                    shared = packed
             if checkpointed:
                 # Only this Function's saved segment input is packed: forward
                 # runs no_grad, and backward recomputation occurs after this
                 # scope has exited. Saved W/cache/MLP tensors of that later
                 # recomputation therefore keep their normal GPU lifetime.
-                with (checkpoint_hooks() if checkpoint_hooks else torch.autograd.graph.save_on_cpu(pin_memory=False)):
+                with (checkpoint_hooks(shared, commit_row) if checkpoint_hooks
+                      else torch.autograd.graph.save_on_cpu(pin_memory=False)):
                     hidden, loss = _SegmentCheckpoint.apply(hidden, call)
             else:
                 hidden, loss = call.compute(hidden, grad=False)
@@ -882,6 +916,17 @@ class StreamingCacheRuntime:
         # embedding / history encoder / bridge only, not to the decoder.
         embed_state = self._embedding_states.pop(current, None)
         if gradient is not None:
+            if self.workspace is not None:
+                # Inputs have already been checkpointed. Route only the historical
+                # token adjoints to the encoder+bridge, without a second text lookup.
+                if batch.history_clips is not None:
+                    slots = getattr(batch, "history_memory_mask", None)
+                    if slots is None:
+                        slots = batch.input_ids == self.model.config.gui_frame_memory_pad_id
+                    selected = gradient[slots.to(device=gradient.device)]
+                    with embed_state.restore(gradient.device) if embed_state else torch.enable_grad():
+                        self.workspace.history_backward(batch.history_clips, selected)
+                return
             with embed_state.restore(gradient.device) if embed_state else torch.enable_grad():
                 inputs, pos = core.prepare_qwen_training_inputs(
                     self.model, batch, input_ids=batch.input_ids.to(self.device), attention_mask=mask,
@@ -928,7 +973,7 @@ class StreamingCacheRuntime:
             return
         # Attempt all cleanup, including vision unregistration and DMA drain.
         failure = None
-        actions = [item.close for item in (self.frozen_compute, self.vision_residency,
+        actions = [item.close for item in (self.frozen_compute, self.vision_residency, getattr(self, "workspace", None),
                                            self.activation_depot) if item is not None]
         actions.extend((self.bank.release_window, lambda: self.arena.close(force=True)))
         for action in actions:

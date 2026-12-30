@@ -293,15 +293,18 @@ class LayerCacheLease:
 
 class LayerCacheArena:
     def __init__(self, layout: LayerCacheArenaLayout, *, device: torch.device | str = "cuda",
-                 pin_transfer_buffers: bool = True, packed_kv: bool = False):
+                 pin_transfer_buffers: bool = True, packed_kv: bool = False,
+                 defer_storage: bool = False):
         self.layout = layout
         self.value_layout = _packed_value_layout(layout) if packed_kv else layout
         self.device = torch.device(device)
         self.pin_transfer_buffers = bool(pin_transfer_buffers)
         # Exactly two nonempty device allocations. Zero-length typed wrappers
         # below do not allocate another payload or share version counters.
-        self.value_arena = torch.empty(self.value_layout.arena_bytes, dtype=torch.uint8, device=self.device)
-        self.grad_arena = torch.empty(layout.arena_bytes, dtype=torch.uint8, device=self.device)
+        self.value_arena = self.grad_arena = None
+        if not defer_storage:
+            self.value_arena = torch.empty(self.value_layout.arena_bytes, dtype=torch.uint8, device=self.device)
+            self.grad_arena = torch.empty(layout.arena_bytes, dtype=torch.uint8, device=self.device)
         self._leases: list[LayerCacheLease | None] = [None]*layout.slot_count
         self._generations = [0]*layout.slot_count
         self._home_locks = tuple(threading.RLock() for _ in range(layout.slot_count))
@@ -312,6 +315,16 @@ class LayerCacheArena:
     @property
     def allocated_bytes(self) -> int:
         return self.value_layout.arena_bytes + self.layout.arena_bytes
+
+    def bind_workspace(self, values, gradients):
+        if self._closed or self.value_arena is not None or self.grad_arena is not None:
+            raise RuntimeError("cache workspace was already bound or closed")
+        for buf, layout in ((values, self.value_layout), (gradients, self.layout)):
+            if (buf.numel() != layout.arena_bytes or buf.dtype != torch.uint8 or not buf.is_contiguous()
+                    or buf.device.type != self.device.type
+                    or (self.device.index is not None and buf.device != self.device)):
+                raise ValueError("invalid deferred cache workspace")
+        self.value_arena, self.grad_arena = values, gradients
 
     def _validate(self, lease: LayerCacheLease) -> None:
         if (self._closed or lease._owner is not self or lease.retired
@@ -329,7 +342,7 @@ class LayerCacheArena:
         if byte_offset % size or byte_offset+prod(shape)*size > arena.numel():
             raise RuntimeError("cache root alignment or bounds are invalid")
         return torch.empty(0, dtype=dtype, device=self.device).set_(
-            arena.untyped_storage(), byte_offset//size, shape, _strides(shape))
+            arena.untyped_storage(), (arena.storage_offset()+byte_offset)//size, shape, _strides(shape))
 
     def _retire(self, lease: LayerCacheLease) -> None:
         if lease.gradient_transfer is not None and not lease.gradient_transfer.completed:
@@ -542,7 +555,11 @@ class LayerCacheArena:
                 raise RuntimeError("cache gradient binding is missing or was replaced")
         pinned = self.device.type == "cuda" and self.pin_transfer_buffers
         if target_cpu is None:
-            target_cpu = {name: torch.zeros_like(gradient, device="cpu", pin_memory=pinned)
+            # There is nothing to add to. Every destination element is overwritten
+            # by the transfer, even for inactive states (zeroed on layer load).
+            # Avoid a CPU memset and a second pinned allocation for this case.
+            accumulate = False
+            target_cpu = {name: torch.empty_like(gradient, device="cpu", pin_memory=pinned)
                           for name, gradient in lease._grad_buffers.items()}
         if set(target_cpu) != set(lease._grad_buffers):
             raise ValueError("CPU gradient target keys mismatch")

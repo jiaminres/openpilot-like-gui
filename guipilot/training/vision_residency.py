@@ -1,4 +1,4 @@
-"""One frozen tower per visual phase; LoRA never leaves its resident optimizer."""
+"""A whole native vision tower per phase, optionally streaming its LoRA too."""
 from __future__ import annotations
 
 from contextlib import contextmanager
@@ -15,10 +15,12 @@ class VisionResidency:
                     if not p.requires_grad}
         if not self.names or set(self.names) != expected:
             raise RuntimeError("Frozen vision storage must contain exactly the frozen tower")
-        self.loaded = True
+        self.workspace = getattr(model, "phase_workspace", None)
+        self.loaded = self.workspace is None
         self.loads = 0
         self.registration = None
-        self._evict()
+        if self.loaded:
+            self._evict()
         self.visual.phase_residency = self
 
     def register_within_budget(self, reserve):
@@ -44,9 +46,18 @@ class VisionResidency:
         self.loaded = False
 
     @contextmanager
-    def phase(self):
+    def phase(self, *, backward=False):
         if self.loaded:
             raise RuntimeError("overlapping vision phases")
+        if self.workspace is not None:
+            with self.workspace.bind("vision", backward=backward):
+                self.loads += 1
+                self.loaded = True
+                try:
+                    yield
+                finally:
+                    self.loaded = False
+            return
         try:
             # With zero budget use synchronous pageable H2D, not an unbudgeted
             # pinned staging copy. Registered weights use the direct path.
@@ -94,7 +105,7 @@ class _Tower(torch.autograd.Function):
         owner = ctx.owner
         depot = owner.depot
         boundaries = ctx.boundaries
-        with owner.phase(), torch.enable_grad(), torch.autocast(
+        with owner.phase(backward=True), torch.enable_grad(), torch.autocast(
             owner.device.type, enabled=ctx.amp, dtype=ctx.amp_dtype,
         ):
             grad = d_merged

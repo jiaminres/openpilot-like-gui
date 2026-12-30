@@ -80,6 +80,12 @@ def _decode(tokenizer, device, limit, next_logits, *, thinking_slots=0):
 @torch.no_grad()
 def generate_summary(runtime, tokenizer, prompt, limit, *, resident=False):
     """One isolated KV cache per summary. Never advance the training cache or optimizer."""
+    workspace = getattr(runtime.model, "phase_workspace", None)
+    with (workspace.summary() if workspace is not None else nullcontext()):
+        return _generate_bound_summary(runtime, tokenizer, prompt, limit, resident=resident)
+
+
+def _generate_bound_summary(runtime, tokenizer, prompt, limit, *, resident=False):
     qwen = runtime.model.qwen
     text = qwen.model.language_model
     manager = runtime.backbone_resident_manager
@@ -139,6 +145,7 @@ def _load_text_once(stack, runtime, prompt_length, limit):
             or not any(name.endswith(".weight_packed") for name in store.names)):
         return False
     required = store.bucket_layout.total_bytes
+    required += getattr(getattr(runtime.model, "phase_workspace", None), "summary_bytes", 0)
     # Leave room for request-local linear states/KV, MX packing and prefill.
     # Inspect free memory after flushing only inactive allocator blocks.
     torch.cuda.empty_cache()

@@ -357,6 +357,7 @@ class LayerParameterTransferPool:
             slot_capacities_bytes: Sequence[int] | None = None,
             bucket_home_slots: Mapping[int, int] | None = None,
             device: torch.device | str = "cuda",
+            defer_storage: bool = False,
     ) -> None:
         # ------------------------------- 校验 Slot 几何与目标设备 -------------------------------
 
@@ -506,7 +507,7 @@ class LayerParameterTransferPool:
 
         # 每个 Slot 在 Runtime 构造期独立分配一次，后续 Bucket 轮转只覆盖已有 Storage。
         # Slot 不能是同一 Base Tensor 的切片，否则覆盖空闲 Slot 会提升其他活跃参数的 autograd 版本号。
-        self._slot_storage: tuple[torch.Tensor, ...] = tuple(
+        self._slot_storage: tuple[torch.Tensor, ...] = () if defer_storage else tuple(
             torch.empty(
                 capacity,
                 dtype=torch.uint8,
@@ -529,6 +530,17 @@ class LayerParameterTransferPool:
     def free_parameter_slots(self) -> int:
         # 返回可用于新 H2D 的参数 slot 数。
         return self.slot_pool.free_slots
+
+    def bind_workspace(self, slots):
+        """Bind the already sized, idle layer homes exactly once at startup."""
+        slots = tuple(slots)
+        if (self._closed or self._slot_storage or self.free_parameter_slots != self.bucket_slot_count
+                or tuple(slot.numel() for slot in slots) != self.slot_capacities_bytes
+                or any(slot.dtype != torch.uint8 or not slot.is_contiguous()
+                       or slot.device.type != self.device.type
+                       or (self.device.index is not None and slot.device != self.device) for slot in slots)):
+            raise RuntimeError("invalid deferred layer workspace")
+        self._slot_storage = slots
 
     def home_slot_for_bucket(self, bucket_index: int) -> int | None:
         if self.bucket_home_slots is None:

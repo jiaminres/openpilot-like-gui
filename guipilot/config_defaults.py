@@ -54,6 +54,13 @@ def training_runtime_environment(
     if (sys.platform if platform is None else platform) == "win32":
         result.setdefault("MIMALLOC_PURGE_DELAY", "0")
         result.setdefault("MIMALLOC_PURGE_DECOMMITS", "1")
+        # Separate from the image loader and Adam worker count: avoid spawning
+        # a full OpenMP team in each gradient/optimizer worker. Preserve either
+        # user override, including a single OMP setting that MKL would inherit.
+        if "OMP_NUM_THREADS" not in result and "MKL_NUM_THREADS" not in result:
+            threads = str(min(4, os.cpu_count() or 1))
+            result.update(OMP_NUM_THREADS=threads, MKL_NUM_THREADS=threads)
+        result.setdefault("TRITON_CACHE_AUTOTUNING", "1")
     return result
 
 

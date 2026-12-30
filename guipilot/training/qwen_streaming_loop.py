@@ -25,6 +25,7 @@ from guipilot.training.gradient_memory import cuda_gradient_memory_summary
 from guipilot.training.qwen_streaming_cache import StreamingStepContext
 from guipilot.training.sample_progress import SampleProgress
 from guipilot.training.intent_summary import prepare_intent_memory
+from guipilot.training.silent_history import plan_slices, stage_slices, combine_steps
 from guipilot.training.token_loss_policy import native_loss_formula
 
 
@@ -444,11 +445,25 @@ def run_qwen_streaming_training_loop(
                         budget_kind=budget_kind, history_budget=history_budget, model_limit=model_limit)
                     current_weight_mass = raw_loss = loss_token_sum = weighted_loss_sum = 0.0
                 else:
-                    with profiler.stage("batch_for_step"):
-                        batch, reused, prepared_prefix = _next_batch(core, text_pair_cycler, engine.base)
+                    slices = (plan_slices(text_pair_cycler, metadata, engine.base)
+                              if getattr(engine, "workspace", None) is not None and budget_kind == "history_prefix"
+                              else ())
+                    earlier, physical_metrics, prior_seconds = [], {}, 0.
+                    def validate(batch):
                         _validate_batch(core, batch, history_budget, context_budget_kind=budget_kind,
                                         model_max_position_embeddings=model_limit)
-                        batch_metrics = text_pair_cycler.metrics_for_last_batch()
+                    if slices:
+                        reused = engine.base is not None
+                        profiler.start_process_memory_sampling()
+                        batch, earlier, prior_seconds, physical_metrics = stage_slices(
+                            text_pair_cycler, metadata, slices, engine, window_start,
+                            core=core, runtime=runtime, profiler=profiler, first=first,
+                            window_size=window_size, window_tokens=window_tokens, window_mass=window_weight_mass,
+                            validate=validate)
+                    else:
+                        with profiler.stage("batch_for_step"):
+                            batch, reused, prepared_prefix = _next_batch(core, text_pair_cycler, engine.base)
+                            validate(batch)
                     cache_metrics: dict[str, Any] = {
                         "continuous_cache_enabled": True,
                         "continuous_cache_prefix_reused": reused,
@@ -565,6 +580,11 @@ def run_qwen_streaming_training_loop(
                     current_weight_mass = (float(current_tokens) if weights is None else
                                            float(weights.sum(dtype=torch.float64).item()))
                     current_weight_mass += sum(getattr(train_batch, "suppress_think_rows", ()))
+                    current_weight_mass += sum(s.supervised_weight_mass for s in earlier)
+                    current_tokens += sum(s.supervised_token_count for s in earlier)
+                    if slices and (metadata.supervised_count != current_tokens or not math.isclose(
+                            metadata.supervised_weight_mass, current_weight_mass, rel_tol=1e-6, abs_tol=1e-6)):
+                        raise RuntimeError("silent partition changed logical supervision")
                     next_weight_mass = consumed_weight_mass + current_weight_mass
                     if (not math.isfinite(current_weight_mass) or current_weight_mass < 0
                             or next_weight_mass > window_weight_mass and not math.isclose(
@@ -582,7 +602,8 @@ def run_qwen_streaming_training_loop(
                         _flush_prefix(runtime, engine, profiler, cache_metrics, device)
 
                     train_started = perf_counter()
-                    profiler.start_process_memory_sampling()
+                    if not slices:
+                        profiler.start_process_memory_sampling()
                     try:
                         # Includes the nested history VJP in flush(). Keep Windows
                         # pageable checkpoints' frees on their allocating caller,
@@ -595,7 +616,7 @@ def run_qwen_streaming_training_loop(
                                 device=device, batch=train_batch, resident_optimizer=runtime.resident_optimizer,
                                 all_layer_types=runtime.qwen_layer_types_by_index, profiler=profiler,
                                 cache_params=context, streaming_context=context,
-                                reset_resident_gradients=first, apply_resident_optimizer=final,
+                                reset_resident_gradients=first and not earlier, apply_resident_optimizer=final,
                                 gradient_accumulation_scale=window_size,
                                 gradient_accumulation_supervised_tokens=window_tokens,
                                 gradient_accumulation_weight_mass=window_weight_mass,
@@ -603,7 +624,22 @@ def run_qwen_streaming_training_loop(
                             )
                     finally:
                         profiler.stop_process_memory_sampling()
-                    train_seconds = perf_counter()-train_started
+                    train_seconds = perf_counter()-train_started + prior_seconds
+                    if slices:
+                        step = combine_steps([*earlier, step])
+                        text_pair_cycler.commit_batch_indices(metadata.raw_cursor, metadata.indices)
+                        cache_metrics.update(physical_metrics)
+                        cache_metrics.update(
+                            logical_input_tokens_values=metadata.logical_lengths,
+                            logical_input_tokens_max=max(metadata.logical_lengths),
+                            history_prefix_tokens_values=list(metadata.prefix_lengths),
+                            history_prefix_tokens_max=max(metadata.prefix_lengths),
+                            full_batch_nonpad_tokens=sum(metadata.logical_lengths),
+                            full_batch_seq_len=max(metadata.logical_lengths),
+                            loaded_input_width_tokens=step.seq_len,
+                            initial_shared_root_prepared_once=not reused,
+                            cache_replay_prefix_tokens=0 if reused else metadata.shared_prefix_token_count)
+                    batch_metrics = text_pair_cycler.metrics_for_last_batch()
                     consumed_tokens = next_tokens
                     consumed_weight_mass = next_weight_mass
                     raw_loss = getattr(step, "unweighted_loss", None)
@@ -626,7 +662,8 @@ def run_qwen_streaming_training_loop(
                             "cache_safe_commit_applied": True,
                             "cache_safe_commit_total_tokens": commit.token_count,
                             "cache_safe_commit_history_slots": commit.history_count,
-                            "cache_safe_commit_sample_index": int(boundary.sample_index),
+                            "cache_safe_commit_sample_index": int(boundary.sample_index) + sum(
+                                earlier_step.batch_size for earlier_step in earlier),
                         })
                         del delta
                         prepared_delta = None
@@ -798,6 +835,19 @@ def run_qwen_streaming_training_loop(
                     payload["history_checkpoint_policy"] = "retain"
                     payload["history_checkpoints"] = dict(engine.history_stats)
                     payload["history_checkpoint_live_segments"] = engine.live_history_segments
+                    workspace = getattr(engine, "workspace", None)
+                    if workspace is not None:
+                        payload["phase_workspace"] = dict(
+                            bytes=workspace.buffer.nbytes, group_bytes=workspace.sizes,
+                            loads=dict(workspace.loads), host_grad_dtype="float32",
+                            grad_transfer_bytes=workspace.queue.transferred,
+                            history_chunk=workspace.history_chunk, history_bytes=workspace.depot.history_bytes,
+                            large_history_chunk=workspace.group_width(64),
+                            shared_images=workspace.shared_images,
+                            history_shared_bytes=workspace.depot.shared_bytes,
+                            private_padding_bytes=workspace.depot.padding_bytes,
+                            fixed_pinned_bytes=workspace.depot.fixed_pinned_bytes,
+                            temporary_pinned_bytes=workspace.depot.reserved_bytes)
                 depot = getattr(engine, "activation_depot", None)
                 if depot is not None:
                     vision_owner = getattr(getattr(engine, "vision_residency", None), "registration", None)

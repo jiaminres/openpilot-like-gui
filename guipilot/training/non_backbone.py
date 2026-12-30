@@ -134,6 +134,7 @@ def load_qwen_resident_parameters(
         master_dtype: torch.dtype = torch.float32,
         strict_source_parameters: bool | None = None,
         allow_missing_history_initialization: bool = False,
+        host_parameters: bool = False,
 ) -> ResidentParameterLoadResult:
     """从一个 HF 兼容模型目录加载全部 resident 参数，并保留可复用的权重 manifest。"""
 
@@ -160,6 +161,7 @@ def load_qwen_resident_parameters(
         master_dtype=master_dtype,
         strict_source_parameters=resolved_strict_source_parameters,
         allow_missing_history_initialization=allow_missing_history_initialization,
+        host_parameters=host_parameters,
     )
 
 
@@ -175,6 +177,7 @@ def load_resident_parameters_from_manifest(
         master_dtype: torch.dtype = torch.float32,
         strict_source_parameters: bool = False,
         allow_missing_history_initialization: bool = False,
+        host_parameters: bool = False,
 ) -> ResidentParameterLoadResult:
     """从已解析 manifest 加载 LoRA、Qwen 非主干参数和 GUI 自有参数。"""
 
@@ -528,13 +531,28 @@ def load_resident_parameters_from_manifest(
 
     # 把 LoRA、Qwen 非主干参数和 GUI 自有参数一次性 materialize 到训练设备。
     try:
-        resident_store.load_to_model(
-            model,
-            resident_store.names,
-            device=resolved_device,
-            dtype=dtype,
-        )
-        if frozen_resident_store is not None:
+        if host_parameters:
+            # Keep stable FP32 optimizer Parameters as views of the authoritative
+            # masters. The phase scheduler binds temporary BF16 leaves only while
+            # their module is actually executing. Avoid a full GPU startup copy.
+            for store in (resident_store, frozen_resident_store):
+                if store is None:
+                    continue
+                for name in store.names:
+                    prefix, _, key = name.rpartition(".")
+                    owner = model.get_submodule(prefix)
+                    source = store.tensor(name)
+                    if store is frozen_resident_store:
+                        source = source.to(dtype=dtype)
+                    owner._parameters[key] = nn.Parameter(source, requires_grad=model_parameters[name].requires_grad)
+        else:
+            resident_store.load_to_model(
+                model,
+                resident_store.names,
+                device=resolved_device,
+                dtype=dtype,
+            )
+        if frozen_resident_store is not None and not host_parameters:
             frozen_resident_store.load_to_model(
                 model,
                 frozen_resident_store.names,

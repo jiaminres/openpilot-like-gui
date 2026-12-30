@@ -86,9 +86,13 @@ class TrainingWork:
     def _clips(self, module, args):
         x = args[0]
         count = x.shape[0] * (x.shape[1] if x.ndim == 5 else 1)
-        stem, conv, dense, att, att_bwd, element = self.clip_cost
         grad = torch.is_grad_enabled() and module.training and module.stem.weight.requires_grad
-        fwd = 1 + int(grad)  # history encoder's internal checkpoint
+        self.history_group(count, grad=grad, checkpointed=grad)
+
+    def history_group(self, count, *, grad, checkpointed=False):
+        """A phase replay already invokes the flat encoder on both passes."""
+        stem, conv, dense, att, att_bwd, element = self.clip_cost
+        fwd = 1 + int(checkpointed)
         # No image-input gradient on the stem.
         self.calls["history_clips"] += count
         self.ops["history_conv"] += count * (stem * (fwd + grad) + conv * (fwd + 2*grad))

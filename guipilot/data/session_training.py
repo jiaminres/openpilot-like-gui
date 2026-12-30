@@ -4421,6 +4421,57 @@ def compress_stream_history_for_context_budget(
         retained = retained[1:]
 
 
+def _parallel_history_frames(samples, start, clips, indices, workers):
+    """Decode each distinct source once into its own final slot, then copy aliases.
+
+    Only the worker count bounds the number of in-flight pictures. No future
+    retains a decoded frame; shutdown joins all workers before returning/raising.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    height, width = samples[0].history_frame_height, samples[0].history_frame_width
+    destinations = {}
+    for row, sample in enumerate(samples):
+        if (sample.history_frame_height, sample.history_frame_width) != (height, width):
+            raise ValueError("history frame dimensions must be identical within a batch")
+        entries = history_visual_entries_from_offset(sample.history_state, start)
+        for column, entry in enumerate(entries):
+            if entry.frame_pair is None or entry.frame_index is None:
+                raise RuntimeError("history visual entry is missing frame metadata")
+            # The second path is the result observation, never this token's input.
+            path = sample.turn.session_dir / entry.frame_pair[0]
+            destinations.setdefault(path, []).append((row, column))
+            indices[row, column] = int(entry.frame_index)
+
+    pending = deque(destinations.items())
+    failed = threading.Event()
+
+    def decode():
+        while not failed.is_set():
+            try:
+                path, slots = pending.popleft()
+            except IndexError:
+                return
+            try:
+                rgb = load_history_rgb(path, height=height, width=width)
+                clips[slots[0]] = rgb_to_yuv420_6ch(rgb)
+                del rgb
+                for slot in slots[1:]:
+                    clips[slot] = clips[slots[0]]
+            except BaseException:
+                failed.set()
+                raise
+
+    count = min(workers, len(pending))
+    if count <= 1:
+        decode()
+    else:
+        with ThreadPoolExecutor(count, thread_name_prefix="history-rgb") as pool:
+            jobs = [pool.submit(decode) for _ in range(count)]
+            for job in jobs:
+                job.result()
+
+
 def build_history_batch_tensors(
         samples: Sequence[SessionTrainingSample],
         *,
@@ -4456,6 +4507,17 @@ def build_history_batch_tensors(
 
     # frame_indices 是每个 history slot 的源 step 序号，形状 [B, M]。
     frame_indices = np.zeros((len(samples), max_slots), dtype=np.int64)
+
+    # Tiny fixtures/short deltas are cheaper inline. Respect a diagnostic
+    # override without setting thread counts in the rest of the application.
+    if max_slots >= 4 and samples[0].history_frame_height * samples[0].history_frame_width >= 256 * 256:
+        import os
+        workers = int(os.environ.get("GUIPILOT_HISTORY_DECODE_WORKERS", min(8, os.cpu_count() or 1)))
+        if not 1 <= workers <= 16:
+            raise ValueError("GUIPILOT_HISTORY_DECODE_WORKERS must be between 1 and 16")
+        if workers > 1:
+            _parallel_history_frames(samples, loaded_history_start, batch_clips, frame_indices, workers)
+            return torch.from_numpy(batch_clips), cast(torch.LongTensor, torch.from_numpy(frame_indices))
 
     # Reuse identical source pictures even when completed-result provenance differs.
     clip_slot_by_key: dict[tuple[Path, str, int, int], tuple[int, int]] = {}

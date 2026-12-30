@@ -449,7 +449,9 @@ class GuiVLAModel(nn.Module):
         if history_clips is not None and not history_images_enabled(self.config.training_mode):
             raise ValueError("action_only does not accept historical image tensors")
         # input_ids: [B, T]，先走 Qwen 原生 token embedding 得到 [B, T, D_qwen]。
-        inputs_embeds = self.qwen.get_input_embeddings()(input_ids)
+        workspace = getattr(self, "phase_workspace", None)
+        inputs_embeds = (workspace.lookup(input_ids) if workspace is not None
+                         else self.qwen.get_input_embeddings()(input_ids))
 
         # ------------------------------- 编码 Openpilot 历史视觉 -------------------------------
 
@@ -460,6 +462,10 @@ class GuiVLAModel(nn.Module):
             return inputs_embeds
         if self.memory_encoder is None or self.memory_bridge is None:
             raise RuntimeError("Historical image mode requires an encoder and bridge")
+        if workspace is not None:
+            shared = workspace.shared_images_for_batch(history_clips, frame_indices, history_memory_mask)
+            if shared is not None:
+                return self._inject_visual_memory_tokens(input_ids, inputs_embeds, shared, history_memory_mask)
 
         # history_clips 通常为 [B, M, C, H, W]；memory_encoder 输出 [B, M, D_mem] 或 [B, D_mem]。
         if vision_sources:
@@ -467,6 +473,11 @@ class GuiVLAModel(nn.Module):
             history_clips = history_clips[primary]
             if frame_indices is not None:
                 frame_indices = frame_indices[primary]
+        if workspace is not None:
+            memory = workspace.encode(history_clips, frame_indices)
+            if vision_sources:
+                memory = memory[list(vision_sources)]
+            return self._inject_visual_memory_tokens(input_ids, inputs_embeds, memory, history_memory_mask)
         visual_memory_raw = self.memory_encoder(history_clips)
 
         # 单 memory 输出 [B, D_mem] 时补出 M=1 维度，统一后续 bridge 输入形状。

@@ -205,3 +205,28 @@ def test_yuv_arrays_and_cache_size_never_exceed_two_and_release_without_gc(tmp_p
 def test_no_unloaded_history_does_not_decode_or_convert(tmp_path, monkeypatch, pairs, start):
     result, calls = _run(monkeypatch, [_sample(tmp_path / "session", pairs)], start=start)
     assert result == (None, None) and calls == []
+
+
+@pytest.mark.parametrize("start", [0, 2])
+def test_parallel_unique_source_load_and_alias_slots(tmp_path, monkeypatch, start):
+    monkeypatch.setenv("GUIPILOT_HISTORY_DECODE_WORKERS","4")
+    pairs = [(i, i+40) for i in (1,2,2,3,4,2,5,6)]
+    samples = [_sample(tmp_path/"a", pairs[:6], height=256, width=256),
+               _sample(tmp_path/"a", pairs, height=256, width=256),
+               _sample(tmp_path/"b", pairs[1:], height=256, width=256)]
+    _, calls = _run(monkeypatch, samples, start=start)
+    assert len(calls) == len(set(p[0] for p in pairs[start:])) + len(set(p[0] for p in pairs[1+start:]))
+
+
+def test_parallel_loader_joins_all_workers_before_error(tmp_path, monkeypatch):
+    import threading
+    monkeypatch.setenv("GUIPILOT_HISTORY_DECODE_WORKERS","4")
+    samples = [_sample(tmp_path, [(i, i+20) for i in range(12)], height=256, width=256)]
+    def fail(path, **kwargs):
+        if path.name == "f1.png":
+            raise OSError("failed history image")
+        return np.zeros((256,256,3), dtype=np.uint8)
+    monkeypatch.setattr(sessions, "load_history_rgb", fail)
+    with pytest.raises(OSError, match="failed history image"):
+        sessions.build_history_batch_tensors(samples, loaded_history_start=0)
+    assert not any(t.name.startswith("history-rgb") for t in threading.enumerate())

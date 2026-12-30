@@ -1233,8 +1233,18 @@ def build_qwen_lora_resident_training_runtime(
         # -------- 加载 Resident 训练参数, 包括CPU fp32 和 GPU bf16 -------------------------------
 
         # 加载 LoRA、Qwen 非主干模块和 GUI 自有模块，并保留本次读取的 source manifest。
+        phase_mode = os.environ.get("GUIPILOT_PHASE_STREAMING", "1")
+        if phase_mode not in ("0", "1"):
+            raise ValueError("GUIPILOT_PHASE_STREAMING must be 0 or 1")
+        stream_phases = (resolved_device.type == "cuda" and phase_mode == "1"
+                         and native_vision_checkpointing and output_head_training_kind(training_model) == "native_frozen"
+                         and getattr(training_model.qwen.model.visual, "uses_visual_lora", False)
+                         and model_spec.adapter.feed_forward_kind != "moe"
+                         and getattr(training_model.config, "training_mode", None) == "joint")
+        phase_args = {"host_parameters": True} if stream_phases else {}
         resident_parameter_load = load_qwen_resident_parameters(
             training_model,
+            **phase_args,
             model_path=resolved_model_path,
             device=resolved_device,
             dtype=dtype,
@@ -1264,7 +1274,7 @@ def build_qwen_lora_resident_training_runtime(
         # before the CPU optimizer's cleanup registration. The reverse failure
         # stack then drains/closes the optimizer before the grad storage owner.
         resident_gradient_arena = build_resident_parameter_gradient_arena(
-            training_model, device=resolved_device, requested=gradient_arena_requested,
+            training_model, device=resolved_device, requested=gradient_arena_requested and not stream_phases,
         )
         if resident_gradient_arena is not None:
             def close_built_gradient_arena() -> None:
@@ -1310,6 +1320,7 @@ def build_qwen_lora_resident_training_runtime(
         # 包括梯度 bf16 CPU空间 和 主参数fp32 --> bf16 的 stage CPU空间
         resident_trainable_modules, resident_optimizer = prepare_resident_training(
             training_model,
+            **phase_args,
             device=resolved_device,
             dtype=dtype,
             learning_rate=learning_rate,
@@ -1416,6 +1427,7 @@ def build_qwen_lora_resident_training_runtime(
             backbone_store,
             resolved_schedule=resolved_schedule,
             target_device=resolved_device,
+            **({"defer_storage": True} if stream_phases else {}),
         )
 
         # pool 持有固定 GPU 参数 slot ring 和 pinned staging ring，manager 构造失败时也必须释放。
@@ -1450,6 +1462,7 @@ def build_qwen_lora_resident_training_runtime(
             training_model, backbone_resident_manager, resolved_schedule, residency_layout,
             max_tokens=max_context_tokens, device=resolved_device, dtype=dtype,
             packed_kv=resolved_device.type == "cuda",
+            **({"defer_storage": True} if stream_phases else {}),
         )
         register_cleanup("streaming_cache", streaming_cache.close, drains_gradient_arena=True)
         if resolved_device.type == "cuda":
@@ -1466,15 +1479,29 @@ def build_qwen_lora_resident_training_runtime(
             registered = getattr(frozen_host_registration_owner, "page_covered_bytes", 0)
             remaining = max(0, pinned_frozen_parameter_bytes - registered)
             streaming_cache.activation_depot = ActivationDepot(resolved_device, remaining)
+            if stream_phases:
+                from guipilot.training.phase_workspace import PhaseWorkspace
+                workspace = PhaseWorkspace(streaming_cache, resident_optimizer)
+                streaming_cache.workspace = workspace
+                segments = layer_span_chunks(
+                    start=0, end_exclusive=resolved_schedule.num_layers,
+                    chunk_size=resolved_schedule.max_resident_layers, layer_types=resolved_schedule.layer_types)
+                depot = streaming_cache.activation_depot
+                depot.reserve_history(len(segments), max_context_tokens, training_model.qwen.lm_head.weight.shape[1],
+                                      dtype, reserve=min(depot.limit_bytes // 3, 8 << 30))
+                LOG.info("分阶段显存复用 | 各组 MiB %s | 实际 %.1f MiB | CPU 历史激活 %.2f GiB | 历史分组 %s 张",
+                         {k: round(v/2**20, 1) for k, v in workspace.sizes.items()},
+                         workspace.buffer.nbytes / 2**20, depot.history_bytes / 2**30, workspace.history_chunk)
             if native_vision_checkpointing and getattr(training_model.qwen.model.visual, "uses_visual_lora", False):
                 streaming_cache.vision_residency = VisionResidency(
                     training_model, resident_parameter_load.frozen_store, streaming_cache.activation_depot,
                     device=resolved_device, dtype=dtype,
                 )
-                streaming_cache.vision_residency.register_within_budget(checkpoint_budget(pinned_frozen_parameter_bytes))
+                if not stream_phases:
+                    streaming_cache.vision_residency.register_within_budget(checkpoint_budget(pinned_frozen_parameter_bytes))
                 remaining = streaming_cache.activation_depot.limit_bytes
                 registered = pinned_frozen_parameter_bytes - remaining
-            LOG.info("共享锁页预算 | CPU 权重 %.2f GiB | 文本和视觉边界可用 %.2f GiB",
+            LOG.info("共享锁页预算 | 固定区 %.2f GiB | 临时文本和视觉边界可用 %.2f GiB",
                      registered / 1024**3, remaining / 1024**3)
         continuous_kv_pool = None
         continuous_linear_cache_pool = None
@@ -3675,6 +3702,7 @@ def build_shared_parameter_transfer_pool(
         *,
         resolved_schedule: TrainingScheduleConfig,
         target_device: torch.device,
+        defer_storage: bool = False,
 ) -> LayerParameterTransferPool:
     """Allocate R independent layer-sized regions, never R uniform max buckets.
 
@@ -3691,6 +3719,7 @@ def build_shared_parameter_transfer_pool(
         slot_capacities_bytes=layout.slot_capacities_bytes,
         bucket_home_slots=layout.bucket_home_slots,
         device=target_device,
+        defer_storage=defer_storage,
     )
 
 
@@ -6201,6 +6230,9 @@ def run_qwen_detached_replay_to_cache(
 class CpuResidentOptimizer:
     """用 CPU fp32 AdamW 更新常驻训练参数，并管理梯度接收与 H2D 回载缓冲区。"""
 
+    host_parameters = False
+    workspace = None
+
     def __init__(
             self,
             resident_modules: torch.nn.Module,
@@ -6208,6 +6240,7 @@ class CpuResidentOptimizer:
             learning_rate: float,
             resident_parameter_store: CpuMasterParameterStore,
             resident_gradient_arena: Any | None = None,
+            host_parameters: bool = False,
     ) -> None:
         # resident_modules 是常驻训练设备的 LoRA、Qwen 非主干模块和 GUI 自有模块集合。
         self.resident_modules = resident_modules
@@ -6286,14 +6319,16 @@ class CpuResidentOptimizer:
 
         # ------------------------------- 分配 CPU BF16 梯度接收区 -------------------------------
         # gradient_buffers 是 CPU 侧 bf16 梯度接收区，按参数名复用，避免 D2H 时把 bf16 梯度扩成 fp32 传输。
+        self.workspace = None
+        self.host_parameters = host_parameters
         self.gradient_buffers, self.gradient_bucket_storages = (
-            self.allocate_gradient_buffers())
+            ({}, {}) if host_parameters else self.allocate_gradient_buffers())
 
         # ------------------------------- 复用/分配 CPU BF16 H2D Reload Staging -------------------------------
         # CUDA 生产路径的梯度接收区与回载 staging 具有相同布局且生命周期互斥，优先复用同一份 pinned storage。
         # 只有 CPU 兼容路径出现 dtype 不同时才额外分配独立回载区。
         self.reload_staging_buffers, self.reload_staging_bucket_storages = (
-            self.allocate_reload_staging_buffers())
+            ({}, {}) if host_parameters else self.allocate_reload_staging_buffers())
 
         # param_groups 模拟 torch optimizer 接口，供统计参数量和 checkpoint 使用。
         self.param_groups = [{"params": list(self.named_parameters().values())}]
@@ -6315,6 +6350,8 @@ class CpuResidentOptimizer:
         return self.cpu_optimizer.state_numel
 
     def zero_grad(self, set_to_none: bool = True) -> None:
+        if self.workspace is not None:
+            self.workspace.queue.drain()
         if self.persistent_gradients:
             # A G-window reset, not a native zeroFalse optimizer semantic:
             # unused prebound zeros are excluded by the arena's touched mask.
@@ -6540,6 +6577,11 @@ class CpuResidentOptimizer:
                 if profiler is not None
                 else nullcontext()
         ):
+            if self.host_parameters:
+                self.last_update = self.cpu_optimizer.apply_gradients_parallel(
+                    gradients, gradients_prevalidated=gradients_prevalidated)
+                self.workspace.refresh()
+                return self.last_update
             self.last_update = self.cpu_optimizer.apply_bucketed_gradients_parallel(
                 gradients,
                 gradient_bucket_storages=self.gradient_bucket_storages,
@@ -6745,6 +6787,9 @@ class CpuResidentOptimizer:
             params: dict[str, torch.nn.Parameter],
     ) -> dict[str, torch.Tensor]:
         # names_with_grad 保持参数遍历顺序，便于 foreach copy 与目标 buffer 对齐。
+        if self.host_parameters:
+            self.workspace.queue.drain()
+            return {name: p.grad.detach() for name, p in params.items() if p.grad is not None}
         names_with_grad = tuple(name for name, parameter in params.items() if self.has_gradient(parameter))
         # 没有梯度时返回空字典，CPU Adam 不推进 step。
         if not names_with_grad:
@@ -6849,6 +6894,9 @@ def finalize_qwen_resident_window(
     resident_gradient_max_abs = None
     # 非窗口末步不扫描全部常驻参数梯度；此前 micro-batch 只负责继续累积。
     if apply_resident_optimizer:
+        workspace = getattr(resident_optimizer, "workspace", None)
+        if workspace is not None:
+            workspace.queue.drain()
         gradient_probe = make_gradient_probe(
             model, enabled=bool(profiler.enabled and before_resident_optimizer_step is not None),
             gradient_present=lambda parameter: resident_optimizer_has_gradient(resident_optimizer, parameter),
@@ -6858,6 +6906,8 @@ def finalize_qwen_resident_window(
         if before_resident_optimizer_step is not None and not no_visual_dependency:
             with profiler.stage("train_step.prefix_vjp"):
                 before_resident_optimizer_step()
+        if workspace is not None:
+            workspace.queue.drain()
         if gradient_probe is not None:
             gradient_probe_metrics = gradient_probe.compare(gradient_before, gradient_probe.capture())
             del gradient_before
@@ -7151,7 +7201,12 @@ def qwen_train_step_once(
         # 有监督标签才需要 norm + lm_head。
         if has_supervised_labels:
             # text_model.norm 输入输出都是 [B, T, hidden]。
-            hidden_states = qwen_final_norm(text_model, hidden_states)
+            if getattr(model, "phase_workspace", None) is not None:
+                hidden_states = torch.func.functional_call(
+                    text_model.norm, {"weight": text_model.norm.weight.to(device=device, dtype=hidden_states.dtype)},
+                    (hidden_states,))
+            else:
+                hidden_states = qwen_final_norm(text_model, hidden_states)
             # fused CE 只抽取 labels 有效的位置，避免构造完整 [B, T, vocab] logits。
             loss_kwargs = dict(require_fused=device.type == "cuda",
                                prevalidated_supervised_token_count=supervised_token_count)
@@ -7701,6 +7756,7 @@ def prepare_resident_training(
         learning_rate: float,
         resident_parameter_store: CpuMasterParameterStore,
         resident_gradient_arena: Any | None = None,
+        host_parameters: bool = False,
 ) -> tuple[torch.nn.ModuleDict, CpuResidentOptimizer]:
     """校验常驻参数已加载，并构造共享 CPU master store 的训练模块集合与 optimizer。"""
 
@@ -7756,7 +7812,12 @@ def prepare_resident_training(
     resident_trainable_modules = build_resident_trainable_modules(model)
 
     # resident loader 已按目标设备 materialize 全部参数；这里统一确认 ModuleDict 的 device/dtype，通常是 no-op。
-    resident_trainable_modules.to(device=device, dtype=dtype)
+    if not host_parameters:
+        resident_trainable_modules.to(device=device, dtype=dtype)
+    else:
+        for module in resident_trainable_modules.modules():
+            for key, tensor in module.named_buffers(recurse=False):
+                module._buffers[key] = tensor.to(device=device, dtype=dtype if tensor.is_floating_point() else None)
 
     # Resident modules may deliberately contain frozen base weights (old input
     # rows and lm_head base).  Only the explicit trainable subset enters the
@@ -7774,6 +7835,7 @@ def prepare_resident_training(
     # 使用 CPU AdamW 管理全部 resident 参数更新，包括 LoRA、文本非主干和视觉模块。
     resident_optimizer = CpuResidentOptimizer(
         resident_trainable_modules,
+        host_parameters=host_parameters,
         learning_rate=learning_rate,
         resident_parameter_store=resident_parameter_store,
         resident_gradient_arena=resident_gradient_arena,
@@ -8146,6 +8208,7 @@ def masked_causal_lm_loss_from_hidden(
         from guipilot.subtask_text import THINK_OPEN_ID
         return chunked_frozen_linear_cross_entropy(
             weight, supervised_hidden, supervised_labels,
+            workspace=getattr(lm_head, "phase_workspace", None),
             negative_rows=negative_rows, negative_token=THINK_OPEN_ID,
             token_weights=supervised_weights, return_unweighted_loss=return_unweighted_loss)
     if negative_rows is not None:

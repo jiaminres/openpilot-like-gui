@@ -22,7 +22,7 @@ from guipilot.capture import (
     recording_output_lock,
     validate_recording_step_payload,
 )
-from guipilot.recording_segments import recording_input_event_timestamp_us, recording_spans
+from guipilot.recording_segments import is_terminal, recording_input_event_timestamp_us, recording_spans
 from guipilot.capture.session_recording import validate_task_coverage
 
 from .constants import MOUSE_BUTTON_ORDER
@@ -127,6 +127,18 @@ def review_adjacent_step(state: DesktopReviewState, index: int, direction: int) 
 def review_annotation_step(state: DesktopReviewState, index: int) -> int:
     decision = state.decision_by_source.get(index)
     return int(decision.annotation_step) if decision is not None else index
+
+
+def review_input_time(state: DesktopReviewState, index: int) -> int | None:
+    """同一张原图的组归属、动作定位和静默选区必须使用同一个事件时刻。"""
+    step = state.steps[index]
+    if is_terminal(step):
+        return None
+    at = (step.get("input_observation") or {}).get("event_timestamp_us")
+    if at is not None:
+        return at
+    decision = state.decision_by_source.get(index)
+    return decision.decision_start_us if decision else None
 
 
 def review_step_is_read_only(state: DesktopReviewState, index: int) -> bool:

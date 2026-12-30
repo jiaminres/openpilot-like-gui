@@ -66,7 +66,7 @@ def load_canonical_review(session_dir: str | Path, *, cancel_event: threading.Ev
                 except subprocess.TimeoutExpired:
                     continue
             if process.returncode:
-                raise RuntimeError("决策画面载入失败：" + stderr[-1200:])
+                raise RuntimeError("原图索引载入失败：" + stderr[-1200:])
         finally:
             if process.poll() is None:
                 terminate_process_tree(process)
@@ -80,5 +80,5 @@ def load_canonical_review(session_dir: str | Path, *, cancel_event: threading.Ev
         raise InterruptedError("review projection cancelled")
     if (decision_review_source_versions(root) != before or projection.cache_key != key
             or Path(projection.session_dir).resolve() != root):
-        raise RuntimeError("素材在决策视图载入期间发生变化，请重新载入")
+        raise RuntimeError("素材在标注页载入期间发生变化，请重新载入")
     return projection

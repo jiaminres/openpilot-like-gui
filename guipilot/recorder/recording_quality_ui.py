@@ -29,7 +29,7 @@ class RecordingQualityPanel:
         self.actions.pack(side="right", padx=10, pady=8)
         self.open = app.record_button(self.actions, "逐张复查", self.open_review, primary=False)
         self.open.pack(side="bottom")
-        self.training_open = app.record_button(self.actions, "复查训练图", self.open_training, primary=False)
+        self.training_open = app.record_button(self.actions, "复查操作起点", self.open_training, primary=False)
         self.caption = tk.Label(self.card, font=(FONT, 10), justify="left", anchor="w",
                                 wraplength=500, width=1)
         self.caption.pack(side="left", fill="both", expand=True, padx=(14, 0), pady=9)
@@ -143,14 +143,8 @@ class RecordingQualityPanel:
             else:
                 text = "截图提前 —"
         panel = getattr(self.app, "window_review", None)
-        if panel and getattr(panel, "training_image", None) and panel.current.image_timestamp_us is not None:
-            from .window_review import window_clock
-            pos = panel.card_position()
-            origin = panel.timeline.cards[pos].origin if pos is not None else ""
-            kind = f"{origin}图 · 首轮训练图" if origin else "首轮训练图"
-            text = f"{kind} · {window_clock(panel.display_time(panel.current.image_timestamp_us))}  ·  第 {panel.index+1:,} 组"
-        elif text != "截图提前 —":
-            text = "原始帧 · " + text
+        kind = "操作起点" if panel and panel.at_start else "原图"
+        text = f"{kind} · {text}"
         self.position.configure(text=text)
         if not self.nav.winfo_manager():
             self.nav.pack(side="right", before=self.app.review_read_only_banner, padx=(6, 0))

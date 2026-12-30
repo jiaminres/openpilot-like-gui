@@ -438,7 +438,7 @@ class ReviewGalleryMixin:
         panel = getattr(self, "window_review", None)
         timeline = getattr(panel, "timeline", None)
         visible = slice(first_visible_index, last_visible_index)
-        visible_step_indices = ([c.raw_step for c in timeline.cards[visible] if c.raw_step is not None]
+        visible_step_indices = ([c.raw_step for c in timeline.cards[visible]]
                                 if timeline else self.gallery_keyframes[visible])
         active_card = _current_card(self)
         missing = []
@@ -459,7 +459,10 @@ class ReviewGalleryMixin:
             x = 10 + index * item_stride
 
             card = timeline.cards[index] if timeline else None
+            current = index == active_card
             group = panel.gallery_group(card) if card else None
+            if current and card and panel.index in card.groups:
+                group = panel.index  # 共用起点跳组后，编号和状态都跟随当前组。
             silent = sum(panel.doc.row(i).context_only for i in card.groups) if card else 0
             marked = bool(card and not card.groups and panel.doc.capture_modes.at(timeline.action_time(index)) == "exclude")
             step_index = card.raw_step if card else self.gallery_keyframes[index]
@@ -479,7 +482,6 @@ class ReviewGalleryMixin:
                 card_fill = SILENT_BG
 
             # 选中描边使用产品主色。
-            current = index == active_card
             selected_outline = _JADE
 
             # 外层圆角矩形提供卡片底色和默认描边。
@@ -530,7 +532,7 @@ class ReviewGalleryMixin:
             # ------------------------------- 取得卡片缩略图 -------------------------------
 
             try:
-                if card and (step_index is None or step_index not in cache_paths):
+                if card and step_index not in cache_paths:
                     key = (card.path, item_w - 20, item_h - 12)
                     photo = self.gallery_photo_cache.get(key)
                     if key not in self.gallery_photo_cache:
@@ -597,12 +599,21 @@ class ReviewGalleryMixin:
                     tags=(f"gallery_{index}",),
                 )
 
-            ts = (panel.display_time(card.time_us) // 1000 if card else
+            ts = (panel.display_time(panel.doc.row(group).target_start_us) // 1000 if group is not None else
+                  panel.display_time(card.time_us) // 1000 if card else
                   int(self.review_state.steps[step_index]["timestamp_ms"]))
             caption = format_ms(ts)
             if group is not None:
                 kind, ink = panel.gallery_status(group)
-                caption = f"{kind} {group+1} · {caption}"
+                caption = f"{kind} · {caption}"
+                # 组号独立于时间行，避免四位组号或跨小时后挤到下一张卡片。
+                tags = (f"gallery_{index}", "start_number")
+                item = canvas.create_text(x+8, y+item_h-15, anchor="w", text=f"#{group+1}",
+                                          fill=SURFACE, font=("Microsoft YaHei UI", -11, "bold"), tags=tags)
+                right = canvas.bbox(item)[2] + 4
+                badge = canvas.create_rectangle(x+4, y+item_h-24, right, y+item_h-6,
+                                                fill=ink, outline="", tags=tags)
+                canvas.tag_lower(badge, item)
             else:
                 ink = MUTED
                 caption = "原图 · " + caption
@@ -1034,7 +1045,7 @@ class ReviewGalleryMixin:
         return None
 
     def render_inspector(self: GuiRecorderDesktopApp) -> None:
-        """重绘当前帧键鼠状态，决策图再按组内回放时间更新。"""
+        """浏览原图时保留实录状态；操作起点和主动回放按预测动作更新。"""
 
         # ------------------------------- 清理空审核状态 -------------------------------
 

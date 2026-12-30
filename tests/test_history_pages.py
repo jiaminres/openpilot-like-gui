@@ -255,7 +255,7 @@ def test_failed_progress_observer_never_aborts_committed_cleanup(tmp_path):
     assert [r.task_text for r in load_window_review(tmp_path, 500).rows] == ["任务 A", "任务 D"]
 
 
-def test_client_filters_first_then_cancel_delete_and_confirm_on_disposable_session(tmp_path, monkeypatch):
+def test_client_filters_first_then_cancel_delete_and_confirm_on_disposable_session(tmp_path, release_tk_cycles, monkeypatch):
     from guipilot.decision_review import build_decision_review
     from guipilot.recorder import execution_page, review_loading
     from guipilot.recorder.app import build_arg_parser
@@ -379,8 +379,7 @@ def test_client_filters_first_then_cancel_delete_and_confirm_on_disposable_sessi
         app.recording_prediction_window_ms.set("750")
         wait()
         assert panel.page.number == 2 and panel.visible_groups == range(1, 3)
-        # The annotation itself stays editable in both views. The prediction
-        # strip belongs only to the decision picture, not the raw screenshot.
+        # The task stays editable and the prediction stays visible throughout the group.
         first, second = panel.doc.session["task_segments"][1:3]
         note_only = "<think>按 A 攻击。\n本组完整操作： A3 a2</think>"
         updated = save_task_plan(panel.doc, {
@@ -392,9 +391,15 @@ def test_client_filters_first_then_cancel_delete_and_confirm_on_disposable_sessi
         assert panel.intention.cget("text") == "—"
         assert "仅推导" in app.review_task_heading.get()
         assert panel.target.text == panel.current.target_text and "<think>" not in panel.target.text
-        panel.toggle_image()
+        assert panel.at_start and app.selected_step == 4
+        panel.select_card(panel.timeline.by_step[5], from_gallery=True)
         root.update()
-        assert not panel.target.text and not panel.prefix.text
+        assert panel.index == 2 and app.selected_step == 5 and not panel.at_start
+        assert panel.target.text == panel.current.target_text
+        assert panel.ready and panel.now.winfo_ismapped() and "松开" in panel.now.cget("text")
+        assert panel.start_button.cget("state") == "normal"
+        panel.go_to_start()
+        assert panel.at_start and app.selected_step == 4 and panel.index == 2
         assert app.review_task_field.text.winfo_ismapped()
         assert app.review_task_field.text.tag_ranges("derivation")
         assert not app.review_task_field.text.tag_ranges("intent")
@@ -432,7 +437,8 @@ def test_client_filters_first_then_cancel_delete_and_confirm_on_disposable_sessi
         assert "supervise_think_open" not in load_recording_session(root_dir)["task_segments"][2]
         app.select_step(5 if app.selected_step == 4 else 4)
         root.update()
-        assert not panel.ready and not panel.target.text
+        assert panel.ready and panel.target.text == panel.current.target_text
+        assert not panel.now.winfo_manager() and "<think>" not in panel.target.text
         assert app.review_task_field.value() == note_only
         unchanged = _bytes(root_dir)
         app.save_current_task_text()

@@ -408,7 +408,7 @@ def test_capture_range_reprojects_child_intention_in_real_training_plan(tmp_path
     assert redirected.row(2).response_text == "<think>看入口</think> 进入副本\n" + redirected.row(2).target_text
 
 
-def test_task_plan_dialog_and_training_batch_roundtrip(tmp_path, monkeypatch):
+def test_task_plan_dialog_and_training_batch_roundtrip(tmp_path, release_tk_cycles, monkeypatch):
     import tkinter as tk
     from guipilot.recorder.desktop_widgets import DesktopUiMixin
     from guipilot.recorder.task_plan_dialog import TaskPlanDialog
@@ -685,7 +685,7 @@ def test_excluded_window_preserves_earlier_context_and_timing_changes_identity(
 @pytest.mark.parametrize("ms", [500, 750, 1000])
 def test_silent_actions_and_pixels_are_context_only_in_training_and_review(tmp_path, monkeypatch, ms):
     import numpy as np
-    from guipilot.capture import GuiInputSnapshot, RecordingSessionWriter
+    from guipilot.capture import GuiInputSnapshot, RecordingSessionWriter, iter_recording_steps
     from guipilot.recorder.recording_quality import training_pictures
     from guipilot.recorder.window_review import load_window_review, save_supervision_ranges
 
@@ -707,7 +707,7 @@ def test_silent_actions_and_pixels_are_context_only_in_training_and_review(tmp_p
     a, b, c = review.rows
     assert b.context_only and b.skip_reason == "" and not c.history_break
     assert not any(e.get("context_only") for e in c.queued_events)
-    report = training_pictures(review.rows, ms)
+    report = training_pictures(review.rows, ms, steps=tuple(iter_recording_steps(root)))
     assert (report.used, report.context_only, report.skipped) == (2, 1, 0)
     assert "静默 1 组" in report.summary()
     summary = training.inspect_session_training_sequence([root], prediction_window_ms=ms)

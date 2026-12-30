@@ -12,7 +12,7 @@ from guipilot.recorder.desktop_controller import GuiRecorderDesktopApp
 from tests.test_recording_quality import _record
 
 
-def test_review_after_append_and_manual_recheck(tmp_path, monkeypatch):
+def test_review_after_append_and_manual_recheck(tmp_path, release_tk_cycles, monkeypatch):
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "-1")
     folder = tmp_path / "录制"
     _record(folder)
@@ -60,6 +60,10 @@ def test_review_after_append_and_manual_recheck(tmp_path, monkeypatch):
         assert any(panel.open.type(i) == "text" and panel.open.itemcget(i, "text") == "逐张复查"
                    for i in panel.open.find_all())
         assert panel.training_open.winfo_ismapped()
+        assert any(panel.training_open.type(i) == "text" and
+                   panel.training_open.itemcget(i, "text") == "复查操作起点"
+                   for i in panel.training_open.find_all())
+        assert "回看" not in panel.caption.cget("text")
         wanted = panel.report.training.review_id
         panel.training_open._command()
         deadline = time.monotonic() + 8
@@ -69,6 +73,9 @@ def test_review_after_append_and_manual_recheck(tmp_path, monkeypatch):
         assert not errors
         assert app.current_page == "review" and app.window_review.can_navigate
         assert app.window_review.doc.row(app.window_review.index).window_id == wanted
+        assert app.window_review.at_start and app.selected_step == app.window_review.current.annotation_step
+        assert "操作起点" in panel.position.cget("text")
+        assert "决策" not in app.status.get()
         app.switch_page("record")
         root.update()
         panel.open._command()

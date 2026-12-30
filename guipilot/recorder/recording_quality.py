@@ -1,4 +1,4 @@
-"""Read-only alignment checks on the same source pictures as training."""
+"""Read-only capture alignment and fixed action-start quality checks."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -6,7 +6,7 @@ import json
 import math
 from pathlib import Path
 
-from guipilot.recording_segments import action_stop_exclusive_us
+from guipilot.recording_segments import action_stop_exclusive_us, recording_observation_timestamp_us
 
 
 def _rate(value) -> float | None:
@@ -106,7 +106,6 @@ class TrainingPictures:
     window_ms: int
     used: int
     skipped: int
-    warmup: int
     p95_us: int | None
     maximum_us: int | None
     review_id: str | None
@@ -116,24 +115,22 @@ class TrainingPictures:
         parts = [f"{self.window_ms} ms 合并 · 可训练 {self.used} 组", f"不可用 {self.skipped} 组"]
         if self.context_only:
             parts.append(f"静默 {self.context_only} 组")
-        if self.warmup:
-            parts.append(f"回看短于上限 {self.warmup} 组")
         if self.p95_us is not None:
-            parts.append(f"取图偏差 P95 {self.p95_us / 1000:.1f} ms · 最大 {self.maximum_us / 1000:.1f} ms")
+            parts.append(f"起点截图偏差 P95 {self.p95_us / 1000:.1f} ms · 最大 {self.maximum_us / 1000:.1f} ms")
         return "  ·  ".join(parts)
 
 
-def training_pictures(rows, window_ms, *, first_step=0):
-    """Use the very same selected picture/annotation as the training sample."""
+def training_pictures(rows, window_ms, *, steps, first_step=0):
+    """Measure the picture shown by the review button, not an epoch's training draw."""
     selected = [row for row in rows if row.annotation_step >= first_step]
     used = [row for row in selected if row.loss_enabled]
     quiet = sum(row.context_only for row in selected)
-    measured = [row for row in used if row.image_age_us is not None]
-    ages = sorted(row.image_age_us for row in measured)
-    worst = max(measured, key=lambda row: row.image_age_us, default=None)
+    measured = [(row.target_start_us - recording_observation_timestamp_us(steps[row.annotation_step]), row)
+                for row in used]
+    ages = sorted(age for age, _ in measured)
+    worst = max(measured, key=lambda pair: pair[0])[1] if measured else None
     chosen = worst or next(iter(used or selected), None)
     return TrainingPictures(window_ms, len(used), len(selected)-len(used)-quiet,
-                            sum(row.warmup for row in used),
                             ages[math.ceil(len(ages)*.95)-1] if ages else None,
                             ages[-1] if ages else None, chosen.window_id if chosen else None, quiet)
 
@@ -172,14 +169,14 @@ class AlignmentReview:
         if not self.supported:
             parts.append("没有可核对的事前截图时间")
         elif self.checked:
-            parts.append(f"{self.checked} 张决策图")
+            parts.append(f"{self.checked} 张操作前截图")
             parts.append(f"截图提前量：平均 {self.mean_age_us / 1000:.3f} ms"
                          f"  ·  P95 {self.p95_age_us / 1000:.3f} ms"
                          f"  ·  最大 {self.max_age_us / 1000:.3f} ms")
         elif not self.events:
             parts.append("未录到键鼠操作")
         else:
-            parts.append("没有可核对的操作决策图")
+            parts.append("没有可核对的操作前截图")
         summary = "  ·  ".join(parts)
         capture = self.run.capture_summary() if self.run else ""
         return f"{summary}\n{capture}" if capture else summary

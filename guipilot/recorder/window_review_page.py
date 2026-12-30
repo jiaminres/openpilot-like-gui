@@ -6,6 +6,7 @@ from dataclasses import replace
 from threading import Event
 import time
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 import tkinter as tk
 from tkinter import messagebox, ttk
 
@@ -55,11 +56,11 @@ def _label(parent, text="", *, color=TEXT, bold=False, size=10):
 class _CodeStrip:
     """One read-only view of the real BPE spelling, including leading spaces."""
 
-    def __init__(self, app, parent, column, heading, ink, tint):
+    def __init__(self, app, parent, heading, ink, tint):
         height = max(66, parent.winfo_pixels("28p")+20)
         shell, card = app._rounded_container(parent, height=height, fill=tint, bg=SURFACE, border=tint,
                                               radius=10, pad=7)
-        shell.grid(row=0, column=column, sticky="ew", padx=(0, 4) if not column else (4, 0))
+        shell.pack(fill="x")
         title = tk.Frame(card, bg=tint)
         title.pack(fill="x")
         self.heading = _label(title, heading, color=ink, bold=True, size=9)
@@ -177,12 +178,13 @@ class WindowReviewPanel:
         self._loading = self._saving = self._audit = None
         self._thumbnails = None
         self._audit_cancel = None
-        self._closed = self._view_model = False
+        self._closed = False
+        self._replaying = False
         self._show_action_hint = False
         self._timer = None
         self._time = 0
         self._shown = self._last_state = None
-        self._codes_open = False
+        self._codes_open = True
         self._traces = []
         self._compact = {}
         self._prefixes = {}
@@ -421,7 +423,7 @@ class WindowReviewPanel:
         self.dropdown = RoundedDropdown(bar, self.width, choices=tuple(map(str, PREDICTION_WINDOWS_MS)))
         self.dropdown.configure(width=82, height=30)
         self.dropdown.pack(side="right")
-        self.summary = _label(parent, "等待载入训练组", size=9)
+        self.summary = _label(parent, "等待载入操作组", size=9)
         self.summary.configure(bg=SUBTLE, padx=8, pady=7, justify="left", wraplength=245)
         self.summary.pack(fill="x")
         nav = tk.Frame(parent, bg=SURFACE)
@@ -448,9 +450,7 @@ class WindowReviewPanel:
         self.player = tk.Frame(parent, bg=SURFACE)
         self.player.pack(side="bottom", fill="x", pady=(4, 0))
         self.codes = tk.Frame(self.player, bg=SURFACE)
-        self.codes.columnconfigure((0, 1), weight=1, uniform="codes")
-        self.prefix = _CodeStrip(self.app, self.codes, 0, "已知短码", _KNOWN, _KNOWN_BG)
-        self.target = _CodeStrip(self.app, self.codes, 1, "预测短码", _TARGET, _TARGET_BG)
+        self.target = _CodeStrip(self.app, self.codes, "预测短码", _TARGET, _TARGET_BG)
         self.bar = bar = tk.Frame(self.player, bg=SURFACE)
         bar.pack(fill="x")
         self.play = self._btn(bar, "播放本组", self.play_pause, primary=True, width=85)
@@ -459,8 +459,8 @@ class WindowReviewPanel:
         self.back_tick.pack(side="left", padx=(5, 2))
         self.forward_tick = self._btn(bar, "›", lambda: self.tick_action(1), width=31)
         self.forward_tick.pack(side="left")
-        self.image_button = self._btn(bar, "看训练图", self.toggle_image, width=82)
-        self.image_button.pack(side="right")
+        self.start_button = self._btn(bar, "回到起点", self.go_to_start, width=82)
+        self.start_button.pack(side="right")
         self.code_button = self._btn(bar, "短码 ▾", self.toggle_codes, width=74)
         self.code_button.pack(side="right", padx=5)
         self.readout = tk.Frame(bar, bg=SURFACE, width=1, height=30)
@@ -469,10 +469,6 @@ class WindowReviewPanel:
         rail = tk.Frame(self.player, bg=SURFACE, height=26)
         rail.pack(fill="x")
         rail.pack_propagate(False)
-        self.phase = _label(rail, size=-12, bold=True, color=_KNOWN)
-        self.phase.pack(side="left")
-        self.new_duration = _label(rail, size=-12, bold=True, color=_TARGET)
-        self.new_duration.pack(side="right")
         self.play_clock = _label(self.readout, size=-12, color=MUTED)
         # A fixed-height action line lives inside the transport, never above
         # it. A gallery click may show details; stepping must not reflow video.
@@ -509,7 +505,6 @@ class WindowReviewPanel:
         self.details.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
         self.details.pack(fill="x", expand=True)
-        self.details.tag_configure("known", foreground=_KNOWN)
         self.details.tag_configure("new", foreground=_TARGET)
         self.details.tag_configure("at", background="#DADFFE")
         self.details.bind("<Button-1>", self._line_seek)
@@ -531,7 +526,7 @@ class WindowReviewPanel:
         source = None
         title = "当前任务意图"
         if role:
-            source = self.doc.intent_source(task_id, group=self.index if self._view_model else None,
+            source = self.doc.intent_source(task_id, group=self.index,
                                             step=self.app.selected_step)
             if source and source.task_id != task_id:
                 title += f"  ·  沿用第 {self.doc.task_numbers[source.task_id]} 段"
@@ -574,9 +569,13 @@ class WindowReviewPanel:
         return None
 
     @property
-    def training_image(self):
-        row = self.current if self._view_model else None
-        return row.image_path if row and row.image_path else None
+    def at_start(self):
+        row = self.current
+        return row is not None and self.app.selected_step == row.annotation_step
+
+    @property
+    def previewing_actions(self):
+        return self.ready and (self._replaying or self.at_start)
 
     @property
     def ready(self):
@@ -684,7 +683,7 @@ class WindowReviewPanel:
                 self._pin_group(index)
                 self.app.selected_step = self._pin[0]
             else:
-                self.app.status.set("该训练组已变化，请重新核对")
+                self.app.status.set("该操作组已变化，请重新核对")
         self.sync()
 
     def _publish_state(self, state):
@@ -692,7 +691,8 @@ class WindowReviewPanel:
         alignment = state.alignment
         if alignment:
             alignment = replace(alignment, training=training_pictures(
-                self.doc.effective, self.doc.window_ms, first_step=alignment.run.first_step if alignment.run else 0))
+                self.doc.effective, self.doc.window_ms, steps=state.steps,
+                first_step=alignment.run.first_step if alignment.run else 0))
             state = replace(state, alignment=alignment)
         self.app.review_state = state
         quality = getattr(self.app, "quality_panel", None)
@@ -707,23 +707,42 @@ class WindowReviewPanel:
             index = self._pin[1]
         else:
             self._pin = None
-            index = self.doc.for_source(self.app.review_state, step)
+            pos = self.timeline.by_step.get(step)
+            index = self.gallery_group(self.timeline.cards[pos]) if pos is not None else None
+            if index is None:
+                index = self.doc.for_source(self.app.review_state, step)
         if index is not None and index not in self.visible_groups:
             index = None
-        # 原图仍能定位对应组，但不创建组回放，也不展示该组的短码。
         shown = (id(self.doc), step, index)
         if self._shown == shown:
             return
-        if (index is not None and self.app.playing and not self._view_model and self._shown
-                and self._shown[0] == id(self.doc) and self._shown[2] == index):
-            self._shown = shown
-            return
+        # 同组内换原图，只换图和焦点。保留已解码的动作和短码展开状态。
+        same_group = index is not None and self._shown and self._shown[0] == id(self.doc) and self.index == index
         self.pause()
         self._shown = shown
         self.index = index
         self._time = 0
         self._last_state = None
+        self._replaying = False
+        if same_group:
+            self._align_to_frame()
+            self._hint_visibility()
+            self._controls()
+            if self.ready:
+                self._clock()
+            return
         self._show()
+
+    def _align_to_frame(self):
+        """Locate the clicked input within the target, without changing pictures."""
+        self._time = 0
+        if self.ready and not self.at_start:
+            pos = self.card_position()
+            if pos is not None:
+                at = self.timeline.action_time(pos)
+                if at is None:
+                    at = self.timeline.cards[pos].time_us
+                self._time = self.replay.position_at_edge((at - self.current.target_start_us) // 1000)
 
     def _cancel(self, name):
         job = getattr(self, name)
@@ -761,7 +780,7 @@ class WindowReviewPanel:
                     images[key] = None
             return images
 
-        def publish():
+        def publish(job):
             if self._closed or self._thumbnails is not job:
                 return
             self._thumbnails = None
@@ -774,19 +793,27 @@ class WindowReviewPanel:
                     while len(cache) > self.app.gallery_photo_cache_limit:
                         cache.popitem(last=False)
                 except MemoryError:
-                    self.app.handle_image_memory_pressure(source="训练图缩略图")
+                    self.app.handle_image_memory_pressure(source="画廊缩略图")
                     return
             self.app._schedule_gallery_render(10)
 
         job = self._workers.submit(decode)
         self._thumbnails = job
-        job.add_done_callback(lambda _: self.app._post_ui_callback(publish) if not self._closed else None)
+        self._publish_on_ui(job, publish)
+
+    def _publish_on_ui(self, job, publish):
+        # Future 保留 done callback，回调不可再闭包引用 Future 本身。
+        # 否则已关闭的任务编排窗口可能等到下次后台解析时才被回收。
+        def enqueue(completed):
+            if not self._closed:
+                self.app._post_ui_callback(partial(publish, completed))
+        job.add_done_callback(enqueue)
 
     def _submit(self, name, run, done, *, failed=None):
         self._cancel(name)
         job = self._workers.submit(run)
         setattr(self, name, job)
-        def publish():
+        def publish(job):
             if self._closed or getattr(self, name) is not job:
                 return
             setattr(self, name, None)
@@ -800,10 +827,10 @@ class WindowReviewPanel:
                 else:
                     if name == "_loading":
                         self._empty(f"重建失败：{error}")
-                    messagebox.showerror("训练组", str(error), parent=self.app.root)
+                    messagebox.showerror("操作组", str(error), parent=self.app.root)
                 return
             done(job.result())
-        job.add_done_callback(lambda _: self.app._post_ui_callback(publish) if not self._closed else None)
+        self._publish_on_ui(job, publish)
         self._controls()
         if name in ("_saving", "_loading"):
             self.app._refresh_review_edit_controls()
@@ -811,7 +838,10 @@ class WindowReviewPanel:
     def _pin_group(self, index):
         step = self.doc.source_for_group(self.app.review_state, index)
         self._pin = (step, index)
-        self._view_model = True
+
+    def go_to_start(self):
+        if self.current is not None:
+            self._select(self.index)
 
     def open_window(self, root, identity):
         if self._saving or root != resolve_gui_path(self.app.session_dir.get()):
@@ -838,35 +868,32 @@ class WindowReviewPanel:
     def card_position(self):
         if not self.timeline:
             return None
-        if self._view_model:
-            group = self._pin[1] if self._pin else self.index
-            if group in self.timeline.by_group:
-                return self.timeline.by_group[group]
         return self.timeline.by_step.get(self.app.selected_step)
 
     def select_card(self, position, *, from_gallery=False):
         if not self.timeline or not 0 <= position < len(self.timeline.cards):
             return
         card = self.timeline.cards[position]
-        group = self.gallery_group(card)
-        if group is not None:
-            self._select(group, from_gallery=from_gallery)
-        else:
-            self.app.select_step(card.raw_step, redraw_gallery=False, clear_gallery_selection=not from_gallery,
-                                 sync_gallery_view=not from_gallery)
+        self._select_step(card.raw_step, from_gallery=from_gallery)
 
     def _select(self, index, *, from_gallery=False):
         if not self.can_navigate or index not in self.visible_groups:
             return
+        self._select_step(self.doc.source_for_group(self.app.review_state, index),
+                          from_gallery=from_gallery, group=index)
+
+    def _select_step(self, step, *, from_gallery, group=None):
         if self.app.playing:
             self.app.pause_playback()
         self.pause()
-        self._shown = None
-        self._pin_group(index)
+        self._pin = (step, group) if group is not None else None
         self._show_action_hint = from_gallery
+        if step == self.app.selected_step:
+            # Re-selecting a card can end playback or reveal its action hint.
+            self._shown = None
         self._selecting = True
         try:
-            self.app.select_step(self._pin[0], sync_gallery_view=not from_gallery,
+            self.app.select_step(step, sync_gallery_view=not from_gallery,
                                  redraw_gallery=not from_gallery, clear_gallery_selection=not from_gallery)
         finally:
             self._selecting = False
@@ -949,7 +976,7 @@ class WindowReviewPanel:
         state = replace(state, session=result.session, window_review=result,
                         source_versions={name: list(v) for name, v in result.versions.items()})
         regrouped = (doc.starts != result.starts or
-                     any((a.source_step, a.observation_us) != (b.source_step, b.observation_us)
+                     any((a.annotation_step, a.target_end_us) != (b.annotation_step, b.target_end_us)
                          for a, b in zip(doc.rows, result.rows)))
         if regrouped or (tasks and any(r.is_child != doc.roles[k].is_child for k, r in result.roles.items())):
             self.app.gallery_selection.clear()
@@ -1026,7 +1053,7 @@ class WindowReviewPanel:
         for button, ok in (
             (self.plan_button, self.doc and self.doc.session["task_segments"] and not self.busy and self._same_source()),
             (self.prev, ready and self.index != visible.start), (self.next, ready and self.index != visible.stop-1),
-            (self.jump_field, ready), (self.image_button, ready and row and row.image_path),
+            (self.jump_field, ready), (self.start_button, ready and row and not self.at_start),
             (self.play, enabled), (self.back_tick, enabled), (self.forward_tick, enabled),
             (self.code_button, ready and self._has_prediction()),
             (self.audit_button, ready and self._audit is None),
@@ -1034,9 +1061,6 @@ class WindowReviewPanel:
             desired = "normal" if ok else "disabled"
             if str(button.cget("state")) != desired:
                 button.configure(state=desired)
-        caption = "看原图" if self._view_model else "看训练图"
-        if self.image_button.cget("text") != caption:
-            self.image_button.configure(text=caption)
 
     def _coordinate_only(self):
         return (hasattr(self.app, "training_supervision_scope_label") and
@@ -1044,7 +1068,7 @@ class WindowReviewPanel:
 
     def _has_prediction(self):
         row = self.current
-        return bool(self._view_model and row and row.loss_enabled and
+        return bool(row and row.loss_enabled and
                     (not self._coordinate_only() or any(row.coordinate_mask)))
 
     def _refresh_projection(self):
@@ -1054,18 +1078,17 @@ class WindowReviewPanel:
             return
         self.pause()
         self._show()
+        self.app.render_player()
         self.app.render_inspector()
 
     def _sync_codes(self):
-        # 普通原图和实际决策图可以关联同一组。不能仅凭组号显示训练目标。
+        # 起点和组内原图读同一份预测短码；不混入推导、意图或训练预填。
         row = self.current if self._has_prediction() else None
         if not row:
             self.codes.pack_forget()
-            self.prefix.set("", "无已知动作")
-            self.target.set("", "无新增动作")
+            self.target.set("", "无预测动作")
         else:
-            self.prefix.set(row.prefix_text, "无已知动作")
-            self.target.set(row.target_text, "无新增动作")
+            self.target.set(row.target_text, "无预测动作")
             if self._codes_open and not self.codes.winfo_manager():
                 self.codes.pack(fill="x", before=self.bar, pady=(0, 4))
         self.code_button.configure(text="短码 ▴" if row and self._codes_open else "短码 ▾")
@@ -1086,7 +1109,7 @@ class WindowReviewPanel:
             return "静默", "#6244A1"
         if self._coordinate_only() and not any(row.coordinate_mask):
             return "无坐标", "#626D85"
-        return "决策", _KNOWN
+        return "操作起点", _KNOWN
 
     def _update_summary(self):
         visible = self.visible_groups
@@ -1135,8 +1158,7 @@ class WindowReviewPanel:
         self.details.delete("1.0", "end")
         if clear_labels:
             self.details.configure(state="disabled")
-            for label in (self.phase, self.new_duration, self.play_clock):
-                label.configure(text="")
+            self.play_clock.configure(text="")
             self._sync_codes()
             self.group_details.pack_forget()
             self._hint_visibility()
@@ -1147,12 +1169,6 @@ class WindowReviewPanel:
     def _labels(self):
         row = self.current
         if not row:
-            return
-        if not self._view_model:
-            self.status.configure(text="原图  ·  当前帧键鼠状态", fg=MUTED, bg=SUBTLE)
-            task = self.app._task_for_step(self.app.selected_step)
-            self._task_context(task.get("task_id"))
-            self._hint_visibility()
             return
         n = self.index
         order = self.doc.samples[n]
@@ -1176,6 +1192,8 @@ class WindowReviewPanel:
         self._hint_visibility()
 
     def _show(self):
+        self._replaying = False
+        self._last_state = None
         row = self.current
         show_group = self._has_prediction()
         if not show_group:
@@ -1188,7 +1206,6 @@ class WindowReviewPanel:
             task = self.app._task_for_step(self.app.selected_step)
             self._task_context(task.get("task_id"))
             self.replay = None
-            self._view_model = False
             self._track()
             self._controls()
             return
@@ -1200,15 +1217,14 @@ class WindowReviewPanel:
         if not self.group_details.winfo_manager():
             self.group_details.pack(fill="x", after=self.intention.master)
         self.replay = WindowReplay(row)
+        self._align_to_frame()
         self._sync_codes()
         self._labels()
         for m in self.replay.moments:
             line = len(self._line_times) + 1
             self._line_times[line] = m.ms
             self._moment_lines[m.ms] = line
-            phase = "已知" if m.known else "新增"
-            self.details.insert("end", f"{phase}  +{m.ms} ms   {m.description} · {m.duration} ms\n",
-                                "known" if m.known else "new")
+            self.details.insert("end", f"+{m.ms} ms   {m.description} · {m.duration} ms\n", "new")
         if not self.ready:
             self.details.insert("end", row.skip_reason)
         self.details.configure(state="disabled")
@@ -1229,30 +1245,12 @@ class WindowReviewPanel:
         self.play_clock.pack_forget()
         if not self.ready:
             return
-        # These two values are fixed for the whole replay, even while the
-        # playhead crosses the split or the gallery shows an action hint.
-        lead, total = self.replay.lead, self.replay.duration
-        self.phase.configure(text=f"已知前缀 {lead} ms")
-        self.new_duration.configure(text=f"新增 {total-lead} ms")
-        hint = self._show_action_hint and self._view_model
+        hint = self._show_action_hint
         if not hint or self.readout.winfo_width() >= 210:
             self.play_clock.pack(side="left", padx=(0, 5))
             self._clock_text()
         if hint:
             self.now.pack(side="left", fill="x", expand=True)
-
-    def toggle_image(self):
-        if not self.current or not self.current.image_path:
-            return
-        self._stop_both()
-        self._view_model = not self._view_model
-        self._show_action_hint = self._view_model
-        self._show()
-        self.app.render_player()
-        self.app.render_inspector()
-        self.app.update_current_task_field()
-        self.app._refresh_review_edit_controls()
-        self.app._schedule_gallery_render(0, sync_to_selected=True)
 
     def _track(self):
         if self._closed:
@@ -1261,11 +1259,7 @@ class WindowReviewPanel:
         if not self.ready:
             return
         w = max(1, self.track.winfo_width()-18)
-        x = 9+w*self.replay.lead/self.replay.duration
         self.track.create_line(9, 13, 9+w, 13, fill="#DAD7FA", width=7, capstyle="round")
-        if self.replay.lead:
-            self.track.create_line(9, 13, x, 13, fill="#54C7AF", width=7, capstyle="round")
-            self.track.create_line(x, 3, x, 23, fill=_KNOWN, width=2, tags="split")
         for pos in {round(w*t/self.replay.duration) for t in self.replay.times}:
             self.track.create_line(9+pos, 11, 9+pos, 15, fill=SURFACE)
         self.track.create_oval(0, 0, 0, 0, fill=ACCENT, outline=SURFACE, width=2, tags="clock")
@@ -1289,10 +1283,11 @@ class WindowReviewPanel:
     def reset_view(self):
         self.pause()
         self._pin = None
-        self._view_model = False
+        if self._replaying:
+            self._shown = None
+        self._replaying = False
         self._show_action_hint = False
         self._hint_visibility()
-        self._shown = None
 
     def pause(self):
         if self._timer is not None:
@@ -1306,21 +1301,23 @@ class WindowReviewPanel:
             return False
         if self.app.playing:
             self.app.pause_playback()
-        if not self._view_model:
-            self.toggle_image()
-        elif not self._show_action_hint:
+        if not self._replaying or not self._show_action_hint:
+            self._replaying = True
             self._show_action_hint = True
             self._hint_visibility()
-            self.paint(force=True)
+            # The inspector may already highlight this raw edge. Force the first
+            # replay tick to paint its keyboard and cursor even on the same line.
+            self._last_state = None
         return True
 
     def play_pause(self):
         if self._timer is not None:
             self.pause()
             return
+        restart = not self._replaying
         if not self._start_view():
             return
-        if self._time >= self.replay.duration:
+        if restart or self._time >= self.replay.duration:
             self._time = 0
         self._anchor = time.perf_counter()
         self._elapsed = float(self._time)
@@ -1371,7 +1368,7 @@ class WindowReviewPanel:
         self.paint()
 
     def paint(self, *, force=False):
-        if not self._view_model or not self.ready or not self.current:
+        if not self.ready or not self.current:
             return
         m = self.replay.at(self._time)
         last = self._last_state
@@ -1380,9 +1377,13 @@ class WindowReviewPanel:
         self._last_state = m
         app = self.app
         held = " + ".join(m.state.keys_down) or "无"
-        self.now.configure(text=f"{m.description}  ·  {m.duration} ms     |     按住：{held}",
-                           fg=_KNOWN if m.known else _TARGET,
-                           bg=_KNOWN_BG if m.known else _TARGET_BG)
+        self.now.configure(text=f"{m.description}  ·  {m.duration} ms     |     按住：{held}")
+        self.details.tag_remove("at", "1.0", "end")
+        line = self._moment_lines[m.ms]
+        self.details.tag_add("at", f"{line}.0", f"{line}.end")
+        self.details.see(f"{line}.0")
+        if not self.previewing_actions:
+            return  # 浏览组内原图时保留该张图实录的键鼠状态和光标。
         if force or not last or m.state.keys_down != last.state.keys_down:
             app.render_keyboard({"KEY_"+key for key in m.state.keys_down})
         if force or not last or m.state.mouse_buttons_down != last.state.mouse_buttons_down:
@@ -1393,13 +1394,9 @@ class WindowReviewPanel:
         wheel = f" · 滚轮 {m.wheel}" if any(m.wheel) else ""
         app.mouse_label.configure(text="训练坐标  " + cursor + wheel, foreground=_KNOWN, background=_KNOWN_BG)
         app.mouse_warning_text = ""
-        self.details.tag_remove("at", "1.0", "end")
-        line = self._moment_lines[m.ms]
-        self.details.tag_add("at", f"{line}.0", f"{line}.end")
-        self.details.see(f"{line}.0")
 
     def paint_cursor(self):
-        if not self._view_model or not self.ready or not self.app.player_image_bounds:
+        if not self.previewing_actions or not self.app.player_image_bounds:
             return
         app = self.app
         m = self.replay.at(self._time)
@@ -1538,7 +1535,7 @@ class WindowReviewPanel:
             else:
                 reason = row.history_reason or "接续上一录制段"
             if i in self._prefixes:
-                reason += f"  ·  前缀预算（含摘要预留）{self._prefixes[i]:,} 词元"
+                reason += f"  ·  历史预算（含摘要预留）{self._prefixes[i]:,} 词元"
             text = f"第 {i+1} 组  ·  {reason}"
         width = canvas.winfo_width()
         # 避免悬停信息盖住用户正在辨认的竖线。

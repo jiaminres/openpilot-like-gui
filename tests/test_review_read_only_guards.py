@@ -111,7 +111,7 @@ def test_annotation_edit_is_blocked_while_its_decision_projection_is_reloading(t
     app.review_load_pending_dir = tmp_path
     assert ReviewAnnotationMixin.apply_gallery_training_exclude(app) is False
     assert source.session['frame_intent_overrides'] == {}
-    assert '更新决策视图' in app.status.get()
+    assert '更新标注页' in app.status.get()
 
 
 def test_external_event_change_rejects_stale_annotation_mapping_even_without_session_edit(tmp_path):

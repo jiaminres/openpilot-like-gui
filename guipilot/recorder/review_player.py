@@ -297,16 +297,8 @@ class ReviewPlayerMixin:
         max_h = max(100, height - 30)
 
         panel = getattr(self, "window_review", None)
-        model_image = panel.training_image if panel is not None else None
         try:
-            if model_image:
-                root = self.review_state.session_dir.resolve()
-                path = (root / model_image).resolve()
-                if not path.is_relative_to(root):
-                    raise ValueError("训练图路径超出会话目录")
-                photo, image_size = self._player_photo_for_path(path, max_w, max_h)
-            else:
-                photo, image_size = self._player_photo_for_step(self.selected_step, max_w=max_w, max_h=max_h)
+            photo, image_size = self._player_photo_for_step(self.selected_step, max_w=max_w, max_h=max_h)
         except MemoryError:
             # 清理播放器和画廊的 Tcl/Pillow 图像引用，避免 MemoryError 逃出 Tk 回调后继续预载图片。
             self.handle_image_memory_pressure(source="播放器")
@@ -387,13 +379,11 @@ class ReviewPlayerMixin:
 
         # ------------------------------- 绘制目标输入状态 -------------------------------
 
-        # marker_state 是当前 observation 对应的后继目标输入状态。
-        marker_state = review_visual_state(self.review_state, self.selected_step)
-
         # 绘制目标光标并保存中心、半径供拖动命中。
-        if model_image:
+        if panel and panel.previewing_actions:
             panel.paint_cursor()
         else:
+            marker_state = review_visual_state(self.review_state, self.selected_step)
             self.player_cursor_marker = self._draw_player_cursor_marker(canvas, marker_state, image_bounds)
 
         # 暂停时只显示一对翻图按钮。
@@ -947,7 +937,7 @@ class ReviewPlayerMixin:
             return
         if (self.review_state.decision_projection is not None
                 or review_step_is_read_only(self.review_state, self.selected_step)):
-            self.status.set("当前为只读决策视图，不改写键鼠轨迹")
+            self.status.set("当前为只读标注视图，不改写键鼠轨迹")
             return
 
         # ------------------------------- 快照修改行 -------------------------------
@@ -1151,7 +1141,7 @@ class ReviewPlayerMixin:
         # 使用预计算按下边缘索引向前跳转，找不到时只更新状态栏。
         target = self._find_input_down_frame(direction=-1)
         if target is None:
-            self.status.set("前方没有更多决策画面")
+            self.status.set("前方没有更多操作画面")
             return
         self.select_step(target, redraw_gallery=False, clear_gallery_selection=True)
 
@@ -1159,7 +1149,7 @@ class ReviewPlayerMixin:
         # 使用预计算按下边缘索引向后跳转。
         target = self._find_input_down_frame(direction=1)
         if target is None:
-            self.status.set("后方没有更多决策画面")
+            self.status.set("后方没有更多操作画面")
             return
         self.select_step(target, redraw_gallery=False, clear_gallery_selection=True)
 

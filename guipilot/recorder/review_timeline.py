@@ -72,52 +72,38 @@ def boundary_at(columns, x, y, selected_step):
 class GalleryCard:
     time_us: int
     path: str
-    raw_step: int | None
+    raw_step: int
+    # 只标记在此图起始的组；组内原图仍按自己的输入事件归属。
     groups: tuple[int, ...]
     origin: str = ""
 
 
 class ReviewTimeline:
-    """Merge actual training pictures into the original gallery in time order.
-
-    Identical files at different times are separate exposures. A single
-    exposure shared by several groups is shown once, with all group links.
-    This index stays valid across label-only edits.
-    """
+    """Index fixed operation starts on the raw gallery, independent of training lookback."""
 
     def __init__(self, state, rows):
-        from .review_steps import review_frame_indices
+        from .review_steps import review_frame_indices, review_input_time
 
-        raw = {}
-        for step in review_frame_indices(state):
-            item = state.steps[step]
-            key = (recording_observation_timestamp_us(item), item["frame"]["path"])
-            raw.setdefault(key, []).append(step)
-        groups = {}
+        # annotation_step 是新操作前的固定图。不能按训练时回看的 source_step、
+        # 图片文件名或毫秒时间去重：不同输入可有相同的图片或时间戳。
+        starts = {}
         page = getattr(state, "history_page", None)
         for i in page.row_range(rows) if page else range(len(rows)):
-            row = rows[i]
-            if row.image_timestamp_us is not None and row.image_path:
-                groups.setdefault((row.image_timestamp_us, row.image_path), []).append(i)
+            starts.setdefault(rows[i].annotation_step, []).append(i)
         self.cards = []
         self.by_step = {}
         self.by_group = {}
-        for key in sorted(raw.keys() | groups.keys()):
-            indices = tuple(groups.get(key, ()))
-            for step in raw.get(key, (None,)):
-                pos = len(self.cards)
-                if step is not None:
-                    self.by_step[step] = pos
-                for group in indices:
-                    self.by_group[group] = pos
-                origin = ""
-                if step is not None:
-                    observation = state.steps[step].get("input_observation") or {}
-                    strategy = observation.get("strategy")
-                    origin = {"initial_snapshot": "开录", "terminal_snapshot": "收尾",
-                              "resume_snapshot": "恢复", "task_boundary": "切任务"}.get(strategy, "")
-                self.cards.append(GalleryCard(*key, step, indices, origin))
-                indices = ()
+        for pos, step in enumerate(review_frame_indices(state)):
+            item = state.steps[step]
+            self.by_step[step] = pos
+            indices = tuple(starts.get(step, ()))
+            for group in indices:
+                self.by_group[group] = pos
+            strategy = (item.get("input_observation") or {}).get("strategy")
+            origin = {"initial_snapshot": "开录", "terminal_snapshot": "收尾",
+                      "resume_snapshot": "恢复", "task_boundary": "切任务"}.get(strategy, "")
+            self.cards.append(GalleryCard(recording_observation_timestamp_us(item),
+                                          item["frame"]["path"], step, indices, origin))
         self.times = tuple(card.time_us for card in self.cards)
         self.group_times = tuple(sorted((r.target_start_us, i) for i, r in enumerate(rows)
                                         if i in self.by_group))
@@ -125,16 +111,10 @@ class ReviewTimeline:
         self._spans = []
         for card in self.cards:
             if card.groups:
-                # A decision picture can precede all of its targets. Paint
-                # those target events, never its already-known queue.
+                # 选起点覆盖整组，选后续原图仍只改原事件；显示归属不扩大写入范围。
                 spans = [(rows[i].target_start_us, rows[i].target_end_us) for i in card.groups]
             else:
-                step = state.steps[card.raw_step]
-                obs = step.get("input_observation") or {}
-                at = obs.get("event_timestamp_us")
-                if at is None:
-                    decision = (getattr(state, "decision_by_source", None) or {}).get(card.raw_step)
-                    at = decision.decision_start_us if decision else None
+                at = review_input_time(state, card.raw_step)
                 spans = [(at, at+1)] if at is not None else []
             self._spans.append(tuple(spans))
 

@@ -978,10 +978,10 @@ class GuiRecorderDesktopApp(
                     else ""
                 )
 
-                # 正常界面只汇总canonical决策，不暴露原始轮询时间轴。
+                # 从录制页进入时和直接载入时使用相同的操作组统计。
                 self.status.set(
-                    f"决策视图已载入 | 目录：{self.review_state.session_dir} | "
-                    f"决策：{len(self.review_state.decision_by_source)} | "
+                    f"标注已载入 | 目录：{self.review_state.session_dir} | "
+                    f"操作组：{len(self.window_review.doc.rows) if self.window_review.doc else 0} | "
                     f"关键画面：{len(self.review_state.navigation_steps)}"
                     + (" | 素材正在使用，只读浏览" if self.review_state.read_only else "")
                     + recovery_text

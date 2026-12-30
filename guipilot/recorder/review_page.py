@@ -181,7 +181,7 @@ class ReviewPageMixin:
         pending = bool(getattr(self, "review_load_pending_dir", None) or (panel and panel.busy))
         reason = ""
         if pending:
-            reason = "正在载入或刷新决策视图 · 暂不可编辑"
+            reason = "正在载入或刷新标注页 · 暂不可编辑"
         elif state is None:
             reason = "尚未载入素材 · 标注操作暂不可用"
         elif locked:
@@ -222,7 +222,7 @@ class ReviewPageMixin:
                 rows = [doc.row(i) for i in timeline.groups_in_spans(spans)]
                 silent = sum(r.context_only for r in rows)
                 supervised = sum(r.loss_enabled for r in rows)
-                summary = f"监督 {supervised:,}  ·  静默 {silent:,}" if rows else "本窗口没有决策图"
+                summary = f"监督 {supervised:,}  ·  静默 {silent:,}" if rows else "选区没有关联操作组"
                 if len(rows) > supervised + silent:
                     summary += f"  ·  不可用 {len(rows)-supervised-silent}"
                 hint += "\n" + ("只读  ·  " if locked else "") + summary

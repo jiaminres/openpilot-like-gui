@@ -23,7 +23,7 @@ def test_artwork_is_independent_of_real_captures_and_reusable():
 
 
 @pytest.mark.parametrize("scaling", (4/3, 2.0, 8/3))
-def test_workbench_fields_navigation_and_execution_status(tmp_path, monkeypatch, scaling):
+def test_workbench_fields_navigation_and_execution_status(tmp_path, release_tk_cycles, monkeypatch, scaling):
     try:
         root = tk.Tk()
     except tk.TclError as error:
@@ -113,7 +113,8 @@ def test_workbench_fields_navigation_and_execution_status(tmp_path, monkeypatch,
             root.update()
         windows.toggle_codes()
         root.update()
-        assert not windows.codes.winfo_ismapped() and not windows.prefix.entry.winfo_ismapped()
+        assert not windows.codes.winfo_ismapped() and not windows.target.entry.winfo_ismapped()
+        assert not hasattr(windows, "prefix") and not hasattr(windows, "image_button")
         assert windows.code_button.cget("state") == "disabled"
         assert app.player_canvas.winfo_ismapped() and app.gallery_canvas.winfo_ismapped()
         app.switch_page("execution")

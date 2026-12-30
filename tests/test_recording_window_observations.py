@@ -326,7 +326,12 @@ def test_high_rate_pointer_edges_share_latest_eligible_picture_and_split_targets
         for j, row in enumerate(rows):
             assert row.loss_enabled and row.history_break == (j == 0), row.skip_reason
             assert row.image_timestamp_us <= row.observation_us < row.image_timestamp_us + 9000
-            assert WindowReplay(row).lead == (320 if j else 0)
+            assert row.actual_lead_ms == (320 if j else 0)
+            replay = WindowReplay(row)
+            assert replay.times[0] == 0
+            assert replay.duration == sum(g.duration_ms for g in decode_window_actions(
+                row.target_ids, initial_state=row.initial_state))
+            assert replay.start.mouse_buttons_down == (("left",) if j else ())
             if j:
                 assert len(row.queued_events) == 320
                 history = decode_window_actions(rows[j-1].executed_history_ids + (WINDOW_END_ID,),

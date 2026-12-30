@@ -61,11 +61,19 @@ def test_raw_image_follows_action_not_next_groups_known_prefix(recording):
     first, second = doc.effective[:2]
     assert second.observation_us == first.target_end_us == second.target_start_us
     decision = SimpleNamespace(decision_start_us=second.observation_us-1)
-    state = SimpleNamespace(decision_by_source={0: decision})
+    state = SimpleNamespace(decision_by_source={0: decision}, steps=[
+        {"timestamp_ms": 0}, {"timestamp_ms": 1900}, {"timestamp_ms": 1141},
+        {"timestamp_ms": 1250, "input_observation": {"strategy": "terminal_snapshot"}},
+    ])
     assert doc.for_source(state, 0) == 0
     decision.decision_start_us = second.target_start_us
     assert doc.for_source(state, 0) == 1
     assert doc.for_source(state, 1) is None
+    assert doc.for_source(state, 2) == 1
+    assert doc.for_source(state, 3) is None
+    # The actual input timestamp takes priority over any adjacent legacy decision.
+    state.steps[0]["input_observation"] = {"event_timestamp_us": second.target_start_us-1}
+    assert doc.for_source(state, 0) == 0
 
 
 def test_public_goal_continues_through_examples_without_copying_the_label(tmp_path):
@@ -95,8 +103,8 @@ def test_public_goal_continues_through_examples_without_copying_the_label(tmp_pa
     from unittest.mock import Mock
     from guipilot.recorder.window_review_page import WindowReviewPanel
     panel = SimpleNamespace(doc=doc, app=SimpleNamespace(selected_step=doc.row(2).annotation_step),
-                            index=2, _view_model=True, instruction=Mock(), intention=Mock(), intent_heading=Mock())
-    for panel._view_model in (True, False):
+                            index=2, instruction=Mock(), intention=Mock(), intent_heading=Mock())
+    for panel.index in (2, None):
         WindowReviewPanel._task_context(panel, ids[2])
         assert panel.instruction.configure.call_args.kwargs["text"] == "主线"
         assert panel.intention.configure.call_args.kwargs["text"] == "查看任务"
@@ -115,15 +123,20 @@ def test_public_goal_continues_through_examples_without_copying_the_label(tmp_pa
 
 
 def test_training_quality_uses_actual_supervised_windows(recording):
+    from guipilot.capture import iter_recording_steps
     from guipilot.recorder.recording_quality import training_pictures
     review = load_window_review(recording, 500)
     rows = [review.row(i) for i in range(len(review.rows))]
-    worst = max(rows, key=lambda r: r.image_age_us)
-    first = training_pictures(rows, 500)
+    steps = tuple(iter_recording_steps(recording))
+    # Three groups start on the same photo. A training draw cannot affect the review jump.
+    worst = rows[-1]
+    rows[0] = replace(rows[0], image_age_us=9_000_000, lead_ms=320)
+    first = training_pictures(rows, 500, steps=steps)
     assert first.review_id == worst.window_id and first.used == 3
-    assert first.maximum_us == worst.observation_us - worst.image_timestamp_us
+    assert first.maximum_us == worst.target_start_us == 1_650_000
+    assert "回看" not in first.summary() and "前缀" not in first.summary()
     updated = save_supervision_ranges(review, [(worst.target_start_us, worst.target_end_us)], "exclude")
-    result = training_pictures(build_window_samples(updated.session, recording), 500)
+    result = training_pictures(build_window_samples(updated.session, recording), 500, steps=steps)
     assert result.review_id != worst.window_id and (result.used, result.context_only, result.skipped) == (2, 1, 0)
     assert result.maximum_us < first.maximum_us
 
@@ -186,7 +199,8 @@ def test_no_fabricated_task_in_review_and_training(recording):
     assert (recording / "session.json").read_bytes() == before
 
 
-def test_unified_review_uses_shared_image_and_real_group_and_keeps_raw_controls(recording, monkeypatch):
+@pytest.fixture
+def review_client(release_tk_cycles, monkeypatch):
     from guipilot.decision_review import build_decision_review
     from guipilot.recorder import execution_page, review_loading
     from guipilot.recorder.app import build_arg_parser
@@ -202,11 +216,10 @@ def test_unified_review_uses_shared_image_and_real_group_and_keeps_raw_controls(
     monkeypatch.setattr(tk.messagebox, "showerror", lambda *args, **kwargs: errors.append(str(args)))
     monkeypatch.setattr(execution_page, "visible_execution_windows", lambda **_: [])
     monkeypatch.setattr(review_loading, "load_canonical_review", lambda folder, **kw: build_decision_review(folder))
-    args = build_arg_parser().parse_args(["--output-dir", str(recording), "--start-tab", "record"])
-    app = GuiRecorderDesktopApp(root, args)
-    panel = app.window_review
+    app = None
 
     def wait():
+        panel = app.window_review
         deadline = time.monotonic() + 12
         root.update()
         while (panel.busy or panel._audit) and time.monotonic() < deadline and not errors:
@@ -216,7 +229,10 @@ def test_unified_review_uses_shared_image_and_real_group_and_keeps_raw_controls(
         assert not errors and not panel.busy and not panel._audit, (errors, app.status.get())
         assert "失败" not in app.status.get(), app.status.get()
 
-    try:
+    def start(recording):
+        nonlocal app
+        args = build_arg_parser().parse_args(["--output-dir", str(recording), "--start-tab", "record"])
+        app = GuiRecorderDesktopApp(root, args)
         root.attributes("-alpha", 0.0)
         root.overrideredirect(True)
         root.geometry("1440x920+0+0")
@@ -224,6 +240,21 @@ def test_unified_review_uses_shared_image_and_real_group_and_keeps_raw_controls(
         root.update()  # Drain the startup page selection before manual navigation.
         app.switch_page("review")
         app.session_dir.set(str(recording))
+        return root, app, app.window_review, wait, errors
+
+    try:
+        yield start
+    finally:
+        if app:
+            app.on_close()
+            assert app.window_review._closed
+        else:
+            root.destroy()
+
+
+def test_unified_review_uses_shared_image_and_real_group_and_keeps_raw_controls(recording, monkeypatch, review_client):
+    root, app, panel, wait, errors = review_client(recording)
+    with monkeypatch.context() as patches:
         # Dragging and previewing a range are allowed even while training
         # owns the source. Only saving requires the write lock.
         original_metadata = (recording / "session.json").read_bytes()
@@ -305,7 +336,8 @@ def test_unified_review_uses_shared_image_and_real_group_and_keeps_raw_controls(
         assert keyboard.find_withtag("target_key_KEY_ESC") == stationary
         assert len(keyboard.find_withtag("target_key_KEY_SHIFT")) == len(both_shift)
         app.render_inspector()
-        assert panel.current and panel.index == 0 and "原图" in panel.status.cget("text")
+        assert panel.current and panel.index == 0 and panel.at_start
+        assert panel.ready and "参与监督" in panel.status.cget("text")
         canvas = app.player_canvas
         assert len(canvas.find_withtag("frame_nav")) == 2
         assert not canvas.find_withtag("jump_next_press") and not canvas.find_withtag("jump_prev_press")
@@ -315,10 +347,12 @@ def test_unified_review_uses_shared_image_and_real_group_and_keeps_raw_controls(
             assert app._handle_player_nav_click((x0+x1)//2, (y0+y1)//2)
             assert panel.card_position() == expected
         app.select_step(0)
-        assert panel.current.history_break and not panel.training_image
-        assert not panel.target.text and not panel.prefix.text and not panel.ready
-        assert not panel.details.get("1.0", "end-1c") and not panel.group_details.winfo_manager()
-        assert panel.code_button.cget("state") == "disabled"
+        assert panel.current.history_break and panel.at_start
+        assert panel.target.text == panel.current.target_text and panel.ready
+        assert panel.codes.winfo_manager() and panel.group_details.winfo_manager()
+        assert panel.code_button.cget("state") == "normal"
+        assert panel.start_button.cget("state") == "disabled"
+        assert panel.gallery_status(0)[0] == "操作起点"
         panel.toggle_codes()
         assert not panel.codes.winfo_manager()
         assert app.player_canvas.type("cursor_marker") == "polygon"
@@ -327,8 +361,7 @@ def test_unified_review_uses_shared_image_and_real_group_and_keeps_raw_controls(
         assert "参与监督" in panel.status.cget("text")
         assert panel.instruction.cget("text") == "按键测试"
         assert panel.intention.cget("text") == "—"
-        assert panel.current.prefix_text == panel.prefix.text
-        assert panel.prefix.heading.cget("text") == "已知短码"
+        assert not hasattr(panel, "prefix") and not hasattr(panel, "phase")
         assert panel.target.heading.cget("text") == "预测短码"
         assert panel.target.text == panel.current.target_text
         # A worked example belongs to the training reply, not the action strip.
@@ -339,8 +372,8 @@ def test_unified_review_uses_shared_image_and_real_group_and_keeps_raw_controls(
         assert panel.current.response_text.startswith("<think>")
         assert panel.target.entry.get() == panel.target.text == example.target_text
         copied = []
-        monkeypatch.setattr(panel.target.entry, "clipboard_clear", copied.clear)
-        monkeypatch.setattr(panel.target.entry, "clipboard_append", copied.append)
+        patches.setattr(panel.target.entry, "clipboard_clear", copied.clear)
+        patches.setattr(panel.target.entry, "clipboard_append", copied.append)
         panel.target.copy()
         assert copied == [example.target_text]
         panel.doc = plain
@@ -349,14 +382,12 @@ def test_unified_review_uses_shared_image_and_real_group_and_keeps_raw_controls(
         root.update()
         assert app.player_canvas.winfo_ismapped() and panel.codes.winfo_ismapped()
         assert panel.details.winfo_width() > 240 and panel.details.winfo_height() > 100
-        assert panel.prefix.entry.winfo_ismapped()
+        assert panel.target.entry.winfo_ismapped()
         panel._jump_time(0)
-        assert panel.training_image == panel.current.image_path
-        assert not panel.current.prefix_ids and panel.replay.lead == 0
-        assert panel.phase.cget("text") == "已知前缀 0 ms"
-        assert panel.new_duration.cget("text") == f"新增 {panel.replay.duration} ms"
+        assert app.selected_step == panel.current.annotation_step
+        assert panel.replay.times[0] == 0 and not panel.current.prefix_ids
         assert not panel.track.find_withtag("split")
-        assert not panel._last_state.known and panel._last_state.state.keys_down == ("A",)
+        assert panel._last_state.state.keys_down == ("A",)
         assert "KEY_A" in app.keyboard_render_signature[0]
         panel.tick_action(1)
         assert not panel._last_state.state.keys_down
@@ -364,29 +395,27 @@ def test_unified_review_uses_shared_image_and_real_group_and_keeps_raw_controls(
         assert panel._timer is not None
         panel.move(1)
         assert panel.index == 1 and panel._timer is None
-        assert panel.training_image and "组 2" in panel.status.cget("text")
+        assert panel.at_start and "组 2" in panel.status.cget("text")
         shared = panel.timeline.cards[panel.card_position()]
         assert shared.groups == (0, 1, 2) and panel.gallery_group(shared) == 0
-        panel.toggle_image()
-        assert panel.index == 1 and not panel.training_image
-        assert not panel.prefix.text and not panel.target.text and not panel.codes.winfo_manager()
-        assert not panel.details.get("1.0", "end-1c") and not panel.group_details.winfo_manager()
-        assert not panel.ready and not panel.track.find_all()
-        assert panel.play.cget("state") == "disabled"
-        panel.toggle_image()
-        assert panel.index == 1 and panel.training_image
+        assert panel.target.text == panel.doc.row(1).target_text
+        assert "按下 B" in panel.details.get("1.0", "end-1c")
+        panel.move(1)
+        assert panel.index == 2 and panel.card_position() == 0
+        assert "松开 B" in panel.details.get("1.0", "end-1c")
+        panel.move(-1)
+        assert panel.index == 1 and panel.at_start
         root.update()
-        assert panel.codes.winfo_ismapped() and panel.prefix.text == panel.current.prefix_text
+        assert panel.codes.winfo_ismapped() and panel.target.text == panel.current.target_text
         # Grow only the gallery, not the fixture's recordings. Panning must
-        # keep the exact group even when it shares a decision image.
+        # keep the exact group even when it shares a start picture.
         gallery = app.gallery_canvas
         original_cards = panel.timeline.cards[:]
         panel.timeline.cards.extend([original_cards[-1]] * 35)
         app.gallery_selection = {0, 1}
         app.render_gallery()
         root.update()
-        pinned = (app.selected_step, panel.card_position(), panel.index,
-                  panel.training_image, panel.target.text, panel.prefix.text)
+        pinned = (app.selected_step, panel.card_position(), panel.index, panel.at_start, panel.target.text)
         app.review_task_field.text.insert("end-1c", "未保存")
         root.update()
         assert app.review_task_field.dirty
@@ -406,48 +435,46 @@ def test_unified_review_uses_shared_image_and_real_group_and_keeps_raw_controls(
         assert gallery.canvasx(0) == 315
         assert not gallery.find_withtag("gallery_0")
         assert gallery.find_withtag("gallery_4")
-        assert (app.selected_step, panel.card_position(), panel.index,
-                panel.training_image, panel.target.text, panel.prefix.text) == pinned
+        assert (app.selected_step, panel.card_position(), panel.index, panel.at_start, panel.target.text) == pinned
         assert app.gallery_selection == {0, 1} and app.review_task_field.value().endswith("未保存")
         gallery.event_generate("<ButtonPress-1>", x=280, y=13)
         gallery.event_generate("<ButtonRelease-1>", x=595, y=94)
         root.update()
         assert gallery.canvasx(0) == 0 and gallery.find_withtag("gallery_0")
-        assert panel.index == 1 and panel.training_image == pinned[3]
+        assert panel.index == 1 and panel.at_start
         app.review_task_field.text.delete("end-4c", "end-1c")
         panel.timeline.cards[:] = original_cards
         app.gallery_selection.clear()
         app.render_gallery()
         root.update()
         duration = panel.replay.duration
-        assert panel.replay.lead == 0 and not panel.track.find_withtag("split")
+        assert panel.replay.times[0] == 0 and not panel.track.find_withtag("split")
         assert panel.play_clock.cget("text") == f"播放 0 / {duration} ms"
         for ms in (0, 100, duration):
             panel._jump_time(ms)
             root.update()
-            assert panel.phase.cget("text") == "已知前缀 0 ms"
-            assert panel.new_duration.cget("text") == f"新增 {duration} ms"
             assert panel.play_clock.cget("text") == f"播放 {ms} / {duration} ms"
-            assert panel.phase.winfo_ismapped() and panel.now.winfo_ismapped()
-            assert not panel._last_state.known
+            assert panel.now.winfo_ismapped() and panel.play_clock.winfo_ismapped()
+            assert panel._last_state is panel.replay.at(ms)
         root.geometry("1180x760+0+0")
         root.update()
-        for label in (panel.phase, panel.new_duration):
-            assert label.winfo_ismapped() and label.winfo_width() >= label.winfo_reqwidth()
+        assert panel.target.entry.winfo_ismapped() and panel.target.entry.winfo_width() > 200
         assert panel.track.winfo_width() > 100 and panel.now.winfo_width() > 40
         root.geometry("1440x920+0+0")
         root.update()
         original = panel.timeline
         index = original.by_group[panel.index]
         app.gallery_selection = {index}
-        monkeypatch.setattr(app, "load_session", lambda **kw: pytest.fail("metadata-only edit reloaded the recording"))
+        patches.setattr(app, "load_session", lambda **kw: pytest.fail("metadata-only edit reloaded the recording"))
         app.apply_gallery_training_exclude()
         wait()
         assert "静默" in panel.status.cget("text")
         assert original is panel.timeline and app.gallery_selection == {index}
         assert all(row.context_only for row in panel.doc.effective)
-        assert panel.index == 1 and panel.training_image
-        assert not panel.target.text and not panel.prefix.text and not panel.ready
+        assert panel.index == 1 and panel.at_start
+        assert not panel.target.text and not panel.ready
+        assert not panel.details.get("1.0", "end-1c") and not panel.group_details.winfo_manager()
+        assert not panel.track.find_all() and panel.play.cget("state") == "disabled"
         assert not panel.codes.winfo_ismapped()
         assert "window_annotations" not in panel.doc.session
         assert not panel.doc.row(2).history_break
@@ -455,7 +482,6 @@ def test_unified_review_uses_shared_image_and_real_group_and_keeps_raw_controls(
         app.apply_gallery_training_include()
         wait()
         assert panel.current.loss_enabled
-        assert panel.prefix.text == panel.current.prefix_text
         assert panel.target.text == panel.current.target_text
         panel.open_window(recording, panel.doc.rows[0].window_id)
         assert panel.index == 0
@@ -483,9 +509,82 @@ def test_unified_review_uses_shared_image_and_real_group_and_keeps_raw_controls(
         viewer.close()
         assert not hasattr(panel, "quiet") and not hasattr(panel, "annotate")
         app.select_step(app.review_state.navigation_steps[-1])
-        assert panel.current is None and not panel.training_image and not panel.target.text
-        assert all(not label.cget("text") for label in (panel.phase, panel.new_duration, panel.play_clock))
+        assert panel.current is None and not panel.at_start and not panel.target.text
+        assert not panel.play_clock.cget("text") and not panel.ready
         assert not errors
-    finally:
-        app.on_close()
-    assert panel._closed
+
+
+def test_gallery_shows_only_predictions_at_start_and_inside_group(tmp_path, monkeypatch, review_client):
+    from guipilot.recorder.review_annotation import _task_boundary_step
+    from tests.test_recording_window_observations import _record
+
+    # A is pressed on the last picture in group 1, then released at the start
+    # of group 2. Training sees the preceding two events; the gallery must not.
+    edges = [(100, "B"), (740, ""), (820, "A"), (965, ""), (1059, "C"),
+             (1137, ""), (1600, "D"), (1730, "")]
+    _record(tmp_path, stamps=[ms - 4 for ms, _ in edges], controls=[("finish", 1800)],
+            events=[GuiInputSnapshot(ms / 1000, 0, 0, keys_down=("KEY_" + key,) if key else (),
+                                     capture_reason="key_press" if key else "key_release")
+                    for ms, key in edges])
+    monkeypatch.setattr("guipilot.window_samples.draw_lookback_ms", lambda *_: 320)
+    root, app, panel, wait, errors = review_client(tmp_path)
+    app.load_session(force=True)
+    wait()
+    row = panel.doc.row(1)
+    assert row.prefix_ids and (row.source_step, row.annotation_step) == (1, 3)
+    assert len(panel.timeline.cards) == len(edges)
+    assert panel.timeline.by_group == {0: 0, 1: 3, 2: 6}
+    assert not panel.timeline.cards[1].groups
+    panel.select_card(1, from_gallery=True)
+    assert panel.index == 0 and app.selected_step == 1
+    panel.select_card(3, from_gallery=True)
+    root.update()
+    assert panel.at_start and app.selected_step == 3 and panel.index == 1
+    assert panel.target.entry.get() == row.target_text and panel.codes.winfo_ismapped()
+    assert panel.replay.start.keys_down == ("A",) and panel._time == 0
+    details = panel.details.get("1.0", "end-1c")
+    assert details.startswith("+0 ms   松开 A") and "按下 A" not in details
+    assert "已知" not in details and "新增" not in details and "松开 B" not in details
+    assert "KEY_A" not in app.keyboard_render_signature[0]
+    assert not panel.track.find_withtag("split")
+    replay = panel.replay
+    before = app.player_canvas.winfo_height()
+    first_photo = app.player_photo
+    # The physical step is at +94 ms, the compact code at +100 ms.
+    gallery = app.gallery_canvas
+    x = 4 * 130 + 45 - int(gallery.canvasx(0))
+    gallery.event_generate("<ButtonPress-1>", x=x, y=83)
+    gallery.event_generate("<ButtonRelease-1>", x=x, y=83)
+    root.update()
+    assert panel.index == 1 and not panel.at_start and panel.replay is replay
+    assert app.selected_step == _task_boundary_step(app) == panel.card_position() == 4
+    assert app.player_photo is not first_photo and panel._time == 100
+    assert panel.details.index("at.first") == "2.0" and "按下 C" in panel.now.cget("text")
+    assert panel.target.text == row.target_text and panel.start_button.cget("state") == "normal"
+    assert panel.timeline.selected_spans({4}) == [(1_059_000, 1_059_001)]
+    assert panel.timeline.selected_spans({3}) == [(965_000, 1_600_000)]
+    app.next_frame()
+    root.update()
+    assert app.player_canvas.winfo_height() == before and not panel.now.winfo_manager()
+    assert panel.index == 1 and panel._time == 175 and panel.target.text == row.target_text
+    assert panel.details.index("at.first") == "3.0"
+    panel.play_pause()
+    panel.pause()
+    assert panel._time < 100 and panel._last_state.description == "松开 A"
+    assert app.selected_step == 5
+    panel.go_to_start()
+    assert app.selected_step == 3 and panel._time == 0
+    panel.toggle_codes()
+    app.next_frame()
+    assert not panel.codes.winfo_manager() and panel.target.text == row.target_text
+    panel.toggle_codes()
+    assert panel.codes.winfo_manager()
+    panel.open_window(tmp_path, row.window_id)
+    assert app.selected_step == 3 and panel.at_start
+    monkeypatch.setattr("guipilot.window_samples.draw_lookback_ms", lambda *_: 0)
+    app.load_session(force=True, preserve_step=True)
+    wait()
+    assert not panel.current.prefix_ids and panel.current.source_step == 3
+    assert panel.timeline.by_group == {0: 0, 1: 3, 2: 6}
+    assert panel.target.text == row.target_text and panel.details.get("1.0", "end-1c") == details
+    assert not errors

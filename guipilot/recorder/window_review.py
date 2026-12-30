@@ -10,11 +10,12 @@ from guipilot.capture import (
     recording_output_lock, validate_session_payload,
 )
 from guipilot.window_actions import decode_window_actions
+from guipilot.recording_segments import is_terminal, recording_observation_timestamp_us
 from guipilot.task_hierarchy import TaskRole, session_task_roles, task_history_starts
 from guipilot.supervision_ranges import CaptureSupervision
 from guipilot.window_samples import WindowSample, build_window_samples, project_window_annotations
 from .review_metadata import _renumber_task_ranges, write_recording_session_metadata_under_lock
-from .review_steps import review_source_is_locked
+from .review_steps import review_input_time, review_source_is_locked
 
 
 def _versions(root, session):
@@ -91,7 +92,7 @@ class WindowReview:
         return self._effective[index]
 
     def intent_source(self, task_id, *, group=None, step=None):
-        """决策图用确切组号；原图只向前查，含无独立操作组的截图。"""
+        """组内图片用所属组的意图，未关联操作的图片只向前查。"""
         role = self.roles.get(task_id)
         if not role or not role.is_child:
             return None
@@ -116,22 +117,18 @@ class WindowReview:
         return None
 
     def for_source(self, state, step):
-        decision = state.decision_by_source.get(step)
-        if decision is None:
-            return None
-        return self.at_action(decision.decision_start_us)
+        at = review_input_time(state, step)
+        if at is None:
+            item = state.steps[step]
+            if not is_terminal(item):
+                # 没有独立输入的组内画面可以预览，但不能据此制造可编辑事件。
+                at = recording_observation_timestamp_us(item)
+        return self.at_action(at) if at is not None else None
 
     def source_for_group(self, state, index):
-        """Prefer an exact decision anchor. Raw frames are not one-to-one with groups."""
-        row = self.rows[index]
-        decision = state.decision_by_source.get(row.annotation_step)
-        if decision is not None and self.at_action(decision.decision_start_us) == index:
-            return row.annotation_step
+        """The fixed start picture is shared by the gallery, task editor and group jumps."""
         from .review_steps import review_nearest_step
-        for decision in state.decision_by_source.values():
-            if row.target_start_us <= decision.decision_start_us < row.target_end_us:
-                return decision.source_step
-        return review_nearest_step(state, row.annotation_step)
+        return review_nearest_step(state, self.rows[index].annotation_step)
 
 
 def load_window_review(root: Path, window_ms: int, *, state=None, progress=None) -> WindowReview:

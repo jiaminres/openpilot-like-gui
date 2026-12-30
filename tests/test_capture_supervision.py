@@ -74,17 +74,24 @@ def test_range_uses_event_not_image_or_planned_cutoff(tmp_path, width):
     assert project_window_annotations((invalid,), session) == (invalid,)
 
 
-def test_selection_includes_in_between_timestamps_but_not_future_appends():
-    state = SimpleNamespace(steps=[_step(0, 10), _step(1, 200), _step(2, 400)], decision_projection=None)
-    def picture(t, path):
-        return SimpleNamespace(image_timestamp_us=t, image_path=path, target_start_us=(t or 0)+1000, target_end_us=(t or 0)+1001)
-    rows = [picture(10, state.steps[0]["frame"]["path"]), picture(40, "p"), picture(40, "p"),
-            picture(99, "p"), picture(None, "")]
+def test_gallery_keeps_raw_order_and_selects_only_actual_starts_or_individual_edges():
+    state = SimpleNamespace(steps=[_step(0, 10), _step(1, 200), _step(2, 400)],
+                            decision_projection=None, decision_by_source={})
+    # A training draw can reuse the first image or use an image not in the gallery.
+    # Only groups 1 and 2 actually start on the same raw step.
+    def picture(step, start, end, path):
+        return SimpleNamespace(annotation_step=step, image_timestamp_us=10, image_path=path,
+                               target_start_us=start, target_end_us=end)
+    rows = [picture(0, 1010, 1200, "p"), picture(1, 1200, 1300, "p"), picture(1, 1300, 1600, "other")]
     for s in state.steps:
         s["input_observation"]["event_timestamp_us"] = s["input_observation"]["capture_ended_us"]+1000
     gallery = ReviewTimeline(state, rows)
-    assert gallery.times == (10, 40, 99, 200, 400)
-    assert gallery.by_group == {0: 0, 1: 1, 2: 1, 3: 2}
-    assert gallery.cards[1].raw_step is None and gallery.cards[1].groups == (1, 2)
-    assert gallery.selected_spans({1, 2, 4}) == [(1040, 1041), (1099, 1100), (1400, 1401)]
-    assert gallery.selected_spans({0, 1, 2, 3, 4}) == [(1010, 1011), (1040, 1041), (1099, 1100), (1200, 1201), (1400, 1401)]
+    assert gallery.times == (10, 200, 400)
+    assert [c.path for c in gallery.cards] == [s["frame"]["path"] for s in state.steps]
+    assert gallery.by_group == {0: 0, 1: 1, 2: 1}
+    assert gallery.cards[1].raw_step == 1 and gallery.cards[1].groups == (1, 2)
+    assert gallery.cards[2].groups == ()
+    assert gallery.selected_spans({2}) == [(1400, 1401)]
+    assert gallery.selected_spans({0, 2}) == [(1010, 1200), (1400, 1401)]
+    assert gallery.selected_spans({0, 1, 2}) == [(1010, 1600)]
+    assert list(gallery.groups_in_spans(gallery.selected_spans({2}))) == [2]

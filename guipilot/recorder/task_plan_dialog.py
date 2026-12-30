@@ -297,9 +297,19 @@ class TaskPlanDialog:
             self._update_row(i)
 
     def _destroy(self, event):
-        if event.widget is self.window and self._refresh_id is not None:
+        if event.widget is not self.window:
+            return
+        if self._refresh_id is not None:
             self.window.after_cancel(self._refresh_id)
             self._refresh_id = None
+        # Tk 只清理已注册的 Tcl 命令。自绘按钮和编辑器还会持有本窗口的
+        # Python 回调；在 UI 线程解除环，避免后台加载时析构 StringVar / PhotoImage。
+        self.field.changed = None
+        self.on_apply = None
+        for button in (self.submit, self.cancel, self.toggle):
+            button._command = None
+        if hasattr(self, "page_picker"):
+            self.page_picker._command = self.prev_page._command = self.next_page._command = None
 
     def _reveal(self):
         if self.selected is not None:

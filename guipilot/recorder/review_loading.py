@@ -77,7 +77,7 @@ class ReviewLoadingMixin:
         """异步载入当前目录中的审核会话，并合并快速目录切换请求。"""
         windows = getattr(self, "window_review", None)
         if windows and windows._saving:
-            self.status.set("正在保存训练组标注，请稍后载入")
+            self.status.set("正在保存操作组标注，请稍后载入")
             return
 
         # ------------------------------- 阻止与 Step 写事务竞态 -------------------------------
@@ -277,27 +277,28 @@ class ReviewLoadingMixin:
                         def groups(done, total, count):
                             if cancel_event.is_set():
                                 raise ReviewSessionLoadCancelled()
-                            progress(35 + 34 * done/max(total, 1), "构建训练操作组",
+                            progress(35 + 34 * done/max(total, 1), "整理操作组",
                                      f"{quality_width} ms 窗口 · 已整理 {count:,} 组")
-                        progress(35, "构建训练操作组", f"按 {quality_width} ms 合并密集操作")
+                        progress(35, "整理操作组", f"按 {quality_width} ms 合并密集操作")
                         doc = load_window_review(requested_dir, quality_width, state=state, progress=groups)
                     if cancel_event.is_set():
                         return
                     while not index.done():
                         progress(70 + .19*index_percent, "核对操作与画面",
-                                 "正在建立决策索引" if index_percent < 68 else "正在校验决策索引")
+                                 "正在建立原图索引" if index_percent < 68 else "正在校验原图索引")
                         if cancel_event.wait(.08):
                             return
                     projection = index.result()
-                progress(89, "核对操作与画面", f"已获取 {len(projection.decisions):,} 个决策")
+                progress(89, "核对操作与画面", f"已获取 {len(projection.screenshots):,} 张原图")
                 if decision_review_source_versions(requested_dir) != state.source_versions:
                     raise RuntimeError("素材在载入期间发生变化，请重新载入")
                 alignment = check_alignment(state, projection, run)
                 if doc is not None:
                     alignment = replace(alignment, training=training_pictures(
-                        doc.effective, quality_width, first_step=alignment.run.first_step if alignment.run else 0))
+                        doc.effective, quality_width, steps=state.steps,
+                        first_step=alignment.run.first_step if alignment.run else 0))
                 if decision_review_source_versions(requested_dir) != state.source_versions:
-                    raise RuntimeError("素材在构建训练组时发生变化，请重新载入")
+                    raise RuntimeError("素材在整理操作组时发生变化，请重新载入")
                 progress(94, "准备画廊", "正在整理历史段和缩略图索引")
                 from .history_pages import history_pages
                 from .review_timeline import ReviewTimeline
@@ -555,9 +556,8 @@ class ReviewLoadingMixin:
         selected = set(self.gallery_selection) if keep_selection else set()
         if selected and windows.timeline.cards != timeline.cards:
             selected.clear()
-        # A prediction-only card may not be the original picture of the
-        # nearest raw input. Restore its group as well as its selection.
-        selected_group = windows.index if selected and windows.training_image else None
+        # 共用起点时保留主动跳转的组；组内原图只保留原始帧位置。
+        selected_group = windows.index if keep_selection and windows.at_start else None
         if getattr(self, "gallery_drag_mode", None):
             self._end_gallery_drag()
         # review_state 成为标注、播放器和画廊的统一只读会话快照。
@@ -616,7 +616,7 @@ class ReviewLoadingMixin:
         # ------------------------------- 只渲染当前可见标注页 -------------------------------
         if windows is not None:
             windows.attach(state, timeline=timeline, pages=pages)
-        if selected and windows.timeline is timeline:
+        if keep_selection and windows.timeline is timeline:
             self.gallery_selection = selected
             if selected_group is not None and selected_group in windows.visible_groups:
                 windows._pin_group(selected_group)
@@ -646,7 +646,7 @@ class ReviewLoadingMixin:
 
             # 状态栏汇总目录和帧数。
             self.status.set(
-                f"决策视图已载入 | 目录：{state.session_dir} | 决策：{len(state.decision_by_source)}"
+                f"标注已载入 | 目录：{state.session_dir} | 操作组：{len(state.window_review.rows) if state.window_review else 0}"
                 f" | 关键画面：{len(review_frame_indices(state))}"
                 + (" | 素材正在使用，只读浏览" if state.read_only else "")
                 + recovery_text
@@ -660,7 +660,7 @@ class ReviewLoadingMixin:
 
             # 告知用户数据已就绪但视觉资源尚未构造。
             self.status.set(
-                f"决策视图已载入 | 决策：{len(state.decision_by_source)}"
+                f"标注已载入 | 操作组：{len(state.window_review.rows) if state.window_review else 0}"
                 f" | 关键画面：{len(review_frame_indices(state))}"
                 + (" | 素材正在使用，只读浏览" if state.read_only else "")
                 + f" | 切换到标注页查看{recovery_text}"

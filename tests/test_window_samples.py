@@ -449,15 +449,17 @@ def test_same_tick_motion_keeps_endpoint_button_edge_key_up_and_scroll_in_all_pr
     assert all(r.loss_enabled for r in (a, b, c))
     assert len(b.queued_events) == 4
     replay = WindowReplay(b)
-    assert replay.lead == 290
+    assert b.actual_lead_ms == 290
     assert b.source_state["keys_down"] == ["KEY_SPACE"]
+    # Previous motion and click change the initial state, not the replay timeline.
+    assert not replay.start.keys_down and replay.start.mouse_buttons_down == ("left",)
+    assert replay.cursor == cursor_bins(events[4]["input_state"])
     after = replay.at(0)
-    assert after.known and not after.state.keys_down
-    assert after.state.mouse_buttons_down == ("left",)
-    assert after.cursor == cursor_bins(events[4]["input_state"])
-    assert after.wheel == (0, 1)
-    assert not replay.at(290).known and not replay.at(290).state.mouse_buttons_down
-    assert replay.adjacent(290, -1) < 290
+    assert after.ms == 0 and after.description == "松开 鼠标左键"
+    assert not after.state.keys_down and not after.state.mouse_buttons_down
+    assert after.cursor == replay.cursor and after.wheel == (0, 0)
+    assert replay.duration == sum(g.duration_ms for g in decode_window_actions(
+        b.target_ids, initial_state=b.initial_state))
     assert replay.adjacent(0, -1) == 0 and replay.adjacent(replay.duration, 1) == replay.duration
     expected = [(e.kind, e.value) for e in b.queued_changes]
     for ids, source in ((b.prefix_ids, b.source_state), (b.executed_history_ids, b.source_state)):
@@ -477,8 +479,10 @@ def test_right_click_with_one_source_stamp_keeps_supervision_and_history(tmp_pat
     assert all(r.loss_enabled and not r.skip_reason for r in (a, b, c))
     assert [e["timestamp_us"] for e in b.queued_events] == [595000, 595000]
     assert [e.offset_ms for e in _decode(a) if e.kind.startswith("button")] == [585, 586]
-    assert WindowReplay(b).at(0).state.mouse_buttons_down == ("right",)
-    assert WindowReplay(b).at(1).state.mouse_buttons_down == ()
+    replay = WindowReplay(b)
+    assert replay.start.mouse_buttons_down == ()
+    assert replay.at(0).description == "松开 A" and not replay.at(0).state.keys_down
+    assert all(not m.state.mouse_buttons_down for m in replay.moments)
     for ids in (b.prefix_ids, b.executed_history_ids):
         groups = decode_window_actions(ids + (WINDOW_END_ID,), initial_state=b.source_state)
         assert [e.offset_ms for g in groups for e in g.events if e.kind.startswith("button")] == [0, 1]

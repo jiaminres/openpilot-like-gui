@@ -4,14 +4,13 @@ from __future__ import annotations
 from bisect import bisect_right
 from dataclasses import dataclass
 
-from guipilot.window_actions import WINDOW_END_ID, cursor_bins, decode_window_actions, WindowState
+from guipilot.window_actions import cursor_bins, decode_window_actions, WindowState
 
 
 @dataclass(frozen=True, slots=True)
 class Moment:
     ms: int
     duration: int
-    known: bool
     state: WindowState
     cursor: tuple[int, int] | None
     wheel: tuple[int, int]
@@ -31,38 +30,41 @@ def _describe(event):
 
 
 class WindowReplay:
-    """Decode what the model actually sees. Do not synthesize cursor tween points."""
+    """Play only the prediction, with t=0 at the first new action."""
 
     def __init__(self, row):
-        self.start = WindowState.from_input(row.source_state)
-        self.cursor = cursor_bins(row.source_state)
+        # 已排队动作只影响预测开始时的按住状态和光标，不占回放时长。
+        self.start = WindowState.from_input(row.initial_state)
+        self.cursor = cursor_bins(row.initial_state)
         self.moments = []
         self.times = []
-        self.duration = self.lead = 0
+        self._edge_times = []
+        self._edge_positions = []
+        self.duration = 0
         if not row.keep_in_context:
             return
-        cursor, state = self.cursor, self.start
-        for known, ids in ((True, row.prefix_ids + (WINDOW_END_ID,) if row.prefix_ids else ()),
-                           (False, row.target_ids)):
-            if not known and state != WindowState.from_input(row.initial_state):
-                raise ValueError("已知动作末态与训练起点不一致")
-            if not ids:
-                continue
-            for group in decode_window_actions(ids, initial_state=state):
-                wheel = (0, 0)
-                for event in group.events:
-                    if event.kind == "absolute":
-                        cursor = event.value
-                    elif event.kind == "wheel":
-                        wheel = event.value
-                state = group.state
-                action = "、".join(map(_describe, group.events)) or "保持"
-                self.times.append(self.duration)
-                self.moments.append(Moment(self.duration, group.duration_ms, known,
-                                           state, cursor, wheel, action))
-                self.duration += group.duration_ms
-            if known:
-                self.lead = self.duration
+        cursor = self.cursor
+        changes = iter(row.target_changes)
+        for group in decode_window_actions(row.target_ids, initial_state=self.start):
+            wheel = (0, 0)
+            for event in group.events:
+                # 录制与短码的间隔可能不同；按相同的动作次序将原始边缘映到
+                # 解码后的播放位置，跳过编码器为长时间间隔插入的纯保持。
+                self._edge_times.append(next(changes).offset_ms)
+                self._edge_positions.append(group.offset_ms)
+                if event.kind == "absolute":
+                    cursor = event.value
+                elif event.kind == "wheel":
+                    wheel = event.value
+            action = "、".join(map(_describe, group.events)) or "保持"
+            self.times.append(self.duration)
+            self.moments.append(Moment(self.duration, group.duration_ms, group.state, cursor, wheel, action))
+            self.duration += group.duration_ms
+
+    def position_at_edge(self, offset_ms):
+        """Position of the selected raw input in the decoded target."""
+        i = bisect_right(self._edge_times, offset_ms) - 1
+        return self._edge_positions[i] if i >= 0 else 0
 
     def at(self, ms):
         """Inclusive boundary: a tick at the prediction start already shows its first action."""

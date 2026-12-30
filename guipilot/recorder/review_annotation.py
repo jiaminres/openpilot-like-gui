@@ -36,7 +36,7 @@ def _review_edit_allowed(app, *, by_time=False) -> bool:
             or (panel and panel.busy)):
         status = getattr(app, "status", None)
         if status is not None:
-            status.set("正在更新决策视图，暂不可编辑")
+            status.set("正在更新标注页，暂不可编辑")
         return False
     from .review_steps import review_source_is_locked, review_step_is_read_only
 
@@ -52,7 +52,7 @@ def _review_edit_allowed(app, *, by_time=False) -> bool:
         if not unchanged:
             status = getattr(app, "status", None)
             if status is not None:
-                status.set("素材已在外部改变，请重新载入决策视图后再编辑")
+                status.set("素材已在外部改变，请重新载入后再编辑")
             return False
     if by_time and getattr(panel, "timeline", None):
         if locked:
@@ -88,7 +88,7 @@ def _annotation_key(app, raw_index: int | None = None) -> str:
 
     state = app.review_state
     panel = getattr(app, "window_review", None)
-    if raw_index is None and panel and panel.training_image and panel.current:
+    if raw_index is None and panel and panel.at_start:
         return str(panel.current.annotation_step)
     source = int(app.selected_step if raw_index is None else raw_index)
     mapped = review_annotation_step(state, source)
@@ -96,9 +96,6 @@ def _annotation_key(app, raw_index: int | None = None) -> str:
 
 
 def _task_boundary_step(app) -> int:
-    panel = getattr(app, "window_review", None)
-    if panel and panel.training_image and panel.current:
-        return panel.current.annotation_step
     return app.selected_step
 
 
@@ -333,7 +330,7 @@ class ReviewAnnotationMixin:
             return
 
         if _reload_canonical_review(self):
-            self.status.set(status + "；正在更新决策视图")
+            self.status.set(status + "；正在更新标注页")
             return
 
         # ------------------------------- 选择画廊刷新范围 -------------------------------
@@ -563,7 +560,7 @@ class ReviewAnnotationMixin:
         return None if custom is None else custom.strip()
 
     def update_current_task_field(self: GuiRecorderDesktopApp) -> None:
-        # 决策图与标注锚点可能不同；显示的段号应与保存指令时使用的段号一致。
+        # 组内原图也展示预测，但新建边界和编辑仍以本帧为准。
         screen = getattr(self.review_state, "screenshot_by_source", {}).get(self.selected_step) if self.review_state else None
         index = int(_annotation_key(self)) if self.review_state and self.review_state.steps else self.selected_step
         task = self._task_for_step(index)
@@ -652,7 +649,7 @@ class ReviewAnnotationMixin:
         timeline = getattr(getattr(self, "window_review", None), "timeline", None)
         if timeline:
             return [timeline.cards[i].raw_step for i in sorted(self.gallery_selection)
-                    if 0 <= i < len(timeline.cards) and timeline.cards[i].raw_step is not None]
+                    if 0 <= i < len(timeline.cards)]
         return [self.gallery_keyframes[i] for i in sorted(self.gallery_selection)
                 if 0 <= i < len(self.gallery_keyframes)]
 
